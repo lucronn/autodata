@@ -1764,9 +1764,13 @@ function retryInterruptedFigure(g, img) {
   const timings = globalThis.performance?.getEntriesByName?.(url, "resource");
   if (!timings) return false;
   const transfer = timings.at(-1);
-  // Chromium records zero status for a failed transfer. WebKit can omit the entry.
-  // A completed HTTP request belongs to the document's normal media renewal path.
-  if (transfer && transfer.responseStatus !== 0) return false;
+  // A connection can close after headers have arrived. The authorized image
+  // reports the expected length so a short body can retry the same URL.
+  if (transfer && transfer.responseStatus !== 0) {
+    if (transfer.responseStatus != null && transfer.responseStatus !== 200) return false;
+    const expected = Number(transfer.serverTiming?.find(metric => metric.name === "workshop-figure-size")?.description);
+    if (!Number.isSafeInteger(expected) || !(transfer.decodedBodySize < expected)) return false;
+  }
   img.dataset.transportRetried = "1";
   img.removeAttribute("src");
   requestAnimationFrame(() => {

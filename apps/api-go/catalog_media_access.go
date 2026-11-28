@@ -390,6 +390,7 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Add("Server-Timing", fmt.Sprintf("workshop-figure-size;desc=\"%d\"", len(body)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }
