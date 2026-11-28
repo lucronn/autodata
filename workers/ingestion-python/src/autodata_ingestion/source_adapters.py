@@ -878,6 +878,7 @@ def _adapt_pdf_resource(
     skip_blank_pages: bool = False,
     keep_single_line_compact_figures: bool = False,
     keep_wordless_pdf_figures: bool = False,
+    keep_leading_pdf_figure: bool = False,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -887,7 +888,8 @@ def _adapt_pdf_resource(
     from .ocr import build_ocr_candidates
     from .article_document import segment_plain_article_text
     from .pdf_figure_order import (
-        clipped_figure_text_gap, figure_text_gaps, is_single_wordless_figure, normalized_native_pdf_text,
+        clipped_figure_text_gap, figure_text_gaps, is_single_wordless_figure,
+        leading_figure_text_gap, normalized_native_pdf_text,
     )
 
     pages: list[Any] = []
@@ -993,6 +995,11 @@ def _adapt_pdf_resource(
                         page, text, segments, page_image_keys,
                         allow_margin_images=keep_repeated_pdf_figures and keep_pdf_figures_with_margins,
                     )
+                    if not gaps and keep_leading_pdf_figure and index == 1 and len(by_key) == 1 and segments:
+                        key, = by_key
+                        gap = leading_figure_text_gap(page, index, resource.payload, text, key)
+                        if gap is not None:
+                            gaps[key] = gap
                     if gaps and len(gaps) < len(by_key):
                         if len(gaps) == 1:
                             for image in extracted_images:
@@ -2290,7 +2297,8 @@ def adapt_bound_article(
                             if binding["source_url"] == href
                         ]
                         if len(matches) == 1:
-                            return {"blocks": [ConnectorDocumentEmbed(matches[0])], "handled_pdf_embeds": True}
+                            return {"blocks": [ConnectorDocumentEmbed(matches[0])], "handled_pdf_embeds": True,
+                                    "typed_pdf_body_ref": matches[0]}
                 if _looks_like_bound_article_xml(text):
                     return {
                         "blocks": _maintenance_xml_blocks(text),
@@ -2441,6 +2449,7 @@ def adapt_bound_pdf_embed(
     skip_blank_pages: bool = False,
     keep_single_line_compact_figures: bool = False,
     keep_wordless_pdf_figures: bool = False,
+    keep_leading_pdf_figure: bool = False,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2456,6 +2465,7 @@ def adapt_bound_pdf_embed(
         skip_blank_pages=skip_blank_pages,
         keep_single_line_compact_figures=keep_single_line_compact_figures,
         keep_wordless_pdf_figures=keep_wordless_pdf_figures,
+        keep_leading_pdf_figure=keep_leading_pdf_figure,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2466,7 +2476,8 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_multiple_pdf_figures=False, keep_repeated_pdf_figures=False,
                      keep_pdf_figures_with_margins=False, keep_clipped_pdf_figures=False,
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
-                     keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False, step_parser=None,
+                     keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
+                     keep_leading_pdf_figure=False, step_parser=None,
                      on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
@@ -2485,6 +2496,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             skip_blank_pages=skip_blank_pages,
             keep_single_line_compact_figures=keep_single_line_compact_figures,
             keep_wordless_pdf_figures=keep_wordless_pdf_figures,
+            keep_leading_pdf_figure=keep_leading_pdf_figure,
             step_parser=step_parser,
             on_native_text=on_native_text,
             fast_png=fast_png,

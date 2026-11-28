@@ -2,6 +2,8 @@
 
 import math
 import re
+import subprocess
+from xml.etree import ElementTree
 
 
 _AMBIGUOUS_OPERATORS = frozenset({
@@ -94,6 +96,63 @@ def _links_clear_of_figure(page, figure):
         if right > x0 and left < x1 and top > y0 and bottom < y1:
             return False
     return True
+
+
+def leading_figure_text_gap(page, number, payload, text, image_key):
+    """Place a single direct image above all text shown on its PDF page."""
+    figure = None
+
+    def visit_operand(operator, operands, matrix, _text_matrix):
+        nonlocal figure
+        if operator == b"Do":
+            if figure is not None or list(operands) != [image_key] or not _upright_matrix(matrix):
+                raise ValueError("ambiguous PDF image transform")
+            width, _, _, height, left, bottom = matrix
+            figure = _rectangle((left, bottom, left + width, bottom + height))
+
+    try:
+        media = _rectangle(page.mediabox)
+        if (page.rotation != 0 or page.user_unit != 1 or page.get("/Group")
+                or media[:2] != (0, 0) or _rectangle(page.cropbox) != media):
+            return None
+        image = page["/Resources"]["/XObject"][image_key]
+        if image.get("/Subtype") != "/Image" or any(key in image for key in ("/Mask", "/SMask", "/ImageMask", "/OC")):
+            return None
+        # The text callbacks can combine several positions. Use only the
+        # drawing transform here and read visible text bounds independently.
+        if normalized_native_pdf_text(page.extract_text(visitor_operand_before=visit_operand)) != text:
+            return None
+        if figure is None or not _contains_figure(media, figure) or not _links_clear_of_figure(page, figure):
+            return None
+        _, _, width, height = media
+        figure_bottom = height - figure[1]
+        if figure_bottom > height / 4:
+            return None
+        output = subprocess.run(
+            ["pdftotext", "-f", str(number), "-l", str(number), "-bbox-layout", "-", "-"],
+            input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=True,
+        ).stdout
+        layout, = ElementTree.fromstring(output).findall(".//{*}page")
+        if (float(layout.attrib["width"]), float(layout.attrib["height"])) != (width, height):
+            return None
+        lines = layout.findall(".//{*}line")
+        if not lines or not all(
+            figure_bottom < float(line.attrib["yMin"]) < float(line.attrib["yMax"]) <= height
+            for line in lines
+        ):
+            return None
+        # Anchor the visible layer to the reading text before putting the
+        # figure first. The PDF can list its columns in either order.
+        first = text.splitlines()[0]
+        if any(
+            " ".join(word.text or "" for word in line.findall("{*}word")) == first
+            for line in lines
+        ):
+            return 0
+    except Exception:
+        # Layout is optional when the PDF reader or utility cannot prove it.
+        return None
+    return None
 
 
 def clipped_figure_text_gap(page, text, segments, image_key, *, step_parser=None):
