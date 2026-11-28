@@ -599,10 +599,13 @@ async def verify_scoped_quote_interruption(page, route, quote, configuration, en
     from playwright.async_api import expect
 
     reads = []
-    interrupted = True
+    configuration_reads = []
+    writes = []
+    faults = 1
 
     async def hold_quote(request_route):
         assert request_route.request.method == "GET"
+        interrupted = len(reads) < faults
         reads.append("gateway" if interrupted else "continued")
         if interrupted:
             await request_route.fulfill(status=502, json={
@@ -611,32 +614,56 @@ async def verify_scoped_quote_interruption(page, route, quote, configuration, en
         else:
             await request_route.fallback()
 
+    def observe(request):
+        path = urlsplit(request.url).path
+        if path == "/workshop/purchase-config.json":
+            configuration_reads.append(request.method)
+        elif path == "/v1/workshop/checkout-sessions":
+            writes.append(request.method)
+
+    action = page.locator("#purchase-action")
+    consent = page.locator("#agreement")
+    selection = page.locator("#purchase-selection")
     await page.route(quote, hold_quote)
+    page.on("request", observe)
     try:
         started = time.monotonic()
-        async with page.expect_response(lambda response: response.url == quote and response.status == 502):
-            await page.goto(route)
+        await page.goto(route)
         await expect(page.locator("#signout")).to_be_visible()
+        await expect(action).to_have_text("Simulate purchase")
+        await expect(action).to_be_enabled()
+        automatic_ms = round((time.monotonic() - started) * 1000)
+        assert reads == ["gateway", "continued"]
+        caption = await selection.inner_text()
+        assert caption and caption != "US"
+
+        faults = 2
+        reads.clear()
+        configuration_reads.clear()
+        await page.goto(route)
         await expect(page.locator("#purchase-message")).to_have_text(
             "Purchasing is currently unavailable. You can keep browsing."
         )
-        await expect(page.locator("#purchase-action")).to_be_hidden()
-        initial_ms = round((time.monotonic() - started) * 1000)
-        initial_caption = await page.locator("#purchase-selection").inner_text()
-        assert reads == ["gateway"]
-        interrupted = False
+        await expect(action).to_have_text("Retry purchase availability")
+        await expect(consent).to_be_disabled()
+        assert reads == ["gateway", "gateway"] and configuration_reads == ["GET"]
+        before = page.url
         started = time.monotonic()
-        await page.reload()
-        await expect(page.locator("#purchase-action")).to_have_text("Simulate purchase")
-        await expect(page.locator("#purchase-action")).to_be_enabled()
-        assert reads == ["gateway", "continued"]
+        await action.click()
+        await expect(action).to_have_text("Simulate purchase")
+        await expect(action).to_be_enabled()
+        await expect(selection).to_have_text(caption)
+        await expect(consent).not_to_be_checked()
+        assert reads == ["gateway", "gateway", "continued"] and configuration_reads == ["GET"] and not writes
+        assert page.url == before
         assert parse_qs(urlsplit(page.url).query) == {"configuration": [configuration], "region": ["US"]}
-        print("WORKSHOP_PURCHASE_QUOTE_INTERRUPTION " + json.dumps({
+        print("WORKSHOP_PURCHASE_QUOTE_RECOVERED " + json.dumps({
             "engine": engine, "headed": True, "scope_preserved": True, "quote_reads": reads,
-            "initial_ms": initial_ms, "reload_ms": round((time.monotonic() - started) * 1000),
-            "initial_caption_only_region": initial_caption == "US",
+            "automatic_ms": automatic_ms, "manual_ms": round((time.monotonic() - started) * 1000),
+            "merchant_reads": len(configuration_reads), "checkout_requests_during_recovery": len(writes),
         }), flush=True)
     finally:
+        page.remove_listener("request", observe)
         await page.unroute(quote, hold_quote)
 
 
