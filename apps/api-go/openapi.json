@@ -1205,6 +1205,17 @@
           },
           {
             "$ref": "#/components/parameters/StoredSelectorOnly"
+          },
+          {
+            "name": "wait_for_hydration",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            },
+            "description": "With stored_only, briefly wait for a running US makes lookup to commit choices."
           }
         ],
         "responses": {
@@ -1248,6 +1259,10 @@
                     },
                     "hydrating": {
                       "type": "boolean"
+                    },
+                    "hydration_wait": {
+                      "type": "boolean",
+                      "description": "The API can wait for this running lookup to commit its first choices."
                     }
                   }
                 }
