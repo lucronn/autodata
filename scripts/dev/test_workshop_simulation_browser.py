@@ -501,6 +501,100 @@ async def verify_drivetrain_model_choices(page, origin, engine):
             await page.unroute(f"{origin}{path}?*", selector)
 
 
+async def verify_purchase_availability(page, origin, route, configuration, engine):
+    from playwright.async_api import expect
+
+    path = f"{origin}/workshop/purchase-config.json"
+    initial_faults = 0
+    reads = []
+    checkouts = []
+    manual_started = asyncio.Event()
+    release_manual = asyncio.Event()
+    hold_manual = False
+    response_status = None
+    retry_after = None
+    disabled = False
+
+    async def configure(request_route):
+        assert request_route.request.method == "GET"
+        reads.append("read")
+        if response_status:
+            await request_route.fulfill(status=response_status, headers={"Retry-After": retry_after},
+                                        json={"error": {"code": "SERVICE_UNAVAILABLE", "retryable": True}})
+        elif disabled:
+            await request_route.fulfill(json={"version": "v1", "enabled": False})
+        elif len(reads) <= initial_faults:
+            await request_route.abort("connectionreset")
+        else:
+            if hold_manual:
+                manual_started.set()
+                await release_manual.wait()
+            await request_route.fallback()
+
+    def observe(request):
+        if urlsplit(request.url).path == "/v1/workshop/checkout-sessions":
+            checkouts.append(request.method)
+
+    action = page.locator("#purchase-action")
+    message = page.locator("#purchase-message")
+    unavailable = "Purchasing is currently unavailable. You can keep browsing."
+    prompt = "Sign in with Google to simulate purchase. No payment is collected."
+    await page.route(path, configure)
+    page.on("request", observe)
+    try:
+        for control in ("merchant-disabled", "retry-after"):
+            disabled = control == "merchant-disabled"
+            response_status = None if disabled else 503
+            retry_after = "30"
+            reads.clear()
+            await page.goto(route)
+            await expect(message).to_have_text(unavailable)
+            await expect(action).to_have_text("Sign in with Google")
+            assert len(reads) == 1
+        disabled = False
+        response_status = None
+        initial_faults = 2
+        reads.clear()
+        started = time.monotonic()
+        await page.goto(route)
+        await expect(message).to_have_text(prompt, timeout=5000)
+        assert len(reads) == 3
+        automatic_ms = round((time.monotonic() - started) * 1000)
+
+        initial_faults = 3
+        hold_manual = True
+        reads.clear()
+        await page.goto(route)
+        await expect(message).to_have_text(unavailable)
+        await expect(action).to_have_text("Retry purchase availability")
+        assert len(reads) == 3
+        before = page.url
+        selection = await page.locator("#purchase-selection").inner_text()
+        assert selection and parse_qs(urlsplit(before).query) == {"configuration": [configuration], "region": ["US"]}
+        started = time.monotonic()
+        await action.click()
+        await asyncio.wait_for(manual_started.wait(), timeout=5)
+        await expect(message).to_have_text("Checking purchase availability…")
+        await expect(action).to_have_attribute("aria-disabled", "true")
+        await action.dispatch_event("click")
+        assert len(reads) == 4
+        release_manual.set()
+        await expect(message).to_have_text(prompt)
+        await expect(action).to_have_text("Sign in with Google")
+        await expect(page.locator("#purchase-selection")).to_have_text(selection)
+        await expect(page.locator("#purchase-consent")).to_be_hidden()
+        assert page.url == before and checkouts == [] and len(reads) == 4
+        print("WORKSHOP_PURCHASE_AVAILABILITY " + json.dumps({
+            "engine": engine, "headed": True, "automatic_reads": 3, "manual_total_reads": 4,
+            "automatic_ms": automatic_ms, "manual_ms": round((time.monotonic() - started) * 1000),
+            "checkout_requests_during_recovery": len(checkouts), "selection_preserved": True,
+        }), flush=True)
+    finally:
+        release_manual.set()
+        page.remove_listener("request", observe)
+        await page.unroute(path, configure)
+
+
 async def verify_pending_saved_article(owner, origin, configuration, article, expected_text):
     from playwright.async_api import expect
 
@@ -1334,7 +1428,9 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 await verify_late_grouped_models(page, origin)
             if scope.get("drivetrain_model_choices"):
                 await verify_drivetrain_model_choices(page, origin, engine)
-            if repair is None and table_variant is None:
+            if scope.get("purchase_availability"):
+                await verify_purchase_availability(page, origin, route, configuration, engine)
+            elif repair is None and table_variant is None:
                 picker_started = time.monotonic()
                 await page.goto(f"{origin}/workshop/")
                 for field, value in (*picker_values, ("configuration", configuration)):
@@ -1664,7 +1760,7 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
 
 @pytest.mark.parametrize("variant", [
     "payment", "index-history", "list-starts", "authored-table", "archived-table", "source-table", "labelled-market", "late-group-models",
-    "drivetrain-model-choices",
+    "drivetrain-model-choices", "purchase-availability",
     "authored-model-index", "authored-model-index-competing-fitment", "authored-model-index-held-bankone",
     "authored-model-index-held-banktwo", "authored-guid", "authored-guid-source",
     "authored-model-index-case", "authored-model-index-case-competing-fitment",
@@ -1695,6 +1791,8 @@ def test_simulated_payment_preserves_workshop_library_article_and_media(fresh_da
             scope["late_group_models"] = True
         if variant == "drivetrain-model-choices":
             scope["drivetrain_model_choices"] = True
+        if variant == "purchase-availability":
+            scope["purchase_availability"] = True
         if variant in ("authored-guid", "authored-guid-source"):
             from test_workshop_authored_referrals_browser import authored_guid_reader_fixture
             scope["authored_guid"] = authored_guid_reader_fixture(runtime, rewrite_child=variant == "authored-guid")
