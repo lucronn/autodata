@@ -1691,20 +1691,23 @@ async def expect_paid_reader_refocus(page, configuration, article_id):
 
     page.on('request', record)
     try:
-        assert await page.evaluate("""() => {
-            const view = document.querySelector('#article-content').firstElementChild;
-            const source = document.querySelector('#source-review-frame').firstElementChild;
-            window.checkedWorkshopView = () =>
-                view === document.querySelector('#article-content').firstElementChild &&
-                source === document.querySelector('#source-review-frame').firstElementChild;
-            window.dispatchEvent(new Event('focus'));
-            return document.querySelector('#reader').hidden && document.body.dataset.printable === 'false';
-        }""")
+        async with page.expect_response(lambda reply: urlsplit(reply.url).path == detail) as confirmed:
+            assert await page.evaluate("""() => {
+                const view = document.querySelector('#article-content').firstElementChild;
+                const source = document.querySelector('#source-review-frame').firstElementChild;
+                window.checkedWorkshopView = () =>
+                    view === document.querySelector('#article-content').firstElementChild &&
+                    source === document.querySelector('#source-review-frame').firstElementChild;
+                window.dispatchEvent(new Event('focus'));
+                return document.querySelector('#reader').hidden && document.body.dataset.printable === 'false';
+            }""")
+        response = await confirmed.value
+        assert response.ok and len(response.headers.get("workshop-reader-session", "")) == 64
         await expect(reader).to_be_visible()
         await expect(source).to_be_visible()
         await expect(page.locator('#source-review-load')).to_be_focused()
         assert await page.evaluate('window.checkedWorkshopView()')
-        assert sorted(checks) == sorted([('GET', '/auth/session'), ('GET', detail), ('GET', detail + '/source')])
+        assert sorted(checks) == sorted([('GET', detail), ('GET', detail + '/source')])
     finally:
         page.remove_listener('request', record)
 

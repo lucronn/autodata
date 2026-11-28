@@ -4440,19 +4440,26 @@ async function recheckReader(g) {
     $("source-review-meta").textContent = "Checking the stored source…";
   }
   try {
-    const articleRead = Promise.all([
-      session.matchesCurrentSession({ signal }),
-      requestArticleDetail(order, articleRequestPath(opened.id), { signal, preferShortPublicationCheck: true }),
-    ]);
+    const csrf = session.state.csrf;
+    const articleRead = requestArticleDetail(order, articleRequestPath(opened.id), {
+      signal, preferShortPublicationCheck: true, retainedReaderSession: true,
+    });
     const sourceKey = pinned && sourceDocumentKey(pinned);
     const sourceRead = pinned && requestSourceDocument(pinned.pathname + pinned.search, g, sourceKey,
       matchesMountedSource(sourceKey, g) ? mountedSource.revision : "");
     const sourceFailure = sourceRead?.response.then(() => null, (error) => error);
-    const [sameSession, detail] = await articleRead;
+    const detail = await articleRead;
     if (!g.current()) return;
     const checked = acceptArticleDetail(order, detail);
+    // The authorized detail can bind itself to the session already held by this tab.
+    const hasBinding = checked === detail && detail.readerSession && csrf && globalThis.crypto?.subtle;
+    const sameSession = hasBinding
+      ? await matchesRetainedReaderSession(detail, csrf)
+      : await session.matchesCurrentSession({ signal });
+    if (!g.current()) return;
     const article = checked?.data?.article;
-    if (!sameSession || detail.status !== 200 || !scopeMatches(detail.data?.configuration) ||
+    if (!sameSession || !session.state.authenticated || session.state.mode !== "firebase" || session.state.csrf !== csrf ||
+        detail.status !== 200 || !scopeMatches(detail.data?.configuration) ||
         article?.id !== opened.id || !readableArticle(article)) {
       invalidate();
       await recheck();
