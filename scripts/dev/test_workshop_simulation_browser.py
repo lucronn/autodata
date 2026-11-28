@@ -1196,23 +1196,78 @@ async def verify_paid_checkout_startup_retry(browser, origin, storage, fixture_r
             await context.close()
 
 
+async def verify_public_demo_cors(browser, fixture, detail_path, configuration, article, engine):
+    context = await browser.new_context(ignore_https_errors=True)
+    try:
+        page = await context.new_page()
+        setup = await page.goto(fixture + "/__fixture/demo-origins")
+        assert setup.ok
+        addresses = await setup.json()
+        await page.goto(addresses["main"])
+        read = """async url => {
+            try {
+                const response = await fetch(url, {credentials:'omit', cache:'no-store'});
+                const data = await response.json();
+                return {status:response.status, configuration:data.configuration?.id, article:data.article?.id,
+                        has_view:Boolean(response.headers.get('Workshop-Article-View'))};
+            } catch (error) {
+                return {blocked:error instanceof TypeError};
+            }
+        }"""
+        endpoint = addresses["direct"] + detail_path + "?region=US"
+        authorized = endpoint + "&demo=1&fitment=1"
+        assert await page.evaluate(read, authorized) == {
+            "status": 200, "configuration": configuration, "article": article, "has_view": True,
+        }
+        assert await page.evaluate(read, endpoint) == {"blocked": True}
+        assert await page.evaluate(read, endpoint + "&demo=1") == {"blocked": True}
+        await page.goto(addresses["unrelated"])
+        assert await page.evaluate(read, authorized) == {"blocked": True}
+        print(f"WORKSHOP_PUBLIC_DEMO_ORIGIN_BOUNDARY headed={engine} ordinary=blocked unrelated=blocked", flush=True)
+    finally:
+        await context.close()
+
+
 async def verify_public_demo_read(browser, fixture, configuration, article, expected_text, figure_sha, engine):
     from playwright.async_api import expect
 
     main = "https://autodata.cars.tk"
+    direct = "https://autodata.curtis.click"
     saved = f"{main}/workshop?configuration={configuration}&region=US&article={article}&demo=1"
     index = f"/v1/catalog/vehicles/{configuration}/articles"
     article_path = f"{index}/{article}"
     alias = f"/workshop-demo-detail/{configuration}/{article}/US"
     ordinary = f"{main}{article_path}?region=US"
 
-    for lane in ("rewrite", "unavailable", "regular"):
+    for lane in ("rewrite", "unavailable", "regular", "stalled", "changed-view"):
         context = await browser.new_context(ignore_https_errors=True, service_workers="block")
         requests, payloads = [], []
 
         async def relay(route):
             url = urlsplit(route.request.url)
-            if f"{url.scheme}://{url.netloc}" != main:
+            origin = f"{url.scheme}://{url.netloc}"
+            if origin == direct and url.path == article_path:
+                headers = await route.request.all_headers()
+                assert route.request.method == "GET" and not headers.get("authorization") and not headers.get("cookie")
+                query = parse_qs(url.query)
+                headers.pop("host", None)
+                headers["x-workshop-fixture-demo"] = "1"
+                response = await route.fetch(url=f"{fixture}{url.path}?{url.query}", headers=headers, max_redirects=0)
+                assert headers["origin"] == main and query == {"region": ["US"], "demo": ["1"], "fitment": ["1"]}
+                assert response.status == 200 and response.headers["access-control-allow-origin"] == main
+                assert response.headers["access-control-expose-headers"] == "Workshop-Article-View"
+                assert "access-control-allow-credentials" not in response.headers
+                assert response.headers["cache-control"] == "private, no-store"
+                body = await response.json()
+                assert body["configuration"]["id"] == configuration and body["configuration"]["region"] == "US"
+                assert body["article"]["id"] == article and body["article"]["view_revision"] == response.headers["workshop-article-view"]
+                requests.append("direct")
+                outgoing = dict(response.headers)
+                if lane == "changed-view":
+                    outgoing["workshop-article-view"] = "view-" + "0" * 64
+                await route.fulfill(response=response, headers=outgoing)
+                return
+            if origin != main:
                 await route.abort()
                 return
             request_path = url.path + (f"?{url.query}" if url.query else "")
@@ -1237,7 +1292,7 @@ async def verify_public_demo_read(browser, fixture, configuration, article, expe
             if demo_detail and response.ok:
                 assert response.headers["cache-control"] == "private, no-store"
                 payloads.append(await response.json())
-            if url.path == "/workshop" and lane != "regular":
+            if url.path == "/workshop" and lane in ("rewrite", "unavailable"):
                 response_headers = dict(response.headers)
                 response_headers["server-timing"] = "workshop-entry;desc=hit, workshop-demo-detail"
                 await route.fulfill(response=response, headers=response_headers)
@@ -1246,6 +1301,30 @@ async def verify_public_demo_read(browser, fixture, configuration, article, expe
 
         try:
             await context.route("**/*", relay)
+            if lane in ("stalled", "changed-view"):
+                await context.add_init_script("""(() => {
+                    const nativeFetch = window.fetch.bind(window);
+                    window.fetch = async (input, options) => {
+                        const reply = await nativeFetch(input, options);
+                        const url = new URL(input, window.location);
+                        if (!reply.ok || url.origin !== window.location.origin ||
+                            url.pathname !== ARTICLE_PATH || url.searchParams.get('demo') !== '1') return reply;
+                        const bytes = new Uint8Array(await reply.arrayBuffer());
+                        let release;
+                        const body = new ReadableStream({
+                            start(stream) {
+                                stream.enqueue(bytes.slice(0, 128));
+                                release = setTimeout(() => {
+                                    window.workshopTestReleasedDetail = true;
+                                    stream.enqueue(bytes.slice(128));
+                                    stream.close();
+                                }, 600);
+                            },
+                            cancel() { clearTimeout(release); },
+                        });
+                        return new Response(body, {status: reply.status, headers: reply.headers});
+                    };
+                })()""".replace("ARTICLE_PATH", json.dumps(article_path)))
             page = await context.new_page()
             for temperature in ("cold", "warm"):
                 if temperature == "warm":
@@ -1256,6 +1335,8 @@ async def verify_public_demo_read(browser, fixture, configuration, article, expe
                 await page.goto(saved, wait_until="commit")
                 await expect(page.locator("#article-content")).to_contain_text(expected_text, timeout=12000)
                 first_text_ms = round((time.monotonic() - started) * 1000)
+                if lane in ("stalled", "changed-view"):
+                    assert await page.evaluate("Boolean(window.workshopTestReleasedDetail)") == (lane == "changed-view")
                 await expect(page.locator("#reader-engine")).to_have_text("US")
                 image = page.locator("#article-content img").first
                 await image.scroll_into_view_if_needed()
@@ -1267,7 +1348,8 @@ async def verify_public_demo_read(browser, fixture, configuration, article, expe
                         .map(byte => byte.toString(16).padStart(2, '0')).join('');
                 }""")
                 assert decoded == figure_sha
-                expected = {"rewrite": [alias], "unavailable": [alias, article_path], "regular": [article_path]}
+                expected = {"rewrite": [alias], "unavailable": [alias, article_path], "regular": [article_path],
+                            "stalled": [article_path, "direct"], "changed-view": [article_path, "direct"]}
                 assert page.url == saved and requests == expected[lane]
                 payload, = payloads
                 assert payload["configuration"]["id"] == configuration and payload["configuration"]["region"] == "US"
@@ -1288,6 +1370,7 @@ async def verify_public_demo_read(browser, fixture, configuration, article, expe
             raise
         finally:
             await context.close()
+    await verify_public_demo_cors(browser, fixture, article_path, configuration, article, engine)
 
 
 async def verify_figure_transport_retry(browser, url, storage, fixture_route, detail, digest):

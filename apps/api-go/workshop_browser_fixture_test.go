@@ -185,6 +185,37 @@ func TestWorkshopBrowserFixtureHTTP(t *testing.T) {
 		})
 	}
 	application := server.Handler()
+	if paid != nil && os.Getenv("AUTODATA_WORKSHOP_BROWSER_PUBLIC_DEMO") == "1" {
+		probe := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			io.WriteString(w, "<!doctype html><title>Workshop origin check</title>")
+		})
+		main, unrelated := httptest.NewServer(probe), httptest.NewServer(probe)
+		defer main.Close()
+		defer unrelated.Close()
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Use real browser CORS between loopback origins. Translate only the
+			// designated Workshop origin when calling the application handler.
+			r.Host = workshopPublicDemoTunnelHost
+			if r.Header.Get("Origin") == main.URL {
+				r.Header.Set("Origin", workshopPublicDemoOrigin)
+			}
+			reply := httptest.NewRecorder()
+			application.ServeHTTP(reply, r)
+			if reply.Header().Get("Access-Control-Allow-Origin") == workshopPublicDemoOrigin {
+				reply.Header().Set("Access-Control-Allow-Origin", main.URL)
+			}
+			for name, values := range reply.Header() {
+				w.Header()[name] = values
+			}
+			w.WriteHeader(reply.Code)
+			w.Write(reply.Body.Bytes())
+		}))
+		defer target.Close()
+		mux.HandleFunc("GET /__fixture/demo-origins", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, 200, map[string]string{"main": main.URL, "unrelated": unrelated.URL, "direct": target.URL})
+		})
+	}
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if os.Getenv("AUTODATA_WORKSHOP_BROWSER_PUBLIC_DEMO") == "1" &&
 			r.Header.Get("X-Workshop-Fixture-Demo") == "1" {

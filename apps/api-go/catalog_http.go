@@ -76,6 +76,7 @@ type CatalogArticleResponse struct {
 
 const catalogArticleMediaViewHeader = "X-Workshop-Article-Media-View"
 const catalogArticleProjectionHeader = "X-Workshop-Article-Projection"
+const workshopDemoViewHeader = "Workshop-Article-View"
 
 type CatalogArticleMediaRefreshResponse struct {
 	Version       string                     `json:"version"`
@@ -700,8 +701,10 @@ func (s *Server) respondCatalogArticleView(response http.ResponseWriter, request
 	if paid && !scope.openDemo {
 		article.OriginalSourceReview = view.originalSourceReview
 	}
-	if paid && scope.openDemo && status == http.StatusOK && request.Method == http.MethodGet &&
-		catalogReadPreferenceRequested(request, catalogDemoFitmentPreference) {
+	savedDemo := paid && scope.openDemo && status == http.StatusOK && request.Method == http.MethodGet
+	directRecovery := savedDemo && article.ViewRevision != nil && article.CanonicalRevisionID != nil &&
+		s.workshopDirectDemoRecovery(request)
+	if savedDemo && (directRecovery || catalogReadPreferenceRequested(request, catalogDemoFitmentPreference)) {
 		// Use the same fitment already included in the public index. This response
 		// can open a saved article before the user asks to see that index.
 		configuration = &scope.configuration
@@ -712,8 +715,16 @@ func (s *Server) respondCatalogArticleView(response http.ResponseWriter, request
 			}
 		}
 	}
-	if paid && status == http.StatusOK && request.Method == http.MethodGet &&
-		request.Header.Get(catalogArticleProjectionHeader) == "document" &&
+	structured := request.Header.Get(catalogArticleProjectionHeader) == "document"
+	if savedDemo && article.ViewRevision != nil && article.CanonicalRevisionID != nil && (structured || directRecovery) {
+		response.Header().Set(workshopDemoViewHeader, *article.ViewRevision)
+	}
+	if directRecovery {
+		response.Header().Set("Access-Control-Allow-Origin", workshopPublicDemoOrigin)
+		response.Header().Set("Access-Control-Expose-Headers", workshopDemoViewHeader)
+		response.Header().Add("Vary", "Origin")
+	}
+	if paid && status == http.StatusOK && request.Method == http.MethodGet && (structured || directRecovery) &&
 		article.Document != nil && len(article.Document.Blocks) > 0 {
 		// The Workshop renderer uses the structured blocks whenever they exist.
 		// Keep the same ordered media candidates, including images from legacy steps.
