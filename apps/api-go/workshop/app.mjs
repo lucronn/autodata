@@ -3096,7 +3096,7 @@ async function renewMedia(g, failed, cause = "error") {
       }
       const figures = deferredArticleFigures;
       const order = articleDetailOrder(g, id);
-      const canRefreshView = !openDemo && session.state.mode === "firebase" && Boolean(currentArticle.view_revision) &&
+      const canRefreshView = (openDemo || session.state.mode === "firebase") && Boolean(currentArticle.view_revision) &&
         order.accepted?.data?.article?.view_revision === revision && !processingArticle(currentArticle);
       const options = { signal: g.signal };
       let response = await requestArticleDetail(order, detailPath, canRefreshView
