@@ -1768,9 +1768,9 @@ function retryInterruptedFigure(g, img) {
   const timings = globalThis.performance?.getEntriesByName?.(url, "resource");
   if (!timings) return false;
   const transfer = timings.at(-1);
-  // A connection can close after headers have arrived. The authorized image
-  // reports the expected length so a short body can retry the same URL.
-  if (transfer && transfer.responseStatus !== 0) {
+  // A gateway failure or short authorized response can retry the same URL.
+  // For a successful response, use its expected size to detect a short body.
+  if (transfer && transfer.responseStatus !== 0 && transfer.responseStatus !== 502) {
     if (transfer.responseStatus != null && transfer.responseStatus !== 200) return false;
     const expected = Number(transfer.serverTiming?.find(metric => metric.name === "workshop-figure-size")?.description);
     if (!Number.isSafeInteger(expected) || !(transfer.decodedBodySize < expected)) return false;
