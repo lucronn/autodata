@@ -345,6 +345,8 @@ async def verify_late_grouped_models(page, origin):
     release_siblings = asyncio.Event()
     hold_group = False
     release_group = asyncio.Event()
+    account_requested = asyncio.Event()
+    release_account = asyncio.Event()
 
     def selector(items, *, complete=True):
         return {"version": "v1", "items": items, "complete": complete, "hydrating": not complete}
@@ -372,6 +374,11 @@ async def verify_late_grouped_models(page, origin):
         await route.fulfill(json=selector([{"id": engine, "year": 2024, "make": "Example",
             "model": "Base", "engine": "2.0 L", "region": "US", "complete": True}]))
 
+    async def account(route):
+        account_requested.set()
+        await release_account.wait()
+        await route.fallback()
+
     requests = {
         model_path: models,
         group_path: group_engines,
@@ -396,20 +403,28 @@ async def verify_late_grouped_models(page, origin):
         await expect(alternatives).to_be_hidden()
         assert resumed_reads == [["1"], ["1"]]
 
-        # A network result can change the status while the user is pressing an
-        # already visible alternative. The release should still select it.
+        # A late account check can finish during a press on an alternative model.
         viewport = page.viewport_size
-        await page.set_viewport_size({"width": 1100, "height": 900})
+        await page.set_viewport_size({"width": 320, "height": 900})
+        session_route = f"{origin}/auth/session*"
+        await page.route(session_route, account)
         hold_group = True
+        await page.goto(f"{origin}/workshop/?year=2024&make=example")
         await page.locator("#model").select_option(group)
         await expect(base).to_be_visible()
+        await asyncio.wait_for(account_requested.wait(), timeout=5)
         await base.scroll_into_view_if_needed()
+        account_status = page.locator("#account-status")
+        await expect(account_status).to_be_empty()
         box = await base.bounding_box()
         await page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         await page.mouse.down()
         try:
             release_group.set()
+            release_account.set()
             await expect(page.locator("#activity-text")).to_contain_text("No verified engine or trim")
+            await expect(account_status).not_to_be_empty()
+            assert await base.bounding_box() == box
         finally:
             await page.mouse.up()
         await expect(page.locator("#model")).to_have_value("base")
@@ -419,6 +434,8 @@ async def verify_late_grouped_models(page, origin):
     finally:
         release_group.set()
         release_siblings.set()
+        release_account.set()
+        await page.unroute(f"{origin}/auth/session*", account)
         for path, handler in requests.items():
             await page.unroute(f"{origin}{path}?*", handler)
 
