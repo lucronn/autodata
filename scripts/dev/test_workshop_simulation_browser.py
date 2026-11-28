@@ -646,6 +646,82 @@ async def verify_purchase_availability(page, origin, route, configuration, engin
         await page.unroute(path, configure)
 
 
+async def verify_checkout_return_entry(browser, origin, storage, fixture_route, order, article, engine):
+    from playwright.async_api import expect
+
+    url = f"{origin}/workshop?order={order['order_id']}"
+    order_status = f"{origin}/v1/workshop/orders/{order['order_id']}"
+    for module, reset_count in (("bootstrap", 0), ("bootstrap", 1), ("app", 2)):
+        async with await browser.new_context(ignore_https_errors=True, service_workers="block", storage_state=storage) as context:
+            navigations, writes, order_reads = [], [], []
+            session_reads = []
+            bootstrap_released = None
+            start = time.monotonic()
+
+            def elapsed_ms():
+                return round((time.monotonic() - start) * 1000)
+
+            def track(request):
+                path = urlsplit(request.url).path
+                if request.is_navigation_request() and path == "/workshop":
+                    navigations.append(request.url)
+                if path == "/auth/session":
+                    session_reads.append(elapsed_ms())
+                if request.url == order_status and request.method == "GET":
+                    order_reads.append(request)
+                if path.startswith(("/auth/", "/v1/", "/workshop/")) and request.method not in ("GET", "HEAD", "OPTIONS"):
+                    writes.append(request)
+
+            async def control_module(route):
+                nonlocal bootstrap_released
+                if not reset_count:
+                    await asyncio.sleep(.60)
+                    bootstrap_released = elapsed_ms()
+                elif len(navigations) <= reset_count:
+                    await route.abort("connectionreset")
+                    return
+                await route.fallback()
+
+            async def hold_session(route):
+                await asyncio.sleep(.42)
+                await route.fallback()
+
+            await context.route("**/*", fixture_route)
+            page = await context.new_page()
+            page.on("request", track)
+            await page.route(lambda address: urlsplit(address).path.endswith(f"/{module}.mjs"), control_module)
+            if not reset_count:
+                await page.route(lambda address: urlsplit(address).path == "/auth/session", hold_session)
+            await page.goto(url, wait_until="commit")
+            recovery = page.locator("#workshop-startup-recovery")
+            manual_retries = max(0, reset_count - 1)
+            for attempt in range(manual_retries):
+                retry = recovery.get_by_role("button", name="Try again")
+                await expect(retry).to_be_visible(timeout=6000)
+                await expect(recovery).to_have_attribute("data-tone", "error")
+                assert navigations == [url] * (reset_count - manual_retries + attempt + 1)
+                await retry.click()
+            await expect(page.locator(f'#articles a[href*="{article}"]')).to_be_visible(timeout=10000)
+            index_ms = elapsed_ms()
+            await expect(recovery).to_be_hidden()
+            assert navigations == [url] * (reset_count + 1) and len(order_reads) == 1 and not writes
+            assert len(session_reads) >= 1
+            if not reset_count:
+                assert len(session_reads) == 1 and session_reads[0] < bootstrap_released
+            params = parse_qs(urlsplit(page.url).query)
+            assert params.get("configuration") == [order["configuration_id"]] and params.get("region") == [order["region"]]
+            response = await order_reads[0].response()
+            assert response and response.ok
+            status = await response.json()
+            assert status["state"] == "paid" and all(status[key] == order[key] for key in ("order_id", "configuration_id", "region"))
+            print("WORKSHOP_CHECKOUT_RETURN_ENTRY " + json.dumps({
+                "engine": engine, "headed": True, "module": module, "resets": reset_count, "manual_retries": manual_retries,
+                "index_ms": index_ms, "session_started_ms": session_reads[0], "bootstrap_released_ms": bootstrap_released,
+                "order_reads": len(order_reads), "startup_writes": len(writes), "exact_paid_order": True,
+                "revision": os.environ.get("AUTODATA_R3_CANDIDATE_SHA"),
+            }), flush=True)
+
+
 async def verify_scoped_quote_interruption(page, route, quote, configuration, engine, *, authenticated):
     from playwright.async_api import expect
 
@@ -2237,6 +2313,7 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                         browser, page.url, storage, route_fixture, detail, expected_text, cold_index["figure_sha"], engine,
                     )
                     await verify_paid_checkout_startup_retry(browser, origin, storage, route_fixture, result, article, engine)
+                    await verify_checkout_return_entry(browser, origin, storage, route_fixture, result, article, engine)
                     await verify_figure_transport_retry(browser, page.url, storage, route_fixture, detail, cold_index["figure_sha"])
                     print(json.dumps({"case": "workshop-figure-transport-retry", "engine": engine, "headed": True,
                                       "reader_and_original_verified": True}), flush=True)
