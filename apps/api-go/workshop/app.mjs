@@ -427,18 +427,19 @@ function clearOrderRoute(id, keepVehicle = false) {
   }
   history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}`);
 }
-function populate(name, items, desired = "") {
+function populate(name, items, desired = "", placeholder = `Choose ${name === "configuration" ? "engine / trim" : name}`) {
   const select = $(name);
   const selected = desired || select.value;
   rows[name] = name === "year" ? [...items].sort((a, b) => b.year - a.year) : items;
   const options = rows[name].map((item) => pickerChoice(name, item));
-  const unchanged = select.options.length === options.length + 1 && options.every(({ value, label, disabled }, index) => {
+  const unchanged = select.options[0]?.text === placeholder &&
+    select.options.length === options.length + 1 && options.every(({ value, label, disabled }, index) => {
     const option = select.options[index + 1];
     return option.value === value && option.text === label && option.disabled === disabled;
   });
   if (!unchanged) {
     select.replaceChildren(
-      new Option(`Choose ${name === "configuration" ? "engine / trim" : name}`, ""),
+      new Option(placeholder, ""),
       ...options.map(pickerOption),
     );
   }
@@ -656,14 +657,17 @@ async function loadOptions(name, g, desired = "", initial = null, {
     if (!g.current()) return;
     picker.incomplete = data.complete === false ||
       (data.complete !== true && Boolean(data.hydrating || data.discovering));
-    populate(name, data.items, desired);
-    if (!(data.hydrating || data.discovering)) return;
     const hasChoices = pickerHasChoices(name, data.items);
+    const reference = name === "configuration" && !hasChoices ? data.vehicle_reference : null;
+    const placeholder = reference ? `${reference.powertrain} · verified powertrain` : undefined;
+    populate(name, data.items, desired, placeholder);
+    if (!(data.hydrating || data.discovering)) return;
     if (modelAlternatives && !hasChoices) return;
     const drivetrainChoices = !hasChoices && suggestDrivetrains ? drivetrainModelChoices() : null;
     const message = drivetrainChoices
       ? "Checking engines and trims. You can choose a drivetrain-specific model."
       : hasChoices ? `More ${label} choices are loading. You can choose an available option.`
+      : reference ? "Checking repair coverage for this vehicle…"
       : data.items.length ? "Checking sources for a verified engine or trim…" : `Loading ${label} choices…`;
     if (message === loadingStatus) return;
     loadingStatus = message;
@@ -743,6 +747,20 @@ async function loadOptions(name, g, desired = "", initial = null, {
   const selected = desired && result.items.some(choice);
   const choicesReady = stopWithChoices && result.items.length > 0;
   const incomplete = result.refreshFailed || result.timedOut || (result.complete === false && !choicesReady);
+  if (name === "configuration" && !desired && result.vehicle_reference && !pickerHasChoices(name, result.items)) {
+    status(incomplete ? "Workshop could not verify repair coverage. Try again."
+      : "Repair coverage is unavailable for this vehicle.", { retry: incomplete ? retry : null });
+    const source = result.vehicle_reference.powertrain_source;
+    if (typeof source === "string" && source.startsWith("https://vpic.nhtsa.dot.gov/")) {
+      const link = document.createElement("a");
+      link.href = source;
+      link.textContent = "NHTSA vehicle record";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      $("activity-text").append(" ", link);
+    }
+    return;
+  }
   if (groupNames && modelAlternatives?.length !== groupNames.length &&
       !pickerHasChoices(name, result.items) && pickerStates.get("model")?.incomplete) {
     let announcedChoices;
