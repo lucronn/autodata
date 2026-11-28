@@ -1749,6 +1749,7 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
 const figureWatches = new WeakMap();
 const issuedFigureURLs = new WeakMap();
 const figureLoadTimeout = 8_000;
+const protectedFigureLifetime = 300_000;
 function useIssuedFigureURL(img) {
   const url = issuedFigureURLs.get(img);
   if (!url) return false;
@@ -1793,15 +1794,30 @@ function watchFigureLoads(figures, g) {
   });
   for (const { img } of figures) {
     let timer;
+    let assignedURL = img.src, assignedAt = Date.now(), checkedExpiry = false;
     const clear = () => clearTimeout(timer);
     const watch = {
       visible: false,
       clear,
       arm() {
         clear();
+        if (img.src !== assignedURL) {
+          assignedURL = img.src;
+          assignedAt = Date.now();
+          checkedExpiry = false;
+        }
         if (!watch.visible || !g.current() || !img.isConnected || img.complete) return;
+        if (!checkedExpiry && !img.dataset.replacement && "figurePending" in img.dataset &&
+            Date.now() - assignedAt >= protectedFigureLifetime &&
+            !openDemo && session.state.mode === "firebase" && session.state.authenticated &&
+            assignedURL.startsWith(location.origin + "/v1/catalog/images/v2.")) {
+          // The browser may have started loading the old lazy URL already.
+          // Start the scoped renewal before waiting for its response.
+          checkedExpiry = true;
+          void renewMedia(g, img, "expiry");
+        }
         timer = setTimeout(() => {
-          if (!img.complete && !useIssuedFigureURL(img)) void renewMedia(g, img, true);
+          if (!img.complete && !useIssuedFigureURL(img)) void renewMedia(g, img, "timeout");
         }, figureLoadTimeout);
       },
     };
@@ -1877,7 +1893,7 @@ async function waitForPrintFigures(pending, g, signal) {
       if (signal.aborted) return;
       for (const { img } of pending)
         if (img.isConnected && !img.complete && img.dataset.replacement !== "1")
-          void renewMedia(g, img, true);
+          void renewMedia(g, img, "timeout");
     }, figureLoadTimeout);
   };
   try {
@@ -3029,16 +3045,17 @@ function handleSourceError(error, g) {
   }
   status(error.message || "Stored source is unavailable.", { error: true });
 }
-function recentImageRefresh(previous, refresh) {
+function recentImageRefresh(previous, refresh, preemptive) {
   const startedAt = Date.now();
   // Offscreen figures may first load long after the previous renewal's signed URLs have expired.
   return previous && recentMediaURLs(previous.startedAt, startedAt)
-    ? previous : { startedAt, images: refresh() };
+    ? previous : { startedAt, preemptive, images: refresh() };
 }
-async function renewMedia(g, failed, timedOut = false) {
+async function renewMedia(g, failed, cause = "error") {
   if (!g.current() || !currentArticle || !failed.isConnected) return;
+  const preemptive = cause === "expiry";
   if (failed.dataset.replacement === "1") {
-    showUnavailableImage(failed);
+    if (!preemptive) showUnavailableImage(failed);
     return;
   }
   const stored = $("source-review-frame").contains(failed);
@@ -3132,17 +3149,25 @@ async function renewMedia(g, failed, timedOut = false) {
   };
   // Coalesce a burst of failed figures while keeping later scrolls eligible for a fresh read.
   const pending = stored
-    ? (sourceImageRefresh = recentImageRefresh(sourceImageRefresh, refresh))
-    : (articleImageRefresh = recentImageRefresh(articleImageRefresh, refresh));
+    ? (sourceImageRefresh = recentImageRefresh(sourceImageRefresh, refresh, preemptive))
+    : (articleImageRefresh = recentImageRefresh(articleImageRefresh, refresh, preemptive));
   const images = await pending.images;
   if (!visible() || failed.dataset.replacement === "1" || failed.src !== attemptedURL ||
-      timedOut && failed.complete && failed.naturalWidth) return;
+      cause !== "error" && failed.complete && failed.naturalWidth) return;
   if (!current()) {
     // Media issued for the pre-publication view has a stale anchor.
-    if (stored) return renewMedia(g, failed, timedOut);
+    if (stored) return renewMedia(g, failed, cause);
     return;
   }
-  if (!retryImage(failed, images)) showUnavailableImage(failed);
+  if (retryImage(failed, images)) return;
+  if (pending.preemptive) {
+    // An image error may have joined this renewal before its failure arrived.
+    if (stored && sourceImageRefresh === pending) sourceImageRefresh = null;
+    if (!stored && articleImageRefresh === pending) articleImageRefresh = null;
+    if (!preemptive) return renewMedia(g, failed, cause);
+    return;
+  }
+  if (!preemptive) showUnavailableImage(failed);
 }
 async function library(g, append = false, {
   focusOnShow = false, initialAccountCheck = null, restorePrevious = false, pageSize = 20,
