@@ -652,10 +652,23 @@ async def verify_scoped_quote_interruption(page, route, quote, configuration, en
         await expect(consent).to_be_disabled()
         assert reads == ["gateway", "gateway"] and configuration_reads == ["GET"]
         before = page.url
+        await action.evaluate("""button => {
+            button.dataset.testActivationCount = '0';
+            button.addEventListener('click', () => {
+                button.dataset.testActivationCount = String(Number(button.dataset.testActivationCount) + 1);
+            });
+        }""")
+        await action.focus()
         started = time.monotonic()
-        await action.click()
-        await expect(action).to_have_text(available)
-        await expect(action).to_be_enabled()
+        try:
+            await page.keyboard.down("Enter")
+            await expect(action).to_have_text(available)
+            await expect(action).to_be_enabled()
+            await expect(action).to_be_focused()
+            await page.keyboard.down("Enter")
+        finally:
+            await page.keyboard.up("Enter")
+        await expect(action).to_have_attribute("data-test-activation-count", "1")
         await expect(selection).to_have_text(caption)
         await expect(consent).not_to_be_checked()
         assert reads == ["gateway", "gateway", "continued"] and configuration_reads == ["GET"] and not writes

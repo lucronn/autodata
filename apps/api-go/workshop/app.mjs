@@ -3966,6 +3966,10 @@ $("my-vehicles").addEventListener("click", () => {
   operation(openLibrary, () => operation(openLibrary));
 });
 $("library-more").addEventListener("click", loadMoreLibrary);
+$("purchase-action").addEventListener("keydown", (event) => {
+  // A held Enter must not activate the next action after an in-place retry.
+  if (event.key === "Enter" && event.repeat) event.preventDefault();
+});
 $("purchase-action").addEventListener("click", (event) => {
   if (event.currentTarget.dataset.retryAvailability === "true") {
     void retryPurchaseAvailability();
