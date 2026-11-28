@@ -343,6 +343,8 @@ async def verify_late_grouped_models(page, origin):
     group_requested = False
     resumed_reads = []
     release_siblings = asyncio.Event()
+    hold_group = False
+    release_group = asyncio.Event()
 
     def selector(items, *, complete=True):
         return {"version": "v1", "items": items, "complete": complete, "hydrating": not complete}
@@ -362,6 +364,8 @@ async def verify_late_grouped_models(page, origin):
     async def group_engines(route):
         nonlocal group_requested
         group_requested = True
+        if hold_group:
+            await release_group.wait()
         await route.fulfill(json=selector([]))
 
     async def base_engines(route):
@@ -391,7 +395,29 @@ async def verify_late_grouped_models(page, origin):
         await expect(page.locator("#configuration")).to_be_enabled()
         await expect(alternatives).to_be_hidden()
         assert resumed_reads == [["1"], ["1"]]
+
+        # A network result can change the status while the user is pressing an
+        # already visible alternative. The release should still select it.
+        viewport = page.viewport_size
+        await page.set_viewport_size({"width": 1100, "height": 900})
+        hold_group = True
+        await page.locator("#model").select_option(group)
+        await expect(base).to_be_visible()
+        await base.scroll_into_view_if_needed()
+        box = await base.bounding_box()
+        await page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        await page.mouse.down()
+        try:
+            release_group.set()
+            await expect(page.locator("#activity-text")).to_contain_text("No verified engine or trim")
+        finally:
+            await page.mouse.up()
+        await expect(page.locator("#model")).to_have_value("base")
+        await expect(page.locator(f'#configuration option[value="{engine}"]')).to_have_text("2.0 L")
+        if viewport:
+            await page.set_viewport_size(viewport)
     finally:
+        release_group.set()
         release_siblings.set()
         for path, handler in requests.items():
             await page.unroute(f"{origin}{path}?*", handler)
