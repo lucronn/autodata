@@ -182,6 +182,7 @@ export async function readArticle(
   let scheduledPublicationCheck;
   const publicationStatusProbes = new Map();
   let checkedPreviewSource = false;
+  let followedConfirmedPreview = false;
   let previewPublication;
   let sawSourcePreview = false;
   let sawFastSource = false;
@@ -360,6 +361,17 @@ export async function readArticle(
     }
     if (sourceMidpoint) {
       const midpointWait = Math.max(0, sourceMidpoint - now());
+      const article = latest?.data?.article;
+      if (!followedConfirmedPreview && checkedPreviewSource && previewSourceCheck && previewJob &&
+          previousArticle.id && previousArticle.id === article.id && previewJob === article.processing.job_id &&
+          midpointWait >= 2 * sourceProbeIntervalMs && remaining > sourceProbeIntervalMs) {
+        // The same capture is still serving its preview. Check once more
+        // before the ordinary read, keeping its deadline and retry behavior.
+        followedConfirmedPreview = true;
+        sourceMidpointAt = sourceMidpoint;
+        await wait(sourceProbeIntervalMs, signal);
+        continue;
+      }
       await wait(Math.min(remaining, Math.max(midpointWait, retryAfter * 1000)), signal);
       continue;
     }

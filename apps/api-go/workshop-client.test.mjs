@@ -1209,21 +1209,31 @@ test('the added cold capture check keeps the midpoint, retry floor, and access d
   }
 });
 
-test('an opted-in readable preview gets one bounded check before its regular read', async () => {
+test('an opted-in preview gets a bounded follow-up only for the confirmed capture', async () => {
   const { readArticle } = await import('./workshop/article-read.mjs');
   const processing = { job_id: 'capture-job', state: 'fetching_source' };
   const pending = { status: 202, shortSourceCheck: true, data: { article: { processing } } };
   const preview = { status: 200, previewSourceCheck: true, data: { article: {
-    content_origin: 'source', source_body_preview: true, source_revision_id: null, body: 'Readable preview', processing,
+    id: 'article', content_origin: 'source', source_body_preview: true, source_revision_id: null,
+    body: 'Readable preview', processing,
   } } };
   const stored = { status: 200, data: { article: {
     content_origin: 'source', source_revision_id: 'stored-revision', body: 'Stored source',
   } } };
   const busy = Object.assign(new Error('Too many requests'), { status: 429, retryable: true, retryAfterSeconds: 4 });
   const denied = Object.assign(new Error('Access revoked'), { status: 403 });
-  for (const [label, firstPreview, early, expected] of [
+  const replacement = { ...preview, data: { article: { ...preview.data.article,
+    processing: { ...processing, job_id: 'another-capture' },
+  } } };
+  const timedHint = { ...preview, retryAfterSeconds: 3 };
+  for (const [label, firstPreview, early, expected, followUp = stored] of [
     ['stored source ready', preview, stored, [0, 150, 400]],
-    ['repeat preview', preview, preview, [0, 150, 400, 1150]],
+    ['same preview', preview, preview, [0, 150, 400, 650]],
+    ['repeat preview keeps the regular read', preview, preview, [0, 150, 400, 650, 1150], preview],
+    ['replacement capture', preview, replacement, [0, 150, 400, 1150]],
+    ['hint on confirmation', preview, timedHint, [0, 150, 400, 3400]],
+    ['hint on follow-up', preview, preview, [0, 150, 400, 650, 3650], timedHint],
+    ['follow-up revoked grant', preview, preview, [0, 150, 400, 650], denied],
     ['transient error', preview, new TypeError('Network failed'), [0, 150, 400, 1150]],
     ['rate limit', preview, busy, [0, 150, 400, 4400]],
     ['revoked grant', preview, denied, [0, 150, 400]],
@@ -1242,13 +1252,19 @@ test('an opted-in readable preview gets one bounded check before its regular rea
         if (early instanceof Error) throw early;
         return early;
       }
+      if (now === 650) {
+        assert.equal(options.timeout, 500, label);
+        assert.equal(options.readableBodyTimeout, 500, label);
+        if (followUp instanceof Error) throw followUp;
+        return followUp;
+      }
       return stored;
     }, {
       now: () => now,
       wait: async ms => { now += ms; },
       onUpdate: response => shown.push(response.data.article.body),
     });
-    if (early === denied) await assert.rejects(reading, denied);
+    if (early === denied || followUp === denied) await assert.rejects(reading, denied);
     else assert.equal((await reading).data.article.source_revision_id, 'stored-revision', label);
     assert.equal(shown[1], 'Readable preview', label);
     assert.deepEqual(starts, expected, label);
@@ -1414,7 +1430,7 @@ test('capture preview checks preserve retry floors, access errors and cancellati
 test('an active source preview checks for retained media during the longest backoff', async () => {
   const { readArticle } = await import('./workshop/article-read.mjs');
   const preview = { status: 200, previewSourceCheck: true, data: { article: {
-    content_origin: 'source', source_body_preview: true, source_revision_id: null,
+    id: 'article', content_origin: 'source', source_body_preview: true, source_revision_id: null,
     body: 'Readable source preview', processing: { job_id: 'job', state: 'fetching_source' },
   } } };
   const stored = { status: 200, data: { article: {
@@ -1422,7 +1438,7 @@ test('an active source preview checks for retained media during the longest back
     body: 'Stored procedure', images: [{ id: 'retained-figure' }],
   } } };
   const busier = Object.assign(new Error('Busy'), { status: 503, retryable: true, retryAfterSeconds: 7 });
-  const initial = [0, 250, 1000, 3000, 4000, 5000, 7000, 11000, 15000];
+  const initial = [0, 250, 500, 1000, 3000, 4000, 5000, 7000, 11000, 15000];
   for (const [storedAt, probeError, lateReads] of [
     [15100, null, [20000]],
     [20100, null, [20000, 25000]],
