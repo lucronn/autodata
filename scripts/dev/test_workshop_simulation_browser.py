@@ -569,8 +569,10 @@ async def verify_purchase_availability(page, origin, route, configuration, engin
         await expect(action).to_have_text("Retry purchase availability")
         assert len(reads) == 3
         before = page.url
-        selection = await page.locator("#purchase-selection").inner_text()
-        assert selection and parse_qs(urlsplit(before).query) == {"configuration": [configuration], "region": ["US"]}
+        caption = page.locator("#purchase-selection")
+        expected_caption = "2024 Example Car Paid selected / US"
+        await expect(caption).to_have_text(expected_caption)
+        assert parse_qs(urlsplit(before).query) == {"configuration": [configuration], "region": ["US"]}
         started = time.monotonic()
         await action.click()
         await asyncio.wait_for(manual_started.wait(), timeout=5)
@@ -581,7 +583,7 @@ async def verify_purchase_availability(page, origin, route, configuration, engin
         release_manual.set()
         await expect(message).to_have_text(prompt)
         await expect(action).to_have_text("Sign in with Google")
-        await expect(page.locator("#purchase-selection")).to_have_text(selection)
+        await expect(caption).to_have_text(expected_caption)
         await expect(page.locator("#purchase-consent")).to_be_hidden()
         assert page.url == before and checkouts == [] and len(reads) == 4
         print("WORKSHOP_PURCHASE_AVAILABILITY " + json.dumps({
