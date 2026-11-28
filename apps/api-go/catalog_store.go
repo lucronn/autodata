@@ -708,6 +708,7 @@ func (s *postgresCatalogStore) catalogMakeLists(ctx context.Context, years []int
 		}
 		name = catalogMakeLabel(name)
 		key := catalogSlug(name)
+		marketKnown = marketKnown || catalogMakeHasVehicleReference(year, region, key)
 		items := result[year]
 		if index, duplicate := seen[key]; duplicate {
 			items[index].MarketUnverified = items[index].MarketUnverified && !marketKnown
@@ -780,6 +781,7 @@ func (s *postgresCatalogStore) Models(ctx context.Context, _ Principal, year int
 	defer rows.Close()
 	result := []CatalogModel{}
 	seen := map[string]int{}
+	makeSlug := catalogSlug(makeName)
 	for rows.Next() {
 		var name string
 		var marketKnown bool
@@ -788,6 +790,7 @@ func (s *postgresCatalogStore) Models(ctx context.Context, _ Principal, year int
 		}
 		name = catalogLabel(name)
 		key := catalogSlug(name)
+		marketKnown = marketKnown || catalogVehicleReferences[catalogVehicleReferenceKey{year, region, makeSlug, key}] != nil
 		if index, duplicate := seen[key]; duplicate {
 			result[index].MarketUnverified = result[index].MarketUnverified && !marketKnown
 			continue

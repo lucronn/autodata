@@ -55,10 +55,11 @@ type CatalogModelsResponse struct {
 	CatalogHydrationResponse
 }
 type CatalogConfigurationsResponse struct {
-	Version       string                 `json:"version"`
-	Items         []CatalogConfiguration `json:"items"`
-	Discovering   bool                   `json:"discovering,omitempty"`
-	HydrationWait bool                   `json:"hydration_wait,omitempty"`
+	Version          string                   `json:"version"`
+	Items            []CatalogConfiguration   `json:"items"`
+	Discovering      bool                     `json:"discovering,omitempty"`
+	HydrationWait    bool                     `json:"hydration_wait,omitempty"`
+	VehicleReference *CatalogVehicleReference `json:"vehicle_reference,omitempty"`
 	CatalogHydrationResponse
 }
 type CatalogArticlesResponse struct {
@@ -290,10 +291,16 @@ func (s *Server) listCatalogConfigurations(response http.ResponseWriter, request
 	if !scopeComplete && !storedOnly {
 		running = s.scheduleCatalogHydration(request, payload)
 	}
+	var vehicleReference *CatalogVehicleReference
+	if !usable {
+		vehicleReference = catalogVehicleReferences[catalogVehicleReferenceKey{
+			year, region, catalogSlug(makeName), catalogSlug(modelName),
+		}]
+	}
 	s.cacheCompleteCatalogSelector(response, request, scopeComplete && usable && !running)
 	writeJSON(response, http.StatusOK, CatalogConfigurationsResponse{
 		Version: "v1", Items: items, Discovering: usable && !scopeComplete && running,
-		HydrationWait: !usable && running,
+		HydrationWait: !usable && running, VehicleReference: vehicleReference,
 		CatalogHydrationResponse: CatalogHydrationResponse{
 			Complete: scopeComplete, Hydrating: !usable && running, DiscoveryInstance: discoveryInstance,
 		},

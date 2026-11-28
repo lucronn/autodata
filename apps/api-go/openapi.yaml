@@ -1141,6 +1141,19 @@ paths:
                           type: integer
                         complete:
                           type: boolean
+                  vehicle_reference:
+                    type: object
+                    description: Official vehicle and market facts for an exact model. Repair coverage is represented by the configuration list.
+                    required: [powertrain, powertrain_source, market_source]
+                    properties:
+                      powertrain:
+                        type: string
+                      powertrain_source:
+                        type: string
+                        format: uri
+                      market_source:
+                        type: string
+                        format: uri
                   complete:
                     type: boolean
                   hydrating:
