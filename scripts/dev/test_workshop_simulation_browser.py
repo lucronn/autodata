@@ -138,13 +138,16 @@ def authored_table_fixture(runtime, monkeypatch, tmp_path, variant):
     from autodata_ingestion.source_job_persistence import refresh_article_job
     from test_retained_banktwo_notice_publication import NoticeModel
 
+    table_lists = variant == "archived-table-list"
+    seal = ('<ol start="4"><li>Hold the seal.</li><li value="7">Check the guide.</li></ol>'
+            if table_lists else "Seal")
     markup = (
         '<p>Remove the pump.</p><table><caption>Service check</caption>'
         '<thead><tr><th rowspan="2">Assembly</th><th scope="colgroup" colspan="2">Inspection</th></tr>'
         '<tr><th scope="col">Item</th><th scope="col">Illustration</th></tr></thead>'
         '<tbody><tr><th scope="row">'
         '<table><tbody><tr><th scope="row">Pump</th><td>Seat</td></tr></tbody></table>'
-        '</th><td>Seal</td>'
+        f'</th><td>{seal}</td>'
         '<td><img data-resource-ref="figure" alt="Pump figure"></td></tr></tbody></table>'
     )
     runtime.servers["banktwo"].body(
@@ -158,7 +161,7 @@ def authored_table_fixture(runtime, monkeypatch, tmp_path, variant):
     capture = source_article_capture.capture_source_article
 
     def legacy_capture(*args, **kwargs):
-        kwargs.update(keep_html_table_cell_headers=False, keep_html_table_spans=False)
+        kwargs.update(keep_html_table_cell_headers=False, keep_html_table_spans=False, keep_html_table_lists=False)
         return capture(*args, **kwargs)
 
     with monkeypatch.context() as capture_scope:
@@ -198,13 +201,21 @@ def authored_table_fixture(runtime, monkeypatch, tmp_path, variant):
         from test_published_media_publication import _allowlist
 
         destination = tmp_path / "geometry-review"
-        preview_published_media_repair(runtime.repo, runtime.article_id, before["source_revision_id"],
-                                       object_store=runtime.objects, destination=destination,
-                                       table_geometry=True, fixture_mode=True)
+        if table_lists:
+            from publish_article_media_repair import main
+
+            assert main(["preview", "--table-lists", "--article-id", str(runtime.article_id),
+                         "--source-revision-id", str(before["source_revision_id"]),
+                         "--output", str(destination), "--fixture-mode"],
+                        repo=runtime.repo, object_store=runtime.objects) == 0
+        else:
+            preview_published_media_repair(runtime.repo, runtime.article_id, before["source_revision_id"],
+                                           object_store=runtime.objects, destination=destination,
+                                           table_geometry=True, fixture_mode=True)
         expected = json.loads((destination / "manifest.json").read_text())
         assert expected["model_calls"] == 0
         args = dict(expected=expected, object_store=runtime.objects, reviewer_id="media-reviewer",
-                    allowlist=_allowlist(tmp_path), rationale="Match the retained supplier table headers and spans.",
+                    allowlist=_allowlist(tmp_path), rationale="Match the retained supplier list items and table geometry.",
                     fixture_mode=True)
 
         def restore():
@@ -212,6 +223,9 @@ def authored_table_fixture(runtime, monkeypatch, tmp_path, variant):
                 publish_retained_media_repair(runtime.repo, **{
                     **args, "expected": {**expected, "repaired_published_document_hash": "0" * 64},
                 })
+            if table_lists:
+                with pytest.raises(ValueError, match="CONTENT_REVIEW_REVIEWER_FORBIDDEN"):
+                    publish_retained_media_repair(runtime.repo, **{**args, "reviewer_id": model._model})
 
             def interrupt(point):
                 assert point == "inside_publication" and runtime.read_current() == before
@@ -223,18 +237,29 @@ def authored_table_fixture(runtime, monkeypatch, tmp_path, variant):
             state = publish_retained_media_repair(runtime.repo, **args)
             assert state["status"] == "published"
             assert publish_retained_media_repair(runtime.repo, **args) == {**state, "status": "already_published"}
+            if table_lists:
+                with runtime.repo.connect() as conn:
+                    report = conn.execute("""
+                        SELECT count(*) FILTER (WHERE NOT EXISTS (
+                            SELECT 1 FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s
+                        )) AS exact_event_count
+                        FROM publication_events WHERE canonical_article_revision_id=%s
+                    """, (state["job_id"], state["canonical_revision_id"])).fetchone()
+                    assert report["exact_event_count"] == 1
             assert model.calls == 1
             return state
     return before, restore
 
 
-async def verify_authored_table(page, detail, *, restored=True):
+async def verify_authored_table(page, detail, *, restored=True, table_lists=False):
     from playwright.async_api import expect
 
     expected = [
         [["TH", 2, 1, None, "Assembly"], ["TH", 1, 2, "colgroup", "Inspection"]],
         [["TH", 1, 1, "col", "Item"], ["TH", 1, 1, "col", "Illustration"]],
-        [["TH", 1, 1, "row", ""], ["TD", 1, 1, None, "Seal"], ["TD", 1, 1, None, ""]],
+        [["TH", 1, 1, "row", ""],
+         ["TD", 1, 1, None, "Hold the seal. Check the guide." if table_lists else "Seal"],
+         ["TD", 1, 1, None, ""]],
     ]
     if not restored:
         expected = [[["TD", 1, 1, None, cell[-1]] for cell in row] for row in expected]
@@ -245,8 +270,19 @@ async def verify_authored_table(page, detail, *, restored=True):
         assert await table.evaluate("""table => [...table.rows].map(row => [...row.cells].map(cell => {
             const ownContent = cell.cloneNode(true);
             ownContent.querySelectorAll('figure, table, .source-reference').forEach(node => node.remove());
-            return [cell.tagName, cell.rowSpan, cell.colSpan, cell.getAttribute('scope'), ownContent.textContent.trim()];
+            const walker = document.createTreeWalker(ownContent, NodeFilter.SHOW_TEXT);
+            const parts = [];
+            while (walker.nextNode()) parts.push(walker.currentNode.nodeValue.trim());
+            return [cell.tagName, cell.rowSpan, cell.colSpan, cell.getAttribute('scope'), parts.filter(Boolean).join(' ')];
         }))""") == expected
+        if table_lists:
+            instructions = table.locator(":scope > tbody > tr:last-child > td ol")
+            if restored:
+                await expect(instructions).to_have_attribute("start", "4")
+                await expect(instructions.locator(":scope > li")).to_have_text(["Hold the seal.", "Check the guide."])
+                await expect(instructions.locator(":scope > li").nth(1)).to_have_attribute("value", "7")
+            else:
+                await expect(instructions).to_have_count(0)
         nested = table.locator("table")
         await expect(nested.locator("tr > *").first).to_have_text("Pump")
         nested_header = ["TH", "row", "Pump"] if restored else ["TD", None, "Pump"]
@@ -2154,16 +2190,19 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                                   "publication_retry_and_rollback_verified": True}), flush=True)
             if table_repair is not None:
                 before, restore = table_repair
-                previous_digest = await verify_authored_table(page, detail, restored=False)
+                table_lists = table_variant == "archived-table-list"
+                previous_digest = await verify_authored_table(page, detail, restored=False, table_lists=table_lists)
                 result_pins = await asyncio.to_thread(restore)
                 await page.reload()
                 await expect(page.locator("#article-kind")).to_have_text(article_kind)
-                assert await verify_authored_table(page, detail) == previous_digest
+                assert await verify_authored_table(page, detail, table_lists=table_lists) == previous_digest
                 article = (await (await owner.request.get(detail)).json())["article"]
                 assert article["source_revision_id"] == result_pins["source_revision_id"] != str(before["source_revision_id"])
                 assert article.get("canonical_revision_id") == result_pins.get("canonical_revision_id")
                 print(json.dumps({"case": table_variant, "engine": engine, "headed": True,
+                                  "revision": os.environ.get("AUTODATA_R3_CANDIDATE_SHA"),
                                   "header_cells": 6, "spans": 2, "figure_sha256": previous_digest,
+                                  "restored_list_ordinals": [4, 7] if table_lists else [],
                                   "idempotent": True, "zero_model_replay": True}), flush=True)
             if table_variant == "authored-table":
                 digest = await verify_authored_table(page, detail)
@@ -2379,7 +2418,8 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
 
 
 @pytest.mark.parametrize("variant", [
-    "payment", "index-history", "list-starts", "authored-table", "archived-table", "source-table", "labelled-market", "late-group-models",
+    "payment", "index-history", "list-starts", "authored-table", "archived-table", "archived-table-list",
+    "source-table", "labelled-market", "late-group-models",
     "drivetrain-model-choices", "purchase-availability", "purchase-quote-interruption",
     "authored-model-index", "authored-model-index-competing-fitment", "authored-model-index-held-bankone",
     "authored-model-index-held-banktwo", "authored-guid", "authored-guid-source",
@@ -2437,7 +2477,7 @@ def test_simulated_payment_preserves_workshop_library_article_and_media(fresh_da
         if variant == "authored-model-index-held-banktwo":
             scope["banktwo_hold"] = hold_banktwo_continuation(runtime, scope["configuration"])
         repair = retained_list_start_fixture(runtime, monkeypatch) if variant == "list-starts" else None
-        table_variant = variant if variant in ("authored-table", "archived-table", "source-table") else None
+        table_variant = variant if variant in ("authored-table", "archived-table", "archived-table-list", "source-table") else None
         table_repair = authored_table_fixture(runtime, monkeypatch, tmp_path, table_variant) if table_variant else None
         bridge = Bridge(runtime, GO_NAMES[0])
         for name, value in {
