@@ -1238,6 +1238,18 @@ footer {
 .site-header nav button {
   min-height: 36px;
 }
+.account-actions {
+  display: grid;
+}
+.account-actions > button {
+  grid-area: 1 / 1;
+  justify-self: start;
+}
+.account-actions > button[hidden] {
+  /* Reserve the space used by either account action. */
+  display: block !important;
+  visibility: hidden;
+}
 .purchase,
 #library {
   border-top: 1px solid var(--rule);
