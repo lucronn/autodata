@@ -37,6 +37,10 @@ _ENGINE_VARIANTS = {
     "LNG": re.compile(r"\b(?:lng|liquefied[ -]+natural[ -]+gas)\b", re.IGNORECASE),
     "LPG": re.compile(r"\b(?:lpg|liquefied[ -]+petroleum[ -]+gas|propane)\b", re.IGNORECASE),
     "FLEX FUEL": re.compile(r"\b(?:ffv|flex(?:ible)?[ -]+fuel)\b", re.IGNORECASE),
+    "ELECTRIC": re.compile(
+        r"^\s*(?:ele(?:\s*-\s*electric engine)?|bev|(?:battery )?electric(?: (?:engine|motor|powertrain))?)\s*$",
+        re.IGNORECASE,
+    ),
 }
 
 
@@ -459,7 +463,8 @@ def engine_variant_for_row(row: Mapping[str, Any]) -> str | None:
         label_displacement = _extract_engine_displacement(value)
         if displacement is not None and label_displacement is not None and displacement != label_displacement:
             continue
-        variants.update(engine_variants_from_label(value))
+        variants.update(variant for variant in engine_variants_from_label(value)
+                        if displacement is None or variant != "ELECTRIC")
     return next(iter(variants)) if len(variants) == 1 else None
 
 
