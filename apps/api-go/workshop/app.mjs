@@ -1751,6 +1751,7 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
 const figureWatches = new WeakMap();
 const issuedFigureURLs = new WeakMap();
 const figureLoadTimeout = 8_000;
+const printFigureIdleTimeout = 2_000;
 const protectedFigureLifetime = 300_000;
 function useIssuedFigureURL(img) {
   const url = issuedFigureURLs.get(img);
@@ -1896,7 +1897,7 @@ async function waitForPrintFigures(pending, g, signal) {
       for (const { img } of pending)
         if (img.isConnected && !img.complete && img.dataset.replacement !== "1")
           void renewMedia(g, img, "timeout");
-    }, figureLoadTimeout);
+    }, printFigureIdleTimeout);
   };
   try {
     watchForStall();

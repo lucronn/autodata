@@ -7606,7 +7606,7 @@ function warmFigureHarness({ count = 7, origin = 'canonical', repeated = false }
   const h = articleMediaHarness({
     session: { state: { authenticated: true, mode: 'firebase' } }, window,
     setTimeout(callback, ms) {
-      assert.equal(ms, 8_000);
+      assert.equal(ms, 2_000);
       timers.set(++timerID, callback);
       return timerID;
     },
