@@ -203,6 +203,8 @@ func TestWorkshopSessionIndexUsesTheVerifiedExactGrant(t *testing.T) {
 		{query, workshopSessionIndexPreference},
 		{query + "&region=US", preference},
 		{query + "&order=not-an-index", preference},
+		{query + "&offset=1", preference},
+		{query + "&anchor=" + id + "&offset=100", preference},
 		{strings.Replace(query, "=US", "=CA", 1), preference},
 	} {
 		w := read(request.query, request.prefer, cookie)

@@ -17,7 +17,7 @@ const (
 	workshopSessionIndexPreference   = "workshop-session-article-index"
 )
 
-type sessionArticleIndexReader func(context.Context, Principal, string, string) (CatalogArticlesResponse, bool)
+type sessionArticleIndexReader func(context.Context, Principal, string, string, catalogIndexPageRequest) (CatalogArticlesResponse, bool)
 type sessionLibraryReader func(context.Context, customerSession, int) *commerceLibrary
 
 func (s *customerAuthService) mountRoutes(mux *http.ServeMux, confirmSelectedIndex bool, firstLibrary sessionLibraryReader, firstIndex sessionArticleIndexReader) {
@@ -84,9 +84,11 @@ func (s *customerAuthService) currentSession(w http.ResponseWriter, r *http.Requ
 				}
 			}
 		} else if s.config.Mode == "firebase" && firstIndex != nil && catalogReadPreferenceRequested(r, workshopSessionIndexPreference) {
-			if query, ok := commerceQuery(r, "configuration_id", "region"); ok && commerceScopeValid(query.Get("configuration_id"), query.Get("region")) {
-				if index, ready := firstIndex(r.Context(), session.principal(), query.Get("configuration_id"), query.Get("region")); ready {
-					result["workshop_article_index"] = index
+			if query, ok := commerceQuery(r, "configuration_id", "region", "anchor", "offset"); ok && commerceScopeValid(query.Get("configuration_id"), query.Get("region")) {
+				if page, valid := parseCatalogIndexPageRequest(query); valid {
+					if index, ready := firstIndex(r.Context(), session.principal(), query.Get("configuration_id"), query.Get("region"), page); ready {
+						result["workshop_article_index"] = index
+					}
 				}
 			}
 		}

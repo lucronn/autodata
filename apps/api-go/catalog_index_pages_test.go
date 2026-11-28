@@ -165,8 +165,8 @@ func TestWorkshopIndexOpensWithStoredArticlesBeforeLaterPages(t *testing.T) {
 		first.Items[0].ID != readyIDs[0] || first.Items[1].ID != readyIDs[1] || first.Items[2].ID != ids[0] {
 		t.Fatal("stored articles should appear first, preserving relative order")
 	}
-	embedded, ok := server.firstWorkshopArticleIndex(context.Background(),
-		server.auth.(*fakeAuthenticator).principal, paidTestConfiguration, "CA")
+	embedded, ok := server.workshopArticleIndex(context.Background(),
+		server.auth.(*fakeAuthenticator).principal, paidTestConfiguration, "CA", catalogIndexPageRequest{})
 	if !ok || !reflect.DeepEqual(embedded.Page, first.Page) || !reflect.DeepEqual(embedded.Items, first.Items) {
 		t.Fatal("checkout and session should embed the same first page")
 	}

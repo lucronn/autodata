@@ -184,6 +184,14 @@ export function createSession({
       const data = await confirmSession(path, { signal, headers });
       return data?.mode === "firebase" ? { page: data.workshop_library } : null;
     },
+    async readCurrentIndex({ signal, selection, anchor, offset }) {
+      const params = new URLSearchParams(selection);
+      if (anchor) params.set("anchor", anchor);
+      else params.set("offset", String(offset));
+      const headers = { Prefer: "workshop-session-mode, workshop-session-article-index" };
+      const data = await confirmSession(`/auth/session?${params}`, { signal, headers });
+      return data?.mode === "firebase" ? { page: data.workshop_article_index } : null;
+    },
     async bootstrap({ signal, initial, preserveGuestSignIn = false } = {}) {
       const current = ++epoch;
       stopGuestRefresh();
