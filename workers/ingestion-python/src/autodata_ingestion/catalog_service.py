@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -1827,11 +1828,10 @@ def _resolve_initial_catalog(request, control, *, on_progress=None):
         # Leave one paced dispatch interval and three seconds for a peer response.
         first_deadline = control.deadline - control.dispatch_interval - 3
         if (request.region.strip().upper() == "US"
-                and tuple(provider.client.provider for provider in providers) == ("bankone", "banktwo")
-                and _banktwo_only_catalog_year(request.year)):
+                and tuple(provider.client.provider for provider in providers) == ("bankone", "banktwo")):
             bankone, banktwo = providers
-            # Publish the supplier's make choices early and reuse its response
-            # in the established final merge order.
+            if not _banktwo_only_catalog_year(request.year):
+                return _resolve_paced_makes(request, control, bankone, banktwo, first_deadline, on_progress)
             providers = (bankone, _read_preferred_makes(request, banktwo, first_deadline, on_progress))
         else:
             first, *peers = providers
@@ -1843,6 +1843,45 @@ def _resolve_initial_catalog(request, control, *, on_progress=None):
     return CacheFirstCatalogService(cache_reader=lambda _: None, providers=providers).resolve(
         request, on_progress=on_progress,
     )
+
+
+def _resolve_paced_makes(request, control, bankone, banktwo, first_deadline, on_progress):
+    """Let the second supplier use the next paced slot while the first read is pending."""
+    first_dispatch = control.share_dispatch()
+
+    def read_first():
+        try:
+            return bankone.resolve_catalog(request, provider_deadline=first_deadline)
+        finally:
+            first_dispatch.set()
+
+    def read_peer():
+        if not first_dispatch.wait(control.remaining()):
+            control.stop("elapsed")
+        return banktwo.resolve_catalog(request)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        reads = (executor.submit(read_first), executor.submit(read_peer))
+        for read in as_completed(reads):
+            error = read.exception()
+            if isinstance(error, selector_job.SelectorJobStopped):
+                raise error
+            if error is not None or on_progress is None:
+                continue
+            payload = read.result()
+            if _is_complete(payload) and payload["rows"] and payload["provenance"]:
+                on_progress(CatalogResult(
+                    rows=tuple(_canonical_rows(payload["rows"], scope="makes")),
+                    complete=False,
+                    missing_scopes=("makes",),
+                    provenance=tuple(_provenance(payload["provenance"])),
+                ))
+                break
+        # Merge in supplier order regardless of which completed response was shown first.
+        return CacheFirstCatalogService(
+            cache_reader=lambda _: None,
+            providers=tuple(lambda _, read=read: read.result() for read in reads),
+        ).resolve(request)
 
 
 def _banktwo_only_catalog_year(year: int) -> bool:

@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-from threading import RLock
+from threading import Event, RLock
 
 MAX_OUTPUT = 4 * 1024 * 1024
 MAX_PROGRESS = 128 * 1024
@@ -30,45 +30,67 @@ class SelectorJobControl:
 
     def __init__(self, deadline, *, clock=None, sleep=None, dispatch_interval=6):
         self.deadline = deadline
-        self.clock, self.sleep = clock or time.monotonic, sleep or time.sleep
+        self.clock = clock or time.monotonic
+        self._lock = RLock()
+        self._stopped = Event()
+        self._stop_reason = None
+        self.sleep = sleep or self._stopped.wait
+        self._first_dispatch = None
         self.dispatch_interval = dispatch_interval
         self.next_dispatch = 0.0
         self.requests = self.bytes = self.rows = 0
 
+    def share_dispatch(self):
+        """Enable shared cancellation and return the first-dispatch signal."""
+        self._first_dispatch = Event()
+        return self._first_dispatch
+
     def stop(self, reason):
-        raise SelectorJobStopped(reason)
+        if self._first_dispatch is None:
+            raise SelectorJobStopped(reason)
+        with self._lock:
+            self._stop_reason = self._stop_reason or reason
+            self._stopped.set()
+            raise SelectorJobStopped(self._stop_reason)
 
     def remaining(self):
+        if self._stopped.is_set():
+            raise SelectorJobStopped(self._stop_reason)
         remaining = self.deadline - self.clock()
         if remaining <= 0:
             self.stop('elapsed')
         return remaining
 
     def before_request(self):
-        self.remaining()
-        if self.requests >= 12:
-            self.stop('request_limit')
-        delay = max(0, self.next_dispatch - self.clock())
-        if delay >= self.remaining():
-            self.stop('elapsed')
-        if delay:
+        while True:
+            with self._lock:
+                remaining = self.remaining()
+                if self.requests >= 12:
+                    self.stop('request_limit')
+                delay = self.next_dispatch - self.clock()
+                if delay <= 0:
+                    self.requests += 1
+                    self.next_dispatch = self.clock() + self.dispatch_interval
+                    if self._first_dispatch is not None:
+                        self._first_dispatch.set()
+                    return remaining
+                if delay >= remaining:
+                    self.stop('elapsed')
             self.sleep(delay)
-        remaining = self.remaining()
-        self.requests += 1
-        self.next_dispatch = self.clock() + self.dispatch_interval
-        return remaining
 
     def consume_bytes(self, count):
-        self.remaining()
-        self.bytes += count
-        if self.bytes > 4 * 1024 * 1024:
-            self.stop('byte_limit')
+        with self._lock:
+            self.remaining()
+            self.bytes += count
+            if self.bytes > 4 * 1024 * 1024:
+                self.stop('byte_limit')
 
     def consume_rows(self, count):
-        self.remaining()
-        self.rows += count
-        if self.rows > 5000:
-            self.stop('row_limit')
+        with self._lock:
+            self.remaining()
+            self.rows += count
+            if self.rows > 5000:
+                self.stop('row_limit')
 
 
 def scope_key(request):
