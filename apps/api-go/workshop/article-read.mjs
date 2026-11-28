@@ -116,6 +116,7 @@ export async function readArticle(
   let scheduledPublicationCheck;
   const publicationStatusProbes = new Map();
   let checkedPreviewSource = false;
+  let checkedPreviewPublication = false;
   let sawSourcePreview = false;
   let sawFastSource = false;
   let attempt = 0;
@@ -128,6 +129,9 @@ export async function readArticle(
     let previewSourceCheck = false;
     let publicationStatusConfirmed = false;
     let shortPublicationJob;
+    const previousArticle = latest?.data?.article;
+    const previewJob = !checkedPreviewPublication && latest?.previewSourceCheck &&
+      previousArticle?.source_body_preview === true && previousArticle.processing?.job_id;
     const startedAt = now();
     const advancedProbeLimit = advancedSourceProbeUntil > startedAt ? advancedSourceProbeUntil : 0;
     advancedSourceProbeUntil = 0;
@@ -179,7 +183,7 @@ export async function readArticle(
           : undefined,
         finishPublishedBody,
         preferShortSourceCheck: Boolean(firstReadAt || regularSourceDeadline || firstScheduledSourceRead),
-        preferShortPublicationCheck: !sawFastSource || Boolean(publicationReadAt),
+        preferShortPublicationCheck: !sawFastSource || Boolean(publicationReadAt || previewJob),
         publicationCheck,
       });
       signal?.throwIfAborted();
@@ -258,6 +262,23 @@ export async function readArticle(
       continue;
     }
     if (remaining <= 0) break;
+    // The supplier preview has no stored revision to anchor a publication check.
+    // Once the same capture returns a retained source, offer one compact check
+    // and keep the earlier ordinary read if publication is still pending.
+    if (previewJob && previewJob === shortPublicationJob) {
+      const anchor = publicationAnchor(latest);
+      const scheduledAt = now();
+      const regularReadAt = Math.min(deadline, scheduledAt + sourceConfirmationDelayMs,
+        sourceMidpoint || Infinity, sourceConfirmationAt || Infinity, regularSourceReadAt || Infinity);
+      if (anchor && regularReadAt > scheduledAt + initialPublicationProbeDelayMs) {
+        checkedPreviewPublication = true;
+        sourceConfirmationAt = 0;
+        regularSourceReadAt = 0;
+        scheduledPublicationCheck = { anchor, regularReadAt, late: false };
+        await wait(initialPublicationProbeDelayMs, signal);
+        continue;
+      }
+    }
     if (statusProbe) {
       const regularWait = Math.max(0, statusProbe.regularReadAt - now());
       if (sawSourcePreview && publicationStatusConfirmed && !statusProbe.late && !statusProbe.followUp &&
