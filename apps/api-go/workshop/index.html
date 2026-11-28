@@ -342,6 +342,20 @@
     />
     <script>
       (() => {
+        function stylesheetSettled(event) {
+          const stylesheet = event.target;
+          if (stylesheet.id !== 'workshop-styles') return;
+          document.removeEventListener('load', stylesheetSettled, true);
+          document.removeEventListener('error', stylesheetSettled, true);
+          if (event.type === 'error') {
+            const retry = new URL(stylesheet.href);
+            retry.searchParams.set('stylesheet-retry', '1');
+            stylesheet.href = retry.href;
+          }
+        }
+        document.addEventListener('load', stylesheetSettled, true);
+        document.addEventListener('error', stylesheetSettled, true);
+
         const params = new URLSearchParams(location.search);
         if (params.get('sample') === '1' && params.get('demo') !== '1') return;
         const plainPicker = !['article', 'configuration', 'demo', 'order', 'q', 'sample', 'view']
@@ -443,7 +457,7 @@
         window.addEventListener('workshop-picker-started', finish);
       })();
     </script>
-    <link rel="stylesheet" href="/workshop/styles.css" />
+    <link rel="stylesheet" href="/workshop/styles.css" id="workshop-styles" />
     <script id="workshop-bootstrap" type="module" async src="/workshop/bootstrap.mjs"></script>
   </head>
   <body>
