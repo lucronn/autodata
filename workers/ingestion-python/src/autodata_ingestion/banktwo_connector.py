@@ -133,6 +133,7 @@ class _ListFrame:
     authored_start: bool = False
     items: list[str | dict[str, Any]] = field(default_factory=list)
     item: _ListItem | None = None
+    cell: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -199,7 +200,8 @@ class ArticleParser(HTMLParser):
         keep_html_table_captions=False, keep_html_flow_figure_captions=False,
         keep_html_multiline_figure_captions=False,
         keep_html_table_spans=False, keep_html_media_table_headers=False, keep_html_table_cell_headers=False,
-        keep_html_nested_tables=False, keep_html_numeric_superscripts=False, resolved_pdf_refs=frozenset(),
+        keep_html_nested_tables=False, keep_html_table_lists=False,
+        keep_html_numeric_superscripts=False, resolved_pdf_refs=frozenset(),
         include_untyped_pdf_positions=False, keep_bound_html_images=False, skip_noscript_images=frozenset(),
         declared_image_refs=frozenset(), lazy_image_alts=None, keep_html_document_links=False,
         keep_html_section_titles=False, keep_bankone_html_flow=False, keep_banktwo_list_notices=False,
@@ -290,6 +292,8 @@ class ArticleParser(HTMLParser):
         self._table_rows = None
         self._table_row = None
         self._table_cell = None
+        self._keep_html_table_lists = keep_html_table_lists
+        self.html_table_lists = False
         self._table_cell_spans = None
         self._table_cell_header = None
         self._table_row_group_boundaries = [0]
@@ -306,7 +310,12 @@ class ArticleParser(HTMLParser):
         return self._table_rows is not None
 
     def _current_list_item(self):
+        if self._keep_html_table_lists and self._table_cell is not None and not self._in_table_list():
+            return None
         return self._lists[-1].item if self._lists else None
+
+    def _in_table_list(self):
+        return self._table_cell is not None and bool(self._lists) and self._lists[-1].cell is self._table_cell
 
     def _at_bankone_list_boundary(self):
         return (
@@ -359,8 +368,11 @@ class ArticleParser(HTMLParser):
         block = {"kind": "text", "text": value}
         if self._table_caption_blocks is not None:
             self._table_caption_blocks.append(block)
-        elif self._table_cell is not None:
-            self._table_cell.append(block)
+        elif self._table_cell is not None and (item is None or not self._in_table_list()):
+            if self._in_table_list() and self._lists[-1].items:
+                self._append_between_list_items(block, keep_continuation=True)
+            else:
+                self._table_cell.append(block)
         elif (self._between_ordered_items() and (notice := _LIST_NOTICE_LABEL.match(value))
               and (text := value[notice.end():])):
             self.banktwo_list_notices = True
@@ -385,6 +397,8 @@ class ArticleParser(HTMLParser):
         item = self._current_list_item()
         if item is not None:
             item.blocks.append(block)
+        elif self._keep_html_table_lists and self._table_cell is not None:
+            self._table_cell.append(block)
         elif self._at_bankone_list_boundary():
             # A note, nested list or media between explicit list items does
             # not occupy a number in the enclosing ordered list.
@@ -486,9 +500,11 @@ class ArticleParser(HTMLParser):
             if any(part.strip() for part in self._text):
                 self.bankone_list_boundaries = True
             self.flush()
+        elif self._in_table_list() and self._lists[-1].item is None and self._text:
+            self.flush()
         self._finish_list_item()
         frame = self._lists.pop()
-        self._emit_list(frame, top_level=not self._lists)
+        self._emit_list(frame, top_level=frame.cell is None and not self._lists)
 
     def close(self):
         super().close()
@@ -498,11 +514,17 @@ class ArticleParser(HTMLParser):
             self._finish_list()
 
     def _flush_cell(self):
+        while self._in_table_list():
+            self._finish_list()
         self.flush()
         if self._figures:
             self._figures[:] = [frame for frame in self._figures if not frame.in_table]
         if self._table_cell is not None and self._table_row is not None:
             cell = {"blocks": self._table_cell}
+            if self._keep_html_table_lists and any(block["kind"] in _LIST_TAGS.values() for block in self._table_cell):
+                # A cell's new block layout retains the existing literal table text.
+                cell["_ordered_html_table_cell"] = True
+                self.html_table_lists = True
             if self._table_column_header is not None:
                 self._table_head_cells.append((cell, self._table_column_header))
             if self._table_cell_spans:
@@ -610,7 +632,10 @@ class ArticleParser(HTMLParser):
         if self._enclosing_tables:
             self._resume_enclosing_table()
             if table is not None:
-                self._table_cell.append(table)
+                if self._in_table_list():
+                    self._append_block(table)
+                else:
+                    self._table_cell.append(table)
         elif table is not None:
             self._append_block(table)
 
@@ -642,7 +667,7 @@ class ArticleParser(HTMLParser):
 
     def _append_between_list_items(self, block, *, keep_continuation=False):
         frame = self._lists.pop()
-        frame.start, frame.authored_start = self._emit_list(frame, top_level=not self._lists)
+        frame.start, frame.authored_start = self._emit_list(frame, top_level=frame.cell is None and not self._lists)
         if keep_continuation and frame.tag == "ol" and frame.items:
             frame.authored_start = True
         frame.items = []
@@ -654,7 +679,7 @@ class ArticleParser(HTMLParser):
         if self._table_caption_blocks is not None:
             self._table_caption_blocks.append(block)
             return
-        if self._table_cell is not None:
+        if self._table_cell is not None and not self._in_table_list():
             self._table_cell.append(block)
             return
         if self._lists and self._lists[-1].item is None:
@@ -662,7 +687,9 @@ class ArticleParser(HTMLParser):
             if self._at_bankone_list_boundary() and len(self._lists) > 1:
                 self._append_block(block)
             else:
-                self._append_between_list_items(block, keep_continuation=isinstance(block, ConnectorBankoneGraphic))
+                self._append_between_list_items(
+                    block, keep_continuation=self._in_table_list() or isinstance(block, ConnectorBankoneGraphic),
+                )
         else:
             self._append_block(block)
 
@@ -671,7 +698,7 @@ class ArticleParser(HTMLParser):
         item = self._current_list_item()
         blocks = None
         if cell:
-            blocks = self._table_cell
+            blocks = item.blocks if self._in_table_list() and item is not None else self._table_cell
         elif self._keep_html_flow_figure_captions and not self._in_table and (not self._lists or item is not None):
             blocks = item.blocks if item is not None else self.blocks
         if blocks is None and not self._figures:
@@ -913,15 +940,20 @@ class ArticleParser(HTMLParser):
             if tag == "br":
                 self.flush(inline=True)
                 return
-        if tag in _LIST_TAGS and not self._in_table:
+        accepts_lists = not self._in_table or (self._keep_html_table_lists and self._table_cell is not None)
+        if tag in _LIST_TAGS and accepts_lists:
             self.flush()
             if len(self._lists) >= _MAX_LIST_DEPTH:
                 raise ValueError("HTML list nesting exceeds its limit")
-            if self._lists and self._lists[-1].item is None and not self._at_bankone_list_boundary():
+            has_parent = self._in_table_list() if self._in_table else bool(self._lists)
+            if has_parent and self._lists[-1].item is None and not self._at_bankone_list_boundary():
                 self._lists[-1].item = _ListItem()
             # Separate <ol> elements have independent browser counters.
             # Only the compatibility facade reuses implicit top-level starts.
-            continues = self._preserve_legacy_list_starts and not self._lists and self._list_continuation_pending
+            continues = (
+                self._preserve_legacy_list_starts and not self._in_table and not self._lists
+                and self._list_continuation_pending
+            )
             start = self._list_start if continues else 1
             authored_start = attrs.get("start") if tag == "ol" else None
             explicit = _html_list_number(authored_start)
@@ -932,14 +964,16 @@ class ArticleParser(HTMLParser):
                     self.banktwo_dotted_list_starts |= explicit is not None
             if explicit is not None:
                 start = explicit
-            self._lists.append(_ListFrame(tag, start, authored_start=explicit is not None))
+            self._lists.append(_ListFrame(tag, start, authored_start=explicit is not None, cell=self._table_cell))
             self._list_continuation_pending = False
             return
-        if tag == "li" and self._lists and not self._in_table:
+        if tag == "li" and self._lists and (not self._in_table or self._in_table_list()):
             if self._at_bankone_list_boundary() and any(part.strip() for part in self._text):
                 self.bankone_list_boundaries = True
                 self.flush()
             elif self._between_ordered_items() and self._text:
+                self.flush()
+            elif self._in_table_list() and self._lists[-1].item is None and self._text:
                 self.flush()
             self._finish_list_item()
             frame = self._lists[-1]
@@ -1142,7 +1176,7 @@ class ArticleParser(HTMLParser):
             if tag in {"br", "div", "p"}:
                 self.flush(inline=tag == "br")
                 return
-        if self._lists and not self._in_table:
+        if self._lists and (not self._in_table or self._in_table_list()):
             if tag == "li":
                 self._finish_list_item()
                 return

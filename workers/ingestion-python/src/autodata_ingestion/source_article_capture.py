@@ -25,6 +25,7 @@ from .article_lifecycle_types import (
     HTML_FLOW_FIGURE_CAPTION_LAYOUT,
     HTML_MEDIA_TABLE_HEADER_LAYOUT,
     HTML_TABLE_CELL_HEADER_LAYOUT,
+    HTML_TABLE_LIST_LAYOUT,
     HTML_MULTILINE_FIGURE_CAPTION_LAYOUT,
     HTML_NESTED_TABLE_LAYOUT,
     HTML_NUMERIC_SUPERSCRIPT_LAYOUT,
@@ -241,12 +242,16 @@ def _embedded_image_bytes(uri):
     return media, payload, digest, key
 
 
-def _attach_figure_captions(blocks, key):
+def _attach_figure_captions(blocks, key, *, nested_lists=False):
     ordered = []
     resume = 0
     for index, block in enumerate(blocks):
         if index < resume:
             continue
+        if nested_lists and block.get("kind") in ("ordered_list", "unordered_list"):
+            for item in block["items"]:
+                if isinstance(item, dict) and isinstance(item.get("blocks"), list):
+                    _attach_figure_captions(item["blocks"], key, nested_lists=True)
         caption = block.pop(key, None)
         if isinstance(caption, str):
             caption = [caption]
@@ -372,6 +377,7 @@ def _drop_duplicate_missing_table_summaries(blocks, missing_image_refs):
 
 def project_document(
     document, *, include_cell_figure_captions=False, include_table_captions=False, include_flow_figure_captions=False,
+    preserve_table_list_scope=False,
 ):
     """Compatibility fields derived only from the authoritative ordered document."""
     texts = []
@@ -406,12 +412,12 @@ def project_document(
             if ordered_list:
                 for item, ordinal in walk_ordered_list_items(node):
                     text = item.get("text") if isinstance(item, dict) else item
-                    if isinstance(text, str) and text.strip():
+                    if (not cell or not preserve_table_list_scope) and isinstance(text, str) and text.strip():
                         steps.append({
                             "number": len(steps) + 1 if ordinal is None else ordinal, "text": text,
                             "evidence_ids": node.get("evidence_ids", []),
                         })
-                    visit(item, strings=True)
+                    visit(item, strings=True, cell=cell and preserve_table_list_scope)
             for key, child in node.items():
                 if key in ("text", "images") or (key == "items" and ordered_list):
                     continue
@@ -505,6 +511,7 @@ WORKSHOP_CAPTURE_OPTIONS = {
     "keep_html_media_table_headers": True,
     "keep_html_table_spans": True,
     "keep_html_nested_tables": True,
+    "keep_html_table_lists": True,
     "keep_structured_table_columns": True,
     "keep_structured_table_cell_order": True,
     "keep_structured_table_column_order": True,
@@ -538,6 +545,7 @@ def capture_source_article(
     keep_html_media_table_headers=False,
     keep_html_table_cell_headers=False,
     keep_html_nested_tables=False,
+    keep_html_table_lists=False,
     keep_html_multiline_figure_captions=False,
     skip_blank_linked_pdf_pages=False,
     keep_wordless_linked_pdf_figures=False,
@@ -882,6 +890,9 @@ def capture_source_article(
                 keep_html_table_cell_headers and body_digest != context.legacy_published_html_table_cell_header_body
             ),
             keep_html_nested_tables=keep_html_nested_tables,
+            keep_html_table_lists=(
+                keep_html_table_lists and body_digest != context.legacy_published_html_table_list_body
+            ),
             keep_html_numeric_superscripts=keep_html_numeric_superscripts,
             keep_html_document_links=(
                 keep_html_document_links and body_digest != context.legacy_published_html_document_link_body
@@ -1082,6 +1093,7 @@ def capture_source_article(
     html_media_table_headers = article.get("html_media_table_headers") is True
     html_table_cell_headers = article.get("html_table_cell_headers") is True
     html_nested_tables = article.get("html_nested_tables") is True
+    html_table_lists = article.get("html_table_lists") is True
     html_numeric_superscripts = article.get("html_numeric_superscripts") is True
     positioned_figure_labels = article.get("positioned_figure_labels") is True
     handled_pdf_embeds = article.get("handled_pdf_embeds") is True
@@ -1119,7 +1131,7 @@ def capture_source_article(
     )
     new_structure = (
         structured_table_columns or structured_table_cell_order or step_layout or html_table_captions or html_flow_figure_captions
-        or html_table_spans or html_media_table_headers or html_table_cell_headers or html_nested_tables
+        or html_table_spans or html_media_table_headers or html_table_cell_headers or html_nested_tables or html_table_lists
         or html_numeric_superscripts or image_only_headings
         or html_bound_images or html_document_links or html_section_titles or bankone_html_flow or banktwo_list_notices
         or positioned_figure_labels or bankone_definition_headings or bankone_list_boundaries or banktwo_dotted_list_starts
@@ -1166,6 +1178,8 @@ def capture_source_article(
         resources[0]["html_table_cell_header_layout"] = manifest[0]["html_table_cell_header_layout"] = HTML_TABLE_CELL_HEADER_LAYOUT
     if html_nested_tables:
         resources[0]["html_nested_table_layout"] = manifest[0]["html_nested_table_layout"] = HTML_NESTED_TABLE_LAYOUT
+    if html_table_lists:
+        resources[0]["html_table_list_layout"] = manifest[0]["html_table_list_layout"] = HTML_TABLE_LIST_LAYOUT
     if html_numeric_superscripts:
         resources[0]["html_numeric_superscript_layout"] = manifest[0]["html_numeric_superscript_layout"] = HTML_NUMERIC_SUPERSCRIPT_LAYOUT
     if html_document_links:
@@ -1534,7 +1548,7 @@ def capture_source_article(
         for node in _walk(blocks):
             if not node.get("_ordered_html_table_cell") and not node.get("_preserve_cell_block_order"):
                 continue
-            _attach_figure_captions(node.get("blocks", []), "_html_figure_caption")
+            _attach_figure_captions(node.get("blocks", []), "_html_figure_caption", nested_lists=html_table_lists)
     if html_flow_figure_captions:
         _attach_figure_captions(blocks, "_html_flow_figure_caption")
         for node in _walk(blocks):
@@ -1557,7 +1571,8 @@ def capture_source_article(
         {"article_id": str(article_id(context.key)), "evidence_ids": evidence_ids},
         blocks,
         preserve_marked_cells=(handled_pdf_embeds or positioned_html_table_images or structured_table_cell_order
-                               or structured_table_column_order or html_nested_tables or html_media_table_headers),
+                               or structured_table_column_order or html_nested_tables or html_media_table_headers
+                               or html_table_lists),
         preserve_structured_columns=structured_table_columns or html_media_table_headers,
         step_parser=step_parser,
         table_caption_ids=missing_caption_ids_for_table if missing_refs else None,
@@ -1605,7 +1620,7 @@ def capture_source_article(
             )
     body_text, steps, images = project_document(
         doc, include_cell_figure_captions=html_figure_captions, include_table_captions=html_table_captions,
-        include_flow_figure_captions=html_flow_figure_captions,
+        include_flow_figure_captions=html_flow_figure_captions, preserve_table_list_scope=html_table_lists,
     )
     projection_partial = bool(failures or any(image.get("status") == "unavailable" for image in images))
     if recover_legacy_bankone_svg:

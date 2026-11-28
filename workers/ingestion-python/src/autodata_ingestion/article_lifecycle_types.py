@@ -41,6 +41,7 @@ HTML_MULTILINE_FIGURE_CAPTION_LAYOUT = "html-multiline-figure-caption-v1"
 HTML_TABLE_CAPTION_LAYOUT = "html-table-caption-v1"
 HTML_MEDIA_TABLE_HEADER_LAYOUT = "html-media-table-header-v1"
 HTML_TABLE_CELL_HEADER_LAYOUT = "html-table-cell-headers-v1"
+HTML_TABLE_LIST_LAYOUT = "html-table-cell-lists-v1"
 HTML_NESTED_TABLE_LAYOUT = "html-nested-tables-v1"
 HTML_NUMERIC_SUPERSCRIPT_LAYOUT = "html-numeric-superscript-v1"
 HTML_DOCUMENT_LINK_LAYOUT = "html-document-link-labels-v1"
@@ -224,6 +225,7 @@ class SourceArticleContext:
     legacy_published_bankone_definition_heading_body: str | None = None
     legacy_published_bankone_list_boundary_body: str | None = None
     legacy_published_pdf_clipped_roots: frozenset[str] = frozenset()
+    legacy_published_html_table_list_body: str | None = None
 
 
 @dataclass(frozen=True)
