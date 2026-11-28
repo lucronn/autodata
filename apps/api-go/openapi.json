@@ -1491,7 +1491,7 @@
                           },
                           "engine_variant": {
                             "type": "string",
-                            "enum": ["CNG", "LNG", "LPG", "FLEX FUEL"]
+                            "enum": ["CNG", "LNG", "LPG", "FLEX FUEL", "ELECTRIC"]
                           },
                           "engine_variant_market_unverified": {
                             "type": "boolean",
@@ -3481,7 +3481,7 @@
           "model": {"type": "string"},
           "region": {"type": "string"},
           "engine": {"type": "string"},
-          "engine_variant": {"type": "string", "enum": ["CNG", "LNG", "LPG", "FLEX FUEL"]},
+          "engine_variant": {"type": "string", "enum": ["CNG", "LNG", "LPG", "FLEX FUEL", "ELECTRIC"]},
           "engine_variant_market_unverified": {"type": "boolean"},
           "configuration_unresolved": {"type": "boolean"},
           "trim": {"type": "string"},

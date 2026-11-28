@@ -672,9 +672,13 @@ func (s *postgresCatalogStore) catalogMakeLists(ctx context.Context, years []int
 				  AND ($2 = '' OR region = $2)
 			)
 		)
-		SELECT DISTINCT model_year, make, reviewer_state = 'approved' AS market_known FROM vehicle_identity_bases
-		WHERE model_year IN (SELECT year FROM selected_years)
-		  AND ($2 = '' OR region = $2) AND reviewer_state <> 'rejected'
+		SELECT DISTINCT model_year, make, (vib.reviewer_state = 'approved' OR EXISTS (
+			SELECT 1 FROM vehicle_configurations vc
+			WHERE vc.vehicle_id = vib.vehicle_id AND vc.vehicle_identity_base_id = vib.vehicle_identity_base_id
+			  AND vc.reviewer_state <> 'rejected' AND vc.engine_variant_market_verified
+		)) AS market_known FROM vehicle_identity_bases vib
+		WHERE vib.model_year IN (SELECT year FROM selected_years)
+		  AND ($2 = '' OR vib.region = $2) AND vib.reviewer_state <> 'rejected'
 		UNION
 		SELECT model_year, item->>'make' AS make, COALESCE(item->>'source_region', '') = hydration.region
 		FROM vehicle_catalog_hydration_scopes hydration,
@@ -747,7 +751,11 @@ const catalogConfigurationMarketEvidence = `(
 func (s *postgresCatalogStore) Models(ctx context.Context, _ Principal, year int, makeName, region string) ([]CatalogModel, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT model, (
-			reviewer_state = 'approved' OR (
+			reviewer_state = 'approved' OR EXISTS (
+				SELECT 1 FROM vehicle_configurations vc
+				WHERE vc.vehicle_id = vib.vehicle_id AND vc.vehicle_identity_base_id = vib.vehicle_identity_base_id
+				  AND vc.reviewer_state <> 'rejected' AND vc.engine_variant_market_verified
+			) OR (
 				vib.region = 'US' AND vib.model ~ '`+nonUSModelQualifier+`' AND EXISTS (
 					SELECT 1 FROM vehicle_configurations vc
 					WHERE vc.vehicle_id = vib.vehicle_id AND vc.vehicle_identity_base_id = vib.vehicle_identity_base_id

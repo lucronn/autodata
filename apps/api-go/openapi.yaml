@@ -1117,7 +1117,7 @@ paths:
                           type: string
                         engine_variant:
                           type: string
-                          enum: [CNG, LNG, LPG, FLEX FUEL]
+                          enum: [CNG, LNG, LPG, FLEX FUEL, ELECTRIC]
                         engine_variant_market_unverified:
                           type: boolean
                           description: The engine designation is listed before its market is confirmed.
@@ -2449,7 +2449,7 @@ components:
           type: string
         engine_variant:
           type: string
-          enum: [CNG, LNG, LPG, FLEX FUEL]
+          enum: [CNG, LNG, LPG, FLEX FUEL, ELECTRIC]
         engine_variant_market_unverified:
           type: boolean
         configuration_unresolved:

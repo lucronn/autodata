@@ -450,12 +450,13 @@ def test_retained_article_link_bindings_upgrade_from_populated_052(fresh_databas
         "053_canonical_article_link_bindings.sql",
         "054_canonical_article_inline_link_bindings.sql",
         "055_banktwo_authored_article_referrals.sql",
+        "056_vehicle_electric_engine_variant.sql",
     ]
     ledger = versions(repo)
-    assert ledger[:-3] == old_ledger
-    assert [entry["version"] for entry in ledger[-3:]] == [
+    assert ledger[:-4] == old_ledger
+    assert [entry["version"] for entry in ledger[-4:]] == [
         "053_canonical_article_link_bindings", "054_canonical_article_inline_link_bindings",
-        "055_banktwo_authored_article_referrals",
+        "055_banktwo_authored_article_referrals", "056_vehicle_electric_engine_variant",
     ]
     assert snapshot(repo) == snapshot(fresh_database())
 

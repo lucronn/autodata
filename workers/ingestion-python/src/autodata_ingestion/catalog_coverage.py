@@ -414,7 +414,7 @@ def _banktwo_catalog_candidate(catalog, retained, selector, configuration, model
             continue
         label = row.get("configuration") or row["label"]
         engine = row.get("engine") or label
-        if (engine_variants_from_label(label + " " + engine)
+        if (engine_variants_from_label(label) or engine_variants_from_label(engine)
             or _extract_engine_displacement(label) != displacement
             or _extract_engine_displacement(engine) not in {None, displacement}):
             continue
