@@ -116,6 +116,7 @@ let quote = null,
   paidOrder = null,
   unconfirmedOrder = null,
   retryAction = null,
+  retryOnCancelAction = null,
   articleImageRefresh = null,
   deferredArticleFigures = null,
   sourceFigureLoads = null,
@@ -164,7 +165,7 @@ function articleRequestPath(id, suffix = "", query) {
 function status(
   text,
   { error = false, busy = false, retry = null, retryText = "Try again", complete = false, cancelable = busy,
-    announceOnly = false, modelAlternatives = null } = {},
+    announceOnly = false, modelAlternatives = null, retryOnCancel = null } = {},
 ) {
   $("activity-text").textContent = text;
   const alternatives = $("model-alternatives");
@@ -206,6 +207,7 @@ function status(
   $("retry").hidden = !retry;
   if (retry) $("retry").textContent = retryText;
   retryAction = retry;
+  retryOnCancelAction = retryOnCancel;
   $("loading-progress").hidden = !busy;
   document.body.dataset.busy = String(busy);
 }
@@ -672,9 +674,9 @@ async function loadOptions(name, g, desired = "", initial = null, {
     if (message === loadingStatus) return;
     loadingStatus = message;
     status(message, { busy: !data.items.length || Boolean(drivetrainChoices), cancelable: true,
-      modelAlternatives: drivetrainChoices });
+      modelAlternatives: drivetrainChoices, retryOnCancel: retry });
   }
-  status(loadingStatus, { busy: true, modelAlternatives });
+  status(loadingStatus, { busy: true, modelAlternatives, retryOnCancel: retry });
   stage(name);
   $(name).disabled = true;
   const result = await readCollection(
@@ -773,7 +775,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
       const message = modelAlternatives
         ? "Checking for more individual models. You can choose an available model."
         : "Checking available models for this group…";
-      status(message, { busy: true, modelAlternatives });
+      status(message, { busy: true, modelAlternatives, retryOnCancel: retry });
     };
     showAvailableModels();
     // Choosing the group canceled the picker refresh. Resume stored reads if its engine list is empty.
@@ -3874,10 +3876,14 @@ async function restoreRoute(initialYears = null, {
   if (!early) initialSelectors?.abort();
   const readerStartup = initialReaderRequest?.route === params.toString() ? initialReaderRequest : null;
   if (!readerStartup) initialReaderRequest?.controller.abort();
+  const startupMake = initialYearPicker?.selectedMake && performance.now() < initialYearPicker.makeSnapshotExpires
+    ? initialYearPicker.makeSnapshots.get($("year").value)
+    : null;
   // URL state is authoritative on history, sign-in, and direct-link restores.
   // A prior vehicle must not leave usable descendants or filter another index.
   for (const name of names) {
-    if (name !== "year" || !initialYearPicker) populate(name, []);
+    if ((name === "year" && initialYearPicker) || (name === "make" && startupMake)) continue;
+    populate(name, []);
   }
   $("search").value = params.get("q") || "";
   vehicle = null;
@@ -3901,6 +3907,10 @@ async function restoreRoute(initialYears = null, {
           status("Choose your vehicle to continue.");
           return;
         }
+        if (startupMake) {
+          populate("make", startupMake.items, selectedMake);
+          pickerStates.set("make", { path: selectorPath("make"), incomplete: false, loading: null });
+        }
         updateURL();
         const abortReads = () => {
           makeRead?.abort();
@@ -3908,7 +3918,9 @@ async function restoreRoute(initialYears = null, {
         };
         g.signal.addEventListener("abort", abortReads, { once: true });
         try {
-          await loadOptions("make", g, selectedMake, makeRead?.response, { initialIsLive: Boolean(makeRead) });
+          if (!selectedMake) retry = retryPicker("make");
+          if (!startupMake)
+            await loadOptions("make", g, selectedMake, makeRead?.response, { initialIsLive: Boolean(makeRead), retry });
           if (g.current() && selectedMake && $("make").value === selectedMake) {
             updateURL();
             retry = retryPicker("model");
@@ -4181,10 +4193,11 @@ $("search").addEventListener("keydown", (event) => {
 });
 $("retry").addEventListener("click", () => retryAction?.());
 $("cancel").addEventListener("click", () => {
+  const retry = retryOnCancelAction ?? (() => restoreRoute());
   navigation.clear();
   cancelPickerRefreshes();
   status("Loading stopped. You can try again.", {
-    retry: () => restoreRoute(),
+    retry,
   });
 });
 function openOriginal(focusSource) {
