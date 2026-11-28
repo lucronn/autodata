@@ -1821,10 +1821,18 @@ def _configured_catalog_providers(*, deepening_control: _SelectorDeepeningContro
 def _resolve_initial_catalog(request, control, *, on_progress=None):
     providers = _configured_catalog_providers(deepening_control=control)
     if request.scope == "makes" and len(providers) > 1:
-        first, *peers = providers
         # Leave one paced dispatch interval and three seconds for a peer response.
         first_deadline = control.deadline - control.dispatch_interval - 3
-        providers = (partial(first.resolve_catalog, provider_deadline=first_deadline), *peers)
+        if (request.region.strip().upper() == "US"
+                and tuple(provider.client.provider for provider in providers) == ("bankone", "banktwo")
+                and _banktwo_only_catalog_year(request.year)):
+            bankone, banktwo = providers
+            # Publish the supplier's make choices early and reuse its response
+            # in the established final merge order.
+            providers = (bankone, _read_preferred_makes(request, banktwo, first_deadline, on_progress))
+        else:
+            first, *peers = providers
+            providers = (partial(first.resolve_catalog, provider_deadline=first_deadline), *peers)
     elif (on_progress is not None and request.scope == "models"
         and tuple(provider.client.provider for provider in providers) == ("bankone", "banktwo")):
         bankone, banktwo = providers
@@ -1832,6 +1840,59 @@ def _resolve_initial_catalog(request, control, *, on_progress=None):
     return CacheFirstCatalogService(cache_reader=lambda _: None, providers=providers).resolve(
         request, on_progress=on_progress,
     )
+
+
+def _banktwo_only_catalog_year(year: int) -> bool:
+    """Use complete year coverage for the current roster to choose a first supplier."""
+    from .catalog_sync import _conninfo
+    import psycopg
+
+    if os.getenv("AUTODATA_SOURCE_PERSIST", "1") != "1":
+        return False
+    try:
+        conninfo = _conninfo()
+        conninfo.update(connect_timeout=1, options="-c statement_timeout=300 -c default_transaction_read_only=on")
+        with psycopg.connect(**conninfo) as connection:
+            proof = connection.execute("""
+                SELECT 1 FROM vehicle_catalog_syncs
+                WHERE provider='workshop' AND source_version='global-years'
+                  AND traversal_version='initial-selector-v1' AND status='completed' AND completed_at IS NOT NULL
+                  AND checkpoint->>'provider_key'=%s
+                  AND jsonb_typeof(checkpoint#>'{provider_years,autoapi,records}')='array'
+                  AND jsonb_typeof(checkpoint#>'{provider_years,autoapi,provenance}')='array'
+                  AND jsonb_typeof(checkpoint#>'{provider_years,autoapitwo,provenance}')='array'
+                  AND checkpoint#>'{provider_years,autoapi,provenance}' <> '[]'::jsonb
+                  AND checkpoint#>'{provider_years,autoapitwo,provenance}' <> '[]'::jsonb
+                  AND NOT ((checkpoint#>'{provider_years,autoapi,records}') @>
+                           jsonb_build_array(jsonb_build_object('year',%s::integer)))
+                  AND (checkpoint#>'{provider_years,autoapitwo,records}') @>
+                      jsonb_build_array(jsonb_build_object('year',%s::integer))
+                """, (_year_provider_key(), year, year)).fetchone()
+    except (OSError, ValueError, psycopg.Error):
+        return False
+    return proof is not None
+
+
+def _read_preferred_makes(request, banktwo, deadline, on_progress):
+    from .source_connector_client import SourceConnectorError
+
+    try:
+        payload = banktwo.resolve_catalog(request, provider_deadline=deadline)
+    except (SourceConnectorError, ValueError):
+        payload = {"rows": [], "complete": False, "missing_scopes": ["makes"]}
+    if on_progress is not None and payload["complete"]:
+        rows = _canonical_rows(payload["rows"], scope="makes")
+        provenance = _provenance(payload["provenance"])
+        if rows and provenance:
+            on_progress(CatalogResult(
+                rows=tuple(rows), complete=False, missing_scopes=("makes",),
+                provenance=tuple(provenance),
+            ))
+
+    def return_resolved(_request):
+        return payload
+
+    return return_resolved
 
 
 def _read_preferred_models(request, banktwo, control, on_progress):
