@@ -1717,7 +1717,7 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
       size.hidden = true;
       size.textContent = "";
       if ("fullSize" in viewport.dataset) setFullSize(false);
-      if (g.current() && !useOriginalFigureURL(img) && (!event.isTrusted || !retryInterruptedFigure(g, img)))
+      if (g.current() && !useIssuedFigureURL(img) && (!event.isTrusted || !retryInterruptedFigure(g, img)))
         void renewMedia(g, img);
     });
     if (figures) figures.push({
@@ -1747,12 +1747,12 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
   parent.append(figure);
 }
 const figureWatches = new WeakMap();
-const originalFigureURLs = new WeakMap();
+const issuedFigureURLs = new WeakMap();
 const figureLoadTimeout = 8_000;
-function useOriginalFigureURL(img) {
-  const url = originalFigureURLs.get(img);
+function useIssuedFigureURL(img) {
+  const url = issuedFigureURLs.get(img);
   if (!url) return false;
-  originalFigureURLs.delete(img);
+  issuedFigureURLs.delete(img);
   img.src = url;
   figureWatches.get(img)?.arm();
   return true;
@@ -1801,7 +1801,7 @@ function watchFigureLoads(figures, g) {
         clear();
         if (!watch.visible || !g.current() || !img.isConnected || img.complete) return;
         timer = setTimeout(() => {
-          if (!img.complete && !useOriginalFigureURL(img)) void renewMedia(g, img, true);
+          if (!img.complete && !useIssuedFigureURL(img)) void renewMedia(g, img, true);
         }, figureLoadTimeout);
       },
     };
@@ -1828,26 +1828,29 @@ function watchFigureLoads(figures, g) {
   return stop;
 }
 
-function startArticleFigures(figures, g, loadedReader = null) {
-  if (!figures.length) return null;
-  const loadNearViewport = new Set(figures.map(({ url }) => url)).size >= 7;
+function loadedArticleFigureURLs(view, g) {
   const loaded = new Map();
-  if (loadedReader?.signal === g.signal) {
-    for (const { img, digest } of loadedReader.figures) {
+  if (view?.signal === g.signal) {
+    for (const { img, digest } of view.figures) {
       if (digest && img.isConnected && img.complete && img.naturalWidth && img.currentSrc)
         loaded.set(digest, img.currentSrc);
     }
   }
+  return loaded;
+}
+function startArticleFigures(figures, g, loaded = null) {
+  if (!figures.length) return null;
+  const loadNearViewport = new Set(figures.map(({ url }) => url)).size >= 7;
   for (const { img, url, digest } of figures) {
     if (loadNearViewport) {
       img.loading = img === figures[0].img ? "eager" : "lazy";
       img.dataset.figurePending = "";
       img.addEventListener("load", () => { delete img.dataset.figurePending; }, { once: true });
     }
-    const previousURL = loaded.get(digest);
+    const previousURL = loaded?.get(digest);
     if (previousURL && previousURL !== url) {
-      originalFigureURLs.set(img, url);
-      img.addEventListener("load", () => originalFigureURLs.delete(img), { once: true });
+      issuedFigureURLs.set(img, url);
+      img.addEventListener("load", () => issuedFigureURLs.delete(img), { once: true });
     }
     img.src = previousURL || url;
   }
@@ -2296,9 +2299,12 @@ function renderArticle(article, g, redraw = false) {
     const figures = (openDemo || session.state.mode === "firebase") && article.document?.blocks?.length ? [] : null;
     renderContent(fragment, article, g, figures);
     if (!g.current()) return;
+    const publishingSameSource = !sourceChanged && uuid(article.source_revision_id) &&
+      currentArticle?.content_origin === "source" && article.content_origin === "canonical";
+    const loaded = publishingSameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
     deferredArticleFigures?.stopWatching?.();
     $("article-content").replaceChildren(fragment);
-    deferredArticleFigures = figures ? startArticleFigures(figures, g) : null;
+    deferredArticleFigures = figures ? startArticleFigures(figures, g, loaded) : null;
     $("print-status").hidden = true;
     articleImageRefresh = null;
     sourceImageRefresh = null;
@@ -2881,7 +2887,7 @@ function refreshPendingFigures(view, images, failed = null) {
   for (const { img } of pending) {
     const url = localImageURL(images.get(img.dataset.assetId)?.url, location.origin, { authMode: session.state.mode });
     if (!url || img.src === url) continue;
-    originalFigureURLs.delete(img);
+    issuedFigureURLs.delete(img);
     delete img.dataset.replacement;
     img.src = url;
     figureWatches.get(img)?.arm();
@@ -2982,7 +2988,8 @@ async function loadSource(value, g, blockID = null, { focusSource = false, force
       // The freshly authorized Original can use an identical figure already
       // displayed in this navigation. Keep its own URL for a fresh transfer.
       const sameSource = returned.searchParams.get("source_revision_id") === currentArticle.source_revision_id;
-      sourceFigureLoads = figures ? startArticleFigures(figures, g, sameSource ? deferredArticleFigures : null) : null;
+      const loaded = sameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
+      sourceFigureLoads = figures ? startArticleFigures(figures, g, loaded) : null;
       mountedSource = stable ? {
         key, signal: g.signal, articleRevision: renderedRevision, revision, assets, targets, figures,
         imagesRefreshedAt: Date.now(),
