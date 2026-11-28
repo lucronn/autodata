@@ -192,9 +192,10 @@ def claim_rollout_model_job(repo, snapshot, *, worker_id, on_budget_wait=None):
             FROM recent
             """, {**args, "limit": MAX_MODEL_DISPATCHES_PER_WINDOW}).fetchone()
         used = budget["used"]
+        correction_budget_available = used + MAX_SENTENCE_CORRECTION_CALLS <= MAX_MODEL_DISPATCHES_PER_WINDOW
+        if not correction_budget_available and on_budget_wait is not None:
+            on_budget_wait(budget["remaining"].total_seconds())
         if used >= MAX_MODEL_DISPATCHES_PER_WINDOW:
-            if on_budget_wait is not None:
-                on_budget_wait(budget["remaining"].total_seconds())
             return _claim_automatic_correction(repo, args, worker_id=worker_id, model_budget_available=False)
         for row in _parked_rollout_candidates(cur, args):
             if not _parked_rollout_source_allowed(cur, row):
@@ -209,5 +210,5 @@ def claim_rollout_model_job(repo, snapshot, *, worker_id, on_budget_wait=None):
             return _lease_from_row(lease, worker_id)
     return _claim_automatic_correction(
         repo, args, worker_id=worker_id,
-        model_budget_available=used + MAX_SENTENCE_CORRECTION_CALLS <= MAX_MODEL_DISPATCHES_PER_WINDOW,
+        model_budget_available=correction_budget_available,
     )

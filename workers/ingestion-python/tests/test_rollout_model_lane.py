@@ -241,10 +241,14 @@ def test_automatic_correction_uses_two_slots_in_shared_delivery_window(fresh_dat
     filler, _ = parked_job(repo, snapshot)
     now = datetime.now(timezone.utc)
     for token in range(1, 9):
-        add_attempt(repo, filler, lease_token=token, dispatched_at=now)
+        dispatched_at = now - timedelta(hours=24) + timedelta(minutes=10) if token == 8 else now
+        add_attempt(repo, filler, lease_token=token, dispatched_at=dispatched_at)
     # Nine of ten deliveries have been spent, leaving no room for both
-    # correction rounds.
-    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+    # correction rounds. Wake when the earliest delivery leaves the window.
+    waits = []
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4(), on_budget_wait=waits.append) is None
+    wait, = waits
+    assert 0 < wait <= 600
     with repo.connect() as conn:
         conn.execute("""UPDATE canonical_article_rewrite_attempts
             SET dispatched_at=%s WHERE source_fetch_job_id=%s AND lease_token=8""",
