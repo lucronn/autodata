@@ -42,6 +42,11 @@ function runInNewContext(code, context) {
   context.cachedSelector ??= () => null;
   context.selectorLabel ??= selectorLabel;
   context.merchant ??= null;
+  context.merchantRequest ??= null;
+  context.merchantReadFailed ??= false;
+  context.purchaseRetrying ??= false;
+  context.failedQuoteScope ??= null;
+  context.purchaseConfigPath ??= '/workshop/purchase-config.json';
   context.checkoutModeReady ??= null;
   context.testStripeMode ??= false;
   return runVM(code, context);
@@ -2949,7 +2954,7 @@ function loginRouteHarness(search, { authenticate = true, signInError = null, lo
     appSection('function populate(', 'async function loadOptions(') +
     appSection('function retryPicker(', 'function renderPurchase(') +
     appSection('async function signIn() {', 'export async function bootstrap(') +
-    appSection('function loadPurchaseConfiguration(', 'function checkAccount(') +
+    appSection('function retryablePurchaseRead(', 'function checkAccount(') +
     appSection('async function confirmedSavedYear(', 'for (const [index, name] of names.entries())'),
     context,
   );
@@ -4073,7 +4078,7 @@ function paidPurchaseLifecycleHarness(selectionErrors, { realArticleIndex = fals
         getAttribute(name) { return attributes.get(name) ?? null; },
         removeAttribute(name) { attributes.delete(name); },
         addEventListener(type, listener) { listeners.set(type, listener); },
-        click() { return listeners.get('click')(); },
+        click() { return listeners.get('click')({ currentTarget: this }); },
         focus() { context.document.activeElement = this; },
       });
     }
@@ -7196,8 +7201,8 @@ test('paid access pending renders a non-Buy action even without merchant configu
     const nodes = new Map();
     const $ = id => {
       if (!nodes.has(id)) nodes.set(id, {
-        hidden: false, disabled: false, textContent: '',
-        replaceChildren() {}, append() {},
+        hidden: false, disabled: false, textContent: '', dataset: {},
+        replaceChildren() {}, append() {}, removeAttribute() {},
       });
       return nodes.get(id);
     };
@@ -7220,7 +7225,7 @@ test('paid access pending renders a non-Buy action even without merchant configu
 test('checkout remains disabled while purchase settings are loading', () => {
   const nodes = new Map();
   const $ = id => {
-    if (!nodes.has(id)) nodes.set(id, { replaceChildren() {}, append() {} });
+    if (!nodes.has(id)) nodes.set(id, { dataset: {}, replaceChildren() {}, append() {}, removeAttribute() {} });
     return nodes.get(id);
   };
   const context = {
@@ -10870,7 +10875,8 @@ function selectionQuoteHarness(merchant, { authenticated = true, openDemo = fals
     loadArticles: async (g, id) => opened.push({ g, id }),
   };
   runInNewContext(appSection('function vehicleIdentityLabel(', 'function purchaseConfigured('), context);
-  runInNewContext(appSection('async function selectVehicle(', 'async function loadArticles('), context);
+  runInNewContext(appSection('function retryablePurchaseRead(', 'function loadPurchaseConfiguration(') +
+    appSection('async function loadPurchaseQuote(', 'async function loadArticles('), context);
   return { context, navigation, generation, calls, opened, shown };
 }
 

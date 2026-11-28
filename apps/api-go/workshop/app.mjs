@@ -59,6 +59,7 @@ const demoPath = (path) => {
   return url.pathname + url.search;
 };
 const names = ["year", "make", "model", "configuration"];
+const purchaseConfigPath = "/workshop/purchase-config.json";
 const loadingStages = [
   ["year", "Years"],
   ["make", "Makes"],
@@ -101,8 +102,11 @@ let vehicle = null,
   sourceRevision = 0,
   displayedSourceRevision = 0;
 let quote = null,
+  failedQuoteScope = null,
   merchant = null,
   merchantRequest = null,
+  merchantReadFailed = false,
+  purchaseRetrying = false,
   access = "unknown",
   libraryCursor = null,
   libraryPageRequest = null,
@@ -312,6 +316,7 @@ function clearUnavailableArticle() {
 }
 function invalidate() {
   navigation.clear();
+  failedQuoteScope = null;
   cancelPickerRefreshes();
   currentOrder = "";
   paidOrder = null;
@@ -819,6 +824,8 @@ function renderPurchase() {
   const simulation = merchant?.checkout_mode === "simulation";
   const canPurchase = session.state.authenticated && access === "missing" && !confirming && configured;
   const canResume = Boolean(checkoutToResume());
+  const offerRetry = validScope(scope()) && (merchantReadFailed || purchaseRetrying || sameScope(failedQuoteScope, scope())) &&
+    !confirming && !canResume && !paymentReceived && ["unknown", "missing"].includes(access);
   const purchaseLabel = vehicle?.orderLabel || (priced ? quote.configuration_label : vehicleIdentityLabel());
   $("purchase").hidden = !validScope(scope());
   $("purchase-selection").textContent =
@@ -847,9 +854,9 @@ function renderPurchase() {
             : "Payment received. Article access is still being checked. Use Check payment status; do not pay again."
           : confirming && session.state.authenticated
             ? pendingOrderMessage(unconfirmedOrder.state, canResume)
-            : merchantRequest
+            : merchantRequest || purchaseRetrying
               ? "Checking purchase availability…"
-              : simulation && !session.state.authenticated
+              : simulation && !session.state.authenticated && !offerRetry
                 ? "Sign in with Google to simulate purchase. No payment is collected."
                 : !configured
                   ? "Purchasing is currently unavailable. You can keep browsing."
@@ -861,9 +868,12 @@ function renderPurchase() {
                         : "One purchase for this exact configuration and region. No renewal is required, subject to published terms and source availability."
                       : "Checking access. Try again if the service is unavailable.";
   const action = $("purchase-action");
-  action.hidden = session.state.authenticated && access !== "owned" &&
+  action.dataset.retryAvailability = String(offerRetry);
+  if (offerRetry && purchaseRetrying) action.setAttribute("aria-disabled", "true");
+  else action.removeAttribute("aria-disabled");
+  action.hidden = !offerRetry && session.state.authenticated && access !== "owned" &&
     !paymentReceived && !canResume && !confirming && !canPurchase;
-  action.textContent = action.hidden ? "" : !session.state.authenticated
+  action.textContent = offerRetry ? "Retry purchase availability" : action.hidden ? "" : !session.state.authenticated
     ? session.state.popupPending ? "Reopen Google sign-in" : "Sign in with Google"
     : access === "owned"
       ? (indexCatalogEmpty ? "Check article availability" : "Open articles")
@@ -874,7 +884,7 @@ function renderPurchase() {
           : confirming
             ? ({ open: "Checkout open", unavailable: "Checkout status unavailable" }[unconfirmedOrder.state] || "Payment pending")
             : (simulation ? "Simulate purchase" : "Buy for $20 USD");
-  action.disabled = !session.state.authenticated
+  action.disabled = offerRetry ? false : !session.state.authenticated
     ? !session.state.ready && !session.state.popupPending
     : access === "owned"
       ? false
@@ -926,6 +936,50 @@ function purchaseConfigured() {
     origin: globalThis.location?.origin,
   });
 }
+async function loadPurchaseQuote(g, selected, needsPublicLabel = false, retry = true) {
+  if (openDemo) return;
+  const current = () => g.current() && sameScope(selected, scope()) &&
+    (!needsPublicLabel || !session.state.authenticated);
+  if (!needsPublicLabel && merchantRequest) await merchantRequest;
+  if (!current()) return;
+  if (!needsPublicLabel && merchant?.enabled !== true) {
+    renderPurchase();
+    return;
+  }
+  try {
+    const q = await readPurchaseJSON(
+      `/v1/workshop/quote?configuration_id=${selected.configuration_id}&region=${selected.region}`,
+      { signal: g.signal, current, retry },
+    );
+    if (!current()) return;
+    failedQuoteScope = null;
+    if (needsPublicLabel) {
+      const label = quoteConfigurationLabel(q, selected).trim();
+      if (label) vehicle = { ...vehicle, publicLabel: label };
+      if (merchantRequest) {
+        renderPurchase();
+        await merchantRequest;
+        if (!current()) return;
+      }
+    }
+    quote = merchant?.enabled === true && validQuote(q, selected) ? q : null;
+    renderPurchase();
+    if (access === "owned") {
+      $("vehicle-caption").textContent = $("purchase-selection").textContent;
+    }
+  } catch (error) {
+    if (!current()) return;
+    failedQuoteScope = retryablePurchaseRead(error) ? selected : null;
+    if (needsPublicLabel && error.code === "CONFIGURATION_NOT_FOUND") {
+      vehicle = null;
+      renderPurchase();
+      status("This saved vehicle choice is unavailable in the selected region.");
+      return;
+    }
+    // The quote is optional for owned articles. Its absence keeps Buy disabled.
+    renderPurchase();
+  }
+}
 async function selectVehicle(g, articleID = "", {
   quoteMode = "eager", savedLink = false, reuseQuote = false, focusOnShow = false,
   focusArticle = "", indexAnchor = "", firstIndex = null, preferRetained = false, initialDemoIndex = null,
@@ -936,6 +990,7 @@ async function selectVehicle(g, articleID = "", {
   // availability are checked together for this same selection.
   const retainedQuote = reuseQuote && validQuote(quote, scope()) && purchaseConfigured() ? quote : null;
   clearProtected();
+  failedQuoteScope = null;
   quote = retainedQuote;
   $("agreement").checked = false;
   renderPurchase();
@@ -953,47 +1008,7 @@ async function selectVehicle(g, articleID = "", {
   const guest = !openDemo && !session.state.authenticated;
   // A navigation can load commerce from the prior release during rollout.
   const needsPublicLabel = guest && savedLink && typeof quoteConfigurationLabel === "function" && !vehicleIdentityLabel();
-  const loadQuote = async () => {
-    if (openDemo) return;
-    const current = () => g.current() && sameScope(selected, scope()) &&
-      (!needsPublicLabel || !session.state.authenticated);
-    if (!needsPublicLabel && merchantRequest) await merchantRequest;
-    if (!current()) return;
-    if (!needsPublicLabel && merchant?.enabled !== true) {
-      renderPurchase();
-      return;
-    }
-    try {
-      const q = await requestJSON(
-        `/v1/workshop/quote?configuration_id=${selected.configuration_id}&region=${selected.region}`,
-        { signal: g.signal },
-      );
-      if (!current()) return;
-      if (needsPublicLabel) {
-        const label = quoteConfigurationLabel(q, selected).trim();
-        if (label) vehicle = { ...vehicle, publicLabel: label };
-        if (merchantRequest) {
-          renderPurchase();
-          await merchantRequest;
-          if (!current()) return;
-        }
-      }
-      quote = merchant?.enabled === true && validQuote(q, selected) ? q : null;
-      renderPurchase();
-      if (access === "owned") {
-        $("vehicle-caption").textContent = $("purchase-selection").textContent;
-      }
-    } catch (error) {
-      if (needsPublicLabel && current() && error.code === "CONFIGURATION_NOT_FOUND") {
-        vehicle = null;
-        renderPurchase();
-        status("This saved vehicle choice is unavailable in the selected region.");
-        return;
-      }
-      // The quote is optional for owned articles. Its absence keeps Buy disabled.
-      if (g.current()) renderPurchase();
-    }
-  };
+  const loadQuote = () => loadPurchaseQuote(g, selected, needsPublicLabel);
   const quoteRequest = !retainedQuote && quoteMode === "eager" && !directArticle && !savedQuery ? loadQuote() : null;
   if (guest) {
     show("welcome");
@@ -3596,16 +3611,53 @@ export async function bootstrap(initialYears, initialAccount, {
     initialSelectors: early, initialAccountCheck: accountCheck, initialYearPicker, initialReaderRequest,
   })]);
 }
-function loadPurchaseConfiguration(initial = null) {
-  const configRequest = (initial ?? requestJSON("/workshop/purchase-config.json")).catch(() => null)
-    .then(async (config) => {
-      if (config?.checkout_mode !== "simulation") await checkoutModeReady;
-      if (merchantRequest !== configRequest) return;
-      merchant = config;
-      merchantRequest = null;
-    });
+function retryablePurchaseRead(error) {
+  return !error?.retryAfterSeconds && (
+    error?.status === 0 && error.code === "NETWORK_UNAVAILABLE" ||
+    [502, 503, 504].includes(error?.status) && (error.code === "HTTP_ERROR" || error.retryable === true)
+  );
+}
+function readPurchaseJSON(path, { initial, signal, current, retry }) {
+  const deadline = performance.now() + 10000;
+  return (initial ?? requestJSON(path, { signal })).catch((error) => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (!retry || remaining <= 0 || !current() || !retryablePurchaseRead(error)) throw error;
+    return requestJSON(path, { signal, timeout: remaining });
+  });
+}
+function loadPurchaseConfiguration(initial = null, { retry = true } = {}) {
+  const read = readPurchaseJSON(purchaseConfigPath, {
+    initial, retry, current: () => merchantRequest === configRequest,
+  });
+  const configRequest = read.then(async (config) => {
+    if (config?.checkout_mode !== "simulation") await checkoutModeReady;
+    if (merchantRequest !== configRequest) return;
+    merchant = config;
+    merchantRequest = null;
+  }, (error) => {
+    if (merchantRequest !== configRequest) return;
+    merchantReadFailed = retryablePurchaseRead(error);
+    merchantRequest = null;
+  });
   merchant = null;
+  merchantReadFailed = false;
   merchantRequest = configRequest;
+}
+async function retryPurchaseAvailability() {
+  const g = viewGeneration;
+  const selected = scope();
+  if (purchaseRetrying || merchantRequest || !g?.current() || !validScope(selected) ||
+      (!merchantReadFailed && !sameScope(failedQuoteScope, selected))) return;
+  purchaseRetrying = true;
+  $("agreement").checked = false;
+  if (merchantReadFailed) loadPurchaseConfiguration(null, { retry: false });
+  renderPurchase();
+  try {
+    await loadPurchaseQuote(g, selected, !session.state.authenticated && !vehicleIdentityLabel(), false);
+  } finally {
+    purchaseRetrying = false;
+    renderPurchase();
+  }
 }
 function checkAccount(initial, preserveGuestSignIn = false) {
   const accountCheck = session.bootstrap({ initial, preserveGuestSignIn }).then((library) => {
@@ -3915,6 +3967,10 @@ $("my-vehicles").addEventListener("click", () => {
 });
 $("library-more").addEventListener("click", loadMoreLibrary);
 $("purchase-action").addEventListener("click", (event) => {
+  if (event.currentTarget.dataset.retryAvailability === "true") {
+    void retryPurchaseAvailability();
+    return;
+  }
   if (event?.detail > 1 && session.state.popupPending) return;
   void purchase();
 });
