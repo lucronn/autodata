@@ -16,7 +16,8 @@ from . import procedure_rewrite_full as full
 from .article_lifecycle_types import AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, ValidationResult
 from .bankone_brake_recovery import reservoir_preparation_facts
 from .procedure_rewrite_fidelity import (
-    brake_fluid_level_facts, component_installation_modality_changed, component_installation_states,
+    applicability_condition_changed, brake_fluid_level_facts, component_installation_modality_changed,
+    component_installation_states,
     conditional_service_facts, procedure_facts, recast_conditional_color_note,
 )
 from .vehicle_lifting_recovery import recast_reviewed_hood_precaution
@@ -4700,7 +4701,13 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
         original = slot["text"]
         _require_procedure_conditions(original, restored, slot["path"])
         _require_conditional_service(slot, restored)
-        if (recast := recast_spaced_rotation_removal(original)) and full._get(restored, slot["path"]) not in (original, recast):
+        replacement = full._get(restored, slot["path"])
+        if isinstance(replacement, str):
+            source_label = authored_note_prefix(original) or ""
+            replacement_label = authored_note_prefix(replacement) or ""
+            if applicability_condition_changed(original[len(source_label):], replacement[len(replacement_label):]):
+                raise ValueError(PROCEDURE_CONDITION_MUTATION)
+        if (recast := recast_spaced_rotation_removal(original)) and replacement not in (original, recast):
             raise ValueError("REWRITE_ROTATION_DIRECTION_MUTATION")
     enforce_spaced_rotation = saved_prompt_version == _SPACED_ROTATION_PROMPT_VERSION
     prior_version = saved_prompt_version

@@ -84,6 +84,69 @@ def component_installation_modality_changed(original: str, replacement: str) -> 
     return False
 
 
+_LEADING_APPLICABILITY = re.compile(
+    r"^(?P<operator>if|when|unless)\s+(?P<predicate>[^,.;!?\n]{4,120}),\s+(?=\S)", _FLAGS,
+)
+_SHORT_APPLICABILITY = re.compile(
+    r"(?:^|[,;(]\s*)(?P<operator>if|when|unless),?\s+(?P<negated>not\s+)?(?:equipped|fitted)(?=[,;)])", _FLAGS,
+)
+_CLAUSE_NEGATION = re.compile(r"\b(?:no|not|never|cannot|without)\b|n['’]t\b", _FLAGS)
+_PREDICATE_COPULA = re.compile(r"\b(?:is|are|was|were|has been|have been)(?P<negated> not)?\b", _FLAGS)
+_COMPOUND_PREDICATE = re.compile(r"\b(?:and|or|nor|except|unless|if|when|while|until|but)\b", _FLAGS)
+_CLAUSE_END = re.compile(r"[.;!?](?=\s|$)|\n")
+_EQUIPMENT_PREDICATE = re.compile(r"\b(?:equipped|fitted) with\b", _FLAGS)
+_APPLICABILITY_MARKER = re.compile(
+    r"\b(?:if|when|unless|where|provided that)\b|"
+    r"\b(?:vehicles?|models?|versions?|units?) (?:equipped|fitted|with|without|that (?:have|has|lack|lacks))\b",
+    _FLAGS,
+)
+
+
+def _applicability_predicate(text: str) -> tuple[str, bool]:
+    predicate = " ".join(text.casefold().split())
+    links = list(_PREDICATE_COPULA.finditer(predicate))
+    if len(links) == 1 and links[0]["negated"] and not _COMPOUND_PREDICATE.search(predicate):
+        start, end = links[0].span("negated")
+        positive = predicate[:start] + predicate[end:]
+        if not _CLAUSE_NEGATION.search(positive):
+            return positive, True
+    return predicate, False
+
+
+def _applicability(text: str) -> tuple[str, bool, int] | None:
+    short = list(_SHORT_APPLICABILITY.finditer(text))
+    if len(short) > 1:
+        return None
+    match = short[0] if short else _LEADING_APPLICABILITY.match(text)
+    if match:
+        predicate, negated = ("equipped", bool(match["negated"])) if short else _applicability_predicate(match["predicate"])
+        start, end = match.span()
+        negations = len(_CLAUSE_NEGATION.findall(text[:start] + text[end:]))
+        return predicate, (match["operator"].casefold() == "unless") != negated, negations
+    return None
+
+
+def applicability_condition_changed(original: str, replacement: str) -> bool:
+    """Detect reversals of a matched predicate and omissions of explicit equipment qualifiers."""
+    authored = _applicability(original)
+    if authored is None:
+        return False
+    rewritten = _applicability(replacement)
+    if rewritten is not None:
+        # A simultaneous negation may be a valid way to state the same rule.
+        return authored[0] == rewritten[0] and authored[1] != rewritten[1] and authored[2] == rewritten[2]
+
+    original_clause = _CLAUSE_END.split(original, maxsplit=1)[0]
+    clause_condition = _applicability(original_clause)
+    if clause_condition is None:
+        return False
+    predicate = clause_condition[0]
+    if predicate != "equipped" and not _EQUIPMENT_PREDICATE.search(predicate):
+        return False
+    replacement_clause = _CLAUSE_END.split(replacement, maxsplit=1)[0]
+    return not _APPLICABILITY_MARKER.search(replacement_clause)
+
+
 _CONTACT = rf"(?P<endpoint>it (?:contacts|touches) the (?P<stop>(?:{_WORD} ){{0,5}}stop))"
 _INSTALL_TO_STOP = re.compile(rf"Install the (?P<part>{_PHRASE}) until {_CONTACT}\.", _FLAGS)
 _REFIT_TO_STOP = re.compile(

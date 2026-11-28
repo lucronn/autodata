@@ -136,6 +136,62 @@ def test_automatic_rewrite_preserves_required_tightening():
     assert rejected.document == source
 
 
+def test_saved_publication_preserves_applicability_conditions():
+    def check(source, wording):
+        auto.require_current_publication_checks(
+            document(source), document("This article describes service information.", wording),
+            saved_prompt_version=auto._PROSE_PROMPT_VERSION,
+        )
+
+    for original, valid, incorrect in (
+        (
+            "If the fixture uses the auxiliary bracket, open the inspection cover.",
+            "When the fixture uses the auxiliary bracket, open the cover to inspect it.",
+            "Unless the fixture uses the auxiliary bracket, open the cover to inspect it.",
+        ),
+        (
+            "If, equipped, remove the accessory plate.",
+            "The accessory plate, if fitted, must be removed.",
+            "The accessory plate, unless fitted, must be removed.",
+        ),
+        (
+            "If the auxiliary mode is active, open the fixture cover.",
+            "Unless the auxiliary mode is not active, open the cover to inspect it.",
+            "If the auxiliary mode is not active, open the cover to inspect it.",
+        ),
+        (
+            "If the indicator is not visible, open the fixture cover.",
+            "Unless the indicator is visible, open the cover to inspect it.",
+            "When the indicator is visible, open the cover to inspect it.",
+        ),
+        (
+            "If, equipped, remove the accessory plate.",
+            "The accessory plate, if fitted, must be removed.",
+            "The accessory plate, if not fitted, must be removed.",
+        ),
+        (
+            "If the fixture is equipped with an auxiliary latch, open the inspection cover.",
+            "On units fitted with an auxiliary latch, open the cover to inspect it.",
+            "Open the cover to inspect it.",
+        ),
+        (
+            "If equipped, remove the accessory plate. Check the mount.",
+            "Remove the accessory plate on vehicles equipped with it. Examine the mount.",
+            "Remove the accessory plate. When it has been removed, examine the mount.",
+        ),
+    ):
+        check(original, valid)
+        try:
+            check(original, incorrect)
+        except ValueError as error:
+            assert str(error) == auto.PROCEDURE_CONDITION_MUTATION
+        else:
+            raise AssertionError("the applicability condition changed")
+
+    check("If the auxiliary mode is active, open the fixture cover.",
+          "Unless the auxiliary mode is active, do not open the fixture cover.")
+
+
 def test_brake_fluid_level_guard_keeps_inclusive_condition_and_clean_inspection():
     def instruction(level, inspection):
         return (
