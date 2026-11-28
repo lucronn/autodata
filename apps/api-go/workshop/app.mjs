@@ -8,6 +8,7 @@ import {
   readArticle,
   readableArticle,
   processingArticle,
+  recoverSavedDemoBody,
 } from "./article-read.mjs";
 
 const {
@@ -2490,8 +2491,12 @@ async function loadArticleView(id, g, order, {
       const reply = await initialDemoDetail.response;
       g.signal.throwIfAborted();
       if (reply) {
+        const directDemo = savedDemo && location.origin === "https://autodata.cars.tk"
+          ? new URL(detailPath + "&fitment=1", "https://autodata.curtis.click") : null;
         const response = await requestArticleDetail(order, detailPath, {
-          ...readOptions, fetcher: async () => reply,
+          ...readOptions, fetcher: async (_path, request) => directDemo
+            ? recoverSavedDemoBody(reply, directDemo, { configuration: selected, articleId: id, signal: request.signal })
+            : reply,
         }).catch((error) => {
           g.signal.throwIfAborted();
           if (error.status === 0) return null;

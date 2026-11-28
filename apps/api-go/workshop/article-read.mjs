@@ -41,6 +41,72 @@ export function readableArticle(article) {
         article.body?.trim()),
   );
 }
+export async function recoverSavedDemoBody(response, direct, { configuration, articleId, signal }) {
+  const revision = response.headers.get("Workshop-Article-View");
+  if (response.status !== 200 || !response.body || response.headers.has("Retry-After") ||
+      !/^view-[a-f0-9]{64}$/.test(revision || "")) return response;
+  signal?.throwIfAborted();
+
+  const reader = response.clone().body.getReader();
+  const backupController = new AbortController();
+  const backupSignal = AbortSignal.any([backupController.signal, ...(signal ? [signal] : [])]);
+  let timer, startBackup, backupStarted = false, reading = true;
+  const start = new Promise(resolve => { startBackup = resolve; });
+  const cancelPrimary = () => {
+    if (reading) void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener("abort", cancelPrimary, { once: true });
+  const primary = (async () => {
+    try {
+      for (;;) {
+        const { done } = await reader.read();
+        signal?.throwIfAborted();
+        if (done) break;
+        if (backupStarted) continue;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          backupStarted = true;
+          startBackup(true);
+        }, 140);
+      }
+      return response;
+    } finally {
+      reading = false;
+      reader.releaseLock();
+      clearTimeout(timer);
+      startBackup(false);
+    }
+  })();
+  const backup = start.then(async needed => {
+    if (!needed) throw new TypeError("The primary demo read finished.");
+    const reply = await fetch(direct, {
+      signal: AbortSignal.any([backupSignal, AbortSignal.timeout(2000)]),
+      credentials: "omit", cache: "no-store", redirect: "error",
+      headers: { Accept: "application/json" },
+    });
+    if (reply.status !== 200 || reply.headers.get("Workshop-Article-View") !== revision)
+      throw new TypeError("The alternate demo view no longer matches.");
+    const bytes = await reply.arrayBuffer();
+    const data = JSON.parse(new TextDecoder().decode(bytes));
+    if (data.configuration?.id !== configuration.id || data.configuration?.region !== configuration.region ||
+        data.article?.id !== articleId || data.article?.view_revision !== revision || !readableArticle(data.article))
+      throw new TypeError("The alternate demo scope no longer matches.");
+    return new Response(bytes, { status: reply.status, headers: reply.headers });
+  });
+  let selected;
+  try {
+    // Keep the first read alive while the alternative is checked.
+    selected = await Promise.any([primary, backup]);
+    return selected;
+  } catch {
+    return await primary;
+  } finally {
+    signal?.removeEventListener("abort", cancelPrimary);
+    cancelPrimary();
+    if (selected !== response) void response.body.cancel().catch(() => {});
+    backupController.abort();
+  }
+}
 export function awaitingArticleRewrite(article) {
   return article?.content_origin === "source" && Boolean(article.source_revision_id) &&
     article.processing?.state === "failed" && article.processing.retryable === true &&
