@@ -1118,12 +1118,12 @@ function indexResponsePage(result, requested, configuration, offset, anchor) {
   return page;
 }
 
-function firstIndexPageForVehicle(index, configuration) {
+function bundledIndexForVehicle(index, configuration, { offset = null, indexAnchor = "" } = {}) {
   if (index?.version !== "v1" || index.configuration?.id !== configuration.id ||
       index.configuration.region !== configuration.region || !Array.isArray(index.items) || !index.items.length)
     return null;
   try {
-    indexResponsePage(index, true, configuration, null);
+    indexResponsePage(index, true, configuration, offset, indexAnchor);
     return { value: index };
   } catch {
     // An unusable first page falls back to the ordinary authorized index read.
@@ -3515,7 +3515,7 @@ async function openPaidOrder(g, order) {
   rememberOrderRoute(id);
   selectOrderVehicle(order);
   const firstIndex = order.article_index && !trimArticleSearch($("search").value)
-    ? firstIndexPageForVehicle(order.article_index, vehicle) : null;
+    ? bundledIndexForVehicle(order.article_index, vehicle) : null;
   try {
     await selectVehicle(g, "", { quoteMode: "skip", firstIndex });
   } catch (error) {
@@ -3933,7 +3933,7 @@ async function restoreRoute(initialYears = null, {
           const result = await initialAccountCheck;
           if (!g.current()) return;
           if (session.state.authenticated && session.state.mode === "firebase")
-            firstIndex = firstIndexPageForVehicle(result, vehicle);
+            firstIndex = bundledIndexForVehicle(result, vehicle);
         }
         const preferRetained = uuid(articleID) && history.state?.workshopArticleReadable === true;
         const detailPath = uuid(articleID) && !openDemo && sessionRequest && validScope(exact)
@@ -4327,16 +4327,17 @@ function refreshOwnedIndex() {
   const anchor = uuid(row?.dataset.articleId) ? row.dataset.articleId : "";
   const offset = indexPage.offset;
   const page = anchor ? { indexAnchor: anchor } : { offset };
+  const selection = scope();
   return operation(async (g) => {
     clearProtected();
     articlePage = offset / articlePageSize;
     show("welcome");
     renderPurchase();
     status("Checking your account…", { busy: true });
-    const sameSession = await session.matchesCurrentSession({ signal: g.signal }).catch(() => false);
+    const confirmed = await session.readCurrentIndex({ signal: g.signal, selection, anchor, offset }).catch(() => null);
     if (!g.current()) return;
-    if (!sameSession) return bootstrap();
-    await loadArticles(g, "", page);
+    if (!confirmed) return bootstrap();
+    await loadArticles(g, "", { ...page, firstIndex: bundledIndexForVehicle(confirmed.page, vehicle, page) });
     if (!g.current() || !restoreFocus || catalog.hidden || document.activeElement !== document.body) return;
     if (!anchor && focused.getClientRects().length && !focused.disabled)
       focused.focus({ preventScroll: true });

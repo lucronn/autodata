@@ -128,9 +128,9 @@ func (s *Server) commerceCheckoutHTTP(w http.ResponseWriter, r *http.Request) {
 	s.commerceCall(w, r, "checkouts", input, nil, "", &p)
 }
 
-// An optional first page uses the same exact grant as the index route.
+// An optional bundled page uses the same exact grant as the index route.
 // A slow or empty index leaves the primary response usable.
-func (s *Server) firstWorkshopArticleIndex(ctx context.Context, p Principal, configurationID, region string) (CatalogArticlesResponse, bool) {
+func (s *Server) workshopArticleIndex(ctx context.Context, p Principal, configurationID, region string, requested catalogIndexPageRequest) (CatalogArticlesResponse, bool) {
 	ctx, cancel := context.WithTimeout(ctx, firstWorkshopArticleIndexTimeout)
 	defer cancel()
 	configuration, err := s.resolvePaidCatalogScope(ctx, p, configurationID, region)
@@ -142,6 +142,10 @@ func (s *Server) firstWorkshopArticleIndex(ctx context.Context, p Principal, con
 	progress, progressErr := s.catalog.CatalogArticleProgress(progressCtx, p, configuration.ID)
 	stopProgress()
 	if progressErr != nil {
+		if requested != (catalogIndexPageRequest{}) &&
+			(errors.Is(progressErr, ErrCatalogNotFound) || errors.Is(progressErr, ErrCatalogInvalid) || errors.Is(progressErr, ErrCatalogWithdrawn)) {
+			return CatalogArticlesResponse{}, false
+		}
 		progress = nil
 	}
 	items, err := s.catalogIndexRows(ctx, p, configuration.ID, "", "")
@@ -151,7 +155,7 @@ func (s *Server) firstWorkshopArticleIndex(ctx context.Context, p Principal, con
 	readableArticlesFirst(items)
 	var page *CatalogArticleIndexPage
 	if len(items) > catalogIndexPageSize {
-		items, page = (catalogIndexPageRequest{}).selectPage(items)
+		items, page = requested.selectPage(items)
 	}
 	return CatalogArticlesResponse{
 		Version: "v1", Items: items, Configuration: &configuration, Page: page,
@@ -333,7 +337,7 @@ func (s *Server) commerceCall(w http.ResponseWriter, r *http.Request, operation 
 	if checkout, isCheckout := public.(commerceCheckout); isCheckout && checkout.State == "owned" &&
 		checkoutPrincipal != nil && input["expected_mode"] == workshopSimulationMode && s.paidCatalogEnabled() &&
 		catalogReadPreferenceRequested(r, checkoutArticleIndexPreference) {
-		if index, ready := s.firstWorkshopArticleIndex(r.Context(), *checkoutPrincipal, checkout.ConfigurationID, checkout.Region); ready {
+		if index, ready := s.workshopArticleIndex(r.Context(), *checkoutPrincipal, checkout.ConfigurationID, checkout.Region, catalogIndexPageRequest{}); ready {
 			public = commerceCheckoutWithIndex{commerceCheckout: checkout, ArticleIndex: index}
 			w.Header().Set("Preference-Applied", checkoutArticleIndexPreference)
 		}
