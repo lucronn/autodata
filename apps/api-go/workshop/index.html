@@ -42,11 +42,11 @@
           const base = `/v1/catalog/vehicles/${configuration}/articles`;
           const query = `?region=${region}&demo=1`;
           const controller = new AbortController();
-          function read(path, prefer, transport = path) {
+          function read(path, headers, transport = path) {
             const response = fetch(transport, {
               signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
               credentials: 'same-origin', cache: 'no-store',
-              headers: { Accept: 'application/json', Prefer: prefer },
+              headers: { Accept: 'application/json', ...headers },
             }).catch(() => null);
             return { path, response };
           }
@@ -66,21 +66,24 @@
             return reply;
           }
           function readDetail(path) {
-            const prefer = 'workshop-short-publication-check, workshop-demo-fitment, workshop-preload-lead-image';
+            const headers = {
+              Prefer: 'workshop-short-publication-check, workshop-demo-fitment, workshop-preload-lead-image',
+              'X-Workshop-Article-Projection': 'document',
+            };
             const timings = globalThis.performance?.getEntriesByType?.('navigation')?.[0]?.serverTiming;
             if (!timings?.some(timing => timing.name === 'workshop-demo-detail')) {
-              return { path, response: read(path, prefer).response.then(preloadLeadImage) };
+              return { path, response: read(path, headers).response.then(preloadLeadImage) };
             }
             const transport = `/workshop-demo-detail/${configuration}/${article}/${region}`;
-            const response = read(path, prefer, transport).response.then(reply => {
+            const response = read(path, headers, transport).response.then(reply => {
               if (reply?.headers.get('content-type')?.includes('application/json')) return reply;
               // A cached entry can outlive the relay deployment that advertised the route.
-              return controller.signal.aborted ? null : read(path, prefer).response;
+              return controller.signal.aborted ? null : read(path, headers).response;
             });
             return { path, response: response.then(preloadLeadImage) };
           }
           globalThis.workshopDemoIndex = {
-            ...(article ? {} : read(base + query, 'workshop-demo-readable-index')),
+            ...(article ? {} : read(base + query, { Prefer: 'workshop-demo-readable-index' })),
             detail: article ? readDetail(`${base}/${article}${query}`) : null,
             abort: () => controller.abort(), route: params.toString(),
           };
@@ -129,6 +132,7 @@
             path, route: params.toString(),
             ...start(path, 'no-store', {
               Prefer: 'workshop-short-publication-check, workshop-retained-reader-session',
+              'X-Workshop-Article-Projection': 'document',
             }, 'error'),
           };
           return;

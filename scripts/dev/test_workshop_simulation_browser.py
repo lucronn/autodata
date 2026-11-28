@@ -1218,6 +1218,8 @@ async def verify_public_demo_read(browser, fixture, configuration, article, expe
             request_path = url.path + (f"?{url.query}" if url.query else "")
             headers = await route.request.all_headers()
             demo_detail = url.path == alias or (url.path == article_path and "demo=1" in url.query)
+            if demo_detail:
+                assert headers.get("x-workshop-article-projection") == "document"
             if demo_detail or url.path == index:
                 requests.append(url.path)
             if url.path == alias:
@@ -1270,6 +1272,8 @@ async def verify_public_demo_read(browser, fixture, configuration, article, expe
                 payload, = payloads
                 assert payload["configuration"]["id"] == configuration and payload["configuration"]["region"] == "US"
                 assert payload["article"]["id"] == article and payload["article"]["canonical_revision_id"]
+                assert payload["article"]["document"]["blocks"]
+                assert "body" not in payload["article"] and "steps" not in payload["article"]
                 status = await page.evaluate("async url => (await fetch(url, {cache:'no-store'})).status", ordinary)
                 assert status == 401
                 print("WORKSHOP_PUBLIC_DEMO_TRANSPORT " + json.dumps({
@@ -1833,6 +1837,27 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
             if scope.get("pending_saved_reader"):
                 await verify_pending_saved_article(owner, origin, configuration, article, expected_text)
             if cold_index:
+                legacy_detail = await owner.request.get(detail)
+                structured_detail = await owner.request.get(detail, headers={"X-Workshop-Article-Projection": "document"})
+                assert legacy_detail.ok and structured_detail.ok
+                legacy, structured = await legacy_detail.json(), await structured_detail.json()
+                assert structured["configuration"] == legacy["configuration"]
+                old_article, new_article = legacy["article"], structured["article"]
+                assert old_article["document"]["blocks"]
+                legacy_images = old_article["images"] + [
+                    item for step in old_article.get("steps", []) for item in (step.get("images") or [])
+                ]
+                assert "body" not in new_article and "steps" not in new_article
+                assert {k: v for k, v in new_article.items() if k != "images"} == {
+                    k: v for k, v in old_article.items() if k not in ("body", "steps", "images")
+                }
+                assert [{k: v for k, v in item.items() if k != "url"} for item in new_article["images"]] == [
+                    {k: v for k, v in item.items() if k != "url"} for item in legacy_images
+                ]
+                print(json.dumps({"case": "workshop-structured-article", "engine": engine, "headed": True,
+                                  "legacy_bytes": len(await legacy_detail.body()),
+                                  "structured_bytes": len(await structured_detail.body()),
+                                  "same_projection_and_ordered_media": True}), flush=True)
                 assert sha256(await asset.body()).hexdigest() == cold_index["figure_sha"]
                 await expect(page.locator("#article-content")).to_contain_text("Fit the replacement unit.")
                 await expect(page.locator("#article-content")).to_contain_text("Do not reuse the seal.")
@@ -1949,6 +1974,8 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
             other_config = await other.request.get(origin + "/workshop/purchase-config.json")
             assert other_config.status == 200 and (await other_config.json())["enabled"] is True
             assert (await other.request.get(detail)).status == 403
+            if cold_index:
+                assert (await other.request.get(detail, headers={"X-Workshop-Article-Projection": "document"})).status == 403
             assert (await other.request.get(media)).status in (401, 403, 404)
             if chain:
                 assert (await other.request.get(child_detail)).status == 403

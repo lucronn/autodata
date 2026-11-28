@@ -2231,6 +2231,7 @@ function showUnavailableImage(img) {
 }
 const articleDetailOrders = new WeakMap();
 const articleDetailSequence = Symbol();
+const structuredArticleHeaders = { "X-Workshop-Article-Projection": "document" };
 function articleDetailOrder(g, id) {
   const current = articleDetailOrders.get(g.signal);
   if (current?.id === id) return current;
@@ -2238,8 +2239,10 @@ function articleDetailOrder(g, id) {
   articleDetailOrders.set(g.signal, order);
   return order;
 }
-async function requestArticleDetail(order, path, options) {
+async function requestArticleDetail(order, path, options = {}) {
   const sequence = ++order.issued;
+  if ((options.method ?? "GET") === "GET")
+    options = { ...options, headers: { ...structuredArticleHeaders, ...options.headers } };
   const response = await requestArticleJSON(path, options);
   return { ...response, [articleDetailSequence]: sequence };
 }
@@ -3883,6 +3886,7 @@ async function restoreRoute(initialYears = null, {
           const signal = AbortSignal.any([g.signal, earlyReader.signal]);
           const response = requestArticleJSON(detailPath, {
             retainedReaderSession: true, preferShortPublicationCheck: true, signal,
+            headers: structuredArticleHeaders,
             ...(startup && { fetcher: async (_path, request) => {
               request.signal.addEventListener("abort", () => earlyReader.abort(), { once: true });
               const reply = await startup.response;
