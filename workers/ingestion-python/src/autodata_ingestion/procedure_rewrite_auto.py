@@ -2154,7 +2154,7 @@ def _apply_service_label_retention(document, payload):
     )
 
 
-def _encode_automatic_prompt(document, *, context, retain_service_labels=True):
+def _encode_automatic_prompt(document, *, context, retain_service_labels=True, include_unique_tokens=False):
     payload = _auto_prompt_payload_v69(document, context=context)
     if payload["slots"]:
         sections, labels = single_use_part_slots(document)
@@ -2172,12 +2172,14 @@ def _encode_automatic_prompt(document, *, context, retain_service_labels=True):
             )
         if retain_service_labels:
             _apply_service_label_retention(document, payload)
-    return _encode_prompt_with_technical_tokens(payload, retain_standalone_notes=True)
+    return _encode_prompt_with_technical_tokens(
+        payload, retain_standalone_notes=True, include_unique_tokens=include_unique_tokens,
+    )
 
 
-def build_auto_prompt(document, *, context, profile_version=PROFILE):
+def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
     if profile_version == PROFILE:
-        return _encode_automatic_prompt(document, context=context)
+        return _encode_automatic_prompt(document, context=context, include_unique_tokens=include_unique_tokens)
     if profile_version != SOURCE_BOUND_REWRITE_PROFILE:
         raise ValueError("REWRITE_PROFILE_UNSUPPORTED")
     return _build_source_bound_prompt(
@@ -2453,7 +2455,7 @@ def _auto_prompt_payload_v69(document, *, context):
     return payload
 
 
-def _encode_prompt_with_technical_tokens(payload, *, retain_standalone_notes=False):
+def _encode_prompt_with_technical_tokens(payload, *, retain_standalone_notes=False, include_unique_tokens=False):
     if retain_standalone_notes:
         labels = [slot for slot in payload["slots"] if authored_note_prefix(slot["text"]) == slot["text"]]
         if labels:
@@ -2468,9 +2470,7 @@ def _encode_prompt_with_technical_tokens(payload, *, retain_standalone_notes=Fal
         if slot["required_action"] != "rewrite" or "required_text" in slot:
             continue
         tokens = full._technical_tokens(slot["text"])
-        # Existing rules cover unique spans. List repeated spans explicitly so
-        # the model cannot collapse them while preserving older prompt bytes.
-        if any(tokens.count(token) > 1 for token in tokens):
+        if tokens and (include_unique_tokens or len(set(tokens)) < len(tokens)):
             tokens_by_path[slot["path"]] = tokens
     if tokens_by_path:
         rules = [
@@ -2486,12 +2486,20 @@ def _encode_prompt_with_technical_tokens(payload, *, retain_standalone_notes=Fal
             "the parts, conditions and operations. Rephrase the prose around the spans. "
             "The lists are input only.",
         ]
+        if include_unique_tokens:
+            rules.append(
+                "Each path's technical token list is complete. Use each span exactly the number of times "
+                "it appears in that list. Do not omit a span or add another number, identifier, or unit "
+                "to the replacement. Keep that span with the same component or instruction."
+            )
         prompt = json.dumps(
             {**payload, "rules": rules + payload["rules"], "technical_tokens_by_path": tokens_by_path},
             sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
         )
         if len(prompt.encode("utf-8")) <= 200 * 1024:
             return prompt
+        if include_unique_tokens:
+            return _encode_prompt_with_technical_tokens(payload)
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
@@ -2507,10 +2515,14 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     """Identify the rules bound to the saved model attempt."""
     if profile_version not in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE):
         return None
-    current = build_auto_prompt(document, context=context, profile_version=profile_version)
+    current = build_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     current_version = json.loads(current)["prompt_version"]
     if sha256(current.encode()).hexdigest() == prompt_hash:
         return current_version
+    if profile_version == PROFILE:
+        previous = _encode_automatic_prompt(document, context=context)
+        if sha256(previous.encode()).hexdigest() == prompt_hash:
+            return json.loads(previous)["prompt_version"]
     if current_version in _SERVICE_LABEL_PROMPT_VERSIONS:
         if profile_version == SOURCE_BOUND_REWRITE_PROFILE:
             previous = _build_source_bound_prompt(

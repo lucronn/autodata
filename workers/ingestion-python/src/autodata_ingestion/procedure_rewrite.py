@@ -368,7 +368,7 @@ def validate_article_rewrite(source, candidate, *, profile_version):
 def build_rewrite_prompt(document, *, context, profile_version):
     if profile_version in AUTOMATIC_REWRITE_PROFILES:
         from .procedure_rewrite_auto import build_auto_prompt
-        return build_auto_prompt(document, context=context, profile_version=profile_version)
+        return build_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     if profile_version == "full-prose-review-v1":
         from .procedure_rewrite_full import build_full_prompt
         return build_full_prompt(document, context=context)
