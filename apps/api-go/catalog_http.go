@@ -43,8 +43,9 @@ type CatalogHydrationResponse struct {
 	DiscoveryInstance string `json:"discovery_instance,omitempty"`
 }
 type CatalogMakesResponse struct {
-	Version string        `json:"version"`
-	Items   []CatalogMake `json:"items"`
+	Version       string        `json:"version"`
+	Items         []CatalogMake `json:"items"`
+	HydrationWait bool          `json:"hydration_wait,omitempty"`
 	CatalogHydrationResponse
 }
 type CatalogModelsResponse struct {
@@ -128,11 +129,43 @@ func (s *Server) listCatalogMakes(response http.ResponseWriter, request *http.Re
 	}
 	region := request.URL.Query().Get("region")
 	payload := map[string]any{"scope": "makes", "year": year, "region": catalogRegion(request)}
-	running := s.catalogHydrationRunning(payload)
-	// Read the marker before the rows. A concurrent completion can otherwise
-	// make an older partial row set appear complete to the caller.
-	complete, statusErr := s.catalogSelectorCoverage(request, principal, "makes", year, "", "", region)
-	items, err := s.catalog.Makes(request.Context(), principal, year, region)
+	job := s.catalogHydrationCompletion(payload)
+	running := job != nil
+	canWait := s.catalogIndexChanges != nil && region == "US"
+	ctx := request.Context()
+	var changed <-chan struct{}
+	if canWait && running && catalogStoredSelector(request) && request.URL.Query().Get("wait_for_hydration") == "1" {
+		// Subscribe before reading the snapshot so a commit cannot be missed.
+		var release func()
+		changed, release = s.catalogIndexChanges.watch("makes:" + strconv.Itoa(year) + ":US")
+		if release != nil {
+			defer release()
+		}
+	}
+	var complete bool
+	var statusErr, err error
+	var items []CatalogMake
+	readSnapshot := func() {
+		// Read coverage before rows so a concurrent completion cannot make an
+		// older partial row set appear complete.
+		complete, statusErr = s.catalogSelectorCoverage(request, principal, "makes", year, "", "", region)
+		items, err = s.catalog.Makes(ctx, principal, year, region)
+	}
+	readSnapshot()
+	if changed != nil && err == nil && statusErr == nil && !complete && len(items) == 0 {
+		timer := time.NewTimer(catalogIndexWaitDuration)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+			readSnapshot()
+		case <-job:
+			running = false
+			readSnapshot()
+		case <-timer.C:
+		}
+	}
 	if err != nil {
 		s.writeCatalogError(response, request, err)
 		return
@@ -144,6 +177,7 @@ func (s *Server) listCatalogMakes(response http.ResponseWriter, request *http.Re
 	s.cacheCompleteCatalogSelector(response, request, complete && len(items) > 0)
 	writeJSON(response, http.StatusOK, CatalogMakesResponse{
 		Version: "v1", Items: items, CatalogHydrationResponse: hydration,
+		HydrationWait: canWait && hydration.Hydrating && len(items) == 0 && s.catalogIndexChanges.available(),
 	})
 }
 

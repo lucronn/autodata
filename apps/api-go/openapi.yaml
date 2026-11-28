@@ -923,6 +923,12 @@ paths:
           type: string
           default: US
       - $ref: '#/components/parameters/StoredSelectorOnly'
+      - name: wait_for_hydration
+        in: query
+        schema:
+          type: string
+          enum: ['1']
+        description: With stored_only, briefly wait for a running US makes lookup to commit choices.
       responses:
         '200':
           description: Available selector rows and durable completeness.
@@ -954,6 +960,9 @@ paths:
                     type: boolean
                   hydrating:
                     type: boolean
+                  hydration_wait:
+                    type: boolean
+                    description: The API can wait for this running lookup to commit its first choices.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':

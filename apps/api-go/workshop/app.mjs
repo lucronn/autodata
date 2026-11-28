@@ -633,9 +633,9 @@ async function loadOptions(name, g, desired = "", initial = null, {
     ? "Checking engines for this group. You can choose an individual model."
     : `Loading ${label} choices…`;
   let requestedSelector = false;
-  function nextConfigurationRead(response, attempt) {
+  function nextHydrationRead(response, attempt) {
     // Preserve the early probe for quickly available and partially stored engines.
-    if (attempt === 0 || !response.hydration_wait) return undefined;
+    if (!response.hydration_wait || (attempt === 0 && name === "configuration")) return undefined;
     return async timeout => {
       try {
         const budget = Math.min(DEFAULT_COLLECTION_POLL_INTERVAL_MS + 350, timeout);
@@ -725,7 +725,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
       retryEmptyTransientRead: name === "model",
       stopWithChoices,
       hasChoices: data => pickerHasChoices(name, data.items),
-      nextEmptyRead: name === "configuration" ? nextConfigurationRead : undefined,
+      nextEmptyRead: name === "make" || name === "configuration" ? nextHydrationRead : undefined,
       async emptyProbe(timeout) {
         try {
           return await readStoredPicker(picker, name, g.signal, timeout);

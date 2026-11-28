@@ -1656,6 +1656,9 @@ def _persist_hydration_scope(
                      Jsonb(selector_rows), 1 if result.complete else 0,
                      _BANKTWO_MAKE_COVERAGE, _BANKTWO_MAKE_COVERAGE, progress),
                 )
+                if scope == "makes" and region == "US" and cursor.rowcount > 0 and (selector_rows or result.complete):
+                    # Share the API's committed-catalog listener. The key carries no rows.
+                    cursor.execute("SELECT pg_notify('autodata_workshop_index', %s)", (f"makes:{year}:US",))
             else:
                 if deadline is not None and scope == "years":
                     records = _owned_year_records(result.rows)
