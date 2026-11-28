@@ -595,7 +595,7 @@ async def verify_purchase_availability(page, origin, route, configuration, engin
         await page.unroute(path, configure)
 
 
-async def verify_scoped_quote_interruption(page, route, quote, configuration, engine):
+async def verify_scoped_quote_interruption(page, route, quote, configuration, engine, *, authenticated):
     from playwright.async_api import expect
 
     reads = []
@@ -624,14 +624,16 @@ async def verify_scoped_quote_interruption(page, route, quote, configuration, en
     action = page.locator("#purchase-action")
     consent = page.locator("#agreement")
     selection = page.locator("#purchase-selection")
+    available = "Simulate purchase" if authenticated else "Sign in with Google"
     await page.route(quote, hold_quote)
     page.on("request", observe)
     try:
         started = time.monotonic()
         await page.goto(route)
-        await expect(page.locator("#signout")).to_be_visible()
-        await expect(action).to_have_text("Simulate purchase")
+        await expect(page.locator("#signout")).to_be_visible(visible=authenticated)
+        await expect(action).to_have_text(available)
         await expect(action).to_be_enabled()
+        await expect(selection).to_contain_text(" / US")
         automatic_ms = round((time.monotonic() - started) * 1000)
         assert reads == ["gateway", "continued"]
         caption = await selection.inner_text()
@@ -650,7 +652,7 @@ async def verify_scoped_quote_interruption(page, route, quote, configuration, en
         before = page.url
         started = time.monotonic()
         await action.click()
-        await expect(action).to_have_text("Simulate purchase")
+        await expect(action).to_have_text(available)
         await expect(action).to_be_enabled()
         await expect(selection).to_have_text(caption)
         await expect(consent).not_to_be_checked()
@@ -658,7 +660,7 @@ async def verify_scoped_quote_interruption(page, route, quote, configuration, en
         assert page.url == before
         assert parse_qs(urlsplit(page.url).query) == {"configuration": [configuration], "region": ["US"]}
         print("WORKSHOP_PURCHASE_QUOTE_RECOVERED " + json.dumps({
-            "engine": engine, "headed": True, "scope_preserved": True, "quote_reads": reads,
+            "engine": engine, "headed": True, "authenticated": authenticated, "scope_preserved": True, "quote_reads": reads,
             "automatic_ms": automatic_ms, "manual_ms": round((time.monotonic() - started) * 1000),
             "merchant_reads": len(configuration_reads), "checkout_requests_during_recovery": len(writes),
         }), flush=True)
@@ -1528,9 +1530,12 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                     "2005 / Cadillac Truck / Escalade Esv Awd / 6.0 L / US"
                 )
                 picker_ms = round((time.monotonic() - picker_started) * 1000)
+            quote_interruption = scope.get("purchase_quote_interruption")
+            if quote_interruption:
+                await verify_scoped_quote_interruption(page, route, quote, configuration, engine, authenticated=False)
             await api_signin(page)
-            if scope.get("purchase_quote_interruption"):
-                await verify_scoped_quote_interruption(page, route, quote, configuration, engine)
+            if quote_interruption:
+                await verify_scoped_quote_interruption(page, route, quote, configuration, engine, authenticated=True)
             if market:
                 misplaced, verified = market
                 for identifier, expected in ((misplaced, 404), (verified, 200)):
