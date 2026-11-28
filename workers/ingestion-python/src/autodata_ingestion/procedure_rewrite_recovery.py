@@ -38,6 +38,11 @@ FIRST_DRAFT_SINGLE_USE_PARTS_RECOVERY_METHOD = "source-bound-single-use-parts-fi
 NEUTRAL_INTRODUCTION = "This article describes the service information that follows."
 REQUIRED_ACTION_WEAKENED = "REWRITE_REQUIRED_ACTION_WEAKENED"
 _TECHNICAL_AMBIGUITY = "REWRITE_TECHNICAL_AMBIGUOUS"
+_INTRODUCTION_INSTRUCTION = "REWRITE_INTRODUCTION_INSTRUCTION"
+_SPEC_SCOPE_MUTATION = "REWRITE_SPEC_SCOPE_MUTATION"
+_INTRODUCTION_RECOVERY_ERRORS = frozenset({
+    _TECHNICAL_AMBIGUITY, _INTRODUCTION_INSTRUCTION, _SPEC_SCOPE_MUTATION, "REWRITE_TECHNICAL_MUTATION",
+})
 FIRST_DRAFT_RECOVERY_METHODS = (
     FIRST_DRAFT_RECOVERY_METHOD, FIRST_DRAFT_DIRECTIVE_RECOVERY_METHOD, FIRST_DRAFT_COOLING_RECOVERY_METHOD,
     FIRST_DRAFT_PLACEMENT_RECOVERY_METHOD, FIRST_DRAFT_REQUIRED_ACTION_RECOVERY_METHOD,
@@ -66,7 +71,7 @@ _FIRST_DRAFT_RECASTABLE_ERRORS = frozenset({
 _LUBRICATION_MUTATION = "REWRITE_LUBRICATION_MUTATION"
 _WHEEL_SERVICE_ERRORS = frozenset({"REWRITE_UNCHANGED", "REWRITE_PROSE_TOO_SIMILAR", "REWRITE_ACTION_MUTATION"})
 FIRST_DRAFT_RECOVERABLE_ERRORS = _FIRST_DRAFT_RECASTABLE_ERRORS | {
-    "REWRITE_SPEC_SCOPE_MUTATION", REQUIRED_ACTION_WEAKENED,
+    _SPEC_SCOPE_MUTATION, _INTRODUCTION_INSTRUCTION, REQUIRED_ACTION_WEAKENED,
     _LUBRICATION_MUTATION, _TECHNICAL_AMBIGUITY,
     auto.PROCEDURE_CONDITION_MUTATION,
 }
@@ -685,20 +690,20 @@ def recover_first_draft(source, raw, *, prompt_version, method=None):
             return recovered
     if method == FIRST_DRAFT_PROCEDURE_CONDITION_RECOVERY_METHOD:
         return None
-    if original_error == _TECHNICAL_AMBIGUITY:
-        if method not in (None, FIRST_DRAFT_INTRODUCTION_RECOVERY_METHOD):
-            return None
+    if original_error in _INTRODUCTION_RECOVERY_ERRORS and method in (None, FIRST_DRAFT_INTRODUCTION_RECOVERY_METHOD):
         try:
             auto.check_automatic_introduction(source, raw["introduction"])
         except ValueError as intro_error:
             if str(intro_error) == original_error:
-                return _validate_first_draft(
+                recovered = _validate_first_draft(
                     source, raw, {**raw, "introduction": NEUTRAL_INTRODUCTION}, [],
                     prompt_version=prompt_version, method=FIRST_DRAFT_INTRODUCTION_RECOVERY_METHOD,
                     original_error=original_error,
                 )
-        return None
-    if method == FIRST_DRAFT_INTRODUCTION_RECOVERY_METHOD:
+                if recovered is not None:
+                    return recovered
+    if (method == FIRST_DRAFT_INTRODUCTION_RECOVERY_METHOD
+            or original_error in {_TECHNICAL_AMBIGUITY, _INTRODUCTION_INSTRUCTION}):
         return None
     if method in (None, FIRST_DRAFT_BRAKE_APPLICABILITY_RECOVERY_METHOD):
         brake = _recover_brake_applicability_draft(source, raw, slots, prompt_version=prompt_version,
