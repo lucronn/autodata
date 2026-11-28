@@ -856,7 +856,7 @@ function renderPurchase() {
             ? pendingOrderMessage(unconfirmedOrder.state, canResume)
             : merchantRequest || purchaseRetrying
               ? "Checking purchase availability…"
-              : simulation && !session.state.authenticated
+              : simulation && !session.state.authenticated && !offerRetry
                 ? "Sign in with Google to simulate purchase. No payment is collected."
                 : !configured
                   ? "Purchasing is currently unavailable. You can keep browsing."
