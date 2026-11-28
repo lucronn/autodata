@@ -75,6 +75,7 @@ type CatalogArticleResponse struct {
 }
 
 const catalogArticleMediaViewHeader = "X-Workshop-Article-Media-View"
+const catalogArticleProjectionHeader = "X-Workshop-Article-Projection"
 
 type CatalogArticleMediaRefreshResponse struct {
 	Version       string                     `json:"version"`
@@ -706,6 +707,19 @@ func (s *Server) respondCatalogArticleView(response http.ResponseWriter, request
 				response.Header().Set("Workshop-Lead-Image", path)
 			}
 		}
+	}
+	if paid && status == http.StatusOK && request.Method == http.MethodGet &&
+		request.Header.Get(catalogArticleProjectionHeader) == "document" &&
+		article.Document != nil && len(article.Document.Blocks) > 0 {
+		// The Workshop renderer uses the structured blocks whenever they exist.
+		// Keep the same ordered media candidates, including images from legacy steps.
+		for _, step := range article.Steps {
+			if step.Images != nil {
+				article.Images = append(article.Images, *step.Images...)
+			}
+		}
+		article.Body = ""
+		article.Steps = nil
 	}
 	writeJSON(response, status, CatalogArticleResponse{Version: "v1", Article: article, Configuration: configuration})
 }

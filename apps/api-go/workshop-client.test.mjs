@@ -2955,6 +2955,7 @@ function loginRouteHarness(search, { authenticate = true, signInError = null, lo
     appSection('function retryPicker(', 'function renderPurchase(') +
     appSection('async function signIn() {', 'export async function bootstrap(') +
     appSection('function retryablePurchaseRead(', 'function checkAccount(') +
+    appSection('const structuredArticleHeaders', 'function articleDetailOrder(') +
     appSection('async function confirmedSavedYear(', 'for (const [index, name] of names.entries())'),
     context,
   );
@@ -3324,6 +3325,7 @@ test('the entry starts an exact saved article and session while app assets load'
       ['/auth/config', '/auth/session', '/workshop/purchase-config.json', detail]);
     assert.equal(fetches[3].options.headers.Prefer,
       'workshop-short-publication-check, workshop-retained-reader-session');
+    assert.equal(fetches[3].options.headers['X-Workshop-Article-Projection'], 'document');
     assert.equal(fetches[3].options.credentials, 'same-origin');
     assert.equal(fetches[3].options.cache, 'no-store');
     assert.equal(fetches[3].options.redirect, 'error');
@@ -3381,6 +3383,7 @@ for (const previouslyRead of [true, false]) {
     h.context.requestArticleJSON = (path, options) => {
       assert.equal(path, h.context.articleRequestPath(routeArticle));
       assert.equal(options.retainedReaderSession, true);
+      assert.equal(options.headers['X-Workshop-Article-Projection'], 'document');
       signal = options.signal;
       return detail.promise;
     };
@@ -11533,7 +11536,7 @@ test('a slow paid prepare opens retained text before the POST finishes on saved 
     assert.equal(h.nodes.get('reader-engine').textContent, 'US');
     assert.equal(h.calls.length, 2);
     assert.equal(h.calls[1].path, `/v1/catalog/vehicles/${h.configuration.id}/articles/a?region=US`);
-    assert.equal(h.calls[1].headers, undefined);
+    assert.equal(h.calls[1].headers['X-Workshop-Article-Projection'], 'document');
     assert.equal(h.calls[1].preferEarlySourceCheck, true);
     prepare.resolve({ status: 202, retryAfterSeconds: 2, data: { configuration: h.configuration,
       article: { id: 'a', processing: { job_id: 'queued', state: 'fetching_source' } },
@@ -12413,7 +12416,7 @@ for (const mode of ['local', 'firebase', undefined, null, 'LOCAL', 'other']) {
     assert.equal(calls[0].options.signal, h.g.signal);
     if (mode === 'local') {
       assert.equal(calls[0].options.body, undefined);
-      assert.equal(calls[0].options.headers, undefined);
+      assert.equal(calls[0].options.headers['X-Workshop-Article-Projection'], 'document');
     } else {
       assert.deepEqual(Object.keys(calls[0].options.body), []);
       assert.equal(calls[0].options.headers['X-CSRF-Token'], 'csrf');
