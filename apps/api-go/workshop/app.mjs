@@ -1876,10 +1876,13 @@ function loadedArticleFigureURLs(view, g) {
 function startArticleFigures(figures, g, loaded = null, { loadSecond = false } = {}) {
   if (!figures.length) return null;
   const loadNearViewport = new Set(figures.map(({ url }) => url)).size >= 7;
+  const [first, second] = figures;
+  // Let the browser schedule nearby figures through its native lazy loading.
+  const preloadSecond = loadNearViewport && loadSecond && first.url !== second.url &&
+    second.img.getBoundingClientRect().top - first.img.getBoundingClientRect().top > 2 * window.innerHeight;
   for (const [index, { img, url, digest }] of figures.entries()) {
     if (loadNearViewport) {
-      // Choose loading priority before setting src so Chromium schedules one request.
-      const earlySecond = loadSecond && index === 1;
+      const earlySecond = preloadSecond && index === 1;
       img.loading = index === 0 || earlySecond ? "eager" : "lazy";
       if (earlySecond) img.fetchPriority = "low";
       img.dataset.figurePending = "";
