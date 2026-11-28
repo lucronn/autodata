@@ -4097,10 +4097,10 @@ async function restoreRoute(initialYears = null, {
           (item) => item.id === $("configuration").value,
         );
         if (params.has("region") && configuration?.region !== exact.region) {
+          const message = "This saved vehicle choice is unavailable in the selected region.";
+          if (configuration?.region !== "US") throw new Error(message);
           $("configuration").value = "";
-          status("This saved vehicle choice is unavailable in the selected region. Choose an available U.S. engine or trim.", {
-            error: true,
-          });
+          status(`${message} Choose an available U.S. engine or trim.`, { error: true });
           return;
         }
         vehicle = configuration;

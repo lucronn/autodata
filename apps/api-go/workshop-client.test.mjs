@@ -3804,7 +3804,15 @@ test('a complete saved vehicle overlaps public reads but validates parents befor
 
 test('a saved selector never opens a different region or falls through a missing parent', async () => {
   const wrongRegion = loginRouteHarness(selectedCheckoutRoute.replace('region=US', 'region=CA'));
-  await assert.rejects(wrongRegion.context.restoreRoute(), /unavailable in the selected region/);
+  const notices = [];
+  wrongRegion.context.status = (message, options) => notices.push({ message, options });
+  await wrongRegion.context.restoreRoute();
+  assert.match(notices.at(-1)?.message, /unavailable in the selected region.*Choose an available U\.S\. engine or trim/);
+  assert.equal(notices.at(-1)?.options.error, true);
+  assert.equal(notices.at(-1)?.options.retry, undefined);
+  assert.equal(wrongRegion.element('configuration').value, '');
+  assert.equal(wrongRegion.element('configuration').disabled, false);
+  assert.ok(wrongRegion.element('configuration').options.some(option => option.value === routeConfiguration));
   assert.deepEqual(wrongRegion.calls.selections, []);
   assert.equal(wrongRegion.context.vehicle, null);
 
