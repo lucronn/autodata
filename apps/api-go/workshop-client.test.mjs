@@ -7731,6 +7731,7 @@ test('reader refocus shows the authorized article while its open Original is sti
     requestArticleJSON(path, options) {
       assert.equal(path, `/v1/catalog/vehicles/v/articles/${routeArticle}?region=US`);
       assert.equal(options.signal, h.g.signal);
+      assert.equal(options.retainedReaderSession, true);
       calls.push('article'); return detail.promise;
     },
     requestJSON(path, options) {
@@ -7762,13 +7763,14 @@ test('reader refocus shows the authorized article while its open Original is sti
   h.context.document.activeElement = focusTarget;
   runInNewContext(appSection('let lifecycleCheck = null;', 'window.addEventListener("pageshow"'), h.context);
   const checked = h.context.recheckReader(h.g);
-  assert.deepEqual(calls, ['session', 'article', 'source']);
+  assert.deepEqual(calls, ['article', 'source']);
   assert.equal(h.nodes.get('reader').hidden, true);
   assert.equal(frame.hidden, true);
   assert.equal(h.context.document.body.dataset.printable, 'false');
   h.context.document.activeElement = h.context.document.body;
   detail.resolve({ status: 200, data: { configuration, article } });
   await new Promise(setImmediate);
+  assert.deepEqual(calls, ['article', 'source', 'session']);
   assert.equal(h.nodes.get('reader').hidden, true);
   account.resolve(true);
   await new Promise(setImmediate);
@@ -7814,7 +7816,7 @@ test('reader refocus discards a folded source so only the current account and ar
   frame.hidden = false;
   runInNewContext(appSection('let lifecycleCheck = null;', 'window.addEventListener("pageshow"'), h.context);
   const checked = h.context.recheckReader(h.g);
-  assert.deepEqual(calls, ['session', 'article']);
+  assert.deepEqual(calls, ['article']);
   assert.equal(frame.hidden, true);
   assert.equal(frame.textContent, '');
   assert.equal(h.nodes.get('open-original').hidden, false);
@@ -7823,6 +7825,7 @@ test('reader refocus discards a folded source so only the current account and ar
   assert.equal(h.context.document.body.dataset.printable, 'false');
   detail.resolve({ status: 200, data: { configuration, article } });
   await checked;
+  assert.deepEqual(calls, ['article', 'session']);
   assert.equal(h.nodes.get('reader').hidden, false);
   assert.equal(h.context.document.body.dataset.printable, 'true');
   assert.equal(h.nodes.get('article-reference').open, false);
@@ -11433,7 +11436,7 @@ test('refocusing a stored article reuses its authorized figure DOM while rewriti
         h.focus();
         assert.equal(h.bootstraps(), 0);
         assert.equal(h.g.current(), true);
-        assert.deepEqual(h.accountReads, [h.g.signal]);
+        assert.deepEqual(h.accountReads, []);
         assert.deepEqual(h.methods(), ['POST', 'GET']);
         assert.equal(h.calls[1].path,
           `/v1/catalog/vehicles/${h.configuration.id}/articles/${routeArticle}?region=US`);
@@ -11442,6 +11445,7 @@ test('refocusing a stored article reuses its authorized figure DOM while rewriti
         assert.equal(mediaDescendants(content, 'img')[0], figure);
         h.detail.resolve({ status: 200, data: { configuration: h.configuration, article: h.source } });
         await new Promise(setImmediate);
+        assert.deepEqual(h.accountReads, [h.g.signal]);
         assert.equal(reader.hidden, true);
         h.account.resolve(true);
         await new Promise(setImmediate);
