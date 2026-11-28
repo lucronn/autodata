@@ -3,6 +3,7 @@
 import math
 import re
 import subprocess
+from datetime import datetime
 from xml.etree import ElementTree
 
 
@@ -11,6 +12,7 @@ _AMBIGUOUS_OPERATORS = frozenset({
 })
 
 _WORDLESS_TEXT_SETUP = frozenset({b"Tf", b"TL"})
+PDF_DOCUMENT_DATE_LAYOUT = "native-pdf-document-date-v1"
 _PATH_BUILDERS = frozenset({b"m", b"l", b"c", b"v", b"y", b"h", b"re"})
 _PATH_PAINTS = frozenset({b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"})
 
@@ -113,6 +115,37 @@ def native_pdf_layout(payload, page_count):
 
 def _layout_line_text(line):
     return " ".join(word.text or "" for word in line.findall("{*}word"))
+
+
+_DATE_LINE = re.compile(r"(?:[A-Za-z]{3,9} \d{1,2},? \d{4}|\d{1,2} [A-Za-z]{3,9} \d{4})")
+_DATE_FORMATS = ("%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y", "%d %B %Y", "%d %b %Y")
+
+
+def native_pdf_document_dates(layout, segments):
+    """Identify exact standalone date values in the first page header."""
+    if layout is None:
+        return []
+    try:
+        header_bottom = float(layout.attrib["height"]) / 4
+        measured = [_layout_line_text(line) for line in layout.findall(".//{*}line")
+                    if 0 <= float(line.attrib["yMin"]) < float(line.attrib["yMax"]) <= header_bottom]
+    except (KeyError, ValueError):
+        return []
+    dates = []
+    for index, block in enumerate(segments):
+        if block.get("kind") != "text":
+            break
+        text = block["text"]
+        if not _DATE_LINE.fullmatch(text) or measured.count(text) != 1:
+            continue
+        for date_format in _DATE_FORMATS:
+            try:
+                datetime.strptime(text, date_format)
+            except ValueError:
+                continue
+            dates.append(index)
+            break
+    return dates
 
 
 def leading_figure_text_gap(page, layout, text, image_key):

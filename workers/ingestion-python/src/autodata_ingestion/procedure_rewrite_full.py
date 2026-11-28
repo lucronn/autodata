@@ -51,7 +51,7 @@ def prose_slots(document, *, include_cell_blocks=False):
         for index, block in enumerate(blocks):
             path = f"{prefix}/{index}"
             kind = block.get("type")
-            if kind in {"paragraph", "step"}:
+            if kind == "step" or (kind == "paragraph" and block.get("protected_text") is not True):
                 slots.append({"block_id": block["block_id"], "path": path + "/text", "text": block["text"]})
             elif kind in {"ordered_list", "unordered_list"}:
                 for offset, item in enumerate(block["items"]):
