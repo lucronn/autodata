@@ -649,8 +649,12 @@ func (s *Server) respondCatalogArticleView(response http.ResponseWriter, request
 	} else {
 		rewriteCatalogImageURLs(&article, s.catalogImageKey)
 	}
-	if configuration != nil && status == http.StatusOK && request.Method == http.MethodGet &&
-		writeCatalogArticleMediaRefresh(response, request, *configuration, article) {
+	mediaConfiguration := configuration
+	if paid && scope.openDemo {
+		mediaConfiguration = &scope.configuration
+	}
+	if mediaConfiguration != nil && status == http.StatusOK && request.Method == http.MethodGet &&
+		writeCatalogArticleMediaRefresh(response, request, *mediaConfiguration, article) {
 		return
 	}
 	if current := article.Processing; current != nil {
@@ -724,7 +728,7 @@ func (s *Server) respondCatalogArticleView(response http.ResponseWriter, request
 	writeJSON(response, status, CatalogArticleResponse{Version: "v1", Article: article, Configuration: configuration})
 }
 
-// Called only after exact grant, article identity, and image policy checks.
+// Called only after the grant or demo scope, article identity, and image policy are checked.
 func writeCatalogArticleMediaRefresh(w http.ResponseWriter, r *http.Request, configuration CatalogConfiguration, article CatalogArticle) bool {
 	requested := r.Header.Values(catalogArticleMediaViewHeader)
 	if len(requested) != 1 || article.ViewRevision == nil || *article.ViewRevision == "" ||
