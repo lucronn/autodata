@@ -1304,6 +1304,11 @@ async def verify_figure_transport_retry(browser, url, storage, fixture_route, de
     def image_response(response):
         return response.ok and urlsplit(response.url).path.startswith(image_prefix)
 
+    async def verify_body(response):
+        body = await response.body()
+        assert sha256(body).hexdigest() == digest
+        assert await response.header_value("server-timing") == f'workshop-figure-size;desc="{len(body)}"'
+
     try:
         await context.route("**/*", fixture_route)
         page = await context.new_page()
@@ -1315,7 +1320,7 @@ async def verify_figure_transport_retry(browser, url, storage, fixture_route, de
             await page.locator("#article-content img").first.scroll_into_view_if_needed()
         await page.wait_for_function("document.querySelector('#article-content img')?.naturalWidth > 0")
         assert len(media) == 2 and media[0] == media[1] and reads == [detail_path]
-        assert sha256(await (await pending.value).body()).hexdigest() == digest
+        await verify_body(await pending.value)
 
         # Exercise an Original transfer with no reusable Reader image.
         await page.locator("#article-content img").first.evaluate("image => image.removeAttribute('src')")
@@ -1325,7 +1330,7 @@ async def verify_figure_transport_retry(browser, url, storage, fixture_route, de
             await page.locator("#source-review-frame img").first.scroll_into_view_if_needed()
         await page.wait_for_function("document.querySelector('#source-review-frame img')?.naturalWidth > 0")
         assert len(media) == 2 and media[0] == media[1] and reads == [detail_path, source_path]
-        assert sha256(await (await pending.value).body()).hexdigest() == digest
+        await verify_body(await pending.value)
     finally:
         await context.close()
 
