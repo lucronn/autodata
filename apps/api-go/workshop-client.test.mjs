@@ -5,6 +5,7 @@ import { runInNewContext as runVM } from 'node:vm';
 import { NavigationGeneration, awaitingArticleRewrite, processingArticle, readableArticle, readyReprojectedSource } from './workshop/article-read.mjs';
 import { pollOrder, purchaseConfiguration, quoteConfigurationLabel, readOrder, resumableCheckoutURL, sameScope, uuid, validQuote, validScope, validLibrary } from './workshop/commerce.mjs';
 import { articlePresentation, articleSearchParams, CatalogRequestError, configurationLabel, DEFAULT_COLLECTION_POLL_INTERVAL_MS, delay, filterArticles, hasSourceReference, legacyArticleBlocks, localImageURL, prioritizeReadableTitle, readCollection, requestArticleJSON, requestInitialYears, requestJSON, requestStoredSelector, selectedIndexSessionPreference, selectorLabel, sourceReferenceURL, startSavedSelectorReads, trimArticleSearch, vehicleSelectorPath } from './workshop/catalog.mjs';
+import { matchesRetainedReaderSession, retainedReaderBodyComplete } from './workshop/catalog.mjs';
 import { LOAD_STAGES, loadingProgress } from './workshop/progress.mjs';
 
 const paidPagePreferences = 'workshop-index-pages, workshop-index-live-pages';
@@ -17,6 +18,8 @@ function runInNewContext(code, context) {
   context.sameScope ??= sameScope;
   context.validScope ??= validScope;
   context.delay ??= delay;
+  context.matchesRetainedReaderSession ??= matchesRetainedReaderSession;
+  context.retainedReaderBodyComplete ??= retainedReaderBodyComplete;
   context.demoPath ??= path => path;
   context.articleSearchParams ??= articleSearchParams;
   context.trimArticleSearch ??= trimArticleSearch;
@@ -3347,13 +3350,11 @@ test('a saved route consumes its matching startup response and discards an old r
     h.context.AbortController = AbortController;
     h.context.articleRequestPath = () => detail;
     let networkCalls = 0;
-    h.context.requestArticleJSON = (path, options) => requestArticleJSON(path, {
-      ...options,
-      fetcher: options.fetcher ?? (async () => {
-        networkCalls++;
-        return new Response(JSON.stringify(body));
-      }),
-    });
+    h.context.requestArticleJSON = requestArticleJSON;
+    h.context.fetch = async () => {
+      networkCalls++;
+      return new Response(JSON.stringify(body));
+    };
     h.context.selectVehicle = async (_g, _article, options) => {
       await account.promise;
       assert.deepEqual((await options.initialRetainedReader()).data, body);
@@ -12066,7 +12067,6 @@ test('the saved reader uses the authorized configuration and can fall back on an
 
 test('a prefetched reader is accepted only with the restored session and exact article scope', async () => {
   const { createHash } = await import('node:crypto');
-  const { matchesRetainedReaderSession } = await import('./workshop/catalog.mjs');
   for (const change of ['none', 'session', 'configuration', 'article', 'legacy', 'preview', 'pending', 'absent']) {
     const retained = mediaArticle([{ type: 'paragraph', text: 'Overlapped procedure.' }], [],
       { id: routeArticle, availability: 'available' });
@@ -12075,7 +12075,6 @@ test('a prefetched reader is accepted only with the restored session and exact a
     const h = retainedReaderHarness(async () => ({
       status: 200, data: { configuration: h.configuration, article: fresh },
     }));
-    h.context.matchesRetainedReaderSession = matchesRetainedReaderSession;
     const readerSession = createHash('sha256').update(change === 'session' ? 'old' : 'csrf').digest('hex');
     const result = await h.context.loadArticle(routeArticle, h.g, {
       savedLink: true,
@@ -12103,7 +12102,7 @@ test('a rate limit on the early reader GET does not start another GET', async ()
   const h = retainedReaderHarness(() => assert.fail('duplicate rate-limited request'));
   const throttled = Object.assign(new Error('Try again later.'), { status: 429, retryAfterSeconds: 5 });
   await assert.rejects(h.context.loadArticle(routeArticle, h.g, {
-    savedLink: true, initialRetainedReader: async () => ({ retry: throttled }),
+    savedLink: true, initialRetainedReader: async () => ({ failure: throttled }),
   }), throttled);
   assert.equal(h.context.currentArticle, null);
 });

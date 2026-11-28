@@ -22,6 +22,7 @@ const {
   prioritizeReadableTitle,
   localImageURL,
   matchesRetainedReaderSession,
+  retainedReaderBodyComplete,
   readCollection,
   requestJSON,
   requestArticleJSON,
@@ -2542,7 +2543,7 @@ async function loadArticleView(id, g, order, {
         const sequence = ++order.issued;
         const verifyRetained = async (early) => {
           if (!early || !g.current() || !session.state.authenticated) return null;
-          if (early.retry) return early;
+          if (early.failure) return session.state.csrf === retainedSession ? early : null;
           const sameSession = await matchesRetainedReaderSession(early, retainedSession);
           if (sameSession && g.current() && session.state.authenticated && session.state.csrf === retainedSession &&
               early.data?.article?.id === id && matchesConfiguration(early.data?.configuration) &&
@@ -2556,7 +2557,7 @@ async function loadArticleView(id, g, order, {
         });
         response = await verifyRetained(early);
         if (!g.current() || !session.state.authenticated) return;
-        if (response?.retry) throw response.retry;
+        if (response?.failure) throw response.failure;
       }
       if (!response && readFirst) response = await requestArticleDetail(order, detailPath, readOptions);
       if (response) {
@@ -2706,11 +2707,11 @@ async function loadArticleView(id, g, order, {
   const retainedReadDelay = earlySignal && delay(retainedPrepareDelayMs, earlySignal).then(() => null);
   const retainedReadTrigger = retainedReadDelay && (pendingRetainedRead
     ? Promise.race([retainedReadDelay, pendingRetainedRead.then(response =>
-        response?.status === 200 || response?.retry ? response : retainedReadDelay)])
+        response?.status === 200 || response?.failure ? response : retainedReadDelay)])
     : retainedReadDelay);
   const earlyRead = retainedReadTrigger && retainedReadTrigger.then(async (savedResponse) => {
     if (!preparing || !g.current() || earlySignal.aborted) return;
-    if (savedResponse && (savedResponse.retry || !session.state.authenticated ||
+    if (savedResponse && (savedResponse.failure || !session.state.authenticated ||
         session.state.csrf !== retainedSession)) return;
     const response = savedResponse ?? await recoverDetail(earlySignal, true);
     if ((!preparing && !keepEarlyRead) || !g.current() || earlySignal.aborted) return;
@@ -3923,24 +3924,50 @@ async function restoreRoute(initialYears = null, {
         let initialRetainedReader = null;
         if (earlyReader) {
           const signal = AbortSignal.any([g.signal, earlyReader.signal]);
+          const restoringAccount = sessionRequest;
+          let candidateBinding = null;
+          let preparingFromLink = false;
+          let retriedReader = false;
+          const matchesRestoredSession = async () => {
+            const csrf = session.state.csrf;
+            const current = () => g.current() && session.state.authenticated && session.state.mode === "firebase" &&
+              session.state.csrf === csrf;
+            return candidateBinding && current() && await matchesRetainedReaderSession(candidateBinding, csrf) && current();
+          };
           const response = requestArticleJSON(detailPath, {
             retainedReaderSession: true, preferShortPublicationCheck: true, signal,
             headers: structuredArticleHeaders,
-            ...(startup && { fetcher: async (_path, request) => {
-              request.signal.addEventListener("abort", () => earlyReader.abort(), { once: true });
-              const reply = await startup.response;
+            fetcher: async (path, request) => {
+              if (startup) request.signal.addEventListener("abort", () => earlyReader.abort(), { once: true });
+              const reply = startup ? await startup.response : await fetch(path, request);
               request.signal.throwIfAborted();
               if (!reply) throw new TypeError("The initial article request did not return a response.");
-              return reply;
-            } }),
-          }).catch(error => error?.status === 429 || error?.retryAfterSeconds > 0 ? { retry: error } : null);
-          // An unfamiliar link may need preparation. Give a slow probe only a
-          // short window after session restoration before using that path.
+              const readerSession = reply.headers.get("Workshop-Reader-Session");
+              if (preparingFromLink || reply.status !== 200 || !reply.body || !readerSession ||
+                  reply.headers.has("Retry-After")) return reply;
+              candidateBinding = { status: reply.status, readerSession };
+              if (await retainedReaderBodyComplete(reply, request.signal)) return reply;
+              await restoringAccount;
+              if (preparingFromLink || !await matchesRestoredSession())
+                throw new TypeError("The stored article no longer matches the active session.");
+              request.signal.throwIfAborted();
+              retriedReader = true;
+              return fetch(path, request);
+            },
+          }).catch(error => {
+            const denied = retriedReader && [401, 403, 404, 410].includes(error?.status);
+            return denied || error?.status === 429 || error?.retryAfterSeconds > 0 ? { failure: error } : null;
+          });
+          // A confirmed stored response can finish in the Reader. An unfamiliar
+          // link without that confirmation still gets a short preparation window.
           initialRetainedReader = async (onPending) => {
             if (preferRetained) return response;
             const initial = await Promise.race([response, delay(100, signal).then(() => undefined)]);
-            if (initial === undefined) onPending?.(response);
-            return initial ?? null;
+            if (initial !== undefined) return initial;
+            if (await matchesRestoredSession()) return response;
+            preparingFromLink = true;
+            onPending?.(response);
+            return null;
           };
         }
         try {
