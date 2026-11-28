@@ -1820,7 +1820,12 @@ def _configured_catalog_providers(*, deepening_control: _SelectorDeepeningContro
 
 def _resolve_initial_catalog(request, control, *, on_progress=None):
     providers = _configured_catalog_providers(deepening_control=control)
-    if (on_progress is not None and request.scope == "models"
+    if request.scope == "makes" and len(providers) > 1:
+        first, *peers = providers
+        # Leave one paced dispatch interval and three seconds for a peer response.
+        first_deadline = control.deadline - control.dispatch_interval - 3
+        providers = (partial(first.resolve_catalog, provider_deadline=first_deadline), *peers)
+    elif (on_progress is not None and request.scope == "models"
         and tuple(provider.client.provider for provider in providers) == ("bankone", "banktwo")):
         bankone, banktwo = providers
         providers = (bankone, _read_preferred_models(request, banktwo, control, on_progress))
@@ -1874,6 +1879,7 @@ class _SourceCatalogProvider:
 
     def resolve_catalog(
         self, request: CatalogRequest, *, model_make=_UNLOOKED_BANKTWO_MAKE, first_model_read=None,
+        provider_deadline=None,
     ) -> Mapping[str, Any]:
         from .source_connector_client import SourceCatalogAbsence
 
@@ -1912,6 +1918,10 @@ class _SourceCatalogProvider:
                 timeout = (self.deepening_control.remaining()
                            if getattr(self.deepening_control, "initial_selector_budget", False)
                            else self.deepening_control.before_request())
+                if provider_deadline is not None:
+                    timeout = min(timeout, provider_deadline - self.deepening_control.clock())
+                    if timeout <= 0:
+                        break
                 try:
                     options = {}
                     if getattr(self.deepening_control, "initial_selector_budget", False):
@@ -1941,6 +1951,8 @@ class _SourceCatalogProvider:
                         # Deadline body errors are wrapped by the connector;
                         # classify expired/cancelled work before supplier errors.
                         self.deepening_control.remaining()
+                        if provider_deadline is not None and error.retryable:
+                            break
                     if error.status == 429:
                         raise _SelectorDeepeningStopped() from error
                     raise
@@ -2044,7 +2056,9 @@ class _SourceCatalogProvider:
             if cursor is None or cursor in seen:
                 raise ValueError("source catalog pagination did not advance")
             seen.add(cursor)
-        raise ValueError("source catalog exceeded pagination limit")
+        else:
+            raise ValueError("source catalog exceeded pagination limit")
+        return {"rows": rows, "complete": False, "provenance": provenance, "missing_scopes": [scope]}
 
 
 def _call_provider(provider: Any, request: CatalogRequest) -> Mapping[str, Any]:
