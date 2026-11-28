@@ -98,7 +98,24 @@ def _links_clear_of_figure(page, figure):
     return True
 
 
-def leading_figure_text_gap(page, number, payload, text, image_key):
+def native_pdf_layout(payload, page_count):
+    """Return measured pages in document order for a bounded native PDF."""
+    try:
+        result = subprocess.run(
+            ["pdftotext", "-f", "1", "-l", str(page_count), "-bbox-layout", "-", "-"],
+            input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=True,
+        )
+        pages = ElementTree.fromstring(result.stdout).findall(".//{*}page")
+    except (OSError, subprocess.SubprocessError, ElementTree.ParseError):
+        return {}
+    return dict(enumerate(pages, start=1)) if len(pages) == page_count else {}
+
+
+def _layout_line_text(line):
+    return " ".join(word.text or "" for word in line.findall("{*}word"))
+
+
+def leading_figure_text_gap(page, layout, text, image_key):
     """Place a single direct image above all text shown on its PDF page."""
     figure = None
 
@@ -112,7 +129,10 @@ def leading_figure_text_gap(page, number, payload, text, image_key):
 
     try:
         media = _rectangle(page.mediabox)
-        if (page.rotation != 0 or page.user_unit != 1 or page.get("/Group")
+        group = page.get("/Group")
+        if group is not None and group.get_object().get("/S") != "/Transparency":
+            return None
+        if (page.rotation != 0 or page.user_unit != 1
                 or media[:2] != (0, 0) or _rectangle(page.cropbox) != media):
             return None
         image = page["/Resources"]["/XObject"][image_key]
@@ -126,13 +146,8 @@ def leading_figure_text_gap(page, number, payload, text, image_key):
             return None
         _, _, width, height = media
         figure_bottom = height - figure[1]
-        if figure_bottom > height / 4:
+        if layout is None:
             return None
-        output = subprocess.run(
-            ["pdftotext", "-f", str(number), "-l", str(number), "-bbox-layout", "-", "-"],
-            input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=True,
-        ).stdout
-        layout, = ElementTree.fromstring(output).findall(".//{*}page")
         if (float(layout.attrib["width"]), float(layout.attrib["height"])) != (width, height):
             return None
         lines = layout.findall(".//{*}line")
@@ -144,15 +159,66 @@ def leading_figure_text_gap(page, number, payload, text, image_key):
         # Anchor the visible layer to the reading text before putting the
         # figure first. The PDF can list its columns in either order.
         first = text.splitlines()[0]
-        if any(
-            " ".join(word.text or "" for word in line.findall("{*}word")) == first
-            for line in lines
-        ):
+        if any(_layout_line_text(line) == first for line in lines):
             return 0
     except Exception:
         # Layout is optional when the PDF reader or utility cannot prove it.
         return None
     return None
+
+
+_STRUCTURED_LINE = re.compile(
+    r"^(?:\d|[•*\-–—]|(?:note|caution|warning|danger|important|notice)\b)", re.IGNORECASE,
+)
+
+
+def native_pdf_paragraph_continuations(layout, segments):
+    """Find physical line wraps whose text and order match the projection."""
+    if layout is None or len(segments) < 2:
+        return []
+
+    pairs = {}
+    for index, (previous, next_block) in enumerate(zip(segments, segments[1:]), start=1):
+        if previous.get("kind") == next_block.get("kind") == "text":
+            before, after = previous["text"], next_block["text"]
+            if not (_STRUCTURED_LINE.match(before) or _STRUCTURED_LINE.match(after)):
+                pairs.setdefault((before, after), []).append(index)
+
+    continuations = set()
+    measured = set()
+    try:
+        page_width = float(layout.attrib["width"])
+        for block in layout.findall(".//{*}block"):
+            lines = block.findall("{*}line")
+            if len(lines) < 2:
+                continue
+            boxes = [
+                _rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax"))
+                for line in lines
+            ]
+            width = max(right - left for left, _, right, _ in boxes)
+            if width < page_width * 0.55:
+                continue
+            text = [_layout_line_text(line) for line in lines]
+            for index, (before, after) in enumerate(zip(text, text[1:])):
+                positions = pairs.get((before, after))
+                if not positions or len(positions) != 1:
+                    continue
+                position, = positions
+                if position in measured:
+                    continuations.discard(position)
+                    continue
+                measured.add(position)
+                x, y, right, bottom = boxes[index]
+                next_x, next_y, _, next_bottom = boxes[index + 1]
+                line_height, next_height = bottom - y, next_bottom - next_y
+                if (abs(x - next_x) <= 0.5 and right - x >= width * 0.92
+                        and abs(line_height - next_height) <= 0.1 * line_height
+                        and 0 <= next_y - bottom <= 0.3 * line_height):
+                    continuations.add(position)
+    except (KeyError, ValueError):
+        return []
+    return sorted(continuations)
 
 
 def clipped_figure_text_gap(page, text, segments, image_key, *, step_parser=None):

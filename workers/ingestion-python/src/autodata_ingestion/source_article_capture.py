@@ -753,7 +753,7 @@ def capture_source_article(
                         keep_compact_pdf_figures=retain_compact_figures(payload.content_sha256),
                         keep_single_line_compact_figures=keep_single_line_pdf_figures,
                         keep_wordless_pdf_figures=keep_wordless_linked_pdf_figures,
-                        keep_leading_pdf_figure=ref == typed_pdf_body_ref,
+                        keep_typed_pdf_layout=ref == typed_pdf_body_ref,
                         step_parser=linked_step_parser,
                         on_native_text=native_text if native_ready is not None else None,
                         fast_png=fast_png,

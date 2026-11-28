@@ -878,7 +878,7 @@ def _adapt_pdf_resource(
     skip_blank_pages: bool = False,
     keep_single_line_compact_figures: bool = False,
     keep_wordless_pdf_figures: bool = False,
-    keep_leading_pdf_figure: bool = False,
+    keep_typed_pdf_layout: bool = False,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -889,7 +889,7 @@ def _adapt_pdf_resource(
     from .article_document import segment_plain_article_text
     from .pdf_figure_order import (
         clipped_figure_text_gap, figure_text_gaps, is_single_wordless_figure,
-        leading_figure_text_gap, normalized_native_pdf_text,
+        leading_figure_text_gap, native_pdf_layout, native_pdf_paragraph_continuations, normalized_native_pdf_text,
     )
 
     pages: list[Any] = []
@@ -927,6 +927,8 @@ def _adapt_pdf_resource(
     compact_figures: list[dict[str, Any]] = []
     compact_positions: dict[str, tuple[int, int, int]] = {}
     wordless_candidates: list[dict[str, Any]] = []
+    paragraph_continuations: dict[int, list[int]] = {}
+
     def read_pages():
         for index, page in enumerate(pages, start=1):
             try:
@@ -955,6 +957,8 @@ def _adapt_pdf_resource(
             on_native_text(tuple(page_texts))
             parallel_figures = True
 
+    layouts = native_pdf_layout(resource.payload, len(pages)) if keep_typed_pdf_layout else {}
+
     def figure_pages():
         for index, page, text in page_inputs:
             single_line = bool(text) and "\n" not in text and keep_single_line_compact_figures
@@ -967,10 +971,16 @@ def _adapt_pdf_resource(
     for index, page, text, single_line, extracted_images, page_image_keys in _pdf_page_figures(
         figure_pages(), parallel=parallel_figures, fast_png=fast_png,
     ):
+        layout = layouts.get(index)
+        segments = (
+            segment_plain_article_text(text, step_parser=step_parser)
+            if text and (layout is not None or figure_gaps is not None and extracted_images) else []
+        )
+        if joins := native_pdf_paragraph_continuations(layout, segments):
+            paragraph_continuations[index] = joins
         if extracted_images and extracted_images[0].get("_compact_pdf_figure") is True:
             [figure] = extracted_images
             if text:
-                segments = segment_plain_article_text(text, step_parser=step_parser)
                 gaps = figure_text_gaps(page, text, segments, page_image_keys, allow_single_line_figure=single_line)
                 if figure["pdf_key"] in gaps:
                     if single_line:
@@ -988,16 +998,15 @@ def _adapt_pdf_resource(
         if text:
             if (figure_gaps is not None and extracted_images and len(extracted_images) == len(page_image_keys)
                     and (keep_multiple_pdf_figures or len(extracted_images) == 1)):
-                segments = segment_plain_article_text(text, step_parser=step_parser)
                 by_key = {image["pdf_key"]: image["image_id"] for image in extracted_images if image["pdf_key"]}
                 if len(by_key) == len(extracted_images):
                     gaps = figure_text_gaps(
                         page, text, segments, page_image_keys,
                         allow_margin_images=keep_repeated_pdf_figures and keep_pdf_figures_with_margins,
                     )
-                    if not gaps and keep_leading_pdf_figure and index == 1 and len(by_key) == 1 and segments:
+                    if not gaps and layout is not None and len(by_key) == 1 and segments:
                         key, = by_key
-                        gap = leading_figure_text_gap(page, index, resource.payload, text, key)
+                        gap = leading_figure_text_gap(page, layout, text, key)
                         if gap is not None:
                             gaps[key] = gap
                     if gaps and len(gaps) < len(by_key):
@@ -1157,6 +1166,8 @@ def _adapt_pdf_resource(
     ]
     for index, text in page_texts:
         payload = {"text": text}
+        if index in paragraph_continuations:
+            payload["paragraph_continuations"] = paragraph_continuations[index]
         # Carry extracted figures on the first text page so article join sees them.
         if figure_records and index == page_texts[0][0]:
             payload["images"] = figure_records
@@ -2449,7 +2460,7 @@ def adapt_bound_pdf_embed(
     skip_blank_pages: bool = False,
     keep_single_line_compact_figures: bool = False,
     keep_wordless_pdf_figures: bool = False,
-    keep_leading_pdf_figure: bool = False,
+    keep_typed_pdf_layout: bool = False,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2465,7 +2476,7 @@ def adapt_bound_pdf_embed(
         skip_blank_pages=skip_blank_pages,
         keep_single_line_compact_figures=keep_single_line_compact_figures,
         keep_wordless_pdf_figures=keep_wordless_pdf_figures,
-        keep_leading_pdf_figure=keep_leading_pdf_figure,
+        keep_typed_pdf_layout=keep_typed_pdf_layout,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2477,7 +2488,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_pdf_figures_with_margins=False, keep_clipped_pdf_figures=False,
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
-                     keep_leading_pdf_figure=False, step_parser=None,
+                     keep_typed_pdf_layout=False, step_parser=None,
                      on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
@@ -2496,7 +2507,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             skip_blank_pages=skip_blank_pages,
             keep_single_line_compact_figures=keep_single_line_compact_figures,
             keep_wordless_pdf_figures=keep_wordless_pdf_figures,
-            keep_leading_pdf_figure=keep_leading_pdf_figure,
+            keep_typed_pdf_layout=keep_typed_pdf_layout,
             step_parser=step_parser,
             on_native_text=on_native_text,
             fast_png=fast_png,
@@ -2522,6 +2533,7 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
         if c.kind in ("document_text", "ocr_text", "image_text")
     ]
     pages: dict[int, list[dict[str, Any]]] = {}
+    paragraph_continuations: dict[int, set[int]] = {}
     unplaced = []
     images = {}
     # Native text and OCR candidates are produced in separate passes.
@@ -2529,7 +2541,11 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
         segments = segment_plain_article_text(candidate.data.get("text", ""), step_parser=step_parser)
         page = re.match(r"^page:(\d+)(?:$|:)", candidate.locator)
         if page:
-            pages.setdefault(int(page[1]), []).extend(segments)
+            page_number = int(page[1])
+            page_blocks = pages.setdefault(page_number, [])
+            if joins := candidate.data.get("paragraph_continuations"):
+                paragraph_continuations[page_number] = {len(page_blocks) + index for index in joins}
+            page_blocks.extend(segments)
         else:
             unplaced.extend(segments)
         for image in candidate.data.get("images", []):
@@ -2558,14 +2574,10 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
         text = pages[page]
         figures = page_images.get(page, [])
         gaps = {figure["image_id"]: figure_gaps.get(figure["image_id"]) for figure in figures}
+        at_gap = {}
         if figures and all(gap is not None and gap[1] == len(text) for gap in gaps.values()):
-            at_gap = {}
             for figure in sorted(figures, key=lambda f: gaps[f["image_id"]][2]):
                 at_gap.setdefault(gaps[figure["image_id"]][0], []).append(figure)
-            for index, block in enumerate(text):
-                blocks.extend(at_gap.get(index, ()))
-                blocks.append(block)
-            blocks.extend(at_gap.get(len(text), ()))
             positioned = True
             positioned_with_margins |= any(
                 images[image_id].get("_retained_pdf_figure_with_margins") is True for image_id in gaps
@@ -2579,9 +2591,14 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
             if len(figures) > 1:
                 group = [figure["image_id"] for figure in figures]
                 legacy_asset_order.append(group)
-        else:
-            blocks.extend(text)
-            blocks.extend(figures)
+        continuations = paragraph_continuations.get(page, set())
+        for index, block in enumerate(text):
+            if index in continuations and index not in at_gap:
+                blocks[-1] = {**blocks[-1], "text": blocks[-1]["text"] + " " + block["text"]}
+            else:
+                blocks.extend(at_gap.get(index, ()))
+                blocks.append(block)
+        blocks.extend(at_gap.get(len(text), ()) if at_gap else figures)
     blocks.extend(unplaced)
     return {
         "blocks": blocks,
