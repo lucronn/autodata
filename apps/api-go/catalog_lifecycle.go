@@ -67,12 +67,13 @@ func catalogArticleLifecycle(article CatalogArticle) CatalogArticle {
 		article.Availability = "unavailable"
 	}
 	if readable {
-		// Hash only immutable public projection and policy. Expiring media URLs,
-		// optional raster dimensions, and processing timestamps are excluded.
+		// Hash only immutable public projection and policy. Exclude media
+		// metadata generated for a response and processing timestamps.
 		images := append([]CatalogImage{}, article.Images...)
 		for i := range images {
 			images[i].URL = ""
 			images[i].StorageKey = ""
+			images[i].ContentSHA256 = ""
 			images[i].RasterDimensions = nil
 		}
 		steps := append([]CatalogStep(nil), article.Steps...)
@@ -82,6 +83,7 @@ func catalogArticleLifecycle(article CatalogArticle) CatalogArticle {
 				for j := range stepImages {
 					stepImages[j].URL = ""
 					stepImages[j].StorageKey = ""
+					stepImages[j].ContentSHA256 = ""
 					stepImages[j].RasterDimensions = nil
 				}
 				steps[i].Images = &stepImages

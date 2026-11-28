@@ -1477,6 +1477,12 @@ async def expect_linked_pdf(article, *, rewritten=False):
 async def expect_original_figure_continuity(page, context, origin, source_path, expected_bytes, assertions):
     from playwright.async_api import expect
 
+    # Exercise continuity during a fresh transfer after checking the decoded
+    # Reader figure and its protected response bytes.
+    reader_figure = page.locator('#article-content img[alt="Figure from page 1"]').first
+    await reader_figure.evaluate("image => image.removeAttribute('src')")
+    await expect(reader_figure).to_have_js_property('naturalWidth', 0)
+
     source = urlsplit(source_path)
     pinned_query = parse_qs(source.query)
     [revision] = pinned_query['source_revision_id']

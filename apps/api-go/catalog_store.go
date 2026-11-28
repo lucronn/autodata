@@ -332,6 +332,7 @@ type CatalogImage struct {
 	URL               string                   `json:"url,omitempty"`
 	Alt               string                   `json:"alt,omitempty"`
 	StorageKey        string                   `json:"-"`
+	ContentSHA256     string                   `json:"content_sha256,omitempty"`
 	MediaType         string                   `json:"media_type,omitempty"`
 	ImageID           string                   `json:"image_id,omitempty"`
 	Status            string                   `json:"status,omitempty"`
@@ -355,6 +356,7 @@ func (image *CatalogImage) UnmarshalJSON(data []byte) error {
 	}
 	decoded.publicImage.FigureLayout = parseCatalogFigureLayout(decoded.FigureLayout)
 	decoded.publicImage.RasterDimensions = parseCatalogRasterDimensions(decoded.RasterDimensions)
+	decoded.publicImage.ContentSHA256 = ""
 	*image = CatalogImage(decoded.publicImage)
 	image.StorageKey = decoded.StorageKey
 	image.ImageID = publicCatalogAssetID(image.ImageID)
