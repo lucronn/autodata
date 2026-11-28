@@ -628,6 +628,9 @@ async function loadOptions(name, g, desired = "", initial = null, {
   const cached = cachedSelector(path);
   const choice = (item) => String(item.id ?? item.year) === desired;
   const label = name === "configuration" ? "engine / trim" : name;
+  const parentMarketUnverified = name === "configuration" && !desired && ["make", "model"].some(parent =>
+    rows[parent]?.some(item => item.id === $(parent).value && item.market_unverified === true));
+  const enginePrompt = "Choose an engine or trim to check U.S. repair coverage.";
   const stopWithChoices = name !== "configuration" && !desired;
   const groupNames = name === "configuration" && !desired ? groupedModelNames() : null;
   let modelAlternatives = groupedModelChoices(groupNames);
@@ -666,11 +669,12 @@ async function loadOptions(name, g, desired = "", initial = null, {
     if (!(data.hydrating || data.discovering)) return;
     if (modelAlternatives && !hasChoices) return;
     const drivetrainChoices = !hasChoices && suggestDrivetrains ? drivetrainModelChoices() : null;
-    const message = drivetrainChoices
+    let message = drivetrainChoices
       ? "Checking engines and trims. You can choose a drivetrain-specific model."
       : hasChoices ? `More ${label} choices are loading. You can choose an available option.`
       : reference ? "Checking repair coverage for this vehicle…"
       : data.items.length ? "Checking sources for a verified engine or trim…" : `Loading ${label} choices…`;
+    if (hasChoices && parentMarketUnverified) message = `More engine or trim choices are loading. ${enginePrompt}`;
     if (message === loadingStatus) return;
     loadingStatus = message;
     status(message, { busy: !data.items.length || Boolean(drivetrainChoices), cancelable: true,
@@ -826,6 +830,10 @@ async function loadOptions(name, g, desired = "", initial = null, {
       status("No verified engine or trim is available for this vehicle. Choose another vehicle.");
       return;
     }
+    if (parentMarketUnverified && result.items.length) {
+      status(enginePrompt);
+      return;
+    }
   }
   status(
     result.items.length
@@ -844,8 +852,19 @@ async function loadOptions(name, g, desired = "", initial = null, {
 function retryPicker(name) {
   const path = selectorPath(name);
   const retry = () => {
-    if (selectorPath(name) === path)
-      return operation((g) => loadOptions(name, g, "", null, { retry }), retry);
+    if (selectorPath(name) !== path) return;
+    const button = $("retry");
+    const restoreFocus = document.activeElement === button;
+    const pending = operation((g) => loadOptions(name, g, "", null, { retry }), retry);
+    const generation = viewGeneration;
+    if (!restoreFocus) return pending;
+    return pending.then(() => {
+      if (!generation.current() || document.activeElement !== document.body) return;
+      const select = $(name);
+      const next = !select.disabled && pickerHasChoices(name, rows[name])
+        ? select : button.hidden ? $("vehicle-picker") : button;
+      next.focus({ preventScroll: true });
+    });
   };
   return retry;
 }
@@ -4077,8 +4096,13 @@ async function restoreRoute(initialYears = null, {
         const configuration = rows.configuration.find(
           (item) => item.id === $("configuration").value,
         );
-        if (params.has("region") && configuration?.region !== exact.region)
-          throw new Error("This saved vehicle choice is unavailable in the selected region.");
+        if (params.has("region") && configuration?.region !== exact.region) {
+          const message = "This saved vehicle choice is unavailable in the selected region.";
+          if (configuration?.region !== "US") throw new Error(message);
+          $("configuration").value = "";
+          status(`${message} Choose an available U.S. engine or trim.`, { error: true });
+          return;
+        }
         vehicle = configuration;
         await selectVehicle(g, articleID, indexOptions);
       } finally {
@@ -4192,13 +4216,24 @@ $("search").addEventListener("keydown", (event) => {
   scheduleArticleSearch({ immediate: true });
 });
 $("retry").addEventListener("click", () => retryAction?.());
-$("cancel").addEventListener("click", () => {
+$("cancel").addEventListener("click", (event) => {
   const retry = retryOnCancelAction ?? (() => restoreRoute());
+  const restoreFocus = retryOnCancelAction && document.activeElement === event.currentTarget;
   navigation.clear();
   cancelPickerRefreshes();
   status("Loading stopped. You can try again.", {
     retry,
   });
+  if (restoreFocus) {
+    const button = $("retry");
+    // Enter held on Cancel must not also activate the newly focused retry.
+    const ignoreHeldEnter = key => {
+      if (key.key === "Enter" && key.repeat) key.preventDefault();
+    };
+    button.addEventListener("keydown", ignoreHeldEnter);
+    button.addEventListener("blur", () => button.removeEventListener("keydown", ignoreHeldEnter), { once: true });
+    button.focus({ preventScroll: true });
+  }
 });
 function openOriginal(focusSource) {
   const g = viewGeneration;
