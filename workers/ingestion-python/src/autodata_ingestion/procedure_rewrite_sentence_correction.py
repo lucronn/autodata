@@ -16,6 +16,8 @@ from .procedure_rewrite_recovery import _PART, _REFERENCE, _equivalent_wording, 
 
 
 SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v1"
+STANDALONE_NOTE_CORRECTION_METHOD = "source-bound-sentence-correction-v2"
+SENTENCE_CORRECTION_METHODS = (SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD)
 SENTENCE_RECOVERY_METHOD = "source-bound-sentence-recovery-v1"
 SENTENCE_INSTRUCTION_RECOVERY_METHOD = "source-bound-sentence-recovery-v2"
 SENTENCE_TOOL_RECOVERY_METHOD = "source-bound-sentence-recovery-v3"
@@ -90,6 +92,14 @@ _FINGER_TIGHT_OIL_PAN = re.compile(
 _COPY_REJECTIONS = {"REWRITE_UNCHANGED", "REWRITE_PROSE_TOO_SIMILAR"}
 
 
+def first_draft_sentence_correction_method(source, prompt_version):
+    if auto._keeps_authored_note_labels(prompt_version) and auto._standalone_note_labels(
+        full.prose_slots(source, include_cell_blocks=True)
+    ):
+        return STANDALONE_NOTE_CORRECTION_METHOD
+    return SENTENCE_CORRECTION_METHOD
+
+
 def _statement_facts(text):
     return {
         "action_words": [match.group() for match in auto._action_matches(text)],
@@ -137,9 +147,9 @@ def _bound_wording(source, wording):
             and _preserves_conditional_installation(source, wording))
 
 
-def _request(payload, complete_json, exchanges):
+def _request(payload, complete_json, exchanges, *, correction_method):
     prompt = json.dumps({
-        "method": SENTENCE_CORRECTION_METHOD,
+        "method": correction_method,
         "response_shape": {"rewrites": [{"slot": "integer", "candidates": ["string"] * _ALTERNATIVES}]},
         **payload,
     }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -156,7 +166,7 @@ def _request(payload, complete_json, exchanges):
     return reply
 
 
-def _correct_passages(source, slots, draft, failures, complete_json, exchanges):
+def _correct_passages(source, slots, draft, failures, complete_json, exchanges, *, correction_method):
     indices = list(failures)
     passages = []
     for number, index in enumerate(indices, 1):
@@ -175,7 +185,7 @@ def _correct_passages(source, slots, draft, failures, complete_json, exchanges):
             "Keep all components, directions, conditions, reasons, alternatives, warnings, and action order.",
             "Preserve the force of each imperative, prohibition, and condition. Introduce no facts or procedures.",
         ],
-    }, complete_json, exchanges)
+    }, complete_json, exchanges, correction_method=correction_method)
     alternatives = _variants(reply, [None] * len(indices), _ALTERNATIVES)
     proposals = []
     for index, variants in zip(indices, alternatives, strict=True):
@@ -279,7 +289,7 @@ def _combined_options(original, options):
     return [wording for wording in combined if _bound_wording(original, wording)]
 
 
-def _correct_sentences(source, slots, draft, failures, complete_json, exchanges, *, recover=False):
+def _correct_sentences(source, slots, draft, failures, complete_json, exchanges, *, recover, correction_method):
     groups, texts, literals, statements = [], [], [], []
     for index in failures:
         pieces = _sentences(slots[index]["text"])
@@ -306,7 +316,7 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
             "Copy all [TOKENn] markers once in order, with the original action or component.",
             "Introduce no new procedures or facts.",
         ],
-    }, complete_json, exchanges)
+    }, complete_json, exchanges, correction_method=correction_method)
     variants = _statement_variants(reply, texts, literals)
     options = [_statement_options(text, rows) for text, rows in zip(texts, variants, strict=True)]
     recovery = {}
@@ -328,11 +338,12 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
     return recovery
 
 
-def correct_sentence_draft(source, previous, *, complete_json, model_call_budget, preserve_notes=False):
+def correct_sentence_draft(source, previous, *, complete_json, model_call_budget, preserve_notes=False,
+                           correction_method=SENTENCE_CORRECTION_METHOD):
     """Keep valid retained prose and correct failed passages with at most two calls."""
     return _correct_sentence_draft(
         source, previous, complete_json=complete_json, model_call_budget=model_call_budget,
-        preserve_notes=preserve_notes,
+        preserve_notes=preserve_notes, correction_method=correction_method,
     )
 
 
@@ -343,22 +354,33 @@ def _validate_sentence_draft(source, slots, draft, version):
     return document, error_code
 
 
-def _correct_sentence_draft(source, previous, *, complete_json, model_call_budget, recover=False, preserve_notes=False):
+def _correct_sentence_draft(source, previous, *, complete_json, model_call_budget, recover=False, preserve_notes=False,
+                            correction_method=SENTENCE_CORRECTION_METHOD):
     if type(model_call_budget) is not int or not 1 <= model_call_budget <= MAX_SENTENCE_CORRECTION_CALLS:
         raise ValueError("REWRITE_CORRECTION_BUDGET_INVALID")
-    version, slots, draft = _initial_draft(source, previous, preserve_notes=preserve_notes)
+    if correction_method not in SENTENCE_CORRECTION_METHODS or (
+        correction_method == STANDALONE_NOTE_CORRECTION_METHOD and not preserve_notes
+    ):
+        raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
+    version, slots, draft = _initial_draft(
+        source, previous, preserve_notes=preserve_notes,
+        retain_standalone_notes=correction_method == STANDALONE_NOTE_CORRECTION_METHOD,
+    )
     exchanges = []
     recovery = {}
     failures = _remaining_passage_errors(source, slots, draft)
     if failures:
-        _correct_passages(source, slots, draft, failures, complete_json, exchanges)
+        _correct_passages(source, slots, draft, failures, complete_json, exchanges, correction_method=correction_method)
         if model_call_budget == MAX_SENTENCE_CORRECTION_CALLS:
             failures = _remaining_passage_errors(source, slots, draft)
             if failures:
-                recovery = _correct_sentences(source, slots, draft, failures, complete_json, exchanges, recover=recover)
+                recovery = _correct_sentences(
+                    source, slots, draft, failures, complete_json, exchanges, recover=recover,
+                    correction_method=correction_method,
+                )
     document, error_code = _validate_sentence_draft(source, slots, draft, version)
     evidence = {
-        "method": SENTENCE_CORRECTION_METHOD, "input_hash": digest_json(source),
+        "method": correction_method, "input_hash": digest_json(source),
         "guard_version": version, "prior_response_hash": digest_json(previous),
         "model_call_budget": model_call_budget, "exchanges": exchanges, "draft_hash": digest_json(draft),
     }
@@ -373,23 +395,27 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
     return CorrectionResult(draft, document, error_code, evidence)
 
 
-def recover_sentence_correction(source, previous, *, model_call_budget, attempts, preserve_notes=False):
+def recover_sentence_correction(source, previous, *, model_call_budget, attempts, preserve_notes=False,
+                                correction_method=SENTENCE_CORRECTION_METHOD):
     """Replay the terminal draft and reframe proven wiring explanations without dispatch."""
     def recover(source, previous, **options):
-        return _correct_sentence_draft(source, previous, recover=True, **options)
+        return _correct_sentence_draft(source, previous, recover=True, correction_method=correction_method, **options)
 
     return _replay_transcript(recover, source, previous, model_call_budget=model_call_budget, attempts=attempts,
                               preserve_notes=preserve_notes)
 
 
-def recover_numbered_sentence_instructions(source, previous, *, model_call_budget, attempts, preserve_notes=False):
+def recover_numbered_sentence_instructions(source, previous, *, model_call_budget, attempts, preserve_notes=False,
+                                          correction_method=SENTENCE_CORRECTION_METHOD):
     """Finish recognized diagram instructions using the exact saved correction."""
     baseline = recover_sentence_correction(
         source, previous, model_call_budget=model_call_budget, attempts=attempts, preserve_notes=preserve_notes,
+        correction_method=correction_method,
     )
     return _recover_sentence_passages(
         source, previous, baseline, preserve_notes=preserve_notes, errors=_COPY_REJECTIONS,
         equivalent=_instruction_equivalent, method=SENTENCE_INSTRUCTION_RECOVERY_METHOD,
+        correction_method=correction_method,
     )
 
 
@@ -402,15 +428,18 @@ def _tool_installation_equivalent(statement):
     return None
 
 
-def recover_tool_installation_sentence(source, previous, *, model_call_budget, attempts, preserve_notes=False):
+def recover_tool_installation_sentence(source, previous, *, model_call_budget, attempts, preserve_notes=False,
+                                       correction_method=SENTENCE_CORRECTION_METHOD):
     """Keep the authored tool, figure reference and installation target."""
     baseline = recover_numbered_sentence_instructions(
         source, previous, model_call_budget=model_call_budget, attempts=attempts, preserve_notes=preserve_notes,
+        correction_method=correction_method,
     )
     return _recover_sentence_passages(
         source, previous, baseline, preserve_notes=preserve_notes,
         errors=_COPY_REJECTIONS | {"REWRITE_ACTION_MUTATION"},
         equivalent=_tool_installation_equivalent, method=SENTENCE_TOOL_RECOVERY_METHOD,
+        correction_method=correction_method,
     )
 
 
@@ -443,23 +472,30 @@ def _service_procedure_equivalent(statement):
     return None
 
 
-def recover_service_procedure_sentences(source, previous, *, model_call_budget, attempts, preserve_notes=False):
+def recover_service_procedure_sentences(source, previous, *, model_call_budget, attempts, preserve_notes=False,
+                                        correction_method=SENTENCE_CORRECTION_METHOD):
     """Recast held service steps with the same actions, tools and manual references."""
     baseline = recover_tool_installation_sentence(
         source, previous, model_call_budget=model_call_budget, attempts=attempts, preserve_notes=preserve_notes,
+        correction_method=correction_method,
     )
     return _recover_sentence_passages(
         source, previous, baseline, preserve_notes=preserve_notes,
         errors=_COPY_REJECTIONS | {"REWRITE_ACTION_MUTATION", "REWRITE_DIRECTION_MUTATION"},
         equivalent=_service_procedure_equivalent, method=SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD,
+        correction_method=correction_method,
     )
 
 
-def _recover_sentence_passages(source, previous, baseline, *, preserve_notes, errors, equivalent, method):
+def _recover_sentence_passages(source, previous, baseline, *, preserve_notes, errors, equivalent, method,
+                               correction_method):
     if baseline.document is not None:
         return baseline
 
-    version, slots, _ = _initial_draft(source, previous, preserve_notes=preserve_notes)
+    version, slots, _ = _initial_draft(
+        source, previous, preserve_notes=preserve_notes,
+        retain_standalone_notes=correction_method == STANDALONE_NOTE_CORRECTION_METHOD,
+    )
     draft = baseline.response
     indices, proposals = [], []
     for index, error in _remaining_passage_errors(source, slots, draft).items():

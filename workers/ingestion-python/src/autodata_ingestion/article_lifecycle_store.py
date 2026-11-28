@@ -707,10 +707,12 @@ def _require_source_bound_rewrite_rights(cur, job, article):
                 raise ValueError("SOURCE_BOUND_REWRITE_BINDING_INVALID") from None
         if marker_version == 2 and ("correction_method" in marker or "first_draft_observation_id" in marker):
             from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
-            from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHOD
+            from .procedure_rewrite_sentence_correction import (
+                SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD,
+            )
             method = marker.get("correction_method")
-            if (method not in (SENTENCE_CORRECTION_METHOD, ARCHIVED_FIRST_DRAFT_METHOD)
-                or (method == ARCHIVED_FIRST_DRAFT_METHOD and "first_draft_observation_id" not in marker)):
+            if (method not in (SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD, ARCHIVED_FIRST_DRAFT_METHOD)
+                or (method != SENTENCE_CORRECTION_METHOD and "first_draft_observation_id" not in marker)):
                 raise ValueError("SOURCE_BOUND_REWRITE_BINDING_INVALID")
             try:
                 prior_id = UUID(marker["prior_job_id"])
@@ -809,6 +811,10 @@ _CORRECTION_SERVER = "server-source-bound-correction"
 def _bound_correction_draft(cur, job, document, *, lock_archive=False):
     from .procedure_rewrite_auto import _keeps_authored_note_labels
     from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
+    from .procedure_rewrite_sentence_correction import (
+        MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHODS,
+        STANDALONE_NOTE_CORRECTION_METHOD, first_draft_sentence_correction_method,
+    )
     from .source_job_persistence import source_bound_correction_prior_attempt
 
     checkpoint = job["checkpoint"]
@@ -854,8 +860,8 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
     elif not 1 <= budget <= MAX_CORRECTION_CALLS or "archived_recovery" in binding:
         raise ValueError(_CORRECTION_EVIDENCE_INVALID)
     elif "correction_method" in binding or first_draft:
-        from .procedure_rewrite_sentence_correction import MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD
-        if method != SENTENCE_CORRECTION_METHOD or budget > MAX_SENTENCE_CORRECTION_CALLS:
+        allowed = SENTENCE_CORRECTION_METHODS if first_draft else (SENTENCE_CORRECTION_METHOD,)
+        if method not in allowed or budget > MAX_SENTENCE_CORRECTION_CALLS:
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
     try:
         prior_id = UUID(binding["prior_job_id"])
@@ -904,6 +910,9 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
     if (binding.get("prior_attempt_id") != str(attempt["rewrite_attempt_id"])
         or binding.get("prior_response_hash") != attempt["response_hash"]
         or (first_draft and binding["first_draft_observation_id"] != str(observation_id))):
+        raise ValueError(_CORRECTION_EVIDENCE_INVALID)
+    if (method == STANDALONE_NOTE_CORRECTION_METHOD
+        and method != first_draft_sentence_correction_method(document, attempt["guard_version"])):
         raise ValueError(_CORRECTION_EVIDENCE_INVALID)
     if bankone_archive is not None:
         from .bankone_first_draft_structure import validate_bankone_structure
