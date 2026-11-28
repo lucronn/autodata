@@ -347,11 +347,27 @@
           if (stylesheet.id !== 'workshop-styles') return;
           document.removeEventListener('load', stylesheetSettled, true);
           document.removeEventListener('error', stylesheetSettled, true);
-          if (event.type === 'error') {
-            const retry = new URL(stylesheet.href);
-            retry.searchParams.set('stylesheet-retry', '1');
-            stylesheet.href = retry.href;
-          }
+          if (event.type !== 'error') return;
+
+          // Keep the document readable while the full stylesheet is retried.
+          const fallback = document.createElement('style');
+          fallback.id = 'workshop-styles-fallback';
+          fallback.textContent = `
+            .reader { overflow-wrap: anywhere; }
+            .article-content p, .source-review-frame pre { white-space: pre-wrap; }
+            .article-content figure { margin-inline: 0; }
+            .article-content img { max-inline-size: 100%; block-size: auto; }
+            .table-scroll, .figure-viewport { overflow: auto; max-inline-size: 100%; }
+            @media screen {
+              #reader[data-reading-original="true"]:has(#article-reference[open])
+              :is(#article-content, #open-original) { display: none; }
+            }
+          `;
+          document.head.append(fallback);
+          stylesheet.addEventListener('load', () => fallback.remove(), { once: true });
+          const retry = new URL(stylesheet.href);
+          retry.searchParams.set('stylesheet-retry', '1');
+          stylesheet.href = retry.href;
         }
         document.addEventListener('load', stylesheetSettled, true);
         document.addEventListener('error', stylesheetSettled, true);
