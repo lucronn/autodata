@@ -1222,7 +1222,9 @@ async def verify_public_demo_read(browser, fixture, configuration, article, expe
                 requests.append(url.path)
             if url.path == alias:
                 assert not url.query and route.request.method == "GET"
-                assert headers["prefer"] == "workshop-short-publication-check, workshop-demo-fitment"
+                assert headers["prefer"] == (
+                    "workshop-short-publication-check, workshop-demo-fitment, workshop-preload-lead-image"
+                )
                 if lane == "unavailable":
                     await route.fulfill(status=404, content_type="text/plain", body="Route unavailable")
                     return
@@ -1315,6 +1317,8 @@ async def verify_figure_transport_retry(browser, url, storage, fixture_route, de
         assert len(media) == 2 and media[0] == media[1] and reads == [detail_path]
         assert sha256(await (await pending.value).body()).hexdigest() == digest
 
+        # Exercise an Original transfer with no reusable Reader image.
+        await page.locator("#article-content img").first.evaluate("image => image.removeAttribute('src')")
         media.clear()
         async with page.expect_response(image_response) as pending:
             await page.locator("#open-original").click()
@@ -1322,6 +1326,47 @@ async def verify_figure_transport_retry(browser, url, storage, fixture_route, de
         await page.wait_for_function("document.querySelector('#source-review-frame img')?.naturalWidth > 0")
         assert len(media) == 2 and media[0] == media[1] and reads == [detail_path, source_path]
         assert sha256(await (await pending.value).body()).hexdigest() == digest
+    finally:
+        await context.close()
+
+
+async def verify_loaded_figure_reuse(browser, entry, storage, detail, digest, engine):
+    context = await browser.new_context(ignore_https_errors=True, service_workers="block", storage_state=storage)
+    detail_path = urlsplit(detail).path
+    media = []
+    try:
+        page = await context.new_page()
+        async with page.expect_response(lambda response: urlsplit(response.url).path == detail_path) as pending:
+            assert (await page.goto(entry, wait_until="commit")).ok
+        reader = await pending.value
+        assert reader.ok and (await reader.json())["article"]["images"][0]["content_sha256"] == digest
+        image = page.locator("#article-content img").first
+        loaded_url = await image.evaluate("async image => { await image.decode(); return image.currentSrc; }")
+
+        def observe_media(request):
+            if request.method == "GET" and urlsplit(request.url).path.startswith("/v1/catalog/images/v2."):
+                media.append(request)
+
+        page.on("request", observe_media)
+        started = time.monotonic()
+        async with page.expect_response(lambda response: urlsplit(response.url).path == detail_path + "/source") as pending:
+            await page.locator("#open-original").click()
+        original = await pending.value
+        assert original.ok and "no-store" in original.headers["cache-control"]
+        data = await original.json()
+        assert data["images"][0]["content_sha256"] == digest
+        assert urljoin(entry, data["images"][0]["url"]) != loaded_url
+        figure = page.locator("#source-review-frame img").first
+        assert await figure.evaluate("async image => { await image.decode(); return image.currentSrc; }") == loaded_url
+        assert not media
+        elapsed = round((time.monotonic() - started) * 1000)
+        asset = await context.request.get(loaded_url)
+        assert asset.ok and sha256(await asset.body()).hexdigest() == digest
+        print("WORKSHOP_ORIGINAL_FIGURE_REUSE " + json.dumps({
+            "engine": engine, "headed": True, "original_ms": elapsed,
+            "revision": os.environ["AUTODATA_R3_CANDIDATE_SHA"],
+            "fresh_original_read": True, "additional_media_gets": len(media), "exact_bytes": True,
+        }), flush=True)
     finally:
         await context.close()
 
@@ -1791,6 +1836,8 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 assert rendered.index("Do not reuse the seal.") < rendered.index("Take off the pump.") < rendered.index("Fit the replacement unit.")
                 figure_step = "(node) => node.closest('.procedure-step, li')?.textContent ?? ''"
                 assert "Take off the pump." in await image.evaluate(figure_step)
+                # Hold a fresh Original transfer for the geometry check.
+                await image.evaluate("image => image.removeAttribute('src')")
                 media_gate = asyncio.Event()
                 await page.locator("#open-original").click()
                 await expect(page.locator("#source-review-frame")).to_contain_text("Remove the pump.")
@@ -1802,6 +1849,10 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 assert "Remove the pump." in await source_image.evaluate(figure_step)
                 original_image = await owner.request.get(await source_image.evaluate("(img) => img.currentSrc"))
                 assert original_image.ok and sha256(await original_image.body()).hexdigest() == cold_index["figure_sha"]
+                if scope.get("retry_workshop_entry"):
+                    await verify_loaded_figure_reuse(
+                        browser, page.url, await owner.storage_state(), detail, cold_index["figure_sha"], engine,
+                    )
                 async def wait_complete():
                     for _ in range(150):
                         with cold_index["repository"].connect() as conn:

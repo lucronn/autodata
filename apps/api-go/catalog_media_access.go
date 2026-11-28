@@ -144,6 +144,7 @@ func (s *Server) rewritePaidCatalogImages(images []CatalogImage, assets map[paid
 	for i := range images {
 		image := &images[i]
 		image.URL = ""
+		image.ContentSHA256 = ""
 		image.RasterDimensions = nil
 		image.ID = publicCatalogAssetID(image.ID)
 		image.ImageID = publicCatalogAssetID(image.ImageID)
@@ -163,6 +164,9 @@ func (s *Server) rewritePaidCatalogImages(images []CatalogImage, assets map[paid
 			assets[key] = asset
 		}
 		image.URL = asset.url
+		// The localized object key is content-addressed and validated when
+		// its authorized URL is issued.
+		image.ContentSHA256 = key.objectKey[strings.LastIndexByte(key.objectKey, '/')+1:]
 		image.RasterDimensions = asset.dimensions
 	}
 }

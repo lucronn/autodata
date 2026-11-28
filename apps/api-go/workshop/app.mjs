@@ -1717,10 +1717,12 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
       size.hidden = true;
       size.textContent = "";
       if ("fullSize" in viewport.dataset) setFullSize(false);
-      if (g.current() && (!event.isTrusted || !retryInterruptedFigure(g, img)))
+      if (g.current() && !useOriginalFigureURL(img) && (!event.isTrusted || !retryInterruptedFigure(g, img)))
         void renewMedia(g, img);
     });
-    if (figures) figures.push({ img, url });
+    if (figures) figures.push({
+      img, url, digest: /^[a-f0-9]{64}$/.test(image.content_sha256) ? image.content_sha256 : null,
+    });
     else img.src = url;
     if (layout) {
       const placement = element("div", undefined, "positioned-figure");
@@ -1745,7 +1747,17 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
   parent.append(figure);
 }
 const figureWatches = new WeakMap();
+const originalFigureURLs = new WeakMap();
 const figureLoadTimeout = 8_000;
+function useOriginalFigureURL(img) {
+  const url = originalFigureURLs.get(img);
+  if (!url) return false;
+  originalFigureURLs.delete(img);
+  img.src = url;
+  figureWatches.get(img)?.arm();
+  return true;
+}
+
 function retryInterruptedFigure(g, img) {
   if (!img.isConnected || !img.src || img.dataset.transportRetried || img.dataset.replacement) return false;
   const url = img.src;
@@ -1785,7 +1797,7 @@ function watchFigureLoads(figures, g) {
         clear();
         if (!watch.visible || !g.current() || !img.isConnected || img.complete) return;
         timer = setTimeout(() => {
-          if (!img.complete) void renewMedia(g, img, true);
+          if (!img.complete && !useOriginalFigureURL(img)) void renewMedia(g, img, true);
         }, figureLoadTimeout);
       },
     };
@@ -1812,20 +1824,32 @@ function watchFigureLoads(figures, g) {
   return stop;
 }
 
-function startArticleFigures(figures, g) {
+function startArticleFigures(figures, g, loadedReader = null) {
   if (!figures.length) return null;
   const loadNearViewport = new Set(figures.map(({ url }) => url)).size >= 7;
-  for (const { img, url } of figures) {
+  const loaded = new Map();
+  if (loadedReader?.signal === g.signal) {
+    for (const { img, digest } of loadedReader.figures) {
+      if (digest && img.isConnected && img.complete && img.naturalWidth && img.currentSrc)
+        loaded.set(digest, img.currentSrc);
+    }
+  }
+  for (const { img, url, digest } of figures) {
     if (loadNearViewport) {
       img.loading = img === figures[0].img ? "eager" : "lazy";
       img.dataset.figurePending = "";
       img.addEventListener("load", () => { delete img.dataset.figurePending; }, { once: true });
     }
-    img.src = url;
+    const previousURL = loaded.get(digest);
+    if (previousURL && previousURL !== url) {
+      originalFigureURLs.set(img, url);
+      img.addEventListener("load", () => originalFigureURLs.delete(img), { once: true });
+    }
+    img.src = previousURL || url;
   }
   const stopWatching = watchFigureLoads(figures, g);
   return {
-    figures, printing: null, imagesRefreshedAt: Date.now(),
+    figures, signal: g.signal, printing: null, imagesRefreshedAt: Date.now(),
     stopWatching() {
       stopWatching?.();
       this.printing?.abort();
@@ -2850,6 +2874,7 @@ function refreshPendingFigures(view, images, failed = null) {
   for (const { img } of pending) {
     const url = localImageURL(images.get(img.dataset.assetId)?.url, location.origin, { authMode: session.state.mode });
     if (!url || img.src === url) continue;
+    originalFigureURLs.delete(img);
     delete img.dataset.replacement;
     img.src = url;
     figureWatches.get(img)?.arm();
@@ -2947,7 +2972,10 @@ async function loadSource(value, g, blockID = null, { focusSource = false, force
       else fragment.append(element("p", "Stored source is unavailable."));
       sourceFigureLoads?.stopWatching?.();
       $("source-review-frame").replaceChildren(fragment);
-      sourceFigureLoads = figures ? startArticleFigures(figures, g) : null;
+      // The freshly authorized Original can use an identical figure already
+      // displayed in this navigation. Keep its own URL for a fresh transfer.
+      const sameSource = returned.searchParams.get("source_revision_id") === currentArticle.source_revision_id;
+      sourceFigureLoads = figures ? startArticleFigures(figures, g, sameSource ? deferredArticleFigures : null) : null;
       mountedSource = stable ? {
         key, signal: g.signal, articleRevision: renderedRevision, revision, assets, targets, figures,
         imagesRefreshedAt: Date.now(),
