@@ -344,6 +344,7 @@
       (() => {
         let fallback;
         let stylesheetDeadline;
+        let savedReader = false;
         function showStylesheetFallback() {
           if (fallback) return;
           fallback = document.createElement('style');
@@ -378,10 +379,15 @@
             return;
           }
           showStylesheetFallback();
-          stylesheet.addEventListener('load', () => showFullStylesheet(stylesheet), { once: true });
           const retry = new URL(stylesheet.href);
           retry.searchParams.set('stylesheet-retry', '1');
-          stylesheet.href = retry.href;
+          // Set the media before inserting the replacement so the retry can
+          // download while the saved Reader paints with its fallback layout.
+          const retryLink = savedReader ? stylesheet.cloneNode() : stylesheet;
+          if (savedReader) retryLink.media = 'not all';
+          retryLink.addEventListener('load', () => showFullStylesheet(retryLink), { once: true });
+          retryLink.href = retry.href;
+          if (savedReader) stylesheet.replaceWith(retryLink);
         }
         document.addEventListener('load', stylesheetSettled, true);
         document.addEventListener('error', stylesheetSettled, true);
@@ -397,14 +403,17 @@
         const savedLibrary = params.get('view') === 'library' && params.get('demo') !== '1';
         const savedRead = !params.has('order') && (savedScope || savedLibrary) &&
           ['configuration', 'region', 'article', 'view', 'demo'].every(key => params.getAll(key).length <= 1);
-        if (article && savedScope && savedRead && !savedLibrary) {
+        savedReader = Boolean(article && savedScope && savedRead && !savedLibrary);
+        if (savedReader) {
+          // Keep the Reader contained if the browser unblocks paint before
+          // delivering the stylesheet's error event.
+          showStylesheetFallback();
           stylesheetDeadline = setTimeout(() => {
             const stylesheet = document.getElementById('workshop-styles');
             if (!stylesheet) return;
-            showStylesheetFallback();
             // Let the versioned request finish without holding the Reader paint.
             stylesheet.media = 'not all';
-          }, 1200);
+          }, 500);
         }
         const checkoutReturn = params.size === 1 && uuid(params.get('order'));
 
