@@ -27,6 +27,7 @@ var catalogDiscoveryInstance = rand.Text()
 // Discovery status is supplementary to stored catalog rows. Bound its
 // database read so it can't keep otherwise usable data waiting indefinitely.
 const catalogStatusReadTimeout = 250 * time.Millisecond
+const catalogConfigurationWaitDuration = 1300 * time.Millisecond
 const ownedIndexStatusReadTimeout = 25 * time.Millisecond
 const catalogDemoReadableIndexPreference = "workshop-demo-readable-index"
 const catalogDemoFitmentPreference = "workshop-demo-fitment"
@@ -53,9 +54,10 @@ type CatalogModelsResponse struct {
 	CatalogHydrationResponse
 }
 type CatalogConfigurationsResponse struct {
-	Version     string                 `json:"version"`
-	Items       []CatalogConfiguration `json:"items"`
-	Discovering bool                   `json:"discovering,omitempty"`
+	Version       string                 `json:"version"`
+	Items         []CatalogConfiguration `json:"items"`
+	Discovering   bool                   `json:"discovering,omitempty"`
+	HydrationWait bool                   `json:"hydration_wait,omitempty"`
 	CatalogHydrationResponse
 }
 type CatalogArticlesResponse struct {
@@ -211,6 +213,18 @@ func (s *Server) listCatalogConfigurations(response http.ResponseWriter, request
 		"model": modelName, "region": catalogRegion(request),
 	}
 	storedOnly := catalogStoredSelector(request)
+	if storedOnly && request.URL.Query().Get("wait_for_hydration") == "1" {
+		if job := s.catalogHydrationCompletion(payload); job != nil {
+			timer := time.NewTimer(catalogConfigurationWaitDuration)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-job:
+			case <-request.Context().Done():
+				return
+			}
+		}
+	}
 	// Check before reading the rows. In-flight work can finish and persist rows
 	// while this request is reading, in which case another stored read is safe.
 	running := s.catalogHydrationRunning(payload)
@@ -245,6 +259,7 @@ func (s *Server) listCatalogConfigurations(response http.ResponseWriter, request
 	s.cacheCompleteCatalogSelector(response, request, scopeComplete && usable && !running)
 	writeJSON(response, http.StatusOK, CatalogConfigurationsResponse{
 		Version: "v1", Items: items, Discovering: usable && !scopeComplete && running,
+		HydrationWait: !usable && running,
 		CatalogHydrationResponse: CatalogHydrationResponse{
 			Complete: scopeComplete, Hydrating: !usable && running, DiscoveryInstance: discoveryInstance,
 		},
@@ -880,18 +895,23 @@ func catalogRegion(request *http.Request) string {
 }
 
 func (s *Server) catalogHydrationRunning(payload map[string]any) bool {
+	return s.catalogHydrationCompletion(payload) != nil
+}
+
+func (s *Server) catalogHydrationCompletion(payload map[string]any) <-chan struct{} {
 	if s.ingestionClient == nil {
-		return false
+		return nil
 	}
 	key, _, err := catalogHydrationRequest(payload)
 	if err != nil {
-		return false
+		return nil
 	}
-	_, running := catalogHydrationInFlight.Load(key)
+	job, running := catalogHydrationInFlight.Load(key)
 	if !running && payload["scope"] == "models" {
-		_, running = catalogHydrationInFlight.Load(key + ":optional")
+		job, _ = catalogHydrationInFlight.Load(key + ":optional")
 	}
-	return running
+	done, _ := job.(chan struct{})
+	return done
 }
 
 func (s *Server) scheduleCatalogHydration(request *http.Request, payload map[string]any) bool {
@@ -914,12 +934,16 @@ func (s *Server) startCatalogHydration(request *http.Request, payload map[string
 		// Share the supplier idempotency key and keep interactive admission independent.
 		key += ":optional"
 	}
-	if _, alreadyRunning := catalogHydrationInFlight.LoadOrStore(key, struct{}{}); alreadyRunning {
+	done := make(chan struct{})
+	if _, alreadyRunning := catalogHydrationInFlight.LoadOrStore(key, done); alreadyRunning {
 		return true
 	}
 	backgroundRequest := request.Clone(context.Background())
 	go func() {
-		defer catalogHydrationInFlight.Delete(key)
+		defer func() {
+			catalogHydrationInFlight.Delete(key)
+			close(done)
+		}()
 		if err := s.ensureCatalogHydrated(backgroundRequest, payload, optionalRefresh); err != nil {
 			log.Printf("catalog hydration %s failed: %v", key, err)
 		}

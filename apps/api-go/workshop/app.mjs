@@ -535,8 +535,9 @@ function readStoredSelector(path, signal, timeout) {
 function cancelPickerRefreshes() {
   for (const picker of pickerStates.values()) picker.refresh?.abort();
 }
-async function readStoredPicker(picker, name, signal, timeout) {
-  const stored = await readStoredSelector(picker.path, signal, timeout);
+async function readStoredPicker(picker, name, signal, timeout, waitForHydration = false) {
+  const path = waitForHydration ? `${picker.path}&wait_for_hydration=1` : picker.path;
+  const stored = await readStoredSelector(path, signal, timeout);
   signal.throwIfAborted();
   if (name === "year" || stored.complete) return stored;
   if (stored.hydrating || stored.discovering) {
@@ -632,6 +633,20 @@ async function loadOptions(name, g, desired = "", initial = null, {
     ? "Checking engines for this group. You can choose an individual model."
     : `Loading ${label} choices…`;
   let requestedSelector = false;
+  function nextConfigurationRead(response, attempt) {
+    // Preserve the early probe for quickly available and partially stored engines.
+    if (attempt === 0 || !response.hydration_wait) return undefined;
+    return async timeout => {
+      try {
+        const budget = Math.min(DEFAULT_COLLECTION_POLL_INTERVAL_MS + 350, timeout);
+        return await readStoredPicker(picker, name, g.signal, budget, true);
+      } catch (error) {
+        g.signal.throwIfAborted();
+        if (!error.retryAfterSeconds && (error.status === 0 || error.status === 408 || error.status >= 500)) return null;
+        throw error;
+      }
+    };
+  }
   function trackDiscovery(response) {
     if (g.current() && (response.hydrating || response.discovering))
       picker.discoveryInstance = response.discovery_instance;
@@ -710,6 +725,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
       retryEmptyTransientRead: name === "model",
       stopWithChoices,
       hasChoices: data => pickerHasChoices(name, data.items),
+      nextEmptyRead: name === "configuration" ? nextConfigurationRead : undefined,
       async emptyProbe(timeout) {
         try {
           return await readStoredPicker(picker, name, g.signal, timeout);

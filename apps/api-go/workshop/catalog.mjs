@@ -338,7 +338,7 @@ export async function readCollection(
         data = await readWithWait(timeout);
         signal?.throwIfAborted();
         // If a listener stops or the request times out, continue with ordinary reads.
-        if (!data || (data?.items?.length === 0 && data.hydrating && !data.complete))
+        if (!data || (Array.isArray(data.items) && !hasChoices(data) && data.hydrating && !data.complete))
           await wait(Math.max(0, Math.min(interval, remaining) - (now() - started)), signal);
         if (!data) {
           readWithWait = undefined;
@@ -366,7 +366,7 @@ export async function readCollection(
     }
     if (update(data, attempt)) return latest;
     if (attempt === attempts - 1 || now() >= pollUntil) break;
-    readWithWait = nextEmptyRead && latest.hydrating && !hasChoices(latest) ? nextEmptyRead() : undefined;
+    readWithWait = nextEmptyRead && latest.hydrating && !hasChoices(latest) ? nextEmptyRead(latest, attempt) : undefined;
     if (readWithWait) {
       if (now() + interval >= pollUntil) break;
       continue;
