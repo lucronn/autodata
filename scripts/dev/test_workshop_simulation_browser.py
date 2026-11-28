@@ -332,7 +332,7 @@ async def verify_labelled_market_picker(page, origin, misplaced, verified):
     await expect(page.locator("#purchase")).to_be_hidden()
 
 
-async def verify_late_grouped_models(page, origin):
+async def verify_late_grouped_models(page, origin, *, signed_in=False):
     from playwright.async_api import expect
 
     model_path = "/v1/catalog/years/2024/makes/example/models"
@@ -423,8 +423,14 @@ async def verify_late_grouped_models(page, origin):
             release_group.set()
             release_account.set()
             await expect(page.locator("#activity-text")).to_contain_text("No verified engine or trim")
-            await expect(account_status).not_to_be_empty()
-            assert await base.bounding_box() == box
+            if signed_in:
+                await expect(account_status).to_have_text("Signed in.")
+                await expect(page.locator("#signin")).to_be_hidden()
+                await expect(page.locator("#signout")).to_be_visible()
+            else:
+                await expect(account_status).not_to_be_empty()
+            updated_box = await base.bounding_box()
+            assert updated_box == box, (signed_in, box, updated_box)
         finally:
             await page.mouse.up()
         await expect(page.locator("#model")).to_have_value("base")
@@ -1558,6 +1564,15 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 await verify_labelled_market_picker(page, origin, *market)
             if scope.get("late_group_models"):
                 await verify_late_grouped_models(page, origin)
+                signed_picker = await browser.new_context(ignore_https_errors=True, service_workers="block")
+                try:
+                    await signed_picker.route("**/*", route_fixture)
+                    returning = await signed_picker.new_page()
+                    await returning.goto(f"{origin}/workshop/")
+                    await api_signin(returning)
+                    await verify_late_grouped_models(returning, origin, signed_in=True)
+                finally:
+                    await signed_picker.close()
             if scope.get("drivetrain_model_choices"):
                 await verify_drivetrain_model_choices(page, origin, engine)
             if scope.get("purchase_availability"):
