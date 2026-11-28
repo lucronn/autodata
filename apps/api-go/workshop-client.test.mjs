@@ -7682,9 +7682,9 @@ test('reader Print releases offscreen images and waits for loaded figures or a v
 test('printing renews only unfinished figures after a quiet interval', async () => {
   const h = warmFigureHarness();
   const renewals = [];
-  h.context.renewMedia = (g, image, timedOut) => {
+  h.context.renewMedia = (g, image, cause) => {
     assert.equal(g, h.g);
-    assert.equal(timedOut, true);
+    assert.equal(cause, 'timeout');
     renewals.push(image);
   };
   const printing = h.context.printArticle();
