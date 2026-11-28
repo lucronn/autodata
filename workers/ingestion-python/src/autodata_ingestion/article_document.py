@@ -47,11 +47,12 @@ class ConnectorDocumentEmbed(dict):
         self.untyped = untyped
 
 
-class NativePdfDocumentDate(dict):
-    """A date proved in the authored PDF header before normalization."""
+class NativePdfHeaderText(dict):
+    """Text proved to be authored header metadata before normalization."""
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, *, date: bool):
         super().__init__(kind="text", text=text)
+        self.date = date
 
 
 class ConnectorBankoneGraphic(dict):
@@ -317,7 +318,7 @@ def build_ordered_document(
             continue
         kind = str(raw.get("type") or raw.get("kind") or "text").casefold()
         evidence_ids = _evidence_ids(raw, article)
-        if isinstance(raw, NativePdfDocumentDate):
+        if isinstance(raw, NativePdfHeaderText):
             output.append(_base_block(article, source_index, "paragraph", text=_clean_text(raw["text"]),
                                       evidence_ids=evidence_ids, protected_text=True))
             continue
