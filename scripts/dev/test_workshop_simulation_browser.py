@@ -595,6 +595,51 @@ async def verify_purchase_availability(page, origin, route, configuration, engin
         await page.unroute(path, configure)
 
 
+async def verify_scoped_quote_interruption(page, route, quote, configuration, engine):
+    from playwright.async_api import expect
+
+    reads = []
+    interrupted = True
+
+    async def hold_quote(request_route):
+        assert request_route.request.method == "GET"
+        reads.append("gateway" if interrupted else "continued")
+        if interrupted:
+            await request_route.fulfill(status=502, json={
+                "error": {"code": "HTTP_ERROR", "retryable": True},
+            })
+        else:
+            await request_route.fallback()
+
+    await page.route(quote, hold_quote)
+    try:
+        started = time.monotonic()
+        async with page.expect_response(lambda response: response.url == quote and response.status == 502):
+            await page.goto(route)
+        await expect(page.locator("#signout")).to_be_visible()
+        await expect(page.locator("#purchase-message")).to_have_text(
+            "Purchasing is currently unavailable. You can keep browsing."
+        )
+        await expect(page.locator("#purchase-action")).to_be_hidden()
+        initial_ms = round((time.monotonic() - started) * 1000)
+        initial_caption = await page.locator("#purchase-selection").inner_text()
+        assert reads == ["gateway"]
+        interrupted = False
+        started = time.monotonic()
+        await page.reload()
+        await expect(page.locator("#purchase-action")).to_have_text("Simulate purchase")
+        await expect(page.locator("#purchase-action")).to_be_enabled()
+        assert reads == ["gateway", "continued"]
+        assert parse_qs(urlsplit(page.url).query) == {"configuration": [configuration], "region": ["US"]}
+        print("WORKSHOP_PURCHASE_QUOTE_INTERRUPTION " + json.dumps({
+            "engine": engine, "headed": True, "scope_preserved": True, "quote_reads": reads,
+            "initial_ms": initial_ms, "reload_ms": round((time.monotonic() - started) * 1000),
+            "initial_caption_only_region": initial_caption == "US",
+        }), flush=True)
+    finally:
+        await page.unroute(quote, hold_quote)
+
+
 async def verify_pending_saved_article(owner, origin, configuration, article, expected_text):
     from playwright.async_api import expect
 
@@ -1457,6 +1502,8 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 )
                 picker_ms = round((time.monotonic() - picker_started) * 1000)
             await api_signin(page)
+            if scope.get("purchase_quote_interruption"):
+                await verify_scoped_quote_interruption(page, route, quote, configuration, engine)
             if market:
                 misplaced, verified = market
                 for identifier, expected in ((misplaced, 404), (verified, 200)):
@@ -1760,7 +1807,7 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
 
 @pytest.mark.parametrize("variant", [
     "payment", "index-history", "list-starts", "authored-table", "archived-table", "source-table", "labelled-market", "late-group-models",
-    "drivetrain-model-choices", "purchase-availability",
+    "drivetrain-model-choices", "purchase-availability", "purchase-quote-interruption",
     "authored-model-index", "authored-model-index-competing-fitment", "authored-model-index-held-bankone",
     "authored-model-index-held-banktwo", "authored-guid", "authored-guid-source",
     "authored-model-index-case", "authored-model-index-case-competing-fitment",
@@ -1793,6 +1840,8 @@ def test_simulated_payment_preserves_workshop_library_article_and_media(fresh_da
             scope["drivetrain_model_choices"] = True
         if variant == "purchase-availability":
             scope["purchase_availability"] = True
+        if variant == "purchase-quote-interruption":
+            scope["purchase_quote_interruption"] = True
         if variant in ("authored-guid", "authored-guid-source"):
             from test_workshop_authored_referrals_browser import authored_guid_reader_fixture
             scope["authored_guid"] = authored_guid_reader_fixture(runtime, rewrite_child=variant == "authored-guid")
