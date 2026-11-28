@@ -108,6 +108,10 @@
             pending.set(path, { ...start(path, 'no-store', headers), rawResponse: true });
           }
         }
+        if (params.size === 1 && uuid(params.get('order'))) {
+          startAccount();
+          return;
+        }
         if (params.get('view') === 'library' && !params.has('order')) {
           const visible = globalThis.history?.state?.workshopLibrary?.visible;
           if (Number.isSafeInteger(visible) && visible > 20) pending.libraryLimit = Math.min(50, visible);
@@ -485,8 +489,9 @@
         function recover(moduleFailed = false) {
           startupFailed = true;
           stopWatchingFailures();
-          // Retry a failed module once for saved reads. A slow request can still finish.
-          if ((plainPicker || savedRead && moduleFailed) && !history.state?.workshopPickerStartupRetry) {
+          // Retry a failed module once for saved reads and exact checkout returns.
+          // A slow request can still finish on the current navigation.
+          if ((plainPicker || moduleFailed && (savedRead || checkoutReturn)) && !history.state?.workshopPickerStartupRetry) {
             window.removeEventListener('workshop-picker-started', finish);
             reloadPicker();
             return;
