@@ -68,6 +68,8 @@ def test_table_list_keeps_numbering_nested_item_and_bound_figure(capture_fixture
     assert captured.body_source_snapshot_id == legacy.body_source_snapshot_id
     assert captured.resource_manifest[1:] == legacy.resource_manifest[1:]
     assert captured.evidence_manifest == legacy.evidence_manifest
+    assert captured.source_steps == legacy.source_steps == []
+    assert "Harness guide" in captured.source_body.splitlines()
 
     before, table, after = captured.source_document["blocks"]
     assert before["text"] == "Remove the access cover." and after["text"] == "Install the access cover."

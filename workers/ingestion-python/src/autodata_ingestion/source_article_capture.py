@@ -377,6 +377,7 @@ def _drop_duplicate_missing_table_summaries(blocks, missing_image_refs):
 
 def project_document(
     document, *, include_cell_figure_captions=False, include_table_captions=False, include_flow_figure_captions=False,
+    preserve_table_list_scope=False,
 ):
     """Compatibility fields derived only from the authoritative ordered document."""
     texts = []
@@ -411,12 +412,12 @@ def project_document(
             if ordered_list:
                 for item, ordinal in walk_ordered_list_items(node):
                     text = item.get("text") if isinstance(item, dict) else item
-                    if isinstance(text, str) and text.strip():
+                    if (not cell or not preserve_table_list_scope) and isinstance(text, str) and text.strip():
                         steps.append({
                             "number": len(steps) + 1 if ordinal is None else ordinal, "text": text,
                             "evidence_ids": node.get("evidence_ids", []),
                         })
-                    visit(item, strings=True)
+                    visit(item, strings=True, cell=cell and preserve_table_list_scope)
             for key, child in node.items():
                 if key in ("text", "images") or (key == "items" and ordered_list):
                     continue
@@ -1619,7 +1620,7 @@ def capture_source_article(
             )
     body_text, steps, images = project_document(
         doc, include_cell_figure_captions=html_figure_captions, include_table_captions=html_table_captions,
-        include_flow_figure_captions=html_flow_figure_captions,
+        include_flow_figure_captions=html_flow_figure_captions, preserve_table_list_scope=html_table_lists,
     )
     projection_partial = bool(failures or any(image.get("status") == "unavailable" for image in images))
     if recover_legacy_bankone_svg:
