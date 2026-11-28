@@ -431,6 +431,7 @@ const shortPublicationCheckPreference = 'workshop-short-publication-check';
 const finishPublishedBodyPreference = 'workshop-finish-published-body';
 const publicationStatusPreference = 'workshop-publication-status';
 const retainedReaderSessionPreference = 'workshop-retained-reader-session';
+const retainedReaderBodyIdleMs = 250;
 export const selectedIndexSessionPreference = 'workshop-confirm-session';
 
 export async function matchesRetainedReaderSession(response, csrf) {
@@ -442,6 +443,39 @@ export async function matchesRetainedReaderSession(response, csrf) {
   } catch {
     return false;
   }
+}
+
+export async function retainedReaderBodyComplete(response, signal) {
+  signal.throwIfAborted();
+  const reader = response.clone().body.getReader();
+  let complete = false;
+  let stalled = false;
+  let timer;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    while (!stalled && !signal.aborted) {
+      timer = setTimeout(() => {
+        stalled = true;
+        cancel();
+      }, retainedReaderBodyIdleMs);
+      const { done } = await reader.read();
+      clearTimeout(timer);
+      if (done) {
+        complete = !stalled && !signal.aborted;
+        break;
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
+    if (!complete) void response.body.cancel().catch(() => {});
+  }
+  signal.throwIfAborted();
+  return complete;
 }
 
 export async function requestArticleJSON(path, {

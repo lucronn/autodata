@@ -779,6 +779,38 @@ async def verify_pending_saved_article(owner, origin, configuration, article, ex
         await tab.close()
 
 
+async def verify_published_figure_handoff(owner, origin, figure, retained_url, retained_reply,
+                                          detail_replies, current, article, engine):
+    def image_paths(view, identifier):
+        images = view["images"] + [image for step in view.get("steps", []) for image in (step.get("images") or [])]
+        return {image["url"] for image in images if image.get("url") and
+                identifier in (image.get("id"), image.get("image_id"), image.get("asset_id"))}
+
+    identifier = await figure.evaluate("node => node.closest('figure').dataset.assetId")
+    source_path = urlsplit(retained_url).path
+    prior_views = []
+    for reply in detail_replies:
+        view = (await reply.json())["article"]
+        if source_path in image_paths(view, identifier):
+            prior_views.append(view)
+    assert any(view["id"] == article and view.get("content_origin") == "source" and
+               not view.get("canonical_revision_id") and
+               view.get("source_revision_id") == current["source_revision_id"] for view in prior_views)
+    assert current["id"] == article and current["content_origin"] == "canonical" and current["canonical_revision_id"]
+    assert retained_reply and retained_reply.ok
+    current_path, = image_paths(current, identifier)
+    assert current_path != source_path and current_path.startswith("/v1/catalog/images/v2.")
+    current_reply = await owner.request.get(urljoin(origin, current_path))
+    assert current_reply.ok
+    assert sha256(await current_reply.body()).digest() == sha256(await retained_reply.body()).digest()
+    print("WORKSHOP_PAID_FIGURE_HANDOFF " + json.dumps({
+        "engine": engine, "headed": True, "same_source": True, "current_status": current_reply.status,
+        "retained_status": 404, "figure_bytes_match": True,
+        "revision": os.environ.get("AUTODATA_R3_CANDIDATE_SHA"),
+    }), flush=True)
+    return current_reply
+
+
 def authored_model_index_fixture(runtime, scope, *, competing_fitment=False, resolver_miss=False, spelling="alias"):
     from threading import Event, Thread
 
@@ -1126,6 +1158,141 @@ async def retry_workshop_entry(browser, url, storage, fixture_route, *, persiste
     finally:
         release_app.set()
         await context.close()
+
+
+async def verify_retained_reader_body(browser, url, storage, fixture_route, detail, text, figure_sha, engine):
+    from playwright.async_api import expect
+
+    denied_message = "Your session cannot access this catalog. Sign in or check your access."
+    monitor = r"""({path, scenario, expectedText, deniedMessage}) => {
+        const network = window.fetch.bind(window);
+        const state = window.workshopRetainedBody = {heldAt:null, releasedAt:null, visibleAt:null, reads:[]};
+        const observer = new MutationObserver(() => {
+            const denial = scenario === 'denied';
+            const panel = document.getElementById(denial ? 'activity' : 'reader');
+            const content = document.getElementById(denial ? 'activity-text' : 'article-content');
+            if (!panel || panel.hidden || !content) return;
+            const current = content.textContent.replace(/\s+/g, ' ').trim();
+            if (!current.includes(denial ? deniedMessage : expectedText)) return;
+            state.visibleAt = performance.now();
+            observer.disconnect();
+        });
+        observer.observe(document, {childList:true, subtree:true, characterData:true, attributes:true, attributeFilter:['hidden']});
+        window.fetch = async (input, options) => {
+            const address = new URL(input instanceof Request ? input.url : input, location.href);
+            const method = options?.method ?? (input instanceof Request ? input.method : 'GET');
+            if (address.origin !== location.origin || address.pathname !== path || method !== 'GET')
+                return network(input, options);
+            const preferences = new Headers(options?.headers).get('Prefer') ?? '';
+            const record = {retained: preferences.includes('workshop-retained-reader-session')};
+            state.reads.push(record);
+            const request = scenario === 'denied' && state.reads.length === 2
+                ? {...options, credentials: 'omit'} : options;
+            const reply = await network(input, request);
+            record.status = reply.status;
+            const binding = reply.headers.get('Workshop-Reader-Session') ?? '';
+            record.sessionBound = /^[a-f0-9]{64}$/.test(binding);
+            if (!record.retained || !record.sessionBound || state.heldAt !== null ||
+                reply.status !== 200 || scenario === 'healthy') return reply;
+            const bytes = new Uint8Array(await reply.arrayBuffer());
+            if (bytes.length < 1024) throw new Error('Expected a saved article body');
+            let timer;
+            const stream = new ReadableStream({
+                start(controller) {
+                    state.heldAt = performance.now();
+                    let offset = 0;
+                    const next = () => {
+                        const size = scenario === 'progressing' ? Math.ceil(bytes.length / 6) : offset ? bytes.length : 256;
+                        const end = Math.min(offset + size, bytes.length);
+                        controller.enqueue(bytes.slice(offset, end));
+                        offset = end;
+                        if (offset === bytes.length) {
+                            state.releasedAt = performance.now();
+                            controller.close();
+                        } else timer = setTimeout(next, scenario === 'progressing' ? 125 : 1600);
+                    };
+                    if (scenario === 'no-bytes') timer = setTimeout(next, 1600);
+                    else next();
+                },
+                cancel() { clearTimeout(timer); },
+            });
+            return new Response(stream, {status:reply.status, headers:reply.headers});
+        };
+    }"""
+    path = urlsplit(detail).path
+    scenarios = ("cold-hold", "warm-hold", "progressing", "healthy", "no-bytes", "denied")
+    for scenario in scenarios:
+        context = await browser.new_context(ignore_https_errors=True, service_workers="block", storage_state=storage)
+        try:
+            await context.route("**/*", fixture_route)
+            page = await context.new_page()
+            content = page.locator("#article-content")
+            if scenario != "cold-hold":
+                await page.goto(url, wait_until="commit")
+                await expect(content).to_contain_text(text, timeout=12000)
+                await page.wait_for_function("history.state?.workshopArticleReadable === true")
+
+            writes, requests, navigations = [], [], []
+
+            def record(request):
+                endpoint = urlsplit(request.url).path
+                if request.is_navigation_request():
+                    navigations.append(request.url)
+                if endpoint == path:
+                    requests.append(request.method)
+                if endpoint.startswith(("/auth/", "/v1/", "/workshop/")) and request.method not in ("GET", "HEAD", "OPTIONS"):
+                    writes.append((request.method, endpoint))
+
+            page.on("request", record)
+            probe = {"path": path, "scenario": scenario, "expectedText": " ".join(text.split()),
+                     "deniedMessage": denied_message}
+            await page.add_init_script(f"({monitor})({json.dumps(probe)})")
+            if scenario == "cold-hold":
+                await page.goto(url, wait_until="commit")
+            else:
+                await page.reload(wait_until="commit")
+            if scenario == "denied":
+                message = page.locator("#activity-text")
+                await expect(message).to_have_text(denied_message, timeout=10000)
+                await expect(message).to_be_visible()
+                await expect(page.locator("#reader")).to_be_hidden()
+                await expect(content).not_to_contain_text(text)
+            else:
+                await expect(content).to_contain_text(text, timeout=12000)
+            state = await page.evaluate("window.workshopRetainedBody")
+            assert state and state["visibleAt"] is not None, state
+            ready = state["visibleAt"]
+            assert state and (state["heldAt"] is not None) == (scenario != "healthy"), state
+            assert state["reads"][0] == {"retained": True, "status": 200, "sessionBound": True}, state
+            assert page.url == url and navigations == [url]
+            elapsed = ready - state["heldAt"] if state["heldAt"] is not None else None
+            assert not writes, writes
+            expected = [{"retained": True, "status": 200, "sessionBound": True}]
+            if scenario in ("cold-hold", "warm-hold", "no-bytes", "denied"):
+                expected += [{"retained": True, "status": 401 if scenario == "denied" else 200,
+                              "sessionBound": scenario != "denied"}]
+                assert 0 < elapsed < 1100 and state["releasedAt"] is None, (elapsed, state)
+            assert state["reads"] == expected and requests == ["GET"] * len(expected), (state, requests)
+            if scenario != "denied":
+                image = content.locator("img").first
+                await image.scroll_into_view_if_needed()
+                digest = await image.evaluate("""async node => {
+                    await node.decode();
+                    const response = await fetch(node.currentSrc);
+                    if (!response.ok) throw Error('Unable to read the scoped figure');
+                    const digest = await crypto.subtle.digest('SHA-256', await response.arrayBuffer());
+                    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+                }""")
+                assert digest == figure_sha
+            print("WORKSHOP_RETAINED_BODY " + json.dumps({
+                "scenario": scenario, "engine": engine, "headed": True,
+                "revision": os.environ.get("AUTODATA_R3_CANDIDATE_SHA"), "readable_ms": ready,
+                "from_hold_ms": elapsed, "original_released": state["releasedAt"] is not None,
+                "reads": state["reads"], "detail_requests": requests, "writes": writes,
+                "figure_matched": scenario != "denied", "denial_visible": scenario == "denied",
+            }), flush=True)
+        finally:
+            await context.close()
 
 
 async def verify_paid_checkout_startup_retry(browser, origin, storage, fixture_route, order, article, engine):
@@ -1880,6 +2047,17 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                         "engine": engine, "headed": True, "first_index_ms": first_index_ms,
                         "earlier_rows_at_visibility": earlier_rows, "earlier_index_completed_in_order": True,
                     }), flush=True)
+            detail_replies, figure_replies = [], {}
+            detail_endpoint = urlsplit(detail).path
+
+            def remember_reader_reply(reply):
+                path = urlsplit(reply.url).path
+                if reply.ok and path in (detail_endpoint, detail_endpoint + "/prepare"):
+                    detail_replies.append(reply)
+                if reply.ok and path.startswith("/v1/catalog/images/v2."):
+                    figure_replies[reply.url] = reply
+
+            page.on("response", remember_reader_reply)
             article_started = time.monotonic()
             if cold_index:
                 media_gate = asyncio.Event()
@@ -1923,11 +2101,18 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
             await expect(image).to_be_visible()
             assert await image.evaluate("(node) => node.decode().then(() => node.naturalWidth > 0)")
             reader_ms = round((time.monotonic() - article_started) * 1000)
-            assert (await owner.request.get(detail)).status == 200
+            checked = await owner.request.get(detail)
+            assert checked.status == 200
             media = await image.evaluate("(node) => node.currentSrc")
             assert urlsplit(media).netloc == urlsplit(origin).netloc
             assert urlsplit(media).path.startswith("/v1/catalog/images/v2.")
             asset = await owner.request.get(media)
+            page.remove_listener("response", remember_reader_reply)
+            if asset.status == 404:
+                published = (await checked.json())["article"]
+                asset = await verify_published_figure_handoff(
+                    owner, origin, image, media, figure_replies.get(media), detail_replies, published, article, engine,
+                )
             assert asset.status == 200 and asset.headers["content-type"].startswith("image/png")
             if scope.get("pending_saved_reader"):
                 await verify_pending_saved_article(owner, origin, configuration, article, expected_text)
@@ -2048,6 +2233,9 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                     storage = await owner.storage_state()
                     await verify_public_demo_read(browser, origin, configuration, article, expected_text,
                                                   cold_index["figure_sha"], engine)
+                    await verify_retained_reader_body(
+                        browser, page.url, storage, route_fixture, detail, expected_text, cold_index["figure_sha"], engine,
+                    )
                     await verify_paid_checkout_startup_retry(browser, origin, storage, route_fixture, result, article, engine)
                     await verify_figure_transport_retry(browser, page.url, storage, route_fixture, detail, cold_index["figure_sha"])
                     print(json.dumps({"case": "workshop-figure-transport-retry", "engine": engine, "headed": True,
