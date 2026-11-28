@@ -95,6 +95,47 @@ def test_automatic_rewrite_preserves_optional_component_removal():
     assert rejected.document == source
 
 
+def test_tightening_keeps_the_requirement_on_the_named_component():
+    source = document("Note: Tighten the fixture collar. You may tighten the inspection cap.")
+    valid = "Note: The fixture collar needs to be tightened. The inspection cap can be tightened."
+    paths = ("/blocks/0/text",)
+
+    def check(wording):
+        auto.require_component_installation_modality(
+            source, document("This article describes service information.", wording), rewritten_paths=paths,
+        )
+
+    check(valid)
+    for incorrect in (
+        valid.replace("needs to be", "may be"),
+        valid.replace("needs to be", "should be"),
+        valid.replace("needs to be", "must not be"),
+        valid.replace("The fixture collar needs to be tightened", "You may tighten the fixture collar"),
+        valid.replace("The fixture collar needs to be tightened", "Do not tighten the fixture collar"),
+        valid.replace("inspection cap can be", "inspection cap must be"),
+    ):
+        try:
+            check(incorrect)
+        except ValueError as error:
+            assert str(error) == auto.PROCEDURE_CONDITION_MUTATION
+        else:
+            raise AssertionError("the tightening requirement changed for a named component")
+
+
+def test_automatic_rewrite_preserves_required_tightening():
+    source = document("Tighten the fixture collar.")
+
+    def rewrite_text(wording):
+        draft = response(wording, introduction="This article describes service information.")
+        return rewrite.rewrite_ordered_document(source, client=Draft(draft), context={}, profile_version=auto.PROFILE)
+
+    required = "The fixture collar must be tightened."
+    assert rewrite_text(required).document["blocks"][1]["text"] == required
+    rejected = rewrite_text(required.replace("must be", "may be"))
+    assert rejected.error_code == auto.PROCEDURE_CONDITION_MUTATION
+    assert rejected.document == source
+
+
 def test_brake_fluid_level_guard_keeps_inclusive_condition_and_clean_inspection():
     def instruction(level, inspection):
         return (
