@@ -2063,7 +2063,9 @@ def adapt_bound_article(
 ) -> dict[str, Any]:
     """Adapt fetched bytes under proven connector scope, without weakening URL intake."""
     from .banktwo_connector import ArticleParser
-    from .article_document import image_only_heading_figures, ordered_numbered_step, segment_plain_article_text
+    from .article_document import (
+        ConnectorDocumentEmbed, image_only_heading_figures, ordered_numbered_step, segment_plain_article_text,
+    )
     from .article_lifecycle_types import ORDERED_STEP_IMAGE_ONLY_LAYOUT, ORDERED_STEP_INSTRUCTIONS_LAYOUT
 
     def project_html(html_resource, *, include_untyped_pdf_positions=False):
@@ -2277,6 +2279,18 @@ def adapt_bound_article(
                     or article.get("content")
                     or ""
                 )
+                if (keep_bound_pdf_iframes and context.key.provider == "banktwo" and
+                        article is not value and not text and article.get("content") == ""):
+                    links = article.get("_links")
+                    pdf = links.get("pdf") if isinstance(links, dict) else None
+                    href = pdf.get("href") if isinstance(pdf, dict) and pdf.get("templated") is not True else None
+                    if isinstance(href, str) and href:
+                        matches = [
+                            binding["resource_ref"] for binding in resource.metadata.get("asset_bindings", [])
+                            if binding["source_url"] == href
+                        ]
+                        if len(matches) == 1:
+                            return {"blocks": [ConnectorDocumentEmbed(matches[0])], "handled_pdf_embeds": True}
                 if _looks_like_bound_article_xml(text):
                     return {
                         "blocks": _maintenance_xml_blocks(text),
