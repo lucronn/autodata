@@ -1566,6 +1566,18 @@ async def verify_repeated_index_history(page, configuration, article, engine):
         await page.unroute(index_request, paged_index)
 
 
+def set_library_preparation(repository, order_id, state, error):
+    with repository.connect() as connection:
+        updated = connection.execute(
+            """UPDATE workshop_orders SET preparation_state=%s, preparation_last_error_code=%s,
+                   preparation_next_attempt_at=now() + INTERVAL '1 hour',
+                   preparation_lease_owner=NULL, preparation_lease_expires_at=NULL
+               WHERE order_id=%s AND status='paid'""",
+            (state, error, order_id),
+        )
+        assert updated.rowcount == 1
+
+
 async def exercise_simulated_payment(origin, scope, customer_account, repair=None, table_variant=None, table_repair=None):
     from playwright.async_api import async_playwright, expect
 
@@ -1895,10 +1907,35 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                     raise AssertionError(finished)
                 await wait_complete()
 
+                verify_library_coverage = scope.get("library_preparation_review")
+                if verify_library_coverage:
+                    set_library_preparation(cold_index["repository"], result["order_id"], "index_ready", None)
                 warm_started = time.monotonic()
                 await page.locator("#my-vehicles").click()
                 await expect(page.locator("#library-items h3")).to_contain_text("Escalade")
                 warm_library_ms = round((time.monotonic() - warm_started) * 1000)
+                if verify_library_coverage:
+                    summary = page.locator("#library-items > li > p")
+                    await expect(summary).to_have_text("Articles available")
+                    set_library_preparation(
+                        cold_index["repository"], result["order_id"], "blocked", "CATALOG_PREPARATION_REVIEW",
+                    )
+                    await page.reload()
+                    await expect(summary).to_have_text("Articles available. Some service information may be missing.")
+                    items = await page.evaluate("""async () => {
+                        const response = await fetch('/v1/workshop/library');
+                        if (!response.ok) throw Error(String(response.status));
+                        return (await response.json()).items;
+                    }""")
+                    assert len(items) == 1
+                    assert items[0]["configuration_id"] == configuration and items[0]["region"] == "US"
+                    assert items[0]["access_state"] == "viewable"
+                    assert items[0]["content_error_code"] == "CATALOG_PREPARATION_REVIEW"
+                    print("WORKSHOP_LIBRARY_COVERAGE " + json.dumps({
+                        "engine": engine, "headed": True, "access": items[0]["access_state"],
+                        "coverage_error": items[0]["content_error_code"], "complete_summary_verified": True,
+                        "partial_summary_verified": True,
+                    }), flush=True)
                 warm_started = time.monotonic()
                 await page.get_by_role("button", name="Open articles", exact=True).click()
                 await expect(article_link).to_contain_text(cold_index["title"])
@@ -2046,6 +2083,7 @@ def test_simulated_payment_preserves_workshop_library_article_and_media(fresh_da
             )
         if variant == "authored-model-index":
             scope["retry_workshop_entry"] = True
+            scope["library_preparation_review"] = True
         if variant == "authored-model-index-held-bankone":
             scope["bankone_hold"] = hold_unrelated_bankone_catalog(runtime)
         if variant == "authored-model-index-held-banktwo":
