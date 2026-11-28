@@ -2084,6 +2084,10 @@ def authored_note_prefix(text: str) -> str | None:
     return match[0] if match else None
 
 
+def _standalone_note_labels(slots):
+    return [slot for slot in slots if authored_note_prefix(slot["text"]) == slot["text"]]
+
+
 def _keeps_authored_note_labels(prompt_version):
     return prompt_version in (
         _NOTE_LABEL_PROMPT_VERSION, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, SINGLE_USE_PARTS_PROMPT_VERSION,
@@ -2457,8 +2461,7 @@ def _auto_prompt_payload_v69(document, *, context):
 
 def _encode_prompt_with_technical_tokens(payload, *, retain_standalone_notes=False, include_unique_tokens=False):
     if retain_standalone_notes:
-        labels = [slot for slot in payload["slots"] if authored_note_prefix(slot["text"]) == slot["text"]]
-        if labels:
+        if labels := _standalone_note_labels(payload["slots"]):
             for slot in labels:
                 slot["required_action"] = "retain"
             payload["rules"].append(

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from hashlib import sha256
 import json
 import re
@@ -45,7 +46,7 @@ def _introduction(source, previous):
     raise ValueError("REWRITE_CORRECTION_INTRODUCTION_INVALID")
 
 
-def _initial_draft(source, previous, *, preserve_notes=False):
+def _initial_draft(source, previous, *, preserve_notes=False, retain_standalone_notes=False):
     if not full._source_valid(source):
         raise ValueError("REWRITE_DOCUMENT_INVALID")
     if (not isinstance(previous, dict) or set(previous) != {"introduction", "replacements"}
@@ -53,6 +54,9 @@ def _initial_draft(source, previous, *, preserve_notes=False):
         raise ValueError("REWRITE_CORRECTION_PRIOR_INVALID")
     plan = json.loads(auto._build_source_bound_prompt(source, preserve_notes=preserve_notes))
     slots = plan["slots"]
+    if retain_standalone_notes:
+        for slot in auto._standalone_note_labels(slots):
+            slot["required_action"] = "retain"
     rows = previous["replacements"]
     if not slots or len(rows) != len(slots):
         raise ValueError("REWRITE_CORRECTION_PRIOR_INVALID")
@@ -246,16 +250,16 @@ def _validated_document(source, slots, draft, version):
 def correction_for_method(method):
     if method == _CORRECTION_METHOD:
         return correct_retained_draft
-    from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHOD, correct_sentence_draft
-    if method == SENTENCE_CORRECTION_METHOD:
-        return correct_sentence_draft
+    from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHODS, correct_sentence_draft
+    if method in SENTENCE_CORRECTION_METHODS:
+        return partial(correct_sentence_draft, correction_method=method)
     raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
 
 
 def correction_recovery_for_method(method, *, archived_method=None):
     from .procedure_rewrite_recovery import RECOVERY_METHOD, recover_retained_correction
     from .procedure_rewrite_sentence_correction import (
-        SENTENCE_CORRECTION_METHOD, SENTENCE_INSTRUCTION_RECOVERY_METHOD, SENTENCE_RECOVERY_METHOD,
+        SENTENCE_CORRECTION_METHODS, SENTENCE_INSTRUCTION_RECOVERY_METHOD, SENTENCE_RECOVERY_METHOD,
         SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
         recover_numbered_sentence_instructions, recover_sentence_correction, recover_service_procedure_sentences,
         recover_tool_installation_sentence,
@@ -263,15 +267,16 @@ def correction_recovery_for_method(method, *, archived_method=None):
 
     if method == _CORRECTION_METHOD and archived_method in (None, RECOVERY_METHOD):
         return recover_retained_correction
-    if method == SENTENCE_CORRECTION_METHOD:
-        if archived_method == SENTENCE_RECOVERY_METHOD:
-            return recover_sentence_correction
-        if archived_method == SENTENCE_INSTRUCTION_RECOVERY_METHOD:
-            return recover_numbered_sentence_instructions
-        if archived_method == SENTENCE_TOOL_RECOVERY_METHOD:
-            return recover_tool_installation_sentence
-        if archived_method in (None, SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD):
-            return recover_service_procedure_sentences
+    if method in SENTENCE_CORRECTION_METHODS and (archived_method is None or isinstance(archived_method, str)):
+        recover = {
+            SENTENCE_RECOVERY_METHOD: recover_sentence_correction,
+            SENTENCE_INSTRUCTION_RECOVERY_METHOD: recover_numbered_sentence_instructions,
+            SENTENCE_TOOL_RECOVERY_METHOD: recover_tool_installation_sentence,
+            SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD: recover_service_procedure_sentences,
+            None: recover_service_procedure_sentences,
+        }.get(archived_method)
+        if recover is not None:
+            return partial(recover, correction_method=method)
     raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
 
 

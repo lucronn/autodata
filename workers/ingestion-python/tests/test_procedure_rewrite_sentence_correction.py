@@ -8,10 +8,11 @@ import pytest
 
 from autodata_ingestion import procedure_rewrite_auto as auto, procedure_rewrite_full as full
 from autodata_ingestion.article_lifecycle_types import digest_json
-from autodata_ingestion.procedure_rewrite_correction import correction_recovery_for_method
+from autodata_ingestion.procedure_rewrite_correction import correction_recovery_for_method, replay_retained_correction
 from autodata_ingestion.procedure_rewrite_sentence_correction import (
     MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
     SENTENCE_RECOVERY_METHOD, SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
+    STANDALONE_NOTE_CORRECTION_METHOD, first_draft_sentence_correction_method,
     _instruction_equivalent, _service_procedure_equivalent, _statement_options,
     _tool_installation_equivalent, correct_sentence_draft, recover_numbered_sentence_instructions,
     recover_sentence_correction,
@@ -70,6 +71,41 @@ def test_compact_round_keeps_valid_v2_prose_and_binds_exchanges():
         "model_call_budget": 2, "exchanges": replies.exchanges, "draft_hash": digest_json(result.response),
     }
     assert result.evidence["guard_version"]
+
+
+def test_first_draft_correction_preserves_standalone_note_and_replays_its_exchange():
+    source = document("NOTE:", "Install the shield.", "Note: Remove the cover.")
+    previous = response("NOTE:", "Install the shield.", "Note: Take the cover off.")
+    previous["replacements"][0].update(action="retain", reason="Preserve the label.")
+    first = json.loads(auto.build_auto_prompt(source, context={}))
+    assert [slot["required_action"] for slot in first["slots"]] == ["retain", "rewrite", "rewrite"]
+    method = first_draft_sentence_correction_method(source, first["prompt_version"])
+    assert method == STANDALONE_NOTE_CORRECTION_METHOD
+    assert first_draft_sentence_correction_method(document("Note: Remove the cover."), first["prompt_version"]) == (
+        SENTENCE_CORRECTION_METHOD
+    )
+    attempts = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        assert request["method"] == method
+        assert [passage["source"] for passage in request["passages"]] == ["Install the shield."]
+        reply = {"rewrites": [{"slot": 1, "candidates": ["Fit the shield.", "Install the shield.", "Remove the shield."]}]}
+        attempts.append({"prompt_hash": sha256(prompt.encode()).hexdigest(), "response": reply,
+                         "response_hash": digest_json(reply)})
+        return reply
+
+    corrected = correct_sentence_draft(source, previous, complete_json=complete, model_call_budget=2,
+                                       preserve_notes=True, correction_method=method)
+    assert corrected.error_code is None
+    assert [block["text"] for block in corrected.document["blocks"][1:]] == [
+        "NOTE:", "Fit the shield.", "Note: Take the cover off.",
+    ]
+    assert replay_retained_correction(source, previous, model_call_budget=2, evidence=corrected.evidence,
+                                      attempts=attempts, method=method, preserve_notes=True) == corrected
+    with pytest.raises(ValueError, match="REWRITE_CORRECTION_EVIDENCE_INVALID"):
+        replay_retained_correction(source, previous, model_call_budget=2, evidence=corrected.evidence,
+                                   attempts=attempts, method=SENTENCE_CORRECTION_METHOD, preserve_notes=True)
 
 
 @pytest.mark.parametrize("reference", ("[TOKEN1]", "2"))

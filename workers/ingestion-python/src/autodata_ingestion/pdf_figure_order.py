@@ -13,6 +13,7 @@ _AMBIGUOUS_OPERATORS = frozenset({
 
 _WORDLESS_TEXT_SETUP = frozenset({b"Tf", b"TL"})
 PDF_DOCUMENT_DATE_LAYOUT = "native-pdf-document-date-v1"
+PDF_DOCUMENT_HEADER_LAYOUT = "native-pdf-document-header-v1"
 _PATH_BUILDERS = frozenset({b"m", b"l", b"c", b"v", b"y", b"h", b"re"})
 _PATH_PAINTS = frozenset({b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"})
 
@@ -146,6 +147,55 @@ def native_pdf_document_dates(layout, segments):
             dates.append(index)
             break
     return dates
+
+
+_HEADER_NOTICE = re.compile(r"^(?:warning|caution|danger|note|important|notice)\b", re.IGNORECASE)
+
+
+def native_pdf_header_fields(layout, segments, dates):
+    """Verify a two-column field group above its separate document date."""
+    if layout is None or len(dates) != 1 or dates[0] < 2:
+        return []
+    date_index = dates[0]
+    try:
+        date_text = segments[date_index]["text"]
+        lines = [
+            (_layout_line_text(line), _rectangle(line.attrib[key] for key in ("xMin", "yMin", "xMax", "yMax")))
+            for line in layout.findall(".//{*}line")
+        ]
+        date_box, = (box for text, box in lines if text == date_text)
+        rows = {}
+        for field, (left, top, right, bottom) in lines:
+            if bottom <= date_box[1]:
+                rows.setdefault((round(top, 1), round(bottom, 1)), []).append((left, right, field))
+    except (KeyError, ValueError):
+        return []
+    if len(rows) != date_index:
+        return []
+
+    ordered = [(band, sorted(fields)) for band, fields in sorted(rows.items())]
+    ((top, bottom), first), (_, second) = ordered[:2]
+    height = bottom - top
+    if not (len(first) == len(second) == 2 and height > 0 and first[1][0] - first[0][1] >= 2 * height
+            and date_box[1] - ordered[-1][0][1] >= height):
+        return []
+    columns = [left for left, _, _ in first]
+    for index, ((row_top, row_bottom), fields) in enumerate(ordered):
+        # Some rows omit one field. Keep the exact source order of both columns.
+        starts = [next((i for i, start in enumerate(columns) if abs(left - start) <= 0.5), None)
+                  for left, _, _ in fields]
+        if (len(fields) > 2 or (index < 2 and starts != [0, 1]) or None in starts or len(set(starts)) != len(starts)
+                or abs(row_bottom - row_top - height) > 0.3
+                or (len(fields) == 2 and fields[1][0] - fields[0][1] < 2 * height)):
+            return []
+        if index and not 0 <= row_top - ordered[index - 1][0][1] <= height:
+            return []
+        if any(len(value.split()) > 8 or _HEADER_NOTICE.match(value) or value.endswith((".", "?", "!"))
+               for _, _, value in fields):
+            return []
+        if segments[index].get("kind") != "text" or segments[index]["text"] != " ".join(value for _, _, value in fields):
+            return []
+    return list(range(date_index))
 
 
 def leading_figure_text_gap(page, layout, text, image_key):

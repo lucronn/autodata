@@ -751,7 +751,9 @@ def _schedule_source_bound_job(
         if model_call_budget is not None:
             if by_sentence:
                 from .article_lifecycle_store import _require_source_bound_rewrite_rights
-                from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHOD
+                from .procedure_rewrite_sentence_correction import (
+                    SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
+                )
                 _require_source_bound_rewrite_rights(cur, prior, article)
                 binding["correction_method"] = SENTENCE_CORRECTION_METHOD
             if archived_recovery is not None:
@@ -767,6 +769,10 @@ def _schedule_source_bound_job(
                     raise ValueError("FIRST_DRAFT_ARCHIVE_RECOVERY_MISMATCH")
             else:
                 attempt = source_bound_correction_prior_attempt(cur, prior, first_draft=first_draft)
+                if first_draft and by_sentence and archived_recovery is None:
+                    binding["correction_method"] = first_draft_sentence_correction_method(
+                        prior["checkpoint"]["normalized_document"], attempt["guard_version"],
+                    )
             binding.update(
                 version=2, prior_attempt_id=str(attempt["rewrite_attempt_id"]),
                 prior_response_hash=attempt["response_hash"], model_call_budget=model_call_budget,
@@ -789,6 +795,12 @@ def _schedule_source_bound_job(
             # No lock on the current rewrite job while holding the article row.
             current = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
                                   (article["current_job_id"],)).fetchone()
+            prior_binding = current["checkpoint"].get("source_bound_rewrite") if current else None
+            expected_binding = {**binding, "prior_generation": generation - 1}
+            matches_binding = prior_binding == expected_binding
+            if first_draft and by_sentence and archived_recovery is None:
+                # A correction admitted before this worker release keeps its dispatch and replay method.
+                matches_binding |= prior_binding == {**expected_binding, "correction_method": SENTENCE_CORRECTION_METHOD}
             if (current and current["transformation_key"] == key
                 and current["canonical_article_id"] == canonical_article_id
                 and current["normalization_version"] == NORMALIZATION_VERSION
@@ -798,7 +810,7 @@ def _schedule_source_bound_job(
                 and (archived_recovery is None or (
                     current["status"] == "completed" and article["current_canonical_revision_id"] is not None
                 ))
-                and current["checkpoint"].get("source_bound_rewrite") == {**binding, "prior_generation": generation - 1}):
+                and matches_binding):
                 return _result(cur, article, current)
             raise ValueError("SOURCE_BOUND_REWRITE_ALREADY_SCHEDULED")
         if (article["target_rewrite_profile_version"] != prior_profile
@@ -979,7 +991,7 @@ def _claim_automatic_resume(cur, worker_id, job_id=None):
     """Saved successful auto output consumes publication leases, not model attempts."""
     from .article_lifecycle_store import automatic_candidate_validation
     from .procedure_rewrite_correction import _CORRECTION_METHOD
-    from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHOD
+    from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD
     job = cur.execute(f"""SELECT j.* FROM source_fetch_jobs j
         JOIN canonical_article_revisions r ON r.transformation_key=j.transformation_key
         WHERE j.job_kind='article' AND NOT (j.checkpoint ? 'bankone_exact_recovery') AND j.rewrite_profile_version=ANY(%s) AND (%s::uuid IS NULL OR j.source_fetch_job_id=%s)
@@ -987,7 +999,8 @@ def _claim_automatic_resume(cur, worker_id, job_id=None):
           AND (EXISTS (SELECT 1 FROM canonical_article_rewrite_attempts a WHERE a.canonical_article_revision_id=r.canonical_article_revision_id AND a.status='succeeded')
             OR r.model_metadata->>'transformation_method'='source-preserving-zero-slot-v1'
             OR (j.rewrite_profile_version='{SOURCE_BOUND_CORRECTION_PROFILE}'
-                AND r.model_metadata->>'transformation_method' IN ('{_CORRECTION_METHOD}','{SENTENCE_CORRECTION_METHOD}')
+                AND r.model_metadata->>'transformation_method' IN
+                    ('{_CORRECTION_METHOD}','{SENTENCE_CORRECTION_METHOD}','{STANDALONE_NOTE_CORRECTION_METHOD}')
                 AND r.model_metadata->'correction_evidence'->'exchanges'='[]'::jsonb))
           AND r.status IN ('building','validated') AND j.checkpoint->>'rewrite_error_code' IS NULL
           AND j.checkpoint->>'candidate_revision_id'=r.canonical_article_revision_id::text
