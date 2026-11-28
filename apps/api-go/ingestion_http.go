@@ -28,7 +28,7 @@ const (
 // choices. Reserve model waiting slots so it cannot fill their queue.
 // The worker still admits one job at a time and controls dispatch pacing.
 var (
-	catalogMakeAdmissionWaiter   = make(chan struct{}, 1)
+	catalogMakeAdmissionWaiters  = make(chan struct{}, 2)
 	catalogModelAdmissionWaiters = make(chan struct{}, 2)
 )
 
@@ -169,7 +169,7 @@ func (s *Server) ensureCatalogHydrated(request *http.Request, payload map[string
 	if err != nil || retryAfter == 0 {
 		return err
 	}
-	waiters := catalogMakeAdmissionWaiter
+	waiters := catalogMakeAdmissionWaiters
 	if scope == "models" {
 		waiters = catalogModelAdmissionWaiters
 	}
