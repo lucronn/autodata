@@ -1800,14 +1800,25 @@ function retryInterruptedFigure(g, img) {
   });
   return true;
 }
-function watchFigureLoads(figures, g) {
+function watchFigureLoads(figures, g, secondFigure = null) {
   if (typeof IntersectionObserver !== "function") return;
+  const firstImage = figures[0].img;
+  const startedAt = Date.now();
   const observer = new IntersectionObserver((entries) => {
-    for (const { target, isIntersecting } of entries) {
+    for (const { target, isIntersecting, boundingClientRect } of entries) {
       const watch = figureWatches.get(target);
       if (watch) {
         watch.visible = isIntersecting;
         watch.arm();
+      }
+      if (target === firstImage && isIntersecting && secondFigure?.loading === "lazy" &&
+          !secondFigure.complete && g.current() && Date.now() - startedAt < protectedFigureLifetime - 30_000) {
+        const top = secondFigure.getBoundingClientRect().top;
+        const viewport = window.innerHeight;
+        if (top >= viewport && top - boundingClientRect.top > 2 * viewport) {
+          secondFigure.fetchPriority = "low";
+          secondFigure.loading = "eager";
+        }
       }
     }
   });
@@ -1877,14 +1888,10 @@ function startArticleFigures(figures, g, loaded = null, { loadSecond = false } =
   if (!figures.length) return null;
   const loadNearViewport = new Set(figures.map(({ url }) => url)).size >= 7;
   const [first, second] = figures;
-  // Let the browser schedule nearby figures through its native lazy loading.
-  const preloadSecond = loadNearViewport && loadSecond && first.url !== second.url &&
-    second.img.getBoundingClientRect().top - first.img.getBoundingClientRect().top > 2 * window.innerHeight;
-  for (const [index, { img, url, digest }] of figures.entries()) {
+  const secondFigure = loadNearViewport && loadSecond && first.url !== second.url ? second.img : null;
+  for (const { img, url, digest } of figures) {
     if (loadNearViewport) {
-      const earlySecond = preloadSecond && index === 1;
-      img.loading = index === 0 || earlySecond ? "eager" : "lazy";
-      if (earlySecond) img.fetchPriority = "low";
+      img.loading = img === first.img ? "eager" : "lazy";
       img.dataset.figurePending = "";
       img.addEventListener("load", () => { delete img.dataset.figurePending; }, { once: true });
     }
@@ -1895,7 +1902,7 @@ function startArticleFigures(figures, g, loaded = null, { loadSecond = false } =
     }
     img.src = previousURL || url;
   }
-  const stopWatching = watchFigureLoads(figures, g);
+  const stopWatching = watchFigureLoads(figures, g, secondFigure);
   return {
     figures, signal: g.signal, printing: null, imagesRefreshedAt: Date.now(),
     stopWatching() {
