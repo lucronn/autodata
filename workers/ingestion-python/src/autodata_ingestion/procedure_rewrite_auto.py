@@ -2735,7 +2735,9 @@ def require_component_installation_modality(source, candidate, *, rewritten_path
     rewritten = {"blocks": candidate["blocks"][1:]}
     for path in rewritten_paths:
         original, replacement = full._get(source, path), full._get(rewritten, path)
-        if component_installation_modality_changed(original, replacement):
+        source_prefix = authored_note_prefix(original) or ""
+        rewrite_prefix = authored_note_prefix(replacement) or ""
+        if component_installation_modality_changed(original[len(source_prefix):], replacement[len(rewrite_prefix):]):
             raise ValueError(PROCEDURE_CONDITION_MUTATION)
 
 

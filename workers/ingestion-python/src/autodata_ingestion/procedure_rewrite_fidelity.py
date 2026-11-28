@@ -25,12 +25,17 @@ _COMPONENT_INSTALLATION_ACTION = re.compile(
     rf"(?:^|(?<=[.!?]) )(?P<action>install|remove) the (?P<part>{_PHRASE})(?=[.!?]|$)", _FLAGS,
 )
 _INSTALLATION_ACTION_STATES = {"install": "installed", "remove": "removed"}
-_INSTALLATION_MODALITY = {
-    "may be": "optional", "can be": "optional", "should be": "advisory", "must not be": "prohibited",
+_COMPONENT_ACTION_STATES = {**_INSTALLATION_ACTION_STATES, "tighten": "tightened"}
+_ACTION_MODALITY = {
+    "must": "affirmed", "may": "optional", "can": "optional", "should": "advisory", "must not": "prohibited",
 }
-_QUALIFIED_INSTALLATION = re.compile(
-    rf"\bthe (?P<part>{_PHRASE}) (?P<form>{'|'.join(_INSTALLATION_MODALITY)}) "
-    r"(?P<state>installed|removed)\b", _FLAGS,
+_PASSIVE_COMPONENT_ACTION = re.compile(
+    rf"\bthe (?P<part>{_PHRASE}) (?P<form>must not|must|needs? to|may|can|should) be "
+    rf"(?P<state>{'|'.join(_COMPONENT_ACTION_STATES.values())})\b", _FLAGS,
+)
+_DIRECT_COMPONENT_ACTION = re.compile(
+    rf"(?:^|(?<=[.!?]) )(?:(?:you (?P<form>must not|must|may|can|should)|(?P<prohibited>do not)) )?"
+    rf"(?P<action>{'|'.join(_COMPONENT_ACTION_STATES)}) the (?P<part>{_PHRASE})(?=[.!?]|$)", _FLAGS,
 )
 _SUBJECT_BOUNDARIES = frozenset("is are has have been was were that which of on in from".split())
 
@@ -53,18 +58,25 @@ def component_installation_states(text: str, *, include_actions: bool = True) ->
     return states
 
 
-def _component_installation_modalities(text: str) -> dict[str, set[tuple[str, str]]]:
+def _component_action_modalities(text: str) -> dict[str, set[tuple[str, str]]]:
     facts = {part: {(state, "affirmed") for state in states}
              for part, states in component_installation_states(text).items()}
-    for match in _QUALIFIED_INSTALLATION.finditer(" ".join(text.casefold().split())):
+    normalized = " ".join(text.casefold().split())
+    for match in _PASSIVE_COMPONENT_ACTION.finditer(normalized):
         if _component_name(match["part"]):
-            facts.setdefault(match["part"], set()).add((match["state"], _INSTALLATION_MODALITY[match["form"]]))
+            modality = _ACTION_MODALITY.get(match["form"], "affirmed")
+            facts.setdefault(match["part"], set()).add((match["state"], modality))
+    for match in _DIRECT_COMPONENT_ACTION.finditer(normalized):
+        if _component_name(match["part"]):
+            modality = "prohibited" if match["prohibited"] else _ACTION_MODALITY.get(match["form"], "affirmed")
+            facts.setdefault(match["part"], set()).add((_COMPONENT_ACTION_STATES[match["action"]], modality))
     return facts
 
 
 def component_installation_modality_changed(original: str, replacement: str) -> bool:
-    expected = _component_installation_modalities(original)
-    actual = _component_installation_modalities(replacement)
+    """Check the requirement for installing, removing, or tightening the same component."""
+    expected = _component_action_modalities(original)
+    actual = _component_action_modalities(replacement)
     for part, source in expected.items():
         rewritten = actual.get(part)
         if rewritten and rewritten - source and any(modality != "affirmed" for _, modality in source | rewritten):
