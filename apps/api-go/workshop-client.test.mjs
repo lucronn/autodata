@@ -8117,7 +8117,8 @@ test('Library cards distinguish preparation review, temporary failure, and reada
     ['preparing', 'CATALOG_PREPARATION_UNAVAILABLE', 'Articles are temporarily unavailable.'],
     ['preparing', 'CATALOG_SOURCE_UNAVAILABLE', 'Articles are temporarily unavailable.'],
     ['preparing', '', 'Preparing articles'],
-    ['viewable', 'CATALOG_PREPARATION_REVIEW', 'Articles available'],
+    ['viewable', '', 'Articles available'],
+    ['viewable', 'CATALOG_PREPARATION_REVIEW', 'Articles available. Some service information may be missing.'],
     ['revoked', 'CATALOG_PREPARATION_UNAVAILABLE', 'Access revoked. Contact support.'],
   ];
   const h = articleMediaHarness({
@@ -8133,7 +8134,7 @@ test('Library cards distinguish preparation review, temporary failure, and reada
   await h.context.library(h.g);
   const cards = h.nodes.get('library-items').children;
   assert.deepEqual(cards.map(card => card.children[1].textContent), summaries.map(row => row[2]));
-  assert.deepEqual(cards.map(card => mediaDescendants(card, 'button').length), [1, 1, 1, 1, 1, 0]);
+  assert.deepEqual(cards.map(card => mediaDescendants(card, 'button').length), [1, 1, 1, 1, 1, 1, 0]);
 });
 
 test('opening Library again clears the last empty result while waiting for a fresh page', async () => {

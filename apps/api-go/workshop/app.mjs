@@ -3203,6 +3203,8 @@ async function library(g, append = false, {
       summary = "Owned. Service information is currently unavailable.";
     } else if (item.catalog_empty) {
       summary = "Owned. No articles are currently available for this vehicle.";
+    } else if (item.access_state === "viewable" && item.content_error_code) {
+      summary = "Articles available. Some service information may be missing.";
     } else if (item.access_state === "preparing") {
       if (item.content_error_code === "CATALOG_PREPARATION_REVIEW") {
         summary = "Article preparation needs review.";
