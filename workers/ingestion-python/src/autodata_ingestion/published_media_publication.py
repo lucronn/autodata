@@ -56,6 +56,8 @@ ORDINAL_SCHEMA = "autodata:published-list-ordinals:v1"
 TABLE_SPAN_SCHEMA = "autodata:published-table-spans:v1"
 TABLE_GEOMETRY_SCHEMA = "autodata:published-table-geometry:v1"
 TABLE_GEOMETRY_METHOD = "published-table-geometry-v1"
+TABLE_LIST_SCHEMA = "autodata:published-table-lists:v1"
+TABLE_LIST_METHOD = "published-table-lists-v1"
 SVG_RECOVERY_SCHEMA = "autodata:published-svg-recovery:v1"
 
 
@@ -165,7 +167,7 @@ def _publication_evidence_for_revision(cur, article, binding, revision_id, *, fi
         raise ValueError("PUBLISHED_MEDIA_REPAIR_CURRENT_REVISION_REQUIRED")
 
     method = row["model_metadata"].get("transformation_method")
-    if method in (MEDIA_METHOD, ORDINAL_METHOD, TABLE_SPAN_METHOD, TABLE_GEOMETRY_METHOD, SVG_RECOVERY_METHOD) or (
+    if method in (MEDIA_METHOD, ORDINAL_METHOD, TABLE_SPAN_METHOD, TABLE_GEOMETRY_METHOD, TABLE_LIST_METHOD, SVG_RECOVERY_METHOD) or (
         method == STAGED_MEDIA_REPLY_RECOVERY_METHOD and not table_geometry
     ):
         raise ValueError("PUBLISHED_MEDIA_REPAIR_PRIOR_REPAIR_UNSUPPORTED")
@@ -314,18 +316,25 @@ def _publication_evidence_for_revision(cur, article, binding, revision_id, *, fi
     return row, latest, decision, attempt, response, prompt_version, tuple(sorted(authors))
 
 
-def _geometry_repair(binding, captured, previous, prompt_version):
-    """Rebind verified geometry while retaining the already validated publication."""
+def _geometry_repair(binding, captured, previous, prompt_version, *, table_lists=False):
+    """Rebind verified table layout while retaining the validated publication."""
     before = binding.row["source_document"]
-    normalized = transfer_table_geometry(before, captured.source_document, previous["normalized_source_document"])
+    old_normalized = previous["normalized_source_document"]
+    normalized = transfer_table_geometry(before, captured.source_document, old_normalized, table_lists=table_lists)
     old_document = previous["canonical_document"]
-    document = transfer_table_geometry(before, captured.source_document, old_document)
+    document = transfer_table_geometry(before, captured.source_document, old_document, table_lists=table_lists)
     projection = project_ordered_document(document)
-    if (projection != project_ordered_document(old_document)
-            or project_ordered_document(normalized) != project_ordered_document(previous["normalized_source_document"])):
+
+    def reading_projection(projection):
+        if table_lists:
+            return {**projection, "body": " ".join(projection["body"].split())}
+        return projection
+
+    if (reading_projection(projection) != reading_projection(project_ordered_document(old_document))
+            or reading_projection(project_ordered_document(normalized)) != reading_projection(project_ordered_document(old_normalized))):
         raise ValueError("PUBLISHED_TABLE_GEOMETRY_CONTENT_DRIFT")
     provenance = {
-        "transformation_method": TABLE_GEOMETRY_METHOD,
+        "transformation_method": TABLE_LIST_METHOD if table_lists else TABLE_GEOMETRY_METHOD,
         "profile_version": previous["rewrite_profile_version"],
         "model_calls": 0,
         "model_dispatch_count": 0,
@@ -335,27 +344,28 @@ def _geometry_repair(binding, captured, previous, prompt_version):
         "original_validation_hash": previous["validation_hash"],
         "repaired_normalized_source_hash": digest_json(normalized),
         "repaired_published_document_hash": digest_json(document),
-        "preserved_reading_projection_hash": digest_json(projection),
+        "preserved_reading_projection_hash": digest_json(reading_projection(projection)),
     }
-    report = {**previous["validation_report"], "table_geometry_repair": provenance}
+    report = {**previous["validation_report"], ("table_list_repair" if table_lists else "table_geometry_repair"): provenance}
     return normalized, PublishedMediaRepair(document, projection, {}, ValidationResult(True, (), report), provenance)
 
 
 def _plan(cur, article, binding, captured, *, fixture_mode, lock=False, ordinals=False,
-          table_spans=False, table_geometry=False, svg_recovery=False):
+          table_spans=False, table_geometry=False, table_lists=False, svg_recovery=False):
     if article["current_source_revision_id"] != binding.source_revision_id:
         raise ValueError("PUBLISHED_MEDIA_REPAIR_STALE")
+    restores_layout = table_geometry or table_lists
     row, review, decision, attempt, response, prompt_version, authors = _publication_evidence(
-        cur, article, binding, fixture_mode=fixture_mode, lock=lock, table_geometry=table_geometry,
+        cur, article, binding, fixture_mode=fixture_mode, lock=lock, table_geometry=restores_layout,
     )
     retained_links = ()
-    if table_geometry:
+    if restores_layout:
         from .retained_banktwo_notice_publication import _link_successors, _retained_link_rows
         from .source_job_persistence import source_bound_rewrite_source_allowed
 
         if not source_bound_rewrite_source_allowed(cur, article, binding.source_revision_id):
             raise ValueError("PUBLISHED_TABLE_GEOMETRY_SOURCE_WITHDRAWN")
-        normalized, repair = _geometry_repair(binding, captured, row, prompt_version)
+        normalized, repair = _geometry_repair(binding, captured, row, prompt_version, table_lists=table_lists)
         retained_links = _link_successors(
             _retained_link_rows(cur, row), row["canonical_document"], repair.document, body_sha256=binding.body_sha256,
         )
@@ -378,7 +388,8 @@ def _plan(cur, article, binding, captured, *, fixture_mode, lock=False, ordinals
     manifest = {
         "schema": (
             SVG_RECOVERY_SCHEMA if svg_recovery else TABLE_SPAN_SCHEMA if table_spans
-            else TABLE_GEOMETRY_SCHEMA if table_geometry else ORDINAL_SCHEMA if ordinals else SCHEMA
+            else TABLE_LIST_SCHEMA if table_lists else TABLE_GEOMETRY_SCHEMA if table_geometry
+            else ORDINAL_SCHEMA if ordinals else SCHEMA
         ),
         "article_id": str(binding.canonical_article_id),
         "source_revision_id": str(binding.source_revision_id),
@@ -405,22 +416,22 @@ def _plan(cur, article, binding, captured, *, fixture_mode, lock=False, ordinals
             recovered_source_fingerprint=captured.source_fingerprint,
             recovered_provenance_hash=digest_json(captured.resource_provenance),
         )
-    if table_geometry:
+    if restores_layout:
         manifest["repaired_source_fingerprint"] = captured.source_fingerprint
         manifest["retained_link_bindings_hash"] = digest_json(retained_links)
     return _RepairPlan(manifest, row, normalized, repair, decision, authors, retained_links)
 
 
 def _preview_repair_source(repo, source_revision_id, *, object_store, ordinals, table_spans, svg_archive,
-                           table_geometry=False):
-    if sum((ordinals, table_spans, table_geometry, svg_archive is not None)) > 1:
+                           table_geometry=False, table_lists=False):
+    if sum((ordinals, table_spans, table_geometry, table_lists, svg_archive is not None)) > 1:
         raise ValueError("PUBLISHED_MEDIA_REPAIR_MODE_INVALID")
     if svg_archive is not None:
         return preview_svg_reprojection(
             repo, source_revision_id, object_store=object_store, svg_archive=svg_archive,
         )
-    if table_geometry:
-        binding, captured = preview_table_geometry(repo, source_revision_id, object_store=object_store)
+    if table_geometry or table_lists:
+        binding, captured = preview_table_geometry(repo, source_revision_id, object_store=object_store, table_lists=table_lists)
     elif table_spans:
         binding, captured = preview_table_replay(repo, source_revision_id, object_store=object_store)
     else:
@@ -430,11 +441,11 @@ def _preview_repair_source(repo, source_revision_id, *, object_store, ordinals, 
 
 def preview_published_media_repair(repo, article_id, source_revision_id, *, object_store, destination,
                                    fixture_mode=False, ordinals=False, table_spans=False, svg_archive=None,
-                                   table_geometry=False):
+                                   table_geometry=False, table_lists=False):
     """Export both documents and exact approval bindings to a private directory."""
     binding, captured, _ = _preview_repair_source(
         repo, source_revision_id, object_store=object_store, ordinals=ordinals,
-        table_spans=table_spans, svg_archive=svg_archive, table_geometry=table_geometry,
+        table_spans=table_spans, svg_archive=svg_archive, table_geometry=table_geometry, table_lists=table_lists,
     )
     if binding.canonical_article_id != article_id:
         raise ValueError("PUBLISHED_MEDIA_REPAIR_ARTICLE_MISMATCH")
@@ -445,7 +456,7 @@ def preview_published_media_repair(repo, article_id, source_revision_id, *, obje
             raise ValueError("PUBLISHED_MEDIA_REPAIR_ARTICLE_MISMATCH")
         plan = _plan(cur, article, binding, captured, fixture_mode=fixture_mode,
                      ordinals=ordinals, table_spans=table_spans, table_geometry=table_geometry,
-                     svg_recovery=svg_archive is not None)
+                     table_lists=table_lists, svg_recovery=svg_archive is not None)
     write_private_export(destination, {
         "manifest": plan.manifest,
         "source": {"before": plan.previous["normalized_source_document"], "after": plan.normalized},
@@ -488,7 +499,8 @@ def publish_retained_media_repair(repo, *, expected, object_store, reviewer_id, 
                                   fixture_mode=False, hooks=None, svg_archive=None):
     """Rebuild the reviewed correction under owner/source rights locks, then publish."""
     if (not isinstance(expected, dict)
-        or expected.get("schema") not in (SCHEMA, ORDINAL_SCHEMA, TABLE_SPAN_SCHEMA, TABLE_GEOMETRY_SCHEMA, SVG_RECOVERY_SCHEMA)
+        or expected.get("schema") not in (SCHEMA, ORDINAL_SCHEMA, TABLE_SPAN_SCHEMA, TABLE_GEOMETRY_SCHEMA,
+                                          TABLE_LIST_SCHEMA, SVG_RECOVERY_SCHEMA)
         or type(expected.get("request_generation")) is not int or not _substantive(rationale)):
         raise ValueError("PUBLISHED_MEDIA_REPAIR_APPROVAL_INVALID")
     article_id = UUID(expected["article_id"])
@@ -496,12 +508,14 @@ def publish_retained_media_repair(repo, *, expected, object_store, reviewer_id, 
     ordinals = expected["schema"] == ORDINAL_SCHEMA
     table_spans = expected["schema"] == TABLE_SPAN_SCHEMA
     table_geometry = expected["schema"] == TABLE_GEOMETRY_SCHEMA
+    table_lists = expected["schema"] == TABLE_LIST_SCHEMA
+    restores_layout = table_geometry or table_lists
     svg_recovery = expected["schema"] == SVG_RECOVERY_SCHEMA
     if svg_recovery != (svg_archive is not None):
         raise ValueError("PUBLISHED_MEDIA_REPAIR_APPROVAL_INVALID")
     binding, captured, blobs = _preview_repair_source(
         repo, source_revision_id, object_store=object_store, ordinals=ordinals,
-        table_spans=table_spans, svg_archive=svg_archive, table_geometry=table_geometry,
+        table_spans=table_spans, svg_archive=svg_archive, table_geometry=table_geometry, table_lists=table_lists,
     )
     if binding.canonical_article_id != article_id:
         raise ValueError("PUBLISHED_MEDIA_REPAIR_ARTICLE_MISMATCH")
@@ -510,7 +524,7 @@ def publish_retained_media_repair(repo, *, expected, object_store, reviewer_id, 
         article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s FOR UPDATE", (article_id,)).fetchone()
         if article is None:
             raise ValueError("PUBLISHED_MEDIA_REPAIR_ARTICLE_MISMATCH")
-        if table_geometry:
+        if restores_layout:
             locked = load_table_geometry_binding(cur, source_revision_id, lock=True)
         elif table_spans or svg_recovery:
             locked = load_table_replay_binding(cur, source_revision_id, lock=True)
@@ -518,10 +532,10 @@ def publish_retained_media_repair(repo, *, expected, object_store, reviewer_id, 
             locked = load_media_replay_binding(cur, source_revision_id, lock=True, ordinals=ordinals)
         if binding != locked:
             raise ValueError("PUBLISHED_MEDIA_REPAIR_SOURCE_CHANGED")
-        if not (table_spans or table_geometry or svg_recovery):
+        if not (table_spans or restores_layout or svg_recovery):
             validate_media_replay_result(locked, captured, ordinals=ordinals)
         key = transformation_key(
-            article_id, captured.source_fingerprint if svg_recovery or table_geometry else locked.source_fingerprint,
+            article_id, captured.source_fingerprint if svg_recovery or restores_layout else locked.source_fingerprint,
             article["target_normalization_version"],
             article["target_rewrite_profile_version"], projection_version=captured.projection_version,
         )
@@ -530,13 +544,14 @@ def publish_retained_media_repair(repo, *, expected, object_store, reviewer_id, 
         )
         if repeated is not None:
             return repeated
-        if (table_spans or table_geometry or svg_recovery) and cur.execute(
+        if (table_spans or restores_layout or svg_recovery) and cur.execute(
             "SELECT 1 FROM schema_migrations WHERE version='045_article_source_projection_v5'"
         ).fetchone() is None:
             raise ValueError("SOURCE_TABLE_REPLAY_SCHEMA_REQUIRED")
         _require_no_active_normal_job(cur, article_id)
         plan = _plan(cur, article, locked, captured, fixture_mode=fixture_mode, lock=True,
-                     ordinals=ordinals, table_spans=table_spans, table_geometry=table_geometry, svg_recovery=svg_recovery)
+                     ordinals=ordinals, table_spans=table_spans, table_geometry=table_geometry,
+                     table_lists=table_lists, svg_recovery=svg_recovery)
         if digest_json(plan.manifest) != digest_json(expected):
             raise ValueError("PUBLISHED_MEDIA_REPAIR_STALE")
         reviewer_kind = authorize_reviewer(
