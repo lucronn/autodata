@@ -2738,22 +2738,44 @@ async function loadArticleView(id, g, order, {
   // A saved reader can reopen the stored source just before its rewrite publishes.
   const sourceStillOpen = () =>
     g.current() && currentArticle === article && !Object.hasOwn(reader.dataset, "rechecking");
-  await delay(500, g.signal);
-  if (!sourceStillOpen()) return true;
-  const checked = await requestArticleDetail(order, detailPath, { ...readOptions, timeout: 2000 }).catch((error) => {
+  const matchesOpenSource = (response) => response?.status === 200 &&
+    matchesConfiguration(response.data?.configuration) && response.data.article?.id === id &&
+    response.data.article.source_revision_id === article.source_revision_id && readableArticle(response.data.article);
+  const handlePublicationError = (error) => {
     if (sourceStillOpen() && deniesArticle(error.status)) {
       clearUnavailableArticle();
       throw error;
     }
     return null;
-  });
-  const published = checked?.data?.article;
-  if (sourceStillOpen() && checked?.status === 200 && matchesConfiguration(checked.data.configuration) &&
-      published?.id === id && published.source_revision_id === article.source_revision_id &&
-      published.content_origin === "canonical" && published.canonical_revision_id && readableArticle(published) &&
-      acceptArticleDetail(order, checked) === checked) {
+  };
+  await delay(500, g.signal);
+  if (!sourceStillOpen()) return true;
+  let checked = await requestArticleDetail(order, detailPath, { ...readOptions, timeout: 2000 })
+    .catch(handlePublicationError);
+  const active = checked?.data?.article;
+  if (sourceStillOpen() && matchesOpenSource(checked) && active.content_origin === "source" &&
+      active.processing?.job_id &&
+      ["normalizing", "rewriting", "validating", "publishing"].includes(active.processing.state)) {
+    // The queued source now has an active rewrite. Follow its usual cadence
+    // while leaving the exact stored source and Original open.
+    let initial = checked;
+    checked = await readArticle(async (options) => {
+      if (!sourceStillOpen()) throw new DOMException("The open article changed.", "AbortError");
+      const response = initial ?? await requestArticleDetail(order, detailPath, { ...readOptions, ...options });
+      initial = null;
+      if (!response.publicationStatus && !matchesOpenSource(response))
+        throw new DOMException("The publication check changed source.", "AbortError");
+      return response;
+    }, { signal: g.signal, followingStoredRewrite: true }).catch(handlePublicationError);
+  }
+  if (!sourceStillOpen() || !matchesOpenSource(checked)) return true;
+  const updated = checked.data.article;
+  const published = updated.content_origin === "canonical" && updated.canonical_revision_id;
+  const terminalSource = updated.content_origin === "source" && !processingArticle(updated) &&
+    !awaitingArticleRewrite(updated) && ["needs_review", "failed"].includes(updated.processing?.state);
+  if ((published || terminalSource) && acceptArticleDetail(order, checked) === checked) {
     updateReader(checked);
-    showArticleReadStatus(id, published);
+    showArticleReadStatus(id, updated);
   }
   return true;
 }

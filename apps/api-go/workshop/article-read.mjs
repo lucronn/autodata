@@ -93,6 +93,7 @@ export async function readArticle(
     wait = delay,
     now = () => performance.now(),
     initialReadStartedAt,
+    followingStoredRewrite = false,
     budgetMs = 120000,
   } = {},
 ) {
@@ -425,6 +426,14 @@ export async function readArticle(
           backoff = initialPublicationProbeDelayMs;
         }
       }
+    }
+    // A saved source can publish just after the ordinary one-second retry
+    // hint. Check its bound publication when that hint expires.
+    const hintedPublication = followingStoredRewrite && readable && backoff === 2000 &&
+      retryAfter === 1 && publicationAnchor(latest);
+    if (hintedPublication) {
+      scheduledPublicationCheck = { anchor: hintedPublication, regularReadAt: now() + backoff, late: false };
+      backoff = 1000;
     }
     // Keep the regular read time while allowing one smaller check after any server hint.
     const anchor = readable && retryAfter * 1000 <= publicationStatusProbeDelayMs &&
