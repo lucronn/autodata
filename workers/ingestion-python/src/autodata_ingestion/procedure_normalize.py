@@ -34,6 +34,8 @@ from .article_lifecycle_types import (
     MIXED_HTML_PDF_LAYOUT,
     STRUCTURED_TABLE_COLUMNS_LAYOUT,
 )
+from .pdf_figure_order import PDF_DOCUMENT_DATE_LAYOUT
+from .pdf_tables import PDF_TABLE_LAYOUT
 
 
 _COMPONENT_TERMS = {
@@ -88,6 +90,9 @@ def normalize_procedure_article(
             or entry.get("html_table_span_layout") == HTML_TABLE_SPAN_LAYOUT
             or entry.get("leading_decimal_layout") == LEADING_DECIMAL_LAYOUT
             or entry.get("structured_table_columns_layout") == STRUCTURED_TABLE_COLUMNS_LAYOUT
+        ) or entry.get("role") == "document_asset" and (
+            entry.get("pdf_table_layout") == PDF_TABLE_LAYOUT
+            or entry.get("pdf_document_date_layout") == PDF_DOCUMENT_DATE_LAYOUT
         )
         for entry in resource_manifest
     )

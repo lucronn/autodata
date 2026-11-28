@@ -63,6 +63,8 @@ from .article_document import (
     ConnectorBankoneGraphic, ConnectorDocumentEmbed, LeadingDecimalStepParser, authored_image_caption, build_ordered_document,
     segment_plain_article_text, table_image_summaries, validate_ordered_document, walk_ordered_list_items,
 )
+from .pdf_tables import PDF_TABLE_LAYOUT
+from .pdf_figure_order import PDF_DOCUMENT_DATE_LAYOUT
 from .svg_rasterization import rasterize_svg, SVGUnavailable, RASTERIZER_VERSION
 
 
@@ -446,7 +448,9 @@ def _replace_pdf_embeds(value, documents, *, pending=False):
                     expanded.append({"kind": "link", "text": node["text"]})
                 if ref in documents:
                     blocks, evidence, _ = documents[ref]
-                    expanded.extend({**deepcopy(block), "evidence_ids": evidence} for block in blocks)
+                    for block in deepcopy(blocks):
+                        block["evidence_ids"] = evidence
+                        expanded.append(block)
                 elif not pending:
                     expanded.append({
                         "kind": "callout", "label": "Embedded document unavailable",
@@ -1297,6 +1301,10 @@ def capture_source_article(
                 positioned_pdf_figures |= adapted.get("positioned_pdf_figures") is True
                 retained_pdf_repeats |= adapted.get("retained_repeated_pdf_figures") is True
                 linked_decimal_preserved |= adapted.get("preserved_leading_decimals") is True
+                if adapted.get("positioned_pdf_tables") is True:
+                    resource["pdf_table_layout"] = PDF_TABLE_LAYOUT
+                if adapted.get("retained_pdf_document_dates") is True:
+                    resource["pdf_document_date_layout"] = PDF_DOCUMENT_DATE_LAYOUT
                 if adapted.get("retained_pdf_figures_with_margins") is True:
                     resource["pdf_figure_layout"] = PDF_REPEAT_MARGIN_LAYOUT
                 if adapted.get("retained_clipped_pdf_figures") is True:
@@ -1321,7 +1329,7 @@ def capture_source_article(
                     "role", "opaque_ref", "sha256", "media_type", "derived_from_sha256", "derivation_version",
                     "pdf_figure_layout", "pdf_clipped_figure_layout", "pdf_compact_figure_layout",
                     "pdf_blank_page_layout", "pdf_single_line_figure_layout",
-                    "pdf_wordless_figure_layout", "pdf_figure_encoding",
+                    "pdf_wordless_figure_layout", "pdf_figure_encoding", "pdf_table_layout", "pdf_document_date_layout",
                 ) if key in resource}
             )
             if role == "asset":

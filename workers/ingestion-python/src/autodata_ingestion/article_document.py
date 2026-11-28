@@ -47,6 +47,13 @@ class ConnectorDocumentEmbed(dict):
         self.untyped = untyped
 
 
+class NativePdfDocumentDate(dict):
+    """A date proved in the authored PDF header before normalization."""
+
+    def __init__(self, text: str):
+        super().__init__(kind="text", text=text)
+
+
 class ConnectorBankoneGraphic(dict):
     """Authored HTML graphic position awaiting a matching connector receipt."""
 
@@ -310,6 +317,10 @@ def build_ordered_document(
             continue
         kind = str(raw.get("type") or raw.get("kind") or "text").casefold()
         evidence_ids = _evidence_ids(raw, article)
+        if isinstance(raw, NativePdfDocumentDate):
+            output.append(_base_block(article, source_index, "paragraph", text=_clean_text(raw["text"]),
+                                      evidence_ids=evidence_ids, protected_text=True))
+            continue
         if kind == "image":
             seen_image_keys.update(_image_identities(raw))
             output.append(_image_block(article, source_index, raw, evidence_ids))

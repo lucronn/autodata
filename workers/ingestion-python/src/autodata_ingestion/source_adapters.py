@@ -889,8 +889,10 @@ def _adapt_pdf_resource(
     from .article_document import segment_plain_article_text
     from .pdf_figure_order import (
         clipped_figure_text_gap, figure_text_gaps, is_single_wordless_figure,
-        leading_figure_text_gap, native_pdf_layout, native_pdf_paragraph_continuations, normalized_native_pdf_text,
+        leading_figure_text_gap, native_pdf_document_dates, native_pdf_layout, native_pdf_paragraph_continuations,
+        normalized_native_pdf_text,
     )
+    from .pdf_tables import native_pdf_tables
 
     pages: list[Any] = []
     native_text_pages: set[int] = set()
@@ -928,6 +930,8 @@ def _adapt_pdf_resource(
     compact_positions: dict[str, tuple[int, int, int]] = {}
     wordless_candidates: list[dict[str, Any]] = []
     paragraph_continuations: dict[int, list[int]] = {}
+    page_tables: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
+    first_page_dates: list[int] = []
 
     def read_pages():
         for index, page in enumerate(pages, start=1):
@@ -978,6 +982,10 @@ def _adapt_pdf_resource(
         )
         if joins := native_pdf_paragraph_continuations(layout, segments):
             paragraph_continuations[index] = joins
+        if tables := native_pdf_tables(page, layout, segments):
+            page_tables[index] = tables
+        if index == 1:
+            first_page_dates = native_pdf_document_dates(layout, segments)
         if extracted_images and extracted_images[0].get("_compact_pdf_figure") is True:
             [figure] = extracted_images
             if text:
@@ -1168,6 +1176,10 @@ def _adapt_pdf_resource(
         payload = {"text": text}
         if index in paragraph_continuations:
             payload["paragraph_continuations"] = paragraph_continuations[index]
+        if index in page_tables:
+            payload["tables"] = page_tables[index]
+        if index == 1 and first_page_dates:
+            payload["document_dates"] = first_page_dates
         # Carry extracted figures on the first text page so article join sees them.
         if figure_records and index == page_texts[0][0]:
             payload["images"] = figure_records
@@ -2525,7 +2537,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
 
 
 def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int, int, int]], *, step_parser=None) -> dict[str, Any]:
-    from .article_document import segment_plain_article_text
+    from .article_document import NativePdfDocumentDate, segment_plain_article_text
 
     text_candidates = [
         c
@@ -2534,6 +2546,7 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
     ]
     pages: dict[int, list[dict[str, Any]]] = {}
     paragraph_continuations: dict[int, set[int]] = {}
+    page_tables: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
     unplaced = []
     images = {}
     # Native text and OCR candidates are produced in separate passes.
@@ -2545,6 +2558,13 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
             page_blocks = pages.setdefault(page_number, [])
             if joins := candidate.data.get("paragraph_continuations"):
                 paragraph_continuations[page_number] = {len(page_blocks) + index for index in joins}
+            if tables := candidate.data.get("tables"):
+                offset = len(page_blocks)
+                page_tables[page_number] = {
+                    offset + start: (offset + end, table) for start, (end, table) in tables.items()
+                }
+            for index in candidate.data.get("document_dates", ()):
+                segments[index] = NativePdfDocumentDate(segments[index]["text"])
             page_blocks.extend(segments)
         else:
             unplaced.extend(segments)
@@ -2569,6 +2589,8 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
     positioned_clipped_figures = False
     positioned_compact_figures = False
     positioned_single_line_figures = False
+    positioned_tables = False
+    document_dates = False
     legacy_asset_order = []
     for page in sorted(pages):
         text = pages[page]
@@ -2592,8 +2614,23 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
                 group = [figure["image_id"] for figure in figures]
                 legacy_asset_order.append(group)
         continuations = paragraph_continuations.get(page, set())
+        tables = page_tables.get(page, {})
+        next_index = 0
         for index, block in enumerate(text):
-            if index in continuations and index not in at_gap:
+            if index < next_index:
+                continue
+            proposed = tables.get(index)
+            if proposed is not None and not any(index < gap < proposed[0] for gap in at_gap):
+                next_index, table = proposed
+                blocks.extend(at_gap.get(index, ()))
+                blocks.append(table)
+                positioned_tables = True
+            elif isinstance(block, NativePdfDocumentDate):
+                blocks.extend(at_gap.get(index, ()))
+                blocks.append(block)
+                document_dates = True
+            elif (index in continuations and index != next_index and index not in at_gap
+                  and not isinstance(blocks[-1], NativePdfDocumentDate)):
                 blocks[-1] = {**blocks[-1], "text": blocks[-1]["text"] + " " + block["text"]}
             else:
                 blocks.extend(at_gap.get(index, ()))
@@ -2602,6 +2639,8 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
     blocks.extend(unplaced)
     return {
         "blocks": blocks,
+        **({"retained_pdf_document_dates": True} if document_dates else {}),
+        **({"positioned_pdf_tables": True} if positioned_tables else {}),
         **({"positioned_pdf_figures": True} if positioned else {}),
         **({"pdf_legacy_asset_order": legacy_asset_order} if legacy_asset_order else {}),
         **({"retained_repeated_pdf_figures": True}
