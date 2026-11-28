@@ -182,7 +182,7 @@ export async function readArticle(
   let scheduledPublicationCheck;
   const publicationStatusProbes = new Map();
   let checkedPreviewSource = false;
-  let checkedPreviewPublication = false;
+  let previewPublication;
   let sawSourcePreview = false;
   let sawFastSource = false;
   let attempt = 0;
@@ -196,7 +196,7 @@ export async function readArticle(
     let publicationStatusConfirmed = false;
     let shortPublicationJob;
     const previousArticle = latest?.data?.article;
-    const previewJob = !checkedPreviewPublication && latest?.previewSourceCheck &&
+    const previewJob = !previewPublication && latest?.previewSourceCheck &&
       previousArticle?.source_body_preview === true && previousArticle.processing?.job_id;
     const startedAt = now();
     const advancedProbeLimit = advancedSourceProbeUntil > startedAt ? advancedSourceProbeUntil : 0;
@@ -337,7 +337,7 @@ export async function readArticle(
       const regularReadAt = Math.min(deadline, scheduledAt + sourceConfirmationDelayMs,
         sourceMidpoint || Infinity, sourceConfirmationAt || Infinity, regularSourceReadAt || Infinity);
       if (anchor && regularReadAt > scheduledAt + initialPublicationProbeDelayMs) {
-        checkedPreviewPublication = true;
+        previewPublication = anchor;
         sourceConfirmationAt = 0;
         regularSourceReadAt = 0;
         scheduledPublicationCheck = { anchor, regularReadAt, late: false };
@@ -514,8 +514,8 @@ export async function readArticle(
         }
       }
     }
-    // A saved source can publish just after the ordinary one-second retry
-    // hint. Check its bound publication when that hint expires.
+    // A saved source can publish during the two-second wait. Keep the
+    // ordinary read and check the bound publication when its retry hint expires.
     const hintedPublication = followingStoredRewrite && readable && backoff === 2000 &&
       retryAfter === 1 && publicationAnchor(latest);
     if (hintedPublication) {
@@ -539,7 +539,11 @@ export async function readArticle(
         confirmedPending: false,
       });
       scheduledPublicationCheck = { anchor, regularReadAt: now() + backoff, late: checkLongBackoff };
-      backoff = publicationStatusProbeDelayMs;
+      // Check a rewrite from this supplier preview as soon as its one-second
+      // retry hint allows. The existing compact follow-up and full read still apply.
+      const followsPreview = anchor.jobId === previewPublication?.jobId &&
+        anchor.sourceRevisionId === previewPublication.sourceRevisionId;
+      backoff = !earlierProbe && followsPreview && retryAfter === 1 ? retryAfter * 1000 : publicationStatusProbeDelayMs;
     }
     // A readable preview is still an active capture until it has a stored revision.
     // Show newer content on a preview check while keeping the ordinary read slot.
