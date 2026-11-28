@@ -2154,7 +2154,7 @@ def _apply_service_label_retention(document, payload):
     )
 
 
-def _encode_automatic_prompt(document, *, context, retain_service_labels=True, include_unique_tokens=True):
+def _encode_automatic_prompt(document, *, context, retain_service_labels=True, include_unique_tokens=False):
     payload = _auto_prompt_payload_v69(document, context=context)
     if payload["slots"]:
         sections, labels = single_use_part_slots(document)
@@ -2177,9 +2177,9 @@ def _encode_automatic_prompt(document, *, context, retain_service_labels=True, i
     )
 
 
-def build_auto_prompt(document, *, context, profile_version=PROFILE):
+def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
     if profile_version == PROFILE:
-        return _encode_automatic_prompt(document, context=context)
+        return _encode_automatic_prompt(document, context=context, include_unique_tokens=include_unique_tokens)
     if profile_version != SOURCE_BOUND_REWRITE_PROFILE:
         raise ValueError("REWRITE_PROFILE_UNSUPPORTED")
     return _build_source_bound_prompt(
@@ -2515,12 +2515,12 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     """Identify the rules bound to the saved model attempt."""
     if profile_version not in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE):
         return None
-    current = build_auto_prompt(document, context=context, profile_version=profile_version)
+    current = build_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     current_version = json.loads(current)["prompt_version"]
     if sha256(current.encode()).hexdigest() == prompt_hash:
         return current_version
     if profile_version == PROFILE:
-        previous = _encode_automatic_prompt(document, context=context, include_unique_tokens=False)
+        previous = _encode_automatic_prompt(document, context=context)
         if sha256(previous.encode()).hexdigest() == prompt_hash:
             return json.loads(previous)["prompt_version"]
     if current_version in _SERVICE_LABEL_PROMPT_VERSIONS:
@@ -2532,9 +2532,7 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
                 recast_filter_preparation=True,
             )
         else:
-            previous = _encode_automatic_prompt(
-                document, context=context, retain_service_labels=False, include_unique_tokens=False,
-            )
+            previous = _encode_automatic_prompt(document, context=context, retain_service_labels=False)
         current_version = json.loads(previous)["prompt_version"]
         if sha256(previous.encode()).hexdigest() == prompt_hash:
             return current_version
