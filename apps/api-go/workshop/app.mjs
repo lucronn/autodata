@@ -1873,12 +1873,15 @@ function loadedArticleFigureURLs(view, g) {
   }
   return loaded;
 }
-function startArticleFigures(figures, g, loaded = null) {
+function startArticleFigures(figures, g, loaded = null, { loadSecond = false } = {}) {
   if (!figures.length) return null;
   const loadNearViewport = new Set(figures.map(({ url }) => url)).size >= 7;
-  for (const { img, url, digest } of figures) {
+  for (const [index, { img, url, digest }] of figures.entries()) {
     if (loadNearViewport) {
-      img.loading = img === figures[0].img ? "eager" : "lazy";
+      // Choose loading priority before setting src so Chromium schedules one request.
+      const earlySecond = loadSecond && index === 1;
+      img.loading = index === 0 || earlySecond ? "eager" : "lazy";
+      if (earlySecond) img.fetchPriority = "low";
       img.dataset.figurePending = "";
       img.addEventListener("load", () => { delete img.dataset.figurePending; }, { once: true });
     }
@@ -2339,7 +2342,7 @@ function renderArticle(article, g, redraw = false) {
     const loaded = publishingSameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
     deferredArticleFigures?.stopWatching?.();
     $("article-content").replaceChildren(fragment);
-    deferredArticleFigures = figures ? startArticleFigures(figures, g, loaded) : null;
+    deferredArticleFigures = figures ? startArticleFigures(figures, g, loaded, { loadSecond: true }) : null;
     $("print-status").hidden = true;
     articleImageRefresh = null;
     sourceImageRefresh = null;
