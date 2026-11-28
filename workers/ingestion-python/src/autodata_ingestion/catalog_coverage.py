@@ -1,5 +1,7 @@
 """Independent durable bank enumeration. Index browsing never reads article bodies."""
 
+from hashlib import sha256
+import json
 from typing import NamedTuple
 from uuid import UUID, uuid4
 from psycopg.rows import dict_row
@@ -8,7 +10,7 @@ from .article_lifecycle_types import ArticleKey, scope_key
 from .article_lifecycle_store import _upsert_descriptor, persist_resource
 from .source_job_persistence import _result, lock_live_lease, fail_source_job, LeaseLost
 from .source_connector_client import SourceCatalogAbsence, SourceConnectorError, SourceEnvelopeV1
-from .source_article_capture import upload_envelope
+from .source_article_capture import snapshot_id, upload_envelope
 from .vehicle_identity import _extract_engine_displacement, _slug, engine_variants_from_label
 
 PROVIDERS = ("bankone", "banktwo")
@@ -448,7 +450,7 @@ def _resolve_banktwo_catalog_configuration(repo, client, scope, selector, config
 
 class _CatalogVehicleResolution(NamedTuple):
     candidate: dict | None
-    evidence: SourceEnvelopeV1
+    evidence: SourceEnvelopeV1 | SourceCatalogAbsence
     ambiguous: bool = False
     catalog: bool = False
     authored_model: str | None = None
@@ -456,6 +458,48 @@ class _CatalogVehicleResolution(NamedTuple):
 
 def _unique_retained_model(retained, model):
     return len(retained) == 1 and next(iter(retained.values())) == {model}
+
+
+def _upload_resolution_evidence(evidence, object_store):
+    if not isinstance(evidence, SourceCatalogAbsence):
+        return upload_envelope(evidence, "vehicle_resolution", object_store), ()
+    pages = [upload_envelope(page, "model_roster", object_store) for page in evidence.pages]
+    manifest = {
+        "coverage_basis": "complete_parent_absence",
+        "requested_scope": evidence.requested_scope,
+        "requested_selector": dict(evidence.requested_selector),
+        "parent_scope": evidence.parent_scope,
+        "parent_selector": dict(evidence.parent_selector),
+        "missing_field": evidence.missing_field,
+        "missing_value": evidence.missing_value,
+        "pages": [{key: page[key] for key in ("sha256", "object_key", "source_revision", "request_id")} for page in pages],
+    }
+    body = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    digest = sha256(body).hexdigest()
+    key = f"sources/{digest[:16]}/{digest}"
+    object_store.put_object(key, body, "application/json")
+    proof = {
+        "provider": evidence.pages[0].provider,
+        "media_type": "application/json",
+        "sha256": digest,
+        "object_key": key,
+        "source_snapshot_id": str(snapshot_id(digest)),
+        "source_revision": f"sha256:{digest}",
+        "fetched_at": evidence.pages[-1].fetched_at,
+        "locator": "connector:banktwo:complete-model-roster-absence",
+    }
+    return proof, pages
+
+
+def _banktwo_model_absence(client, selector):
+    query = {key: selector[key] for key in ("year", "make", "model")}
+    try:
+        catalog = client.catalog("configurations", query, timeout=6)
+    except SourceConnectorError:
+        return None
+    if isinstance(catalog, SourceCatalogAbsence) and catalog.missing_field == "model":
+        return catalog
+    return None
 
 
 def _resolve_catalog_vehicle(repo, client, scope, selector, configuration):
@@ -477,7 +521,15 @@ def _resolve_catalog_vehicle(repo, client, scope, selector, configuration):
         if candidate:
             return _CatalogVehicleResolution(candidate, early_catalog, catalog=True, authored_model=early_model)
 
-    resolution = client.resolve_vehicle(selector)
+    try:
+        resolution = client.resolve_vehicle(selector)
+    except SourceConnectorError as error:
+        if (scope["provider_slug"] == "banktwo" and configuration is not None and configuration["engine_variant"]
+                and error.code == "UPSTREAM_UNAVAILABLE" and not error.retry_after_seconds):
+            absence = _banktwo_model_absence(client, selector)
+            if absence is not None:
+                return _CatalogVehicleResolution(None, absence)
+        raise
     candidates = resolution.body["candidates"]
     if candidates or not retained:
         return _CatalogVehicleResolution(
@@ -580,6 +632,7 @@ def run_catalog_index_job(repo, lease, *, registry, object_store, yield_for_wait
             candidate = None
             resolution = None
             resolution_resource = None
+            resolution_pages = ()
             with repo.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
                 mapping = _verified_catalog_mapping(cur, scope)
             if mapping:
@@ -590,9 +643,7 @@ def run_catalog_index_job(repo, lease, *, registry, object_store, yield_for_wait
                     raise SourceConnectorError("UNRESOLVED_CONFIGURATION")
                 resolution = _resolve_catalog_vehicle(repo, client, scope, selector, configuration)
                 candidate, ambiguous = resolution.candidate, resolution.ambiguous
-                resolution_resource = upload_envelope(
-                    resolution.evidence, "vehicle_resolution", object_store
-                )
+                resolution_resource, resolution_pages = _upload_resolution_evidence(resolution.evidence, object_store)
                 ref = candidate["opaque_ref"] if candidate is not None else None
             with repo.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
                 scope = _lock_scope(cur, lease)
@@ -616,6 +667,8 @@ def run_catalog_index_job(repo, lease, *, registry, object_store, yield_for_wait
                     ref = None
                     configuration_unresolved = True
                 if resolution_resource:
+                    for page in resolution_pages:
+                        persist_resource(cur, page)
                     resolution_snapshot = persist_resource(cur, resolution_resource)
                 cur.execute(
                     "UPDATE catalog_article_provider_scopes SET source_vehicle_ref=%s,resolution_source_snapshot_id=%s WHERE catalog_provider_scope_id=%s",
