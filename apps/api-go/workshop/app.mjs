@@ -2940,9 +2940,11 @@ function requestSourceDocument(path, g, key, sourceView) {
     reportBodyNetworkError: true,
     headers: sourceView ? { ...sourceDocumentHeaders, "X-Workshop-Source-View": sourceView } : sourceDocumentHeaders,
   };
-  // Leave time to retry a stalled connection. A successful response can
-  // still use the full deadline to deliver its body.
-  const response = requestJSON(path, { ...options, timeout: 3_000, readableBodyTimeout: timeout }).catch((error) => {
+  // Give the first attempt time to make progress after headers. Any retry
+  // uses the remaining deadline and repeats the same authorized source read.
+  const response = requestJSON(path, {
+    ...options, timeout: 3_000, readableBodyTimeout: timeout, watchSourceBody: true,
+  }).catch((error) => {
     g.signal.throwIfAborted();
     const remaining = Math.floor(deadline - performance.now());
     if (error.code !== "NETWORK_UNAVAILABLE" || error.status !== 0 || error.retryAfterSeconds || remaining <= 0)

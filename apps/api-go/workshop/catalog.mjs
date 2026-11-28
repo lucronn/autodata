@@ -432,6 +432,7 @@ const finishPublishedBodyPreference = 'workshop-finish-published-body';
 const publicationStatusPreference = 'workshop-publication-status';
 const retainedReaderSessionPreference = 'workshop-retained-reader-session';
 const retainedReaderBodyIdleMs = 250;
+const sourceDocumentBodyIdleMs = 550;
 export const selectedIndexSessionPreference = 'workshop-confirm-session';
 
 export async function matchesRetainedReaderSession(response, csrf) {
@@ -445,7 +446,7 @@ export async function matchesRetainedReaderSession(response, csrf) {
   }
 }
 
-export async function retainedReaderBodyComplete(response, signal) {
+export async function retainedReaderBodyComplete(response, signal, idleMs = retainedReaderBodyIdleMs) {
   signal.throwIfAborted();
   const reader = response.clone().body.getReader();
   let complete = false;
@@ -458,7 +459,7 @@ export async function retainedReaderBodyComplete(response, signal) {
       timer = setTimeout(() => {
         stalled = true;
         cancel();
-      }, retainedReaderBodyIdleMs);
+      }, idleMs);
       const { done } = await reader.read();
       clearTimeout(timer);
       if (done) {
@@ -482,7 +483,7 @@ export async function requestArticleJSON(path, {
   signal, timeout = 10000, readableBodyTimeout = 0, fetcher = fetch, method = 'GET', body, headers = {}, cache = 'no-store',
   preferShortSourceCheck = false, preferPreviewSourceCheck = false, preferEarlySourceCheck = false,
   preferShortPublicationCheck = false,
-  finishPublishedBody = false, reportBodyNetworkError = false, publicationCheck, retainedReaderSession = false,
+  finishPublishedBody = false, reportBodyNetworkError = false, watchSourceBody = false, publicationCheck, retainedReaderSession = false,
   onResponseStatus, onResponseDate, onSelectedIndexSession,
 } = {}) {
   const preferences = [];
@@ -539,6 +540,10 @@ export async function requestArticleJSON(path, {
     const confirmedPublication = applied === finishPublishedBodyPreference && retry === null;
     if (response.status === 200 && (!finishPublishedBody || confirmedPublication)) {
       earlyTimeout?.removeEventListener('abort', abortEarly);
+    }
+    if (watchSourceBody && response.status === 200 && applied === 'workshop-source-document' &&
+        retry === null && response.body && !await retainedReaderBodyComplete(response, combined, sourceDocumentBodyIdleMs)) {
+      throw new TypeError('The stored source response stopped transferring.');
     }
     let bodyError;
     const data = response.status === 204 ? null : await response.json().catch((error) => {
