@@ -712,6 +712,8 @@ def capture_source_article(
             for block in segment_plain_article_text(text, step_parser=parser)
         ]
 
+    typed_pdf_body_ref = None
+
     # All requests share one deadline; no more than four can run concurrently.
     def fetch(pair, defer_pdf=False, native_ready=None):
         ref, role = pair
@@ -751,6 +753,7 @@ def capture_source_article(
                         keep_compact_pdf_figures=retain_compact_figures(payload.content_sha256),
                         keep_single_line_compact_figures=keep_single_line_pdf_figures,
                         keep_wordless_pdf_figures=keep_wordless_linked_pdf_figures,
+                        keep_typed_pdf_layout=ref == typed_pdf_body_ref,
                         step_parser=linked_step_parser,
                         on_native_text=native_text if native_ready is not None else None,
                         fast_png=fast_png,
@@ -958,6 +961,7 @@ def capture_source_article(
                     body_resource = upload_resource(body, body_ref, "body", bounded_objects)
                     on_body_preview(body_resource, native_preview)
         article = body_parse.result(timeout=remaining())
+        typed_pdf_body_ref = article.get("typed_pdf_body_ref")
         if recover_legacy_bankone_svg:
             on_linked_preview = None
         elif on_body_preview is not None or on_linked_preview is not None:
