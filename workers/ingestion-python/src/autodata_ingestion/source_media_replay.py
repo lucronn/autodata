@@ -23,6 +23,7 @@ from .article_lifecycle_types import (
     HTML_INLINE_ARTICLE_LINK_LAYOUT,
     HTML_SECTION_TITLE_LAYOUT,
     HTML_TABLE_CAPTION_LAYOUT,
+    HTML_TABLE_LIST_LAYOUT,
     LEADING_DECIMAL_LAYOUT,
     RETAINED_MEDIA_REPLAY_MAX_BYTES,
     SourceArticleContext,
@@ -152,6 +153,7 @@ _BANKTWO_LIST_START_LAYOUTS = {
     "banktwo_list_notice_layout": (BANKTWO_LIST_NOTICE_LAYOUT, "keep_banktwo_list_notices"),
     "html_section_title_layout": (HTML_SECTION_TITLE_LAYOUT, "keep_html_section_titles"),
     "html_table_caption_layout": (HTML_TABLE_CAPTION_LAYOUT, "keep_html_table_captions"),
+    "html_table_list_layout": (HTML_TABLE_LIST_LAYOUT, "keep_html_table_lists"),
 }
 
 

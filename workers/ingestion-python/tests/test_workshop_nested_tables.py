@@ -1,6 +1,8 @@
 """Keep authentic nested supplier tables, figures and document placement."""
 
 from io import BytesIO
+from dataclasses import replace
+from hashlib import sha256
 import json
 
 from PIL import Image
@@ -8,7 +10,7 @@ from reportlab.pdfgen import canvas
 import pytest
 
 from autodata_ingestion.article_document import validate_ordered_document
-from autodata_ingestion.article_lifecycle_types import HTML_NESTED_TABLE_LAYOUT
+from autodata_ingestion.article_lifecycle_types import HTML_NESTED_TABLE_LAYOUT, HTML_TABLE_LIST_LAYOUT
 from autodata_ingestion.banktwo_connector import ArticleParser
 from autodata_ingestion.procedure_normalize import normalize_procedure_article
 from autodata_ingestion.procedure_rewrite_auto import render_auto, validate_auto
@@ -31,6 +33,70 @@ def _nested_html(*, nest, link_pdf):
         '<tr><td>Ignition feed</td><td>12 V</td></tr></table>'
     )
     return f'<p>Remove the cover.</p>{outer}{"" if nest else inner}<p>Install the cover.</p>'
+
+
+@pytest.mark.parametrize("provider", ["bankone", "banktwo"])
+def test_table_list_keeps_numbering_nested_item_and_bound_figure(capture_fixture, provider):
+    html = (
+        "<p>Remove the access cover.</p>"
+        '<table><tr><td>Guide</td><td><p>Check the retaining clip.</p><ol start="4">'
+        '<li>Protect the harness.<figure><img alt="Harness guide" data-resource-ref="diagram">'
+        "<figcaption>Harness guide</figcaption></figure><ul><li>Keep the guide clear.</li></ul></li>"
+        '<li value="7">Position the clip.</li></ol><p>Record the result.</p></td></tr></table>'
+        "<p>Install the access cover.</p>"
+    )
+    raw, media = html.encode(), "text/html"
+    if provider == "banktwo":
+        raw = json.dumps({"_embedded": {"data": {"article": {"body": html}}}}).encode()
+        media = "application/hal+json"
+    png = BytesIO()
+    Image.new("RGB", (96, 48), "blue").save(png, format="PNG")
+    capture_fixture.body(provider, png.getvalue(), "image/png", ref="diagram", kind="asset")
+    capture_fixture.body(provider, raw, media, assets=["diagram"])
+    context = capture_fixture.context(provider)
+    options = dict(registry=capture_fixture.registry, object_store=capture_fixture.objects,
+                   keep_html_figure_captions=True, keep_html_table_image_order=True)
+    captured = capture_source_article(context, keep_html_table_lists=True, **options)
+    assert not validate_ordered_document(captured.source_document, strict=True)
+    assert captured.resource_manifest[0]["html_table_list_layout"] == HTML_TABLE_LIST_LAYOUT
+    legacy_context = replace(context, legacy_published_html_table_list_body=sha256(raw).hexdigest())
+    legacy = capture_source_article(context, **options)
+    same_body = capture_source_article(legacy_context, keep_html_table_lists=True, **options)
+    assert same_body.source_document == legacy.source_document
+    assert same_body.source_fingerprint == legacy.source_fingerprint
+    assert same_body.resource_manifest == legacy.resource_manifest
+    assert captured.body_source_snapshot_id == legacy.body_source_snapshot_id
+    assert captured.resource_manifest[1:] == legacy.resource_manifest[1:]
+    assert captured.evidence_manifest == legacy.evidence_manifest
+
+    before, table, after = captured.source_document["blocks"]
+    assert before["text"] == "Remove the access cover." and after["text"] == "Install the access cover."
+    cell = table["rows"][0][1]
+    assert cell["protected_text"] is True
+    lead, instructions, tail = cell["blocks"]
+    assert lead["text"] == "Check the retaining clip." and tail["text"] == "Record the result."
+    assert instructions["type"] == "ordered_list" and instructions["start"] == 4
+    first, second = instructions["items"]
+    assert first["text"] == "Protect the harness."
+    assert second == {"number": 7, "text": "Position the clip."}
+    figure, nested = first["blocks"]
+    assert nested["type"] == "unordered_list" and nested["items"] == ["Keep the guide clear."]
+    assert figure["caption"] == "Harness guide" and figure["status"] == "available"
+    assert capture_fixture.objects.data[figure["storage_key"]] == (png.getvalue(), "image/png")
+
+    document = normalize_procedure_article({
+        "normalized_document": captured.source_document, "body": captured.source_body, "steps": captured.source_steps,
+    }, resource_manifest=captured.resource_manifest)["normalized_document"]
+    slots = prose_slots(document, include_cell_blocks=True)
+    paraphrases = {"Remove the access cover.": "Take off the access cover.",
+                   "Install the access cover.": "Fit the access cover."}
+    assert [slot["text"] for slot in slots] == list(paraphrases)
+    response = {"introduction": "This procedure covers access to the harness guide.", "replacements": [
+        {**slot, "action": "rewrite", "text": paraphrases[slot["text"]], "reason": ""} for slot in slots
+    ]}
+    canonical = render_auto(document, response)
+    assert validate_auto(document, canonical, response=response).passed
+    assert canonical["blocks"][2]["rows"] == table["rows"]
 
 
 @pytest.mark.parametrize("provider", ["bankone", "banktwo"])
