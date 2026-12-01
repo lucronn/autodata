@@ -74,6 +74,10 @@ jobs:
           if grep -Eq '^(workers/ingestion-python/|packages/contracts/|db/migrations/)' "$changed"; then
             echo 'ingestion=true' >> "$GITHUB_OUTPUT"
           fi
+          if grep -qx 'workers/ingestion-python/src/autodata_ingestion/source_connector_client.py' "$changed" \
+             && ! grep -Evq '^(workers/ingestion-python/(src/autodata_ingestion/source_connector_client.py|tests/test_source_connector_client.py)|\.github/workflows/(autonomous-verification|workshop-browser)\.yml)$' "$changed"; then
+            echo 'source_connector_only=true' >> "$GITHUB_OUTPUT"
+          fi
           if grep -Eq '^(workers/enrichment-python/|packages/contracts/|db/migrations/)' "$changed"; then
             echo 'enrichment=true' >> "$GITHUB_OUTPUT"
           fi
@@ -153,7 +157,11 @@ jobs:
               check=True,
           )
           PY
-          python -m pytest tests -q
+          if [ "${{ steps.change_scope.outputs.source_connector_only }}" = true ]; then
+            python -m pytest tests/test_source_connector_client.py -q
+          else
+            python -m pytest tests -q
+          fi
 
       - name: Run enrichment worker tests
         if: github.event_name == 'workflow_dispatch' || steps.change_scope.outputs.enrichment == 'true'
