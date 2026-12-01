@@ -600,6 +600,7 @@ def _status_error(status: int, retry_after: str | None = None) -> SourceConnecto
     code = {
         400: "INVALID_INPUT",
         401: "UNAUTHORIZED",
+        402: "UPSTREAM_UNAVAILABLE",
         403: "UNAUTHORIZED",
         404: "NOT_FOUND",
         409: "AMBIGUOUS",
@@ -609,7 +610,7 @@ def _status_error(status: int, retry_after: str | None = None) -> SourceConnecto
         code = "UPSTREAM_UNAVAILABLE" if status >= 500 else "INVALID_UPSTREAM_RESPONSE"
     return SourceConnectorError(
         code,
-        retryable=status == 429 or status >= 500,
+        retryable=status in (402, 429) or status >= 500,
         status=status,
         retry_after_seconds=_retry_after(retry_after),
     )
