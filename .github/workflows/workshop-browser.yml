@@ -15,7 +15,6 @@ on:
       - "scripts/dev/source_connector_fixture_server.py"
       - "scripts/dev/workshop_browser_test.sh"
       - "scripts/dev/fixtures/workshop_customer/**"
-      - "workers/ingestion-python/**"
   workflow_dispatch:
 
 permissions:

@@ -549,6 +549,17 @@ class SourceConnectorClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UPSTREAM_UNAVAILABLE")
         self.assertNotIn("token leak", str(caught.exception))
 
+    def test_disabled_provider_deployment_is_bounded_upstream_outage(self):
+        def disabled(request, timeout):
+            raise HTTPError(request.full_url, 402, "deployment disabled", {}, None)
+
+        client = SourceConnectorClient("https://bankone.cars.tk", opener=disabled)
+        with self.assertRaises(SourceConnectorError) as caught:
+            client.capabilities()
+        self.assertEqual(caught.exception.code, "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(caught.exception.status, 402)
+        self.assertTrue(caught.exception.retryable)
+
     def test_rejects_unsafe_origins_and_refs(self):
         for base in ("https://user:password@bankone.cars.tk", "https://bankone.cars.tk/path", "http://bankone.cars.tk"):
             with self.subTest(base=base), self.assertRaises(ValueError):
