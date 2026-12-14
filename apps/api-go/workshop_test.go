@@ -300,9 +300,14 @@ func TestWorkshopAssetsAvailableWithoutCatalogCredentials(t *testing.T) {
 	}
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/workshop/", nil))
-	for _, marker := range []string{"source-review", "source-review-frame", "View stored source", "Load beside article"} {
-		if !strings.Contains(response.Body.String(), marker) {
-			t.Fatalf("workshop HTML is missing source review marker %q", marker)
+	for _, id := range []string{"reader-vehicle", "reader-engine", "article-title", "article-limits", "article-content", "print"} {
+		if !strings.Contains(response.Body.String(), `id="`+id+`"`) {
+			t.Fatalf("workshop HTML is missing reader element %q", id)
+		}
+	}
+	for _, id := range []string{"source-review", "source-review-frame", "source-review-link", "open-original", "article-reference", "reference-data", "article-note"} {
+		if strings.Contains(response.Body.String(), `id="`+id+`"`) {
+			t.Fatalf("workshop HTML exposes internal review UI %q", id)
 		}
 	}
 }

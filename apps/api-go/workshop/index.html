@@ -355,14 +355,10 @@
           fallback.id = 'workshop-styles-fallback';
           fallback.textContent = `
             .reader { overflow-wrap: anywhere; }
-            .article-content p, .source-review-frame pre { white-space: pre-wrap; }
+            .article-content p { white-space: pre-wrap; }
             .article-content figure { margin-inline: 0; }
             .article-content img { max-inline-size: 100%; block-size: auto; }
             .table-scroll, .figure-viewport { overflow: auto; max-inline-size: 100%; }
-            @media screen {
-              #reader[data-reading-original="true"]:has(#article-reference[open])
-              :is(#article-content, #open-original) { display: none; }
-            }
           `;
           document.head.append(fallback);
         }
@@ -517,7 +513,7 @@
     <a class="skip-link" href="#workspace">Skip to Workshop</a>
     <aside id="demo-banner" class="demo-banner" aria-label="Fictional sample" hidden>
       <strong>Sample — fictional content. No purchase or vehicle access is granted.</strong>
-      <span>Illustrative content authored for this sample; not supplied by Bankone or Banktwo. Not vehicle service information.</span>
+      <span>This example contains no vehicle service information.</span>
       <a href="/workshop">Exit sample to regular Workshop ↗</a>
     </aside>
     <aside id="test-banner" class="demo-banner" aria-label="Test checkout" hidden>
@@ -525,7 +521,7 @@
       <span>The vehicle catalog and eligible service articles are real. Sign in and use a Stripe test card; access is granted only after verified test settlement.</span>
     </aside>
     <aside id="open-demo-banner" class="demo-banner" aria-label="Real-data demo" hidden>
-      <span><strong>Public preview.</strong> Some articles and illustrations are incomplete. Drafts await review.</span>
+      <span><strong>Public preview.</strong> Some articles and illustrations may be incomplete.</span>
       <a href="/workshop">Return to Workshop</a>
     </aside>
     <div class="page">
@@ -768,55 +764,20 @@
             </button>
           </nav>
           <p id="print-status" class="article-note" role="status" hidden></p>
-          <div class="document">
-            <aside class="document-margin">
-              <span class="document-label">Workshop<br />reference</span>
-              <p id="reader-vehicle"></p>
-              <p id="reader-engine"></p>
-              <div class="document-mark" aria-hidden="true">↳</div>
-            </aside>
-            <article>
-              <p id="article-kind" class="caption"></p>
+          <article class="document">
+            <header>
+              <p class="reader-vehicle">
+                <span id="reader-vehicle"></span>
+                <span id="reader-engine"></span>
+                <span id="article-kind"></span>
+              </p>
               <h2 id="article-title" tabindex="-1"></h2>
-              <p id="article-note" class="article-note" hidden></p>
-              <button id="open-original" class="text-button" type="button" aria-controls="source-review-frame" aria-describedby="original-error" hidden>View Original</button>
-              <p id="original-error" class="article-note" hidden></p>
-              <div id="article-content" class="article-content"></div>
-              <details id="article-reference" class="reference">
-                <summary>Article reference</summary>
-                <dl id="reference-data"></dl>
-                <section
-                  id="source-review"
-                  class="source-review"
-                  hidden
-                  aria-labelledby="source-review-title"
-                >
-                  <h3 id="source-review-title">Stored source copy</h3>
-                  <p id="source-review-meta" class="source-review-meta"></p>
-                  <p class="source-review-actions">
-                    <a
-                      id="source-review-link"
-                      class="source-review-link"
-                      href="#source-review"
-                      >View stored source ↗</a
-                    ><button
-                      id="source-review-load"
-                      class="text-button"
-                      type="button"
-                    >
-                      Load beside article
-                    </button>
-                    <button id="back-to-article" class="text-button" type="button" hidden>Back to article</button>
-                  </p>
-                  <div
-                    id="source-review-frame"
-                    class="source-review-frame article-content"
-                    hidden
-                  ></div>
-                </section>
-              </details>
-            </article>
-          </div>
+              <p id="article-limits" class="article-note" hidden>
+                Some instructions or illustrations may be missing. Check the full procedure before starting.
+              </p>
+            </header>
+            <div id="article-content" class="article-content"></div>
+          </article>
         </section>
         <noscript
           ><p class="noscript">

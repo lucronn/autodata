@@ -14,6 +14,7 @@ test('HTML starts only the isolated bootstrap', () => {
   assert.doesNotMatch(source('index.html'), /src="\/workshop\/(app|demo)\.mjs"/);
   assert.match(source('index.html'), /Test checkout — no real charge/);
   assert.match(source('index.html'), /Sample — fictional content/);
+  assert.match(source('index.html'), /This example contains no vehicle service information/);
 });
 test('the entry page preloads the catalog helper before starting bootstrap', () => {
   assert.match(source('index.html'), /rel="modulepreload" href="\/workshop\/catalog\.mjs"[\s\S]*src="\/workshop\/bootstrap\.mjs"/);
@@ -663,7 +664,10 @@ test('selectors, search, reader, back and reset work with purchase and sign-in d
   $('search').value = 'understanding'; $('search').fire('input'); assert.equal($('no-results').hidden, true);
   const list = $('articles').children[0]; list.children[0].children[0].fire('click');
   assert.equal($('reader').hidden, false); assert.match($('article-title').textContent, /Understanding this sample manual/);
-  assert.match($('article-note').textContent, /not supplied by Bankone or Banktwo/); assert.equal($('source-review').hidden, true);
+  assert.equal($('reader-vehicle').textContent, '2026 Example Motors Sample');
+  assert.equal($('reader-engine').textContent, 'Demonstration trim');
+  assert.match($('article-content').children[0].textContent, /fictional manual/);
+  assert.equal($('source-review'), undefined);
   $('back').fire('click'); assert.equal($('reader').hidden, true); assert.equal($('catalog').hidden, false);
   list.children[0].children[0].fire('click'); $('browse').fire('click'); assert.equal($('reader').hidden, true);
   $('year').value = ''; $('year').fire('change');

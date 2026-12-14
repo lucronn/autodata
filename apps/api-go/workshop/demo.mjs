@@ -5,7 +5,6 @@ const sample = Object.freeze({
   model: 'Sample',
   configuration: 'Demonstration trim',
   title: 'Understanding this sample manual',
-  provenance: 'Illustrative content authored for this demo; not supplied by Bankone or Banktwo. Not vehicle service information.',
   introduction: 'This fictional manual shows how the Workshop article index and reader fit together. The vehicle and its demonstration trim are examples created for this page.',
   navigation: 'Choose the sample vehicle, search the article title, and open the reader. Back to article index and Browse return you to the list. Changing a vehicle choice clears the choices that follow it.',
   scope: 'This sample contains no vehicle service procedures or specifications. It does not describe an actual vehicle. No purchase or vehicle access is granted.',
@@ -32,16 +31,15 @@ $('search').placeholder = 'Try “understanding”';
 $('search').setAttribute('spellcheck', 'false');
 $('search').setAttribute('autocapitalize', 'off');
 $('search').setAttribute('autocorrect', 'off');
-for (const id of ['signin', 'signout', 'purchase-action', 'check-order', 'my-vehicles', 'library-more', 'agreement', 'print', 'source-review-load']) {
+for (const id of ['signin', 'signout', 'purchase-action', 'check-order', 'my-vehicles', 'library-more', 'agreement', 'print']) {
   $(id).disabled = true;
 }
 $('signin').textContent = 'Sign-in unavailable in demo';
 $('purchase-action').textContent = 'Checkout unavailable in demo';
 $('print').textContent = 'Print unavailable in demo';
-for (const id of ['signout', 'check-order', 'my-vehicles', 'library', 'account-status', 'purchase-terms', 'activity', 'loading-progress', 'source-review']) {
+for (const id of ['signout', 'check-order', 'my-vehicles', 'library', 'account-status', 'purchase-terms', 'activity', 'loading-progress']) {
   $(id).hidden = true;
 }
-$('source-review-link').removeAttribute('href');
 $('purchase-title').textContent = 'Illustrative vehicle price';
 $('purchase-selection').textContent = `${caption} · ${sample.configuration}`;
 $('purchase-price').textContent = '$20 USD · Illustrative price — checkout unavailable in demo';
@@ -61,15 +59,11 @@ function openArticle(event) {
   $('reader-engine').textContent = sample.configuration;
   $('article-kind').textContent = 'Sample overview · Not service information';
   $('article-title').textContent = sample.title;
-  $('article-note').textContent = sample.provenance;
-  $('article-note').hidden = false;
   $('article-content').replaceChildren(
     node('p', sample.introduction),
     node('h3', 'Explore the layout'), node('p', sample.navigation),
     node('h3', 'About this sample'), node('p', sample.scope),
   );
-  $('reference-data').replaceChildren(node('dt', 'Illustrative reference'), node('dd', sample.provenance));
-  $('article-reference').open = false;
   $('article-title').focus();
 }
 function renderArticles() {

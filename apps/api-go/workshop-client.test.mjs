@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext as runVM } from 'node:vm';
 import { NavigationGeneration, awaitingArticleRewrite, processingArticle, readableArticle, readyReprojectedSource } from './workshop/article-read.mjs';
 import { pollOrder, purchaseConfiguration, quoteConfigurationLabel, readOrder, resumableCheckoutURL, sameScope, uuid, validQuote, validScope, validLibrary } from './workshop/commerce.mjs';
-import { articlePresentation, articleSearchParams, CatalogRequestError, configurationLabel, DEFAULT_COLLECTION_POLL_INTERVAL_MS, delay, filterArticles, hasSourceReference, legacyArticleBlocks, localImageURL, prioritizeReadableTitle, readCollection, requestArticleJSON, requestInitialYears, requestJSON, requestStoredSelector, selectedIndexSessionPreference, selectorLabel, sourceReferenceURL, startSavedSelectorReads, trimArticleSearch, vehicleSelectorPath } from './workshop/catalog.mjs';
+import { articlePresentation, articleSearchParams, CatalogRequestError, configurationLabel, DEFAULT_COLLECTION_POLL_INTERVAL_MS, delay, filterArticles, legacyArticleBlocks, localImageURL, prioritizeReadableTitle, readCollection, requestArticleJSON, requestInitialYears, requestJSON, requestStoredSelector, selectedIndexSessionPreference, selectorLabel, startSavedSelectorReads, trimArticleSearch, vehicleSelectorPath } from './workshop/catalog.mjs';
 import { matchesRetainedReaderSession, retainedReaderBodyComplete } from './workshop/catalog.mjs';
 import { LOAD_STAGES, loadingProgress } from './workshop/progress.mjs';
 
@@ -27,9 +27,6 @@ function runInNewContext(code, context) {
   context.requestInitialYears ??= params => requestInitialYears(params, context.requestJSON);
   context.requestStoredSelector ??= requestStoredSelector;
   context.vehicleSelectorPath ??= vehicleSelectorPath;
-  context.sourceDocumentRequest ??= null;
-  context.mountedSource ??= null;
-  context.sourceFigureLoads ??= null;
   context.deferredArticleFigures ??= null;
   context.paidOrder ??= null;
   context.articleIndexOrigin ??= null;
@@ -471,15 +468,6 @@ test('image rendering does not contact original providers or accept script URLs'
   assert.equal(localImageURL('/v1/catalog/images/v2.opaque', 'http://localhost:8080'), 'http://localhost:8080/v1/catalog/images/v2.opaque');
   for (const url of ['https://provider.example/a.png', '//provider.example/a.png', 'javascript:alert(1)', 'data:image/svg+xml,<svg/>', 'artifact://missing']) assert.equal(localImageURL(url, 'http://localhost:8080'), null);
   assert.equal(localImageURL('data:image/png;base64,YQ==', 'http://localhost:8080', { compatibility: true }), 'data:image/png;base64,YQ==');
-});
-
-test('source references stay same-origin and retain evidence locator context', () => {
-  const review = { url: '/v1/catalog/vehicles/v/articles/a/source' };
-  const block = { evidence_ids: ['e-7'], source_locator: 'body[3]' };
-  assert.equal(hasSourceReference(block), true);
-  assert.equal(sourceReferenceURL(review, block), '/v1/catalog/vehicles/v/articles/a/source?evidence_id=e-7&source_locator=body%5B3%5D');
-  assert.equal(sourceReferenceURL(review, { text: 'no evidence' }), null);
-  assert.equal(sourceReferenceURL({ url: 'https://provider.example/source' }, block), null);
 });
 
 test('search matches all words without changing catalog order or IDs', () => {
@@ -2814,90 +2802,6 @@ function installArticleRequestPath(context) {
   runInNewContext(appSection('function articleRequestPath(', 'function status('), context);
 }
 
-function sourceReviewHarness() {
-  const navigation = new NavigationGeneration();
-  const first = navigation.next();
-  const state = { content: 'article A', status: 'A ready', view: 'reader' };
-  const loads = [], errors = [];
-  let click, rejectSource;
-  const context = {
-    currentArticle: { source_review: { url: '/article-A/source' } },
-    viewGeneration: first,
-    $: id => ({ addEventListener(event, callback) {
-      if (id === 'source-review-load') {
-        assert.equal(event, 'click');
-        click = callback;
-      }
-    } }),
-    loadSource(url, generation) {
-      loads.push({ url, generation });
-      return new Promise((_, reject) => { rejectSource = reject; });
-    },
-    invalidate() { navigation.clear(); state.content = ''; },
-    show(view) { state.view = view; },
-    status(message) { state.status = message; },
-  };
-  runInNewContext(
-    appSection('function originalSourceReview(', 'function renderArticle(') +
-    appSection('function handleSourceError(error, g) {', 'async function renewMedia(') +
-    appSection('function openOriginal(', '$("back").addEventListener'),
-    context,
-  );
-  const handleError = context.handleSourceError;
-  context.handleSourceError = (error, generation) => {
-    errors.push(generation);
-    handleError(error, generation);
-  };
-  return { context, state, first, loads, errors, navigation,
-    click: () => click(), reject: error => rejectSource(error) };
-}
-
-for (const failure of ['AbortError', 401, 403, 410]) {
-  test(`source review ignores stale ${failure} after selection A changes to B`, async () => {
-    const h = sourceReviewHarness();
-    h.click();
-    assert.equal(h.loads.length, 1);
-    assert.equal(h.loads[0].url, '/article-A/source');
-    assert.equal(h.loads[0].generation, h.first);
-    const second = h.navigation.next();
-    h.context.viewGeneration = second;
-    Object.assign(h.state, { content: 'article B', status: 'B ready', view: 'reader' });
-    const error = failure === 'AbortError'
-      ? new DOMException('Source A canceled', 'AbortError')
-      : Object.assign(new Error('Source A denied'), { status: failure });
-    h.reject(error);
-    await new Promise(setImmediate);
-    assert.deepEqual(h.state, { content: 'article B', status: 'B ready', view: 'reader' });
-    assert.equal(second.current(), true);
-    assert.deepEqual(h.errors, [h.first]);
-  });
-}
-
-for (const failure of [401, 403, 410]) {
-  test(`source review still clears current selection on ${failure}`, async () => {
-    const h = sourceReviewHarness();
-    h.click();
-    h.reject(Object.assign(new Error('Current source denied'), { status: failure }));
-    await new Promise(setImmediate);
-    assert.deepEqual(h.state, { content: '', status: 'Current source denied', view: 'welcome' });
-    assert.equal(h.first.current(), false);
-    assert.deepEqual(h.errors, [h.first]);
-  });
-}
-
-for (const unavailable of ['article', 'generation', 'canceled generation']) {
-  test(`source review does not load without a current ${unavailable}`, () => {
-    const h = sourceReviewHarness();
-    if (unavailable === 'article') h.context.currentArticle = null;
-    else if (unavailable === 'generation') h.context.viewGeneration = null;
-    else h.navigation.clear();
-    h.click();
-    assert.equal(h.loads.length, 0);
-    assert.equal(h.errors.length, 0);
-    assert.deepEqual(h.state, { content: 'article A', status: 'A ready', view: 'reader' });
-  });
-}
-
 const routeConfiguration = '11111111-1111-4111-8111-111111111111';
 const routeArticle = '22222222-2222-4222-8222-222222222222';
 const routeOrder = '33333333-3333-4333-8333-333333333333';
@@ -3886,7 +3790,7 @@ test('My vehicles activation clears the previous vehicle search and selector opt
     },
   });
   runInNewContext(appSection('function updateURL(', 'function rememberOrderRoute(') +
-    appSection('function clearLibrary(', 'function resetSourceReview(') +
+    appSection('function clearLibrary(', 'function resetReaderContent(') +
     appSection('async function library(', 'function clearReader('), h.context);
   await h.context.library({ signal: new AbortController().signal, current: () => true });
   assert.equal(list.children[0].children[1].textContent, 'Articles available');
@@ -4143,7 +4047,6 @@ function paidPurchaseLifecycleHarness(selectionErrors, { realArticleIndex = fals
     merchant: merchantFixture(), merchantRequest: null, access: 'missing', currentOrder: '', paidOrder: null, unconfirmedOrder: null,
     articles: [], demoIndexedCount: null, indexCatalogEmpty: false, searchItems: null, searchQuery: '', searchPending: false,
     searchComplete: false, searchError: false, searchTimer: null,
-    sourceRevision: 0,
     clearTimeout() {},
     sessionEstablished: true, sessionRequest: null, signingIn: false,
     session: { state: { authenticated: true, ready: true, csrf: 'test-csrf' },
@@ -4202,7 +4105,7 @@ function paidPurchaseLifecycleHarness(selectionErrors, { realArticleIndex = fals
     appSection('function renderPurchase(', 'async function selectVehicle(') +
     (realArticleIndex ? appSection('async function selectVehicle(', 'function renderArticleLinks(') : '') +
     (realArticleIndex ? appSection('function renderArticles(', 'const assetID =') : '') +
-    (articleOpenError ? appSection('function openArticle(', 'function validSourceURL(') : '') +
+    (articleOpenError ? appSection('function openArticle(', 'function recentMediaURLs(') : '') +
     appSection('async function checkOrder(', 'async function signIn()') +
     appSection('$("check-order").addEventListener', '$("search").addEventListener("input"') +
     appSection('async function bootstrap(', 'for (const [index, name] of names.entries())') +
@@ -5367,9 +5270,8 @@ function articleIndexHarness(responses, { wait = async () => {}, now = () => per
     document,
     navigation, quote: null, vehicle: { id: 'B', region: 'US' }, articles: [], demoIndexedCount: null, indexLoaded: false, indexComplete: false, indexCatalogEmpty: false, indexHydrating: false, indexFailed: false, access: '', retryAction: null, filterArticles, prioritizeReadableTitle,
     searchNavigation, searchItems: null, searchQuery: '', searchPending: false, searchComplete: false, searchError: false, searchTimer: null,
-    currentArticle: null, renderedRevision: '', sourceURL: '', sourceRevision: 0, displayedSourceRevision: 0,
-    sourceDocumentRequest: null,
-    articleImageRefresh: null, sourceImageRefresh: null, libraryPageRequest: null, libraryCursor: null,
+    currentArticle: null, renderedRevision: '',
+    articleImageRefresh: null, libraryPageRequest: null, libraryCursor: null,
     currentOrder: '', paidOrder: null, unconfirmedOrder: null, viewGeneration: null,
     clearOrderRoute(id) { clearedOrders.push(id); },
     session: { state: { mode: 'firebase' }, clear() {}, async bootstrap() {} },
@@ -5567,7 +5469,7 @@ async function openedIndexHistory(responses, { next = false, onRestore } = {}) {
     restores.push({ focusArticle, ...(indexAnchor ? { indexAnchor } : {}) });
     return onRestore?.(h, { focusArticle, indexAnchor });
   };
-  runInNewContext(appSection('function openArticle(', 'function validSourceURL('), h.context);
+  runInNewContext(appSection('function openArticle(', 'function recentMediaURLs('), h.context);
   await h.load();
   if (next) await h.context.moveArticlePage(1);
   const link = h.$('articles').firstElementChild.firstElementChild.firstElementChild;
@@ -5648,7 +5550,7 @@ test('Back updates only the originating rows after a pending article shows its s
   assert.equal(h.context.document.activeElement, h.link);
   assert.equal(h.context.currentArticle, null);
   assert.equal(badge.hidden, false);
-  assert.equal(badge.textContent, 'Supplier preview ready');
+  assert.equal(badge.textContent, 'Preview available');
   assert.equal(h.link.dataset.retained, 'false');
   for (const item of [h.context.articles[0], h.context.searchItems[0]]) {
     assert.equal(item.availability, 'available');
@@ -5692,7 +5594,7 @@ test('a captured supplier preview has its own index label until the article is s
   const h = await openedIndexHistory([indexResponse('completed', { complete: true, items: [preview] })]);
   const badge = h.link.children[1].children[1];
   assert.equal(badge.hidden, false);
-  assert.equal(badge.textContent, 'Supplier preview ready');
+  assert.equal(badge.textContent, 'Preview available');
   const article = { ...preview, source_body_preview: undefined, source_revision_id: routeConfiguration,
     body: 'Stored source' };
   h.context.currentArticle = article;
@@ -5945,10 +5847,10 @@ test('a saved search on a settled partial index loads the full index only when c
     assert.equal(h.context.indexLoaded, false);
     assert.equal(h.context.indexFailed, true);
     assert.deepEqual(h.requests.map(({ path }) => path), ['/v1/catalog/vehicles/B/articles?q=pump&region=US']);
-    assert.match(h.$('catalog-count').textContent, /from available sources/);
+    assert.match(h.$('catalog-count').textContent, /available so far/);
     if (!items.length) {
-      assert.equal(h.$('no-results').textContent, 'No articles from available sources match this search.');
-      assert.match(h.statuses.at(-1).text, /Some sources could not be reached/);
+      assert.equal(h.$('no-results').textContent, 'No available articles match this search.');
+      assert.match(h.statuses.at(-1).text, /Some articles could not be loaded/);
     }
 
     h.$('search').value = '';
@@ -5979,7 +5881,7 @@ test('open demo requests the real index and shows only readable articles', async
     assert.equal(h.requests[0].prefer, 'workshop-demo-readable-index');
     const available = snapshot.items.length > 0 ? 1 : 0;
     assert.equal(h.$('articles').children[0]?.children.length ?? 0, available);
-    assert.equal(h.$('catalog-count').textContent, `${available} available articles · 2 indexed`);
+    assert.equal(h.$('catalog-count').textContent, `${available} available articles`);
     if (!available) assert.match(h.$('no-results').textContent, /No articles are readable yet/);
   }
 });
@@ -6016,7 +5918,7 @@ test('a demo link to an unreadable article uses one full index to confirm its st
   await h.load(waiting.id);
   assert.equal(h.opened.length, 0);
   assert.deepEqual(h.requests.map(({ prefer }) => prefer), [undefined]);
-  assert.match(h.$('activity-text').textContent, /indexed but not readable yet/);
+  assert.equal(h.$('activity-text').textContent, 'This article is currently unavailable. Choose another article.');
 });
 
 test('a prefetched demo detail waits for the matching available index row', async () => {
@@ -6097,7 +5999,7 @@ test('the first rows of an empty owned index appear on a short authenticated che
   assert.deepEqual(h.updates.map(update => update.count), [0, 1]);
   assert.equal(h.$('catalog').hidden, false);
   assert.equal(h.$('loading-progress').hidden, true);
-  assert.match(h.$('activity-text').textContent, /open the articles below while more sources load/i);
+  assert.match(h.$('activity-text').textContent, /open the articles below while more articles load/i);
   assert.equal(h.requests.length, 2);
   assert.equal(h.requests[0].path, h.requests[1].path);
   assert.equal(h.requests[0].signal, h.requests[1].signal);
@@ -6215,7 +6117,7 @@ test('nonempty explicit completed article index is ready after one read', async 
 test('a failed supplier index still shows articles returned by the available source', async () => {
   const h = articleIndexHarness([indexResponse('failed', { items: [{ id: 'oil-pump', title: 'Oil Pump' }] })]);
   await h.load();
-  assert.equal(h.$('catalog-count').textContent, '1 article from available sources.');
+  assert.equal(h.$('catalog-count').textContent, '1 article available so far.');
   assert.equal(h.$('articles').firstElementChild.children[0].dataset.articleId, 'oil-pump');
   assert.equal(h.$('no-results').hidden, true);
   assert.match(h.$('activity-text').textContent, /open the articles below/i);
@@ -6405,7 +6307,7 @@ test('negotiated paid index reads one requested page and searches the whole term
   const rows = h.$('articles').firstElementChild;
   assert.equal(rows.children.length, 100);
   assert.equal(h.$('article-page-range').textContent, '1–100 of 205');
-  assert.equal(h.$('catalog-count').textContent, '205 articles from available sources.');
+  assert.equal(h.$('catalog-count').textContent, '205 articles available so far.');
   assert.equal(h.$('article-prev').disabled, true);
   assert.equal(h.requests[0].path.split('?')[1], 'region=US');
   assert.equal(h.requests[0].prefer, paidPagePreferences);
@@ -6424,7 +6326,7 @@ test('negotiated paid index reads one requested page and searches the whole term
   h.$('search').value = 'Alternator';
   h.$('search').events.input();
   await new Promise(setImmediate);
-  assert.equal(h.$('catalog-count').textContent, '0 articles from available sources.');
+  assert.equal(h.$('catalog-count').textContent, '0 articles available so far.');
   h.$('search').value = '';
   h.$('search').events.input();
   assert.equal(rows.firstElementChild.dataset.articleId, pageFixtureArticles[200].id);
@@ -6466,7 +6368,7 @@ test('a paid index remains immediately pageable while another provider runs', as
   await new Promise(setImmediate);
   assert.equal(h.requests[1].prefer, paidPagePreferences);
   assert.equal(h.$('article-page-range').textContent, '1–100 of 205');
-  assert.match(h.$('activity-text').textContent, /while more sources load/);
+  assert.match(h.$('activity-text').textContent, /while more articles load/);
   const second = h.context.moveArticlePage(1);
   const canceled = assert.rejects(opening, { name: 'AbortError' });
   await new Promise(setImmediate);
@@ -6712,12 +6614,12 @@ test('a zero-match search keeps a failed partial index usable', async () => {
     indexResponse('failed'),
   ]);
   await h.load();
-  assert.equal(h.$('catalog-count').textContent, '1 article from available sources.');
+  assert.equal(h.$('catalog-count').textContent, '1 article available so far.');
   h.$('search').value = 'Alternator';
   h.$('search').events.input();
   await new Promise(setImmediate);
-  assert.equal(h.$('catalog-count').textContent, '0 articles from available sources.');
-  assert.equal(h.$('no-results').textContent, 'No articles from available sources match this search.');
+  assert.equal(h.$('catalog-count').textContent, '0 articles available so far.');
+  assert.equal(h.$('no-results').textContent, 'No available articles match this search.');
   h.$('search').value = '';
   h.$('search').events.input();
   assert.equal(h.$('articles').firstElementChild.firstElementChild.dataset.articleId, item.id);
@@ -7415,17 +7317,17 @@ function mediaArticle(blocks, images = [], changes = {}) {
 }
 function articleMediaHarness(overrides = {}) {
   const body = new ArticleMediaNode('body'), nodes = new Map();
-  const ids = ['articles', 'article-content', 'source-review-frame', 'reference-data', 'library-items',
+  const ids = ['articles', 'article-content', 'library-items',
     'article-title', 'catalog-count', 'article-pages', 'article-page-range', 'article-prev', 'article-next',
-    'article-note', 'source-review-meta', 'source-review', 'source-review-title', 'print', 'print-status',
-    'welcome', 'reader', 'catalog', 'library', 'source-review-link', 'reader-vehicle', 'reader-engine', 'purchase', 'purchase-selection',
-    'article-kind', 'article-reference', 'source-review-load', 'open-original', 'original-error', 'back-to-article', 'check-order',
+    'print', 'print-status',
+    'welcome', 'reader', 'catalog', 'library', 'reader-vehicle', 'reader-engine', 'purchase', 'purchase-selection',
+    'article-kind', 'article-limits', 'check-order',
     'library-more', 'library-message', 'library-title', 'back-related'];
   for (const id of ids) { const node = new ArticleMediaNode('div'); nodes.set(id, node); body.append(node); }
   const navigation = new NavigationGeneration(), searchNavigation = new NavigationGeneration(), g = navigation.next();
   const shows = [], statuses = [];
   const context = {
-    URL, URLSearchParams, AbortController, AbortSignal, Event, uuid, articlePresentation, configurationLabel, localImageURL, sourceReferenceURL,
+    URL, URLSearchParams, AbortController, AbortSignal, Event, uuid, articlePresentation, configurationLabel, localImageURL,
     awaitingArticleRewrite, processingArticle, readableArticle, readyReprojectedSource,
     session: { state: { mode: null } }, sessionRequest: null,
     document: { body, title: '', createElement: tag => new ArticleMediaNode(tag),
@@ -7437,8 +7339,8 @@ function articleMediaHarness(overrides = {}) {
     $: id => { assert.ok(nodes.has(id), `known DOM node ${id}`); return nodes.get(id); },
     navigation, searchNavigation, searchItems: null, searchQuery: '', searchPending: false,
     searchComplete: false, searchError: false, searchTimer: null, clearTimeout() {},
-    currentArticle: null, articleIndexOrigin: null, renderedRevision: '', sourceURL: '', sourceRevision: 0, displayedSourceRevision: 0,
-    articleImageRefresh: null, sourceImageRefresh: null, articles: [],
+    currentArticle: null, articleIndexOrigin: null, renderedRevision: '',
+    articleImageRefresh: null, articles: [],
     libraryCursor: null, libraryPageRequest: null,
     currentOrder: '',
     access: 'granted', quote: { configuration_label: '2005 Toyota' }, vehicle: { region: 'US' },
@@ -7456,7 +7358,7 @@ function articleMediaHarness(overrides = {}) {
     appSection('function hasRetainedArticleRevision(', 'function renderArticleLinks('),
     appSection('const assetID =', 'async function loadArticle('),
     appSection('function rememberIndexArticleReadiness(', 'function returnToArticleIndex('),
-    appSection('function validSourceURL(', 'async function library('),
+    appSection('function recentMediaURLs(', 'async function library('),
   ].join('\n'), context);
   return { context, g, nodes, navigation, shows, statuses,
     render(article) { context.renderArticle(article, g); return nodes.get('article-content'); },
@@ -7464,27 +7366,89 @@ function articleMediaHarness(overrides = {}) {
   };
 }
 
-test('the article shows the exact source fingerprint and distinguishes a separately pinned Original', () => {
-  const h = articleMediaHarness();
-  const shown = 'a'.repeat(64), stored = 'b'.repeat(64);
-  const source = { available: true, url: mediaSourceURL, content_sha256: shown };
-  const original = {
-    available: true, content_sha256: stored,
-    url: mediaSourceURL.replace('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'),
-  };
-  const rows = () => h.nodes.get('reference-data').children.map(node => [node.tagName, node.textContent]);
-  const article = mediaArticle([{ type: 'paragraph', text: 'Use the stored procedure.' }], [], { source_review: source });
-  h.render(article);
-  assert.deepEqual(rows(), [['dt', 'Source SHA-256'], ['dd', shown]]);
-  h.render({ ...article, original_source_review: original });
-  assert.deepEqual(rows(), [['dt', 'Source SHA-256'], ['dd', shown], ['dt', 'Original SHA-256'], ['dd', stored]]);
-  h.render({ ...article, original_source_review: { ...original, content_sha256: shown } });
-  assert.deepEqual(rows(), [['dt', 'Source SHA-256'], ['dd', shown]]);
-  h.context.resetReaderContent();
-  assert.deepEqual(rows(), []);
-  h.render({ ...article, source_review: null });
-  assert.equal(h.nodes.get('article-reference').hidden, true);
-  assert.deepEqual(rows(), []);
+test('reader removes introductory duplicates without dropping technical content or illustrations', () => {
+  const title = 'Cover inspection';
+  const blocks = [
+    { type: 'paragraph', text: 'This article describes the service information that follows.' },
+    { type: 'heading', text: 'COVER INSPECTION' },
+    { type: 'paragraph', text: 'Steps for removal' },
+    { type: 'paragraph', text: 'Caution: Allow 15 minutes before opening.' },
+    { type: 'table', rows: [['Check pin (2) (CLICK HERE).', '5 ± 0.5 mm']] },
+    { type: 'heading', text: title, images: [{ asset_id: 'cover' }] },
+  ];
+  const article = mediaArticle(blocks, [{ id: 'cover', url: mediaURL('cover') }], { title });
+  const original = JSON.stringify(article);
+  const content = articleMediaHarness().render(article);
+  assert.deepEqual(mediaTags(content), ['h3', 'p', 'div', 'h3', 'figure']);
+  assert.equal(content.children[1].dataset.safety, '');
+  assert.equal(content.children[1].textContent, blocks[3].text);
+  assert.deepEqual(mediaDescendants(content, 'td').map(cell => cell.textContent), ['Check pin (2).', '5 ± 0.5 mm']);
+  assert.equal(JSON.stringify(article), original);
+
+  const summary = { type: 'paragraph', text: 'Replaces bulletin 14. Applies only to covers with two pins.' };
+  const titled = { type: 'paragraph', text: title, images: [{ asset_id: 'cover' }] };
+  const shown = articlePresentation({ title, document: { blocks: [summary, titled] } });
+  assert.deepEqual(shown.documentBlocks, [summary, titled]);
+});
+
+test('service schedules keep intervals, qualifiers, warranty and linked procedures while removing catalog IDs', () => {
+  const title = '60000 Miles';
+  const blocks = [
+    { type: 'paragraph', text: 'At 60000 miles inspect (81) belt (42) and check bolt (3).' },
+    { type: 'heading', text: title, level: 1 },
+    { type: 'heading', text: 'Inspect (81)', level: 2 },
+    { type: 'heading', text: 'Belt (42)', level: 3 },
+    { type: 'callout', label: 'Notes', text: 'Check' },
+    { type: 'link', text: 'tension' },
+    { type: 'callout', label: 'Notes', text: ', inspect' },
+    { type: 'link', text: 'fasteners' },
+    { type: 'callout', label: 'Notes', text: 'every 12 months.' },
+    { type: 'callout', label: 'Qualifier', text: 'With A/C only' },
+    { type: 'callout', label: 'Warranty', text: 'E' },
+    { type: 'link', target_article_id: routeArticle, text: 'Belt removal' },
+  ];
+  const article = mediaArticle(blocks, [], { title, service_schedule: 'Severe Service' });
+  const before = JSON.stringify(article);
+  const shown = articlePresentation(article).documentBlocks;
+  assert.deepEqual(shown.map(block => block.text), [
+    'At 60000 miles inspect belt and check bolt (3).', 'Inspect', 'Belt',
+    'Check tension, inspect fasteners every 12 months.', 'With A/C only', 'E', 'Belt removal',
+  ]);
+  assert.equal(shown.at(-1).target_article_id, routeArticle);
+  assert.equal(JSON.stringify(article), before);
+  const ordinary = articlePresentation({ ...article, service_schedule: undefined });
+  assert.equal(ordinary.documentBlocks[2].text, 'Belt (42)');
+});
+
+test('single-step lists continue past diagrams and respect a new section or explicit start', () => {
+  const step = { type: 'ordered_list', items: ['Check clearance.'] };
+  const content = articleMediaHarness().render(mediaArticle([
+    step, step, { type: 'image', asset_id: 'detail' }, step,
+    { type: 'heading', text: 'Installation' }, step, { ...step, start: 7 },
+  ], [{ id: 'detail', url: mediaURL('detail') }]));
+  assert.deepEqual(mediaDescendants(content, 'ol').map(list => list.getAttribute('start') ?? '1'),
+    ['1', '2', '3', '1', '7']);
+});
+
+test('the reader shows the procedure and service schedule without citations or processing details', () => {
+  for (const content_origin of ['source', 'canonical']) {
+    const h = articleMediaHarness();
+    const content = h.render(mediaArticle([
+      { type: 'paragraph', text: 'Check the seal.', evidence_ids: ['page-1'], source_locator: 'body[3]' },
+      { type: 'table', columns: ['Part', 'Torque'], rows: [['Cover bolt', '12 Nm']] },
+    ], [], {
+      content_origin, service_schedule: 'Severe Service', review_status: 'UNREVIEWED',
+      processing: { job_id: 'private-job', state: 'rewriting' },
+      source_review: { available: true, url: mediaSourceURL, content_sha256: 'a'.repeat(64) },
+      original_source_review: { available: true, url: mediaSourceURL.replace('11111111-', '22222222-'), content_sha256: 'b'.repeat(64) },
+    }));
+    assert.equal(h.nodes.get('article-title').textContent, 'Pump service');
+    assert.equal(h.nodes.get('article-kind').textContent, 'Severe Service');
+    assert.equal(content.children[0].textContent, 'Check the seal.');
+    assert.deepEqual(mediaDescendants(content, 'td').map(cell => cell.textContent), ['Cover bolt', '12 Nm']);
+    assert.deepEqual(mediaDescendants(h.context.document.body, 'a'), []);
+    assert.doesNotMatch(h.context.document.body.textContent, /source|original|review|rewrite|private-job|SHA-256|a{64}|b{64}|page-1|body\[3\]/i);
+  }
 });
 
 test('authored article links use the protected reader even when the target is off the index page', () => {
@@ -7513,7 +7477,7 @@ test('authored article links use the protected reader even when the target is of
   h.nodes.set('search', { value: '' });
   runInNewContext([
     appSection('function updateURL(', 'function rememberOrderRoute('),
-    appSection('function openArticle(', 'function validSourceURL('),
+    appSection('function openArticle(', 'function recentMediaURLs('),
     appSection('function canReturnToRelatedArticle(', 'async function loadArticleView('),
     appSection('$("back-related").addEventListener', 'async function printArticle('),
   ].join('\n'), h.context);
@@ -7738,14 +7702,14 @@ test('printing renews only unfinished figures after a quiet interval', async () 
   assert.deepEqual(h.printed, [true]);
 });
 
-test('reader refocus shows the authorized article while its open Original is still being checked', async () => {
+test('reader refocus verifies the selected article and account before restoring focus and printing', async () => {
   const configuration = { id: routeConfiguration, region: 'US' };
   const article = mediaArticle([{ type: 'paragraph', text: 'Authorized article' }], [], {
     id: routeArticle,
     content_origin: 'canonical',
     source_review: { available: true, url: `/v1/catalog/vehicles/v/articles/${routeArticle}/source?source_revision_id=${routeOrder}` },
   });
-  const account = deferredAuthOperation(), detail = deferredAuthOperation(), source = deferredAuthOperation();
+  const account = deferredAuthOperation(), detail = deferredAuthOperation();
   const calls = [];
   const h = articleMediaHarness({
     vehicle: configuration,
@@ -7759,26 +7723,12 @@ test('reader refocus shows the authorized article while its open Original is sti
       assert.equal(options.retainedReaderSession, true);
       calls.push('article'); return detail.promise;
     },
-    requestJSON(path, options) {
-      assert.equal(path, article.source_review.url);
-      assert.equal(options.signal, h.g.signal);
-      if (!calls.length) {
-        assert.equal(options.headers['X-Workshop-Source-View'], undefined);
-        return Promise.resolve({ source: { url: path }, view_revision: 'pinned-view',
-          document: { blocks: [{ type: 'paragraph', text: 'Pinned source' }] } });
-      }
-      assert.equal(options.headers['X-Workshop-Source-View'], 'pinned-view');
-      calls.push('source'); return source.promise;
-    },
     renderPurchase() {},
     show(id) { h.nodes.get('reader').hidden = id !== 'reader'; },
   });
   h.context.document.visibilityState = 'visible';
   const content = h.render(article), main = content.children[0];
-  await h.context.loadSource(article.source_review.url, h.g);
-  const frame = h.nodes.get('source-review-frame'), held = frame.children[0];
-  assert.equal(held.textContent, 'Pinned source');
-  const focusTarget = h.nodes.get('source-review-load');
+  const focusTarget = h.nodes.get('print');
   h.nodes.get('reader').append(focusTarget);
   focusTarget.focus = () => {
     if (focusTarget.disabled) return;
@@ -7788,222 +7738,22 @@ test('reader refocus shows the authorized article while its open Original is sti
   h.context.document.activeElement = focusTarget;
   runInNewContext(appSection('let lifecycleCheck = null;', 'window.addEventListener("pageshow"'), h.context);
   const checked = h.context.recheckReader(h.g);
-  assert.deepEqual(calls, ['article', 'source']);
+  assert.deepEqual(calls, ['article']);
   assert.equal(h.nodes.get('reader').hidden, true);
-  assert.equal(frame.hidden, true);
   assert.equal(h.context.document.body.dataset.printable, 'false');
   h.context.document.activeElement = h.context.document.body;
   detail.resolve({ status: 200, data: { configuration, article } });
   await new Promise(setImmediate);
-  assert.deepEqual(calls, ['article', 'source', 'session']);
+  assert.deepEqual(calls, ['article', 'session']);
   assert.equal(h.nodes.get('reader').hidden, true);
   account.resolve(true);
-  await new Promise(setImmediate);
+  await checked;
   assert.equal(h.nodes.get('reader').hidden, false);
   assert.equal(h.context.document.body.dataset.printable, 'true');
   assert.equal(content.children[0], main);
-  assert.equal(frame.hidden, true);
-  assert.equal(focusTarget.disabled, true);
-  assert.equal(h.context.document.activeElement, h.context.document.body);
-  source.resolve({ source: { url: article.source_review.url }, view_revision: 'pinned-view', document_unchanged: true });
-  await checked;
-  assert.equal(frame.hidden, false);
-  assert.equal(frame.children[0], held);
+  assert.equal(h.context.document.activeElement, focusTarget);
   assert.equal(focusTarget.disabled, false);
   assert.equal(focusTarget.focusCalls, 1);
-});
-
-test('reader refocus discards a folded source so only the current account and article delay the reader', async () => {
-  const configuration = { id: routeConfiguration, region: 'US' };
-  const article = mediaArticle([{ type: 'paragraph', text: 'Authorized article' }], [], {
-    id: routeArticle,
-    content_origin: 'canonical',
-    source_review: { available: true, url: `/v1/catalog/vehicles/v/articles/${routeArticle}/source?source_revision_id=${routeOrder}` },
-  });
-  const detail = deferredAuthOperation();
-  const calls = [];
-  const h = articleMediaHarness({
-    vehicle: configuration,
-    scope: () => ({ configuration_id: configuration.id, region: configuration.region }),
-    session: { state: { authenticated: true, mode: 'firebase' }, async matchesCurrentSession() {
-      calls.push('session'); return true;
-    } },
-    requestArticleJSON() { calls.push('article'); return detail.promise; },
-    async requestJSON() { calls.push('source'); },
-    renderPurchase() {},
-    show(id) { h.nodes.get('reader').hidden = id !== 'reader'; },
-  });
-  h.render(article);
-  h.context.sourceURL = article.source_review.url;
-  h.nodes.get('article-reference').open = false;
-  const frame = h.nodes.get('source-review-frame');
-  frame.append(new ArticleMediaNode('p', 'Previously loaded source'));
-  frame.hidden = false;
-  runInNewContext(appSection('let lifecycleCheck = null;', 'window.addEventListener("pageshow"'), h.context);
-  const checked = h.context.recheckReader(h.g);
-  assert.deepEqual(calls, ['article']);
-  assert.equal(frame.hidden, true);
-  assert.equal(frame.textContent, '');
-  assert.equal(h.nodes.get('open-original').hidden, false);
-  assert.equal(h.nodes.get('source-review-link').href, article.source_review.url);
-  assert.equal(h.nodes.get('reader').hidden, true);
-  assert.equal(h.context.document.body.dataset.printable, 'false');
-  detail.resolve({ status: 200, data: { configuration, article } });
-  await checked;
-  assert.deepEqual(calls, ['article', 'session']);
-  assert.equal(h.nodes.get('reader').hidden, false);
-  assert.equal(h.context.document.body.dataset.printable, 'true');
-  assert.equal(h.nodes.get('article-reference').open, false);
-  assert.equal(h.nodes.get('source-review').hidden, false);
-  assert.equal(h.context.sourceURL, '');
-});
-
-test('reader refocus clears an unavailable staged Original while keeping the authorized rewrite', async () => {
-  const configuration = { id: routeConfiguration, region: 'US' };
-  const path = `/v1/catalog/vehicles/v/articles/${routeArticle}/source?source_revision_id=`;
-  const originalURL = path + mediaSourceURL.split('=')[1];
-  const referenceURL = path + routeOrder;
-  const article = mediaArticle([{ type: 'paragraph', text: 'Authorized article' }], [], {
-    id: routeArticle, content_origin: 'canonical',
-    source_review: { available: true, url: referenceURL },
-  });
-  const h = articleMediaHarness({
-    vehicle: configuration, scope: () => ({ configuration_id: configuration.id, region: configuration.region }),
-    session: { state: { authenticated: true, mode: 'firebase' }, async matchesCurrentSession() { return true; } },
-    async requestArticleJSON() { return { status: 200, data: { configuration, article } }; },
-    async requestJSON(url) {
-      assert.equal(url, originalURL);
-      throw Object.assign(new Error('Source is no longer available'), { status: 404, code: 'CATALOG_NOT_FOUND' });
-    },
-    renderPurchase() {},
-    show(id) { h.nodes.get('reader').hidden = id !== 'reader'; },
-  });
-  const content = h.render({ ...article, original_source_review: { available: true, url: originalURL } });
-  h.context.sourceURL = originalURL;
-  h.nodes.get('article-reference').open = true;
-  const frame = h.nodes.get('source-review-frame');
-  frame.append(new ArticleMediaNode('p', 'Previously available staged source'));
-  runInNewContext(appSection('let lifecycleCheck = null;', 'window.addEventListener("pageshow"'), h.context);
-  await h.context.recheckReader(h.g);
-  assert.equal(h.g.current(), true);
-  assert.equal(h.nodes.get('reader').hidden, false);
-  assert.equal(content.textContent, 'Authorized article');
-  assert.equal(frame.hidden, true);
-  assert.equal(frame.textContent, '');
-  assert.equal(h.nodes.get('source-review-link').href, referenceURL);
-});
-
-async function recheckOpenedOriginal() {
-  const configuration = { id: routeConfiguration, region: 'US' };
-  const url = `/v1/catalog/vehicles/v/articles/${routeArticle}/source?source_revision_id=${routeOrder}`;
-  const article = mediaArticle([{ type: 'paragraph', text: 'Authorized article' }], [], {
-    id: routeArticle, content_origin: 'canonical', source_review: { available: true, url },
-  });
-  const pending = deferredAuthOperation(), requests = [], sessionEvents = [];
-  const h = articleMediaHarness({
-    vehicle: configuration, scope: () => ({ configuration_id: configuration.id, region: configuration.region }),
-    session: {
-      state: { authenticated: true, mode: 'firebase' },
-      async matchesCurrentSession() { return true; },
-      clear() { sessionEvents.push('clear'); },
-      async bootstrap() { sessionEvents.push('bootstrap'); },
-    },
-    async requestArticleJSON() { return { status: 200, data: { configuration, article } }; },
-    async requestJSON(path, options) {
-      requests.push(path);
-      if (requests.length === 2) {
-        assert.equal(options.headers['X-Workshop-Source-View'], 'original-view');
-        return pending.promise;
-      }
-      return { source: { url }, view_revision: 'original-view',
-        document: { blocks: [{ type: 'paragraph', text: 'Authorized Original' }] } };
-    },
-    cancelPickerRefreshes() {},
-    renderPurchase() {},
-    show(id) { h.nodes.get('reader').hidden = id !== 'reader'; h.shows.push(id); },
-  });
-  for (const id of ['cancel', 'loading-progress']) h.nodes.set(id, new ArticleMediaNode('div'));
-  runInNewContext(appSection('async function operation(', 'function updateURL(') +
-    appSection('let lifecycleCheck = null;', 'window.addEventListener("pageshow"'), h.context);
-  const content = h.render(article), frame = h.nodes.get('source-review-frame');
-  await h.context.loadSource(url, h.g);
-  assert.equal(frame.textContent, 'Authorized Original');
-  const checked = h.context.recheckReader(h.g);
-  await new Promise(setImmediate);
-  assert.equal(h.nodes.get('reader').hidden, false);
-  assert.equal(frame.hidden, true);
-  assert.deepEqual(requests, [url, url]);
-  return { ...h, pending, checked, content, frame, requests, sessionEvents, url };
-}
-
-test('reader refocus keeps the same main DOM and allows an exact Original retry after 503', async () => {
-  const h = await recheckOpenedOriginal(), main = h.content.children[0];
-  h.pending.reject(Object.assign(new Error('Original temporarily unavailable'), { status: 503 }));
-  await h.checked;
-
-  assert.equal(h.g.current(), true);
-  assert.equal(h.nodes.get('reader').hidden, false);
-  assert.equal(h.context.document.body.dataset.printable, 'true');
-  assert.equal(h.content.children[0], main);
-  assert.equal(h.frame.hidden, true);
-  assert.equal(h.frame.textContent, '');
-  assert.equal(h.nodes.get('source-review-load').disabled, false);
-  assert.equal(h.nodes.get('source-review-link').href, h.url);
-  assert.match(h.nodes.get('source-review-meta').textContent, /load it again to retry/i);
-  await h.context.loadSource(h.nodes.get('source-review-link').href, h.g);
-  assert.deepEqual(h.requests, [h.url, h.url, h.url]);
-  assert.equal(h.frame.hidden, false);
-  assert.equal(h.frame.textContent, 'Authorized Original');
-  assert.equal(h.content.children[0], main);
-});
-
-test('reader refocus applies the full response when the Original projection has changed', async () => {
-  const h = await recheckOpenedOriginal(), main = h.content.children[0], prior = h.frame.children[0];
-  h.pending.resolve({ source: { url: h.url }, view_revision: 'updated-original',
-    document: { blocks: [{ type: 'paragraph', text: 'Updated Original' }] } });
-  await h.checked;
-
-  assert.deepEqual(h.requests, [h.url, h.url]);
-  assert.equal(h.frame.hidden, false);
-  assert.equal(h.frame.textContent, 'Updated Original');
-  assert.notEqual(h.frame.children[0], prior);
-  assert.equal(h.content.children[0], main);
-});
-
-test('reader refocus clears both projections after an explicit Original access denial', async t => {
-  for (const status of [401, 403, 410]) {
-    await t.test(String(status), async () => {
-      const h = await recheckOpenedOriginal();
-      h.pending.reject(Object.assign(new Error('Original access denied'), { status }));
-      await h.checked;
-
-      assert.equal(h.g.current(), false);
-      assert.equal(h.nodes.get('reader').hidden, true);
-      assert.equal(h.context.document.body.dataset.printable, 'false');
-      assert.equal(h.content.textContent, '');
-      assert.equal(h.frame.textContent, '');
-      assert.equal(h.context.sourceURL, '');
-      assert.deepEqual(h.shows, ['reader', 'welcome']);
-      assert.deepEqual(h.sessionEvents, status === 401 ? ['clear', 'bootstrap'] : []);
-    });
-  }
-});
-
-test('a late Original denial leaves the newly navigated reader intact', async () => {
-  const h = await recheckOpenedOriginal();
-  const next = h.navigation.next();
-  h.context.resetReaderContent();
-  h.context.renderArticle(mediaArticle([{ type: 'paragraph', text: 'Another article' }]), next);
-  h.context.show('reader');
-  const main = h.content.children[0];
-
-  h.pending.reject(Object.assign(new Error('Old Original access denied'), { status: 403 }));
-  await h.checked;
-  assert.equal(next.current(), true);
-  assert.equal(h.nodes.get('reader').hidden, false);
-  assert.equal(h.content.children[0], main);
-  assert.equal(h.content.textContent, 'Another article');
-  assert.deepEqual(h.shows, ['reader', 'reader']);
 });
 
 test('opening My vehicles hides the previous purchase panel while Library is loading', async () => {
@@ -8142,7 +7892,7 @@ test('a Library card retries the same exact vehicle and focuses its first articl
 
 test('Library cards distinguish preparation review, temporary failure, and readable articles', async () => {
   const summaries = [
-    ['preparing', 'CATALOG_PREPARATION_REVIEW', 'Article preparation needs review.'],
+    ['preparing', 'CATALOG_PREPARATION_REVIEW', 'Some articles are currently unavailable.'],
     ['preparing', 'CATALOG_PREPARATION_UNAVAILABLE', 'Articles are temporarily unavailable.'],
     ['preparing', 'CATALOG_SOURCE_UNAVAILABLE', 'Articles are temporarily unavailable.'],
     ['preparing', '', 'Preparing articles'],
@@ -8202,29 +7952,18 @@ test('clearing protected state also clears an earlier Library message and Load m
   assert.equal(message.textContent, '');
 });
 
-test('the retained Ford heading outline stays hierarchical in Published and Original', async () => {
+test('the retained Ford heading outline stays hierarchical in the reader', () => {
   const authoredLevels = [1, 2, 3, 3, 2, 3, 3];
   const blocks = authoredLevels.map((level, index) => ({ type: 'heading', level, text: `Section ${index + 1}` }));
-  const requests = [];
-  const h = articleMediaHarness({
-    async requestJSON(path) {
-      requests.push(path);
-      return { source: { url: mediaSourceURL }, document: { blocks } };
-    },
-  });
-  const published = h.render(mediaArticle(blocks, [], { content_origin: 'canonical' }));
-  assert.deepEqual(mediaTags(published), ['h3', 'h4', 'h5', 'h5', 'h4', 'h5', 'h5']);
-  assert.deepEqual(published.children.map(node => node.dataset.headingStyle), Array(7).fill('3'));
-  assert.deepEqual(requests, []);
-
-  await h.context.loadSource(mediaSourceURL, h.g);
-  const original = h.nodes.get('source-review-frame');
-  assert.deepEqual(mediaTags(original), ['h4', 'h5', 'h6', 'h6', 'h5', 'h6', 'h6']);
-  assert.deepEqual(original.children.map(node => node.textContent), blocks.map(block => block.text));
-  assert.deepEqual(requests, [mediaSourceURL]);
+  for (const content_origin of ['source', 'canonical']) {
+    const content = articleMediaHarness().render(mediaArticle(blocks, [], { content_origin }));
+    assert.deepEqual(mediaTags(content), ['h3', 'h4', 'h5', 'h5', 'h4', 'h5', 'h5']);
+    assert.deepEqual(content.children.map(node => node.dataset.headingStyle), Array(7).fill('3'));
+    assert.deepEqual(content.children.map(node => node.textContent), blocks.map(block => block.text));
+  }
 });
 
-test('nested article headings share the document outline and keep deep source targets', async () => {
+test('nested article headings share the document outline and preserve the associated figure', () => {
   const deep = { type: 'heading', level: 6, block_id: 'deep', text: 'Final checks' };
   const blocks = [
     { type: 'heading', level: 4, text: 'Components' },
@@ -8235,9 +7974,7 @@ test('nested article headings share the document outline and keep deep source ta
     }] }] },
   ];
   const images = [{ id: 'drawing', url: mediaURL('drawing') }];
-  const h = articleMediaHarness({
-    requestJSON: async () => ({ source: { url: mediaSourceURL }, document: { blocks }, images }),
-  });
+  const h = articleMediaHarness();
   const published = h.render(mediaArticle(blocks, images, { content_origin: 'canonical' }));
   assert.deepEqual(mediaTags(published), ['h6', 'ol']);
   assert.deepEqual(mediaTags(mediaDescendants(published, 'th')[0]), ['h3']);
@@ -8246,35 +7983,19 @@ test('nested article headings share the document outline and keep deep source ta
   assert.equal(publishedCell.children[0].getAttribute('role'), 'heading');
   assert.equal(publishedCell.children[0].getAttribute('aria-level'), '8');
   assert.equal(publishedCell.children[0].dataset.headingStyle, '6');
-
-  await h.context.loadSource(mediaSourceURL, h.g, 'deep');
-  const original = h.nodes.get('source-review-frame');
-  assert.deepEqual(mediaTags(original), ['div', 'ol']);
-  assert.equal(original.children[0].getAttribute('aria-level'), '7');
-  assert.deepEqual(mediaTags(mediaDescendants(original, 'th')[0]), ['h4']);
-  const sourceCell = mediaDescendants(original, 'td')[0];
-  assert.deepEqual(mediaTags(sourceCell), ['div', 'figure']);
-  assert.equal(sourceCell.children[0].getAttribute('role'), 'heading');
-  assert.equal(sourceCell.children[0].getAttribute('aria-level'), '9');
-  assert.equal(sourceCell.children[0].getAttribute('tabindex'), '-1');
-  assert.equal(sourceCell.children[0].focusCalls, 1);
-  assert.deepEqual(mediaIDs(original), ['drawing']);
+  assert.deepEqual(mediaIDs(publishedCell), ['drawing']);
 });
 
-test('headings without an authored level use the reader base without changing known ranks', async () => {
+test('headings without an authored level use the reader base without changing known ranks', () => {
   const blocks = [
     { type: 'heading', text: 'Unnumbered heading' },
     { type: 'heading', level: 4, text: 'Authored section' },
     { type: 'heading', level: 6, text: 'Authored detail' },
     { type: 'heading', level: 99, text: 'Invalid heading level' },
   ];
-  const h = articleMediaHarness({
-    requestJSON: async () => ({ source: { url: mediaSourceURL }, document: { blocks } }),
-  });
+  const h = articleMediaHarness();
   const published = h.render(mediaArticle(blocks, [], { content_origin: 'canonical' }));
   assert.deepEqual(mediaTags(published), ['h3', 'h3', 'h5', 'h3']);
-  await h.context.loadSource(mediaSourceURL, h.g);
-  assert.deepEqual(mediaTags(h.nodes.get('source-review-frame')), ['h4', 'h4', 'h6', 'h4']);
 });
 
 test('heading and paragraph illustrations keep their order, alt text, and caption', () => {
@@ -8346,12 +8067,12 @@ test('figure aliases keep the first available match and independent placement te
   assert.deepEqual(images.map(image => image.src), Array(2).fill('https://cars.example' + mediaURL('matched')));
 });
 
-test('empty source block text displays the unavailable reason used by article search', () => {
+test('unavailable blocks hide internal reasons and preserve authored text', () => {
   const h = articleMediaHarness();
   const content = h.content(mediaArticle([{ type: 'unavailable', text: '', unavailable_reason: 'Wiring diagram pending source review' }]));
-  assert.match(content.textContent, /Wiring diagram pending source review/);
-  const sourced = h.content(mediaArticle([{ type: 'unavailable', text: 'Visible source note', unavailable_reason: 'Hidden source reason' }]));
-  assert.match(sourced.textContent, /Visible source note/);
+  assert.equal(content.textContent, 'Part of this article is unavailable.');
+  const sourced = h.content(mediaArticle([{ type: 'unavailable', text: 'See the fuse diagram.', unavailable_reason: 'Hidden source reason' }]));
+  assert.match(sourced.textContent, /See the fuse diagram/);
   assert.doesNotMatch(sourced.textContent, /Hidden source reason/);
 });
 
@@ -8405,7 +8126,7 @@ test('article navigation focuses its visible heading once before preparation and
   assert.equal(h.nodes.get('catalog').hidden, true);
   assert.equal(title.textContent, 'Indexed pump service');
   assert.equal(h.context.document.title, 'Indexed pump service | AutoData');
-  assert.equal(h.nodes.get('reader-vehicle').textContent, '2023 / Buick Truck / Encore GX FWD / 1.2 L');
+  assert.equal(h.nodes.get('reader-vehicle').textContent, '2023 Buick Truck Encore GX FWD · 1.2 L');
   assert.equal(h.nodes.get('reader-engine').textContent, 'US');
   assert.equal(h.nodes.get('article-content').textContent, '');
   assert.equal(h.nodes.get('print').disabled, true);
@@ -8478,15 +8199,15 @@ test('readable source ends the opening progress while the rewrite continues', as
   runInNewContext(appSection('async function loadArticle(', 'function openArticle('), h.context);
   const opening = h.context.loadArticle('a', h.g);
   await available.promise;
-  assert.deepEqual(h.statuses.map(({ message }) => message), ['Opening article…', 'Stored source is ready.']);
+  assert.deepEqual(h.statuses.map(({ message }) => message), ['Opening article…', 'Article ready.']);
   assert.equal(h.statuses.at(-1).options.busy, undefined);
   assert.equal(h.statuses.at(-1).options.cancelable, true);
   assert.equal(h.nodes.get('print').disabled, false);
-  assert.equal(h.nodes.get('article-note').textContent, 'Preparing the Workshop rewrite.');
+  assert.equal(h.nodes.get('article-content').textContent, 'Original procedure.');
   published.resolve();
   await opening;
   assert.equal(h.statuses.at(-1).message, 'Article ready.');
-  assert.match(h.nodes.get('article-note').textContent, /has not been reviewed/);
+  assert.equal(h.nodes.get('article-content').textContent, 'Rewritten procedure.');
 });
 
 test('the reader displays supplier text before the original figures finish', async () => {
@@ -8523,17 +8244,18 @@ test('the reader displays supplier text before the original figures finish', asy
   runInNewContext(appSection('async function loadArticle(', 'function openArticle('), h.context);
   const opening = h.context.loadArticle('a', h.g);
   await seen.promise;
-  assert.equal(h.nodes.get('article-kind').textContent, 'Supplier source');
+  assert.equal(h.nodes.get('article-kind').textContent, '');
   assert.match(h.nodes.get('article-content').textContent, /Remove the retaining bolts/);
   assert.match(h.nodes.get('article-content').textContent, /Preparing illustration…Retaining bolt locations/);
-  assert.deepEqual(h.statuses.map(({ message }) => message), [
-    'Opening article…', 'Waiting for the supplier article…', 'Fetching the supplier article…', 'Source text is ready.',
-  ]);
-  assert.equal(h.statuses.at(-1).message, 'Source text is ready.');
+  assert.equal(h.nodes.get('article-limits').hidden, false);
+  assert.equal(h.statuses[0].message, 'Opening article…');
+  assert.equal(h.statuses.at(-1).message, 'Article ready.');
+  for (const { message } of h.statuses) assert.doesNotMatch(message, /supplier|source|review|rewrite/i);
   release.resolve();
   await opening;
-  assert.equal(h.nodes.get('article-kind').textContent, 'Stored source');
+  assert.equal(h.nodes.get('article-content').textContent, 'Remove the retaining bolts.');
   assert.doesNotMatch(h.nodes.get('article-content').textContent, /Preparing illustration/);
+  assert.equal(h.nodes.get('article-limits').hidden, true);
 });
 
 test('same-revision supplier preview keeps its position when figure preparation fails', () => {
@@ -8617,7 +8339,7 @@ test('authoritative article not-found clears previously readable source and prin
     } else {
       assert.match(h.nodes.get('article-content').textContent, /Previously readable pump procedure/);
       assert.equal(h.nodes.get('print').disabled, false);
-      assert.match(h.statuses.at(-1).message, /Article is readable/);
+      assert.equal(h.statuses.at(-1).message, 'Article ready.');
     }
   }
 });
@@ -8638,28 +8360,6 @@ test('article detail not-found during image renewal invalidates only that reader
   assert.equal(h.nodes.get('article-content').textContent, '');
   assert.equal(h.nodes.get('print').disabled, true);
   assert.match(h.statuses.at(-1).message, /could not be found/);
-});
-
-test('pinned source not-found clears its panel and preserves the canonical procedure', async () => {
-  let calls = 0;
-  const h = articleMediaHarness({
-    requestJSON: (path, options) => requestJSON(path, { ...options, fetcher: async () => {
-      if (calls++ === 0) return new Response(JSON.stringify({ source: { url: mediaSourceURL },
-        document: { blocks: [{ type: 'paragraph', text: 'Retained source text' }] } }));
-      return new Response(JSON.stringify({ error: { code: 'CATALOG_NOT_FOUND' } }), { status: 404 });
-    } }),
-  });
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Canonical procedure' }], [], {
-    content_origin: 'canonical', source_review: { available: true, url: mediaSourceURL },
-  }));
-  await h.context.loadSource(mediaSourceURL, h.g);
-  assert.match(h.nodes.get('source-review-frame').textContent, /Retained source text/);
-  await h.context.loadSource(mediaSourceURL, h.g).catch(error => h.context.handleSourceError(error, h.g));
-  assert.equal(h.nodes.get('source-review-frame').textContent, '');
-  assert.equal(h.nodes.get('source-review-frame').hidden, true);
-  assert.equal(h.nodes.get('article-content').textContent, 'Canonical procedure');
-  assert.equal(h.nodes.get('print').disabled, false);
-  assert.equal(h.g.current(), true);
 });
 
 test('obsolete article navigation leaves current heading and focus alone', async () => {
@@ -8695,7 +8395,7 @@ test('retrying a visible article keeps its source and tab title while preparatio
   assert.equal(h.nodes.get('article-content').textContent, 'Check pump.');
 });
 
-test('opening another article removes the previous source and disables printing until it loads', async () => {
+test('opening another article clears the previous procedure and disables printing until it loads', async () => {
   let resolvePrepare;
   const h = articleRouteHarness('firebase', path => {
     assert.equal(path, '/v1/catalog/vehicles/v/articles/b/prepare?region=US');
@@ -8705,12 +8405,7 @@ test('opening another article removes the previous source and disables printing 
     review_status: 'UNREVIEWED', source_review: { available: true, url: mediaSourceURL },
   });
   h.render(previousArticle);
-  h.context.requestJSON = async () => ({
-    source: { url: mediaSourceURL },
-    document: { blocks: [{ type: 'paragraph', text: 'Old source copy.' }] },
-  });
-  await h.context.loadSource(mediaSourceURL, h.g);
-  assert.equal(h.nodes.get('source-review-frame').hidden, false);
+  assert.equal(h.nodes.get('article-content').textContent, 'Old procedure.');
   assert.equal(h.context.document.body.dataset.printable, 'true');
 
   const pending = h.context.loadArticle('b', h.navigation.next());
@@ -8718,11 +8413,7 @@ test('opening another article removes the previous source and disables printing 
   assert.equal(h.context.document.title, 'AutoData — The workshop reference');
   assert.equal(h.context.currentArticle, null);
   assert.equal(h.nodes.get('article-kind').textContent, '');
-  assert.equal(h.nodes.get('article-note').hidden, true);
-  assert.equal(h.nodes.get('article-reference').open, false);
-  assert.equal(h.nodes.get('source-review').hidden, true);
-  assert.equal(h.nodes.get('source-review-link').href, undefined);
-  assert.equal(h.nodes.get('source-review-frame').textContent, '');
+  assert.equal(h.nodes.get('article-content').textContent, '');
   assert.equal(h.context.document.body.dataset.printable, 'false');
 
   const nextArticle = mediaArticle([{ type: 'paragraph', text: 'Next procedure.' }], [], {
@@ -8732,7 +8423,6 @@ test('opening another article removes the previous source and disables printing 
   await pending;
   assert.equal(h.nodes.get('article-title').textContent, 'Seal service');
   assert.equal(h.nodes.get('article-content').textContent, 'Next procedure.');
-  assert.equal(h.nodes.get('source-review').hidden, true);
   assert.equal(h.context.document.body.dataset.printable, 'true');
 });
 
@@ -8764,7 +8454,7 @@ for (const label of ['Warning', 'Note']) {
     ], [{ id: 'flattened', url: mediaURL('flat') }, { id: 'direct', url: mediaURL('direct') }], { source_review: { available: true, url: mediaSourceURL } }));
     const aside = parent.children[1];
     assert.equal(mediaDescendants(aside, 'figure').length, 2, 'retained callout images must produce two figures');
-    assert.deepEqual(mediaTags(parent), ['p', 'aside', 'a', 'p']);
+    assert.deepEqual(mediaTags(parent), ['p', 'aside', 'p']);
     assert.equal(aside.className, 'article-callout');
     assert.deepEqual(mediaTags(aside), ['strong', 'div']);
     assert.equal(aside.children[0].textContent, label);
@@ -8772,8 +8462,7 @@ for (const label of ['Warning', 'Note']) {
     assert.equal(aside.children[1].children[0].textContent, 'Keep clear.');
     assert.deepEqual(mediaTags(aside.children[1].children[0]), []);
     assert.deepEqual(mediaIDs(aside), ['direct', 'flattened']);
-    assert.equal(parent.children[2].textContent, 'View source');
-    assert.equal(parent.children[3].textContent, 'After');
+    assert.equal(parent.children[2].textContent, 'After');
   });
 }
 
@@ -9035,9 +8724,9 @@ for (const images of [undefined, []]) {
   });
 }
 
-for (const [origin, state, retryable, note] of [
-  ['source', 'fetching', false, true], ['source', 'failed', true, true],
-  ['source', 'failed', false, false], ['source', 'needs_review', false, false], ['canonical', 'completed', false, false],
+for (const [origin, state, retryable] of [
+  ['source', 'fetching', false], ['source', 'failed', true],
+  ['source', 'failed', false], ['source', 'needs_review', false], ['canonical', 'completed', false],
 ]) {
   test(`article block media actual renderArticle retains ${origin}/${state}/${retryable} UI policy`, () => {
     const h = articleMediaHarness();
@@ -9054,13 +8743,11 @@ for (const [origin, state, retryable, note] of [
     assert.deepEqual(mediaIDs(parent), ['list', 'callout']);
     assert.deepEqual(mediaTags(parent), ['ol', 'figure', 'aside']);
     assert.equal(parent.textContent.includes('Conflicting'), false);
-    assert.equal(h.nodes.get('article-kind').textContent, origin === 'canonical' ? 'Workshop article' : 'Stored source');
-    assert.equal(h.nodes.get('article-note').hidden, !note);
-    assert.equal(h.nodes.get('article-note').textContent, note ? 'An update is in progress.' : '');
+    assert.equal(h.nodes.get('article-kind').textContent, '');
+    assert.equal(h.nodes.get('article-limits').hidden, article.complete);
+    assert.doesNotMatch(h.context.document.body.textContent, /source|update|review|processing|rewrite/i);
     assert.equal(h.nodes.get('print').disabled, false);
     assert.equal(h.context.document.body.dataset.printable, 'true');
-    assert.equal(h.nodes.get('source-review').hidden, false);
-    assert.equal(h.nodes.get('source-review-link').href, mediaSourceURL);
     assert.equal(JSON.stringify(article), before, 'rendering cannot change origin or completion');
     h.render(mediaArticle([], [], { view_revision: 'unreadable' }));
     assert.equal(h.nodes.get('print').disabled, true);
@@ -9068,147 +8755,20 @@ for (const [origin, state, retryable, note] of [
   });
 }
 
-test('unreviewed Workshop prose shows a source check notice in the paid reader', () => {
-  const h = articleMediaHarness();
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Draft steps.' }], [], {
-    content_origin: 'canonical', review_status: 'UNREVIEWED',
-  }));
-  assert.equal(h.nodes.get('article-note').hidden, false);
-  assert.match(h.nodes.get('article-note').textContent, /has not been reviewed/);
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Reviewed steps.' }], [], {
-    content_origin: 'canonical', review_status: 'APPROVED',
-  }));
-  assert.equal(h.nodes.get('article-note').hidden, true);
-});
-
-test('article block media actual loadSource renders retained shapes and rejects changed or invalid references', async () => {
-  const calls = [];
-  let response = { source: { url: mediaSourceURL, format: 'json' }, document: { blocks: [
-    { type: 'ordered_list', items: ['Stored check'], images: [{ asset_id: 'list' }] },
-    { type: 'callout', text: 'Stored caution', images: [{ asset_id: 'callout' }] },
-  ] }, images: [{ id: 'list', url: mediaURL('list') }, { id: 'callout', url: mediaURL('callout') }] };
-  const h = articleMediaHarness({ requestJSON: async (path, options) => { calls.push({ path, options }); return response; } });
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Article' }]));
-  await h.context.loadSource(mediaSourceURL, h.g);
-  const frame = h.nodes.get('source-review-frame'), first = frame.children[0];
-  assert.deepEqual(mediaTags(frame), ['ol', 'figure', 'aside']);
-  assert.deepEqual(mediaIDs(frame), ['list', 'callout']);
-  assert.equal(frame.hidden, false);
-  assert.equal(h.nodes.get('source-review-meta').textContent, 'Stored source loaded.');
-  assert.equal(h.nodes.get('article-reference').open, true);
-  assert.equal(h.nodes.get('source-review-load').disabled, false);
-  assert.equal(calls[0].path, mediaSourceURL);
-  assert.equal(calls[0].options.signal, h.g.signal);
-  assert.equal(calls[0].options.headers.Prefer, 'workshop-source-document');
-  response = { ...response, source: { url: mediaSourceURL.replace('11111111-', '22222222-') } };
-  await assert.rejects(h.context.loadSource(mediaSourceURL, h.g), /source reference changed/);
-  assert.equal(frame.children[0], first);
-  const count = calls.length;
-  await assert.rejects(h.context.loadSource('https://provider.example/source', h.g), /reference is unavailable/);
-  assert.equal(calls.length, count);
-  assert.equal(frame.children[0], first);
-  assert.equal(frame.hidden, false);
-});
-
-test('an inline source reference focuses the matching nested figure in the pinned copy', async () => {
+test('nested figures remain in place without inline evidence links', () => {
   const figure = { type: 'image', block_id: 'article:figure:2', asset_id: 'drawing', evidence_ids: ['page-1'] };
   const blocks = [{ type: 'table', rows: [[{ blocks: [{ ...figure, block_id: 'article:figure:1' }, figure] }]] }];
   const images = [{ id: 'drawing', url: mediaURL('figure') }];
-  let requested;
-  const h = articleMediaHarness({ requestJSON: async path => {
-    requested = path;
-    return { source: { url: mediaSourceURL }, document: { blocks }, images };
-  } });
+  const h = articleMediaHarness();
   const content = h.render(mediaArticle([
     { type: 'paragraph', block_id: 'article:introduction', text: 'Rewritten introduction' },
     ...blocks,
   ], images, { content_origin: 'canonical', source_review: { available: true, url: mediaSourceURL } }));
-  const links = mediaDescendants(content, 'a');
-  assert.equal(links.length, 2);
-  assert.equal(links[1].textContent, 'View source');
-  links[1].dispatch('click', { preventDefault() {} });
-  await new Promise(setImmediate);
-  const [first, cited] = mediaDescendants(h.nodes.get('source-review-frame'), 'figure');
-  assert.equal(requested, `${mediaSourceURL}&evidence_id=page-1`);
-  assert.equal(first.focusCalls, undefined);
-  assert.equal(cited.getAttribute('tabindex'), '-1');
-  assert.equal(cited.focusCalls, 1);
-  await h.context.loadSource(mediaSourceURL, h.g, 'block-missing-in-copy');
-  assert.equal(h.nodes.get('source-review-title').focusCalls, 1);
+  assert.deepEqual(mediaDescendants(content, 'a'), []);
+  assert.deepEqual(mediaIDs(mediaDescendants(content, 'td')[0]), ['drawing', 'drawing']);
 });
 
-test('Original loads the verified capture and existing article citations keep their pinned source', async () => {
-  const originalURL = mediaSourceURL.replaceAll('11111111', '22222222');
-  const requested = [];
-  const pending = deferredAuthOperation();
-  const cite = { type: 'paragraph', block_id: 'existing', evidence_ids: ['old-page'], text: 'Published service instructions' };
-  const figure = { type: 'image', asset_id: 'recovered', alt: 'Recovered illustration' };
-  const source = {
-    source: { url: originalURL }, document: { blocks: [figure] },
-    images: [{ id: 'recovered', url: mediaURL('verified-figure') }],
-  };
-  const h = articleMediaHarness({ async requestJSON(path) {
-    requested.push(path);
-    if (path !== originalURL) {
-      return { source: { url: mediaSourceURL }, document: { blocks: [{ ...cite, text: 'Pinned source passage' }] } };
-    }
-    return requested.length === 3 ? pending.promise : source;
-  } });
-  h.context.viewGeneration = h.g;
-  runInNewContext(appSection('function openOriginal(', 'function returnToArticleIndex()'), h.context);
-  const article = mediaArticle([cite], [], {
-    content_origin: 'canonical',
-    source_review: { available: true, url: mediaSourceURL },
-    original_source_review: { available: true, url: originalURL },
-  });
-  const content = h.render(article), frame = h.nodes.get('source-review-frame');
-  const original = h.nodes.get('source-review-load');
-  const open = h.nodes.get('open-original');
-  const back = h.nodes.get('back-to-article');
-  const sourceTitle = h.nodes.get('source-review-title');
-  assert.equal(open.hidden, false);
-  const link = h.nodes.get('source-review-link');
-  assert.equal(link.href, originalURL);
-  assert.equal(requested.length, 0);
-  open.dispatch('click');
-  assert.equal(open.disabled, true);
-  assert.equal(original.disabled, true);
-  assert.equal(open.textContent, 'Opening Original…');
-  await new Promise(setImmediate);
-  assert.deepEqual(mediaIDs(frame), ['recovered']);
-  assert.equal(sourceTitle.focusCalls, 1);
-  assert.equal(sourceTitle.lastScroll.behavior, 'instant');
-  assert.equal(h.nodes.get('reader').dataset.readingOriginal, 'true');
-  assert.equal(open.disabled, false);
-  assert.equal(open.textContent, 'View Original');
-  assert.equal(back.hidden, false);
-  back.dispatch('click');
-  assert.equal(h.nodes.get('reader').dataset.readingOriginal, undefined);
-  assert.equal(h.nodes.get('article-title').focusCalls, 1);
-  assert.equal(h.nodes.get('article-title').lastScroll.behavior, 'instant');
-  assert.deepEqual(requested, [originalURL]);
-
-  const [citation] = mediaDescendants(content, 'a');
-  citation.dispatch('click', { preventDefault() {} });
-  await new Promise(setImmediate);
-  assert.deepEqual(requested, [originalURL, `${mediaSourceURL}&evidence_id=old-page`]);
-  assert.equal(frame.textContent, 'Pinned source passage');
-  assert.equal(frame.children[0].focusCalls, 1);
-
-  original.dispatch('click');
-  assert.equal(original.disabled, true);
-  h.render({ ...article, original_source_review: undefined });
-  pending.resolve(source);
-  await new Promise(setImmediate);
-  assert.equal(frame.hidden, true);
-  assert.equal(frame.children.length, 0);
-  assert.equal(back.hidden, true);
-  assert.equal(link.href, mediaSourceURL);
-  assert.equal(original.disabled, false);
-  assert.equal(mediaDescendants(content, 'a')[0], citation);
-});
-
-test('schedule footnote breaks stay readable in the article and its stored source', async () => {
+test('schedule footnote breaks stay readable without interpreting other markup', () => {
   const first = '(S) Service warranty requirement.';
   const second = '(E) Emissions warranty requirement.';
   const last = '(B) Both requirements. <em>Preserve other markup as text.</em>';
@@ -9217,287 +8777,40 @@ test('schedule footnote breaks stay readable in the article and its stored sourc
     { type: 'callout', label: 'Footnote', text },
     { type: 'callout', label: 'Note', text: 'Keep this literal <br/> in a regular note.' },
   ];
-  const h = articleMediaHarness({ requestJSON: async () => ({
-    source: { url: mediaSourceURL }, document: { blocks },
-  }) });
+  const h = articleMediaHarness();
   const content = h.render(mediaArticle(blocks, [], {
     content_origin: 'canonical',
     service_schedule: 'Severe Service',
     source_review: { available: true, url: mediaSourceURL },
   }));
-  await h.context.loadSource(mediaSourceURL, h.g, null);
-  for (const root of [content, h.nodes.get('source-review-frame')]) {
-    const [footnote, note] = mediaDescendants(root, 'aside');
-    assert.equal(mediaDescendants(footnote, 'br').length, 2);
-    assert.equal(mediaDescendants(footnote, 'em').length, 0);
-    assert.equal(mediaDescendants(footnote, 'div')[0].textContent, first + second + last);
-    assert.equal(mediaDescendants(note, 'br').length, 0);
-    assert.match(note.textContent, /literal <br\/>/);
-  }
-});
-
-test('the Original shortcut shows a failed read beside the button and can retry', async () => {
-  const request = deferredAuthOperation();
-  let reads = 0;
-  const h = articleMediaHarness({ requestJSON(path) {
-    assert.equal(path, mediaSourceURL);
-    if (++reads === 1) return Promise.reject(new Error('Stored source could not be loaded.'));
-    return request.promise;
-  } });
-  h.context.viewGeneration = h.g;
-  runInNewContext(appSection('function openOriginal(', 'function returnToArticleIndex()'), h.context);
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Published' }], [], {
-    source_review: { available: true, url: mediaSourceURL },
-  }));
-  const open = h.nodes.get('open-original'), error = h.nodes.get('original-error');
-  open.dispatch('click');
-  await new Promise(setImmediate);
-  assert.equal(open.disabled, false);
-  assert.equal(error.hidden, false);
-  assert.equal(error.textContent, 'Stored source could not be loaded.');
-  assert.equal(h.nodes.get('source-review-title').focusCalls, undefined);
-
-  open.dispatch('click');
-  assert.equal(error.hidden, true);
-  request.resolve({ source: { url: mediaSourceURL }, document: { blocks: [{ type: 'paragraph', text: 'Original' }] } });
-  await new Promise(setImmediate);
-  assert.equal(h.nodes.get('source-review-frame').textContent, 'Original');
-  assert.equal(h.nodes.get('source-review-title').focusCalls, 1);
-});
-
-test('overlapping citations share one pinned read, focus the latest block and recheck access on a new read', async () => {
-  const pending = deferredAuthOperation(), calls = [];
-  const blocks = [
-    { type: 'paragraph', block_id: 'first', text: 'First source instruction' },
-    { type: 'paragraph', block_id: 'latest', text: 'Selected source instruction' },
-  ];
-  const h = articleMediaHarness({ requestJSON(path, options) {
-    calls.push({ path, options });
-    if (calls.length === 1) return pending.promise;
-    return Promise.reject(Object.assign(new Error('Source access revoked'), { status: 403 }));
-  } });
-  h.render(mediaArticle(blocks, [], { source_review: { available: true, url: mediaSourceURL } }));
-  const firstPath = `${mediaSourceURL}&evidence_id=first`;
-  const secondPath = `${mediaSourceURL}&source_locator=body%5B2%5D`;
-  const first = h.context.loadSource(firstPath, h.g, 'first');
-  const last = h.context.loadSource(secondPath, h.g, 'latest').catch(error => h.context.handleSourceError(error, h.g));
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].path, firstPath);
-  assert.equal(calls[0].options.signal, h.g.signal);
-  assert.equal(h.nodes.get('source-review-load').disabled, true);
-  pending.resolve({ source: { url: mediaSourceURL }, document: { blocks } });
-  await Promise.all([first, last]);
-  const frame = h.nodes.get('source-review-frame');
-  assert.equal(frame.children[0].focusCalls, undefined);
-  assert.equal(frame.children[1].focusCalls, 1);
-  assert.equal(h.nodes.get('source-review-load').disabled, false);
-
-  await h.context.loadSource(secondPath, h.g, 'latest').catch(error => h.context.handleSourceError(error, h.g));
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].path, secondPath);
-  assert.equal(frame.hidden, true);
-  assert.deepEqual(h.shows, ['welcome']);
-});
-
-test('fresh citation authorization keeps pending figures and focuses the new exact block of the same source', async () => {
-  const blocks = ['first', 'last'].map(id => ({
-    type: 'image', block_id: id, asset_id: id, caption: `Stored ${id}`,
-  }));
-  const calls = [];
-  let changed = false;
-  const h = articleMediaHarness({
-    session: { state: { authenticated: true, mode: 'firebase' } },
-    async requestJSON(path, options) {
-      calls.push({ path, signal: options.signal });
-      return {
-        source: { url: mediaSourceURL }, view_revision: 'same-retained-projection', document: { blocks },
-        images: blocks.map(({ asset_id: id }) => ({
-          id,
-          ...(!changed || id === 'first' ? { url: mediaURL(`${id}-${calls.length}`) } : {}),
-        })),
-      };
-    },
-  });
-  h.render(mediaArticle(blocks, [], {
-    content_origin: 'canonical', source_review: { available: true, url: mediaSourceURL },
-  }));
-  const firstPath = `${mediaSourceURL}&evidence_id=first`;
-  const lastPath = `${mediaSourceURL}&evidence_id=last`;
-  await h.context.loadSource(firstPath, h.g, 'first');
-  const frame = h.nodes.get('source-review-frame');
-  const [first, last] = mediaDescendants(frame, 'figure');
-  const [firstImage] = mediaDescendants(first, 'img');
-  const displayed = h.context.displayedSourceRevision;
-  await h.context.loadSource(lastPath, h.g, 'last');
-  assert.deepEqual(calls.map(call => call.path), [firstPath, lastPath]);
-  assert.ok(calls.every(call => call.signal === h.g.signal));
-  assert.equal(frame.children[0], first);
-  assert.equal(last.focusCalls, 1);
-  assert.equal(firstImage.src, 'https://cars.example/v1/catalog/images/v2.first-1');
-  assert.equal(h.context.displayedSourceRevision, displayed);
-
-  changed = true;
-  await h.context.loadSource(lastPath, h.g, 'last');
-  assert.notEqual(frame.children[0], first);
-  assert.equal(frame.children[1].focusCalls, 1);
-  assert.match(frame.children[1].textContent, /Illustration unavailable/);
-});
-
-test('reopening Original after publication checks access and keeps figures only for the same approved source', async () => {
-  const blocks = [{ type: 'image', block_id: 'diagram', asset_id: 'diagram', caption: 'Stored diagram' }];
-  const calls = [];
-  const pendingReopen = deferredAuthOperation();
-  const h = articleMediaHarness({
-    session: { state: { authenticated: true, mode: 'firebase' } },
-    async requestJSON(path, options) {
-      calls.push({ path, signal: options.signal, view: options.headers['X-Workshop-Source-View'] });
-      if (calls.length === 6) throw Object.assign(new Error('Source access revoked'), { status: 403 });
-      if (calls.length === 4) await pendingReopen.promise;
-      const unchanged = [2, 4].includes(calls.length);
-      return {
-        source: { url: mediaSourceURL }, view_revision: calls.length <= 2 ? 'original-view' : 'changed-view',
-        ...(unchanged ? { document_unchanged: true } : { document: { blocks } }),
-        images: [{ id: 'diagram', url: mediaURL(`diagram-${calls.length}`) }],
-      };
-    },
-  });
-  const stored = mediaArticle(blocks, [], {
-    view_revision: 'stored-article',
-    source_review: { available: true, url: mediaSourceURL },
-  });
-  h.render(stored);
-  const reopen = () => h.context.loadSource(mediaSourceURL, h.g, null, { focusSource: true });
-  const frame = h.nodes.get('source-review-frame');
-  await reopen();
-  const [first] = mediaDescendants(frame, 'img');
-  assert.ok(first);
-  h.render({ ...stored, content_origin: 'canonical', view_revision: 'published-article' });
-  assert.equal(mediaDescendants(frame, 'img')[0], first);
-  await reopen();
-  assert.equal(mediaDescendants(frame, 'img')[0], first);
-  assert.equal(first.src, 'https://cars.example/v1/catalog/images/v2.diagram-1');
-  assert.equal(h.nodes.get('source-review-title').focusCalls, 2);
-
-  await reopen();
-  const [changed] = mediaDescendants(frame, 'img');
-  assert.notEqual(changed, first);
-  assert.equal(changed.src, 'https://cars.example/v1/catalog/images/v2.diagram-3');
-  const pending = reopen();
-  h.context.showUnavailableImage(changed);
-  pendingReopen.resolve();
-  await pending;
-  assert.equal(mediaDescendants(frame, 'img')[0].src, 'https://cars.example/v1/catalog/images/v2.diagram-5');
-
-  await reopen().catch(error => h.context.handleSourceError(error, h.g));
-  assert.equal(frame.hidden, true);
-  assert.equal(frame.children.length, 0);
-  assert.deepEqual(h.shows, ['welcome']);
-  assert.deepEqual(calls.map(({ view }) => view), [undefined, 'original-view', 'original-view', 'changed-view', undefined, 'changed-view']);
-  assert.ok(calls.every(({ path, signal }) => path === mediaSourceURL && signal === h.g.signal));
-});
-
-test('reopening Original renews deferred URLs and keeps figures already decoded', async () => {
-  const blocks = Array.from({ length: 7 }, (_, n) => ({ type: 'image', block_id: `block-${n}`, asset_id: `figure-${n}` }));
-  let now = Date.now(), reads = 0;
-  const h = articleMediaHarness({
-    Date: class extends Date { static now() { return now; } },
-    session: { state: { authenticated: true, mode: 'firebase' } },
-    async requestJSON() {
-      reads++;
-      return {
-        source: { url: mediaSourceURL }, view_revision: 'same-projection', document: { blocks },
-        images: blocks.map(({ asset_id: id }) => ({ id, url: mediaURL(`${id}-${reads}`) })),
-      };
-    },
-  });
-  h.render(mediaArticle(blocks, [], { source_review: { available: true, url: mediaSourceURL } }));
-  const reopen = () => h.context.loadSource(mediaSourceURL, h.g, null, { focusSource: true });
-  const frame = h.nodes.get('source-review-frame');
-  await reopen();
-  const figures = mediaDescendants(frame, 'img');
-  const [first] = figures, last = figures.at(-1);
-  first.dispatch('load');
-  assert.equal(first.dataset.figurePending, undefined);
-  assert.equal(last.loading, 'lazy');
-  assert.equal(last.dataset.figurePending, '');
-  now += 1_000;
-  await reopen();
-  assert.equal(last.src, 'https://cars.example/v1/catalog/images/v2.figure-6-1');
-
-  now += 300_000;
-  await reopen();
-  const reopened = mediaDescendants(frame, 'img');
-  assert.equal(reopened.length, figures.length);
-  assert.ok(reopened.every((img, index) => img === figures[index]));
-  assert.equal(first.src, 'https://cars.example/v1/catalog/images/v2.figure-0-1');
-  assert.equal(last.src, 'https://cars.example/v1/catalog/images/v2.figure-6-3');
-  assert.equal(last.loading, 'lazy');
-  assert.equal(h.context.displayedSourceRevision, 3);
-  assert.equal(reads, 3);
-});
-
-test('an expired Original figure renews the matching mounted view and its unloaded figures', async t => {
-  const blocks = Array.from({ length: 7 }, (_, n) => ({ type: 'image', asset_id: `figure-${n}` }));
-  for (const unchanged of [true, false]) {
-    await t.test(unchanged ? 'same source view' : 'new source view', async () => {
-      let now = 1000;
-      const views = [];
-      const h = articleMediaHarness({
-        Date: { now: () => now },
-        session: { state: { authenticated: true, mode: 'firebase' } },
-        async requestJSON(_path, options) {
-          views.push(options.headers['X-Workshop-Source-View']);
-          const compact = views.length === 2 && unchanged;
-          return { source: { url: mediaSourceURL }, view_revision: views.length === 1 || compact ? 'mounted' : 'updated',
-            ...(compact ? { document_unchanged: true } : { document: { blocks } }),
-            images: blocks.map(({ asset_id: id }) => ({ id, url: mediaURL(`${id}-${views.length}`) })),
-          };
-        },
-      });
-      h.render(mediaArticle(blocks, [], { source_review: { available: true, url: mediaSourceURL } }));
-      await h.context.loadSource(mediaSourceURL, h.g);
-      const frame = h.nodes.get('source-review-frame');
-      const figures = mediaDescendants(frame, 'img');
-      const [decoded, failed] = figures, deferred = figures.at(-1);
-      decoded.dispatch('load');
-      failed.complete = true;
-      now += 301_000;
-      await h.context.renewMedia(h.g, failed);
-
-      assert.deepEqual(views, [undefined, 'mounted']);
-      assert.deepEqual(mediaDescendants(frame, 'img'), figures);
-      assert.ok(decoded.src.endsWith('figure-0-1'));
-      assert.ok(failed.src.endsWith('figure-1-2'));
-      assert.equal(failed.dataset.replacement, '1');
-      assert.ok(deferred.src.endsWith(unchanged ? 'figure-6-2' : 'figure-6-1'));
-      assert.equal(deferred.dataset.replacement, undefined);
-    });
-  }
+  assert.equal(h.nodes.get('article-kind').textContent, 'Severe Service');
+  const [footnote, note] = mediaDescendants(content, 'aside');
+  assert.equal(mediaDescendants(footnote, 'br').length, 2);
+  assert.equal(mediaDescendants(footnote, 'em').length, 0);
+  assert.equal(mediaDescendants(footnote, 'div')[0].textContent, first + second + last);
+  assert.equal(mediaDescendants(note, 'br').length, 0);
+  assert.match(note.textContent, /literal <br\/>/);
 });
 
 for (const type of ['ordered_list', 'unordered_list', 'callout']) {
-  test(`article block media ${type} source evidence handler and image error obey current generation`, async () => {
-    const loads = [], renewals = [];
+  test(`article block media ${type} omits evidence links and retries figures only for the current generation`, async () => {
+    const renewals = [];
     const h = articleMediaHarness();
-    h.context.loadSource = async (url, g) => loads.push({ url, g });
     h.context.renewMedia = (g, img) => renewals.push({ g, img });
     const parent = h.content(mediaArticle([
       { type, items: ['Check'], text: 'Careful', images: [{ asset_id: 'a' }], evidence_ids: ['e-7'], source_locator: 'body[3]' },
       { type: 'paragraph', text: 'After' },
     ], [{ id: 'a', url: mediaURL('a') }], { source_review: { url: mediaSourceURL } }));
-    assert.deepEqual(mediaTags(parent), type === 'callout' ? ['aside', 'a', 'p'] : [type === 'ordered_list' ? 'ol' : 'ul', 'figure', 'a', 'p']);
-    const link = mediaDescendants(parent, 'a')[0], img = mediaDescendants(parent, 'img')[0];
+    assert.deepEqual(mediaTags(parent), type === 'callout' ? ['aside', 'p'] : [type === 'ordered_list' ? 'ol' : 'ul', 'figure', 'p']);
+    assert.deepEqual(mediaDescendants(parent, 'a'), []);
+    const [img] = mediaDescendants(parent, 'img');
     assert.ok(img, 'new block figure must expose the existing error handler');
-    let prevented = 0;
-    link.dispatch('click', { preventDefault() { prevented++; } }); img.dispatch('error');
+    img.dispatch('error');
     await Promise.resolve();
-    assert.equal(loads.length, 1);
-    assert.equal(loads[0].url, mediaSourceURL + '&evidence_id=e-7&source_locator=body%5B3%5D');
-    assert.equal(loads[0].g, h.g);
     assert.equal(renewals.length, 1); assert.equal(renewals[0].img, img); assert.equal(renewals[0].g, h.g);
     h.navigation.next();
-    link.dispatch('click', { preventDefault() { prevented++; } }); img.dispatch('error');
-    assert.equal(prevented, 2); assert.equal(loads.length, 1); assert.equal(renewals.length, 1);
+    img.dispatch('error');
+    assert.equal(renewals.length, 1);
   });
 }
 
@@ -9523,7 +8836,7 @@ test('unchanged article polls keep decoded and in-flight figures on their curren
   assert.deepEqual(mediaDescendants(parent, 'img'), [loaded, pending]);
   assert.deepEqual([loaded.src, pending.src], originals);
   assert.deepEqual([loaded.dataset.replacement, pending.dataset.replacement], [undefined, undefined]);
-  assert.match(h.nodes.get('article-note').textContent, /Preparing the Workshop rewrite/);
+  assert.doesNotMatch(h.context.document.body.textContent, /rewrite/i);
 
   h.render({ ...incoming, view_revision: 'published-view' });
   const [nextLoaded, nextPending] = mediaDescendants(parent, 'img');
@@ -9640,8 +8953,7 @@ for (const race of ['same revision metadata', 'canonical publication', 'withdraw
         older.resolve(wire(renewal));
         await refreshing;
         assert.equal(h.context.currentArticle.processing.state, 'needs_review');
-        assert.equal(h.nodes.get('article-note').textContent, '');
-        assert.match(h.statuses.at(-1).message, /preparation needs review/);
+        assert.equal(h.statuses.at(-1).message, 'Article ready.');
         assert.equal(failed.src, 'https://cars.example/v1/catalog/images/v2.fixture-fresh');
       } else {
         assert.equal(body.textContent, 'Synthetic published procedure');
@@ -9689,7 +9001,7 @@ test('a figure that fails later reuses the refreshed article links', async () =>
   assert.equal(requests, 1);
 });
 
-test('a matching article detail refresh renews other unloaded figures', async t => {
+test('only a matching article detail can renew failed or unloaded figures', async t => {
   const blocks = Array.from({ length: 7 }, (_, n) => ({ type: 'image', asset_id: `figure-${n}` }));
   const images = suffix => blocks.map(({ asset_id: id }) => ({ id, url: mediaURL(`${id}-${suffix}`) }));
   for (const region of ['US', 'CA']) {
@@ -9713,37 +9025,35 @@ test('a matching article detail refresh renews other unloaded figures', async t 
       await h.context.renewMedia(h.g, failed);
 
       assert.equal(reads, 1);
-      assert.deepEqual(mediaDescendants(content, 'img'), figures);
       assert.ok(decoded.src.endsWith('figure-0-old'));
-      assert.ok(failed.src.endsWith('figure-1-new'));
-      assert.equal(failed.dataset.replacement, '1');
-      assert.ok(deferred.src.endsWith(region === 'US' ? 'figure-6-new' : 'figure-6-old'));
       assert.equal(deferred.dataset.replacement, undefined);
+      if (region === 'US') {
+        assert.deepEqual(mediaDescendants(content, 'img'), figures);
+        assert.ok(failed.src.endsWith('figure-1-new'));
+        assert.equal(failed.dataset.replacement, '1');
+        assert.ok(deferred.src.endsWith('figure-6-new'));
+      } else {
+        assert.equal(failed.isConnected, false);
+        assert.match(content.textContent, /Illustration unavailable/);
+        assert.ok(figures.every(img => img.src.endsWith('-old')));
+      }
     });
   }
 });
 
-for (const stored of [false, true]) {
-  test(`a delayed ${stored ? 'Original' : 'article'} figure renews expired media with a fresh scoped read`, async () => {
+for (const content_origin of ['source', 'canonical']) {
+  test(`a delayed ${content_origin} article figure renews expired media with a fresh scoped read`, async () => {
     let now = 1000, reads = 0;
-    let openedSource = false;
     function nextImages() {
       const revision = ++reads;
       return ['list', 'callout'].map(id => ({ id, url: mediaURL(`${id}-${revision}`) }));
     }
-    const article = renewalFixture();
+    const article = { ...renewalFixture(), content_origin };
     const h = articleMediaHarness({
       Date: { now: () => now },
       requestArticleJSON: async () => ({ status: 200, data: { article: { ...article, images: nextImages() } } }),
-      requestJSON: async () => {
-        const images = openedSource ? nextImages() : article.images;
-        openedSource = true;
-        return { source: { url: mediaSourceURL }, document: article.document, images };
-      },
     });
-    const publisher = h.render(article);
-    if (stored) await h.context.loadSource(mediaSourceURL, h.g);
-    const body = stored ? h.nodes.get('source-review-frame') : publisher;
+    const body = h.render(article);
     const [first, late] = mediaDescendants(body, 'img');
     await h.context.renewMedia(h.g, first);
     assert.ok(first.src.endsWith('list-1'));
@@ -9755,25 +9065,6 @@ for (const stored of [false, true]) {
   });
 }
 
-test('a pinned source figure refreshes only the selected source after article media have refreshed', async () => {
-  let articleRequests = 0, sourceRequests = 0;
-  const h = articleMediaHarness({
-    requestArticleJSON: async () => { articleRequests++; return renewedArticle(); },
-    requestJSON: async () => ({
-      source: { url: mediaSourceURL }, document: renewalFixture().document,
-      images: [{ id: 'list', url: mediaURL(++sourceRequests === 1 ? 'old-stored' : 'new-stored') }],
-    }),
-  });
-  const [first] = mediaDescendants(h.render(renewalFixture()), 'img');
-  await h.context.renewMedia(h.g, first);
-  await h.context.loadSource(mediaSourceURL, h.g);
-  const [stored] = mediaDescendants(h.nodes.get('source-review-frame'), 'img');
-  await h.context.renewMedia(h.g, stored);
-  assert.equal(stored.src, 'https://cars.example/v1/catalog/images/v2.new-stored');
-  assert.equal(stored.isConnected, true);
-  assert.equal(articleRequests, 1);
-  assert.equal(sourceRequests, 2);
-});
 test('same-navigation publication prevents an outstanding media renewal from restoring the old revision', async () => {
   const pending = deferredAuthOperation();
   const h = articleMediaHarness({ requestArticleJSON: () => pending.promise });
@@ -9791,40 +9082,15 @@ test('same-navigation publication prevents an outstanding media renewal from res
   assert.equal(h.context.articleImageRefresh, null);
 });
 
-test('media renewal replaces failed figures within their scoped responses only', async () => {
-  const pending = deferredAuthOperation(), calls = [];
-  const h = articleMediaHarness({
-    requestArticleJSON: () => pending.promise,
-    requestJSON: async url => {
-      calls.push(url);
-      return { source: { url: mediaSourceURL }, images: [
-        { id: 'list', url: mediaURL('new-stored-list') },
-        { id: 'callout', url: mediaURL('new-stored-callout') },
-      ] };
-    },
-  });
+test('media renewal replaces only failed figures', async () => {
+  const h = articleMediaHarness({ requestArticleJSON: async () => renewedArticle() });
   const article = h.render(renewalFixture());
-  const frame = h.nodes.get('source-review-frame');
-  const [failedArticle, healthyArticle] = mediaDescendants(article, 'img');
-  h.context.renderBlocks(frame, renewalFixture().document.blocks, h.context.indexRenderableImages([
-    { id: 'list', url: mediaURL('old-stored-list') },
-    { id: 'callout', url: mediaURL('old-stored-callout') },
-  ]), null, h.g);
-  const [healthySource, failedSource] = mediaDescendants(frame, 'img');
-  h.context.sourceURL = 'https://cars.example' + mediaSourceURL;
-  const renewal = Promise.all([h.context.renewMedia(h.g, failedArticle), h.context.renewMedia(h.g, failedSource)]);
-  assert.deepEqual(calls, ['https://cars.example' + mediaSourceURL], 'pinned refresh starts while article response is pending');
-  pending.resolve(renewedArticle());
-  await renewal;
-  assert.deepEqual(calls, ['https://cars.example' + mediaSourceURL]);
-  assert.deepEqual([failedArticle, healthyArticle, healthySource, failedSource].map(img => img.src), [
-    'https://cars.example/v1/catalog/images/v2.new-list',
-    'https://cars.example/v1/catalog/images/v2.old-callout',
-    'https://cars.example/v1/catalog/images/v2.old-stored-list',
-    'https://cars.example/v1/catalog/images/v2.new-stored-callout',
-  ]);
-  assert.deepEqual([failedArticle, healthyArticle, healthySource, failedSource].map(img => img.dataset.replacement),
-    ['1', undefined, undefined, '1']);
+  const [failed, healthy] = mediaDescendants(article, 'img');
+  await h.context.renewMedia(h.g, failed);
+  assert.equal(failed.src, 'https://cars.example/v1/catalog/images/v2.new-list');
+  assert.equal(failed.dataset.replacement, '1');
+  assert.equal(healthy.src, 'https://cars.example/v1/catalog/images/v2.old-callout');
+  assert.equal(healthy.dataset.replacement, undefined);
 });
 
 test('a stalled visible figure renews once and then shows an unavailable message', async () => {
@@ -9874,70 +9140,38 @@ test('a stalled visible figure renews once and then shows an unavailable message
   assert.equal(disconnected, 1);
 });
 
-for (const changed of [false, true]) {
-  test(`article block media actual renewal ${changed ? 'rejects changed' : 'reconciles matching'} stored-source revision`, async () => {
-    const calls = [];
-    const h = articleMediaHarness({ requestArticleJSON: async () => renewedArticle(), requestJSON: async (url, options) => {
-      calls.push({ url, options });
-      return { source: { url: changed ? mediaSourceURL.replace('11111111-', '22222222-') : mediaSourceURL },
-        images: [{ id: 'stored', url: mediaURL('new-stored') }] };
-    } });
-    h.render(renewalFixture());
-    const frame = h.nodes.get('source-review-frame');
-    h.context.renderBlocks(frame, [{ type: 'callout', text: 'Stored', images: [{ asset_id: 'stored' }] }],
-      h.context.indexRenderableImages([{ id: 'stored', url: mediaURL('old-stored') }]), null, h.g);
-    frame.hidden = false; h.context.sourceURL = 'https://cars.example' + mediaSourceURL;
-    const image = mediaDescendants(frame, 'img')[0];
-    assert.ok(image, 'stored-source callout must contain a retained figure');
-    await h.context.renewMedia(h.g, image);
-    assert.equal(calls.length, 1); assert.equal(calls[0].url, 'https://cars.example' + mediaSourceURL); assert.equal(calls[0].options.signal, h.g.signal);
-    assert.equal(calls[0].options.headers.Prefer, 'workshop-source-document');
-    if (changed) {
-      assert.deepEqual(mediaIDs(frame), []);
-      assert.equal(frame.textContent, 'NoteStoredIllustration unavailable. Refresh this article to try again.');
-    } else {
-      assert.equal(mediaDescendants(frame, 'img')[0], image);
-      assert.equal(image.src, 'https://cars.example/v1/catalog/images/v2.new-stored');
-      assert.equal(image.dataset.replacement, '1');
-    }
-  });
-}
 for (const status of [401, 403, 410]) {
   test(`article block media actual renewal ${status} invalidates protected content and generation`, async () => {
     const h = articleMediaHarness({ requestArticleJSON: async () => { throw Object.assign(new Error('Access unavailable'), { status }); } });
     h.render(renewalFixture());
-    for (const id of ['articles', 'source-review-frame', 'reference-data', 'library-items']) h.nodes.get(id).textContent = 'Protected';
-    h.nodes.get('source-review-link').href = mediaSourceURL;
+    for (const id of ['articles', 'library-items']) h.nodes.get(id).textContent = 'Protected';
     const image = mediaDescendants(h.nodes.get('article-content'), 'img')[0];
     assert.ok(image); await h.context.renewMedia(h.g, image);
     assert.equal(h.g.current(), false);
     assert.equal(h.g.signal.aborted, true);
-    for (const id of ['articles', 'article-content', 'source-review-frame', 'reference-data', 'library-items']) assert.equal(h.nodes.get(id).textContent, '', id);
-    assert.equal(h.context.currentArticle, null); assert.equal(h.context.sourceImageRefresh, null); assert.equal(h.context.sourceURL, '');
-    assert.equal(h.nodes.get('source-review-link').href, undefined);
-    assert.equal(h.nodes.get('source-review-frame').hidden, true); assert.equal(h.nodes.get('print').disabled, true);
+    for (const id of ['articles', 'article-content', 'library-items']) assert.equal(h.nodes.get(id).textContent, '', id);
+    assert.equal(h.context.currentArticle, null);
+    assert.equal(h.context.articleImageRefresh, null);
+    assert.equal(h.nodes.get('print').disabled, true);
     assert.equal(h.context.document.body.dataset.printable, 'false');
     assert.deepEqual(h.shows, ['welcome']); assert.equal(h.statuses[0].message, 'Access unavailable'); assert.equal(h.statuses[0].options.error, true);
   });
 }
 for (const outcome of ['resolve', 'reject']) {
   test(`article block media actual renewal stale ${outcome} preserves newly selected content`, async () => {
-    const pending = deferredAuthOperation(); let sourceCalls = 0;
-    const h = articleMediaHarness({ requestArticleJSON: () => pending.promise, requestJSON: () => { sourceCalls++; assert.fail('stale renewal cannot fetch source'); } });
+    const pending = deferredAuthOperation();
+    const h = articleMediaHarness({ requestArticleJSON: () => pending.promise });
     h.render(renewalFixture());
-    h.context.sourceURL = mediaSourceURL;
     const image = mediaDescendants(h.nodes.get('article-content'), 'img')[0];
     assert.ok(image); const renewal = h.context.renewMedia(h.g, image);
     h.context.invalidate(); const next = h.navigation.next();
     h.context.renderArticle(mediaArticle([{ type: 'paragraph', text: 'New selected article' }], [], { id: 'b', view_revision: 'view-b' }), next);
-    h.nodes.get('source-review-frame').textContent = 'New source';
     if (outcome === 'resolve') pending.resolve(renewedArticle());
     else pending.reject(Object.assign(new Error('Stale denial'), { status: 403 }));
     await renewal;
     assert.equal(h.nodes.get('article-content').textContent, 'New selected article');
-    assert.equal(h.nodes.get('source-review-frame').textContent, 'New source');
     assert.equal(h.context.currentArticle.id, 'b'); assert.equal(next.current(), true);
-    assert.equal(sourceCalls, 0); assert.deepEqual(h.shows, []); assert.deepEqual(h.statuses, []);
+    assert.deepEqual(h.shows, []); assert.deepEqual(h.statuses, []);
   });
 }
 
@@ -11563,7 +10797,7 @@ test('a slow paid prepare opens retained text before the POST finishes on saved 
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(h.nodes.get('article-content').textContent, 'Stored Ford procedure.');
     assert.equal(h.nodes.get('print').disabled, false);
-    assert.equal(h.statuses.at(-1).message, 'Source text is ready.');
+    assert.equal(h.statuses.at(-1).message, 'Article ready.');
     assert.equal(h.nodes.get('reader-engine').textContent, 'US');
     assert.equal(h.calls.length, 2);
     assert.equal(h.calls[1].path, `/v1/catalog/vehicles/${h.configuration.id}/articles/a?region=US`);
@@ -11686,6 +10920,21 @@ test('a stale retained index entry can start preparation once', async t => {
   }
 });
 
+test('a first article open cannot show a different procedure, vehicle or market', async () => {
+  const article = mediaArticle([{ type: 'paragraph', text: 'Unrelated procedure.' }]);
+  const selected = { id: routeConfiguration, region: 'US' };
+  for (const data of [
+    { article: { ...article, id: 'b' }, configuration: selected },
+    { article, configuration: { ...selected, id: 'other' } },
+    { article, configuration: { ...selected, region: 'CA' } },
+  ]) {
+    const h = retainedReaderHarness(() => ({ status: 200, data }));
+    await assert.rejects(h.context.loadArticle('a', h.g), /does not match/);
+    assert.equal(h.nodes.get('article-content').textContent, '');
+    assert.equal(h.nodes.get('print').disabled, true);
+  }
+});
+
 test('a retained index read respects revocation, response identity, and navigation', async t => {
   const article = mediaArticle([{ type: 'paragraph', text: 'Protected Ford source.' }]);
   for (const scenario of ['revoked', 'different configuration', 'different article', 'navigated away']) {
@@ -11708,7 +10957,25 @@ test('a retained index read respects revocation, response identity, and navigati
   }
 });
 
-test('stored diagrams and tables are ready while actual source errors still show review', () => {
+test('an unreadable article offers a retry without exposing job or review details', () => {
+  for (const [timedOut, message] of [
+    [true, 'This article is taking longer to load. Try again.'],
+    [false, 'This article is currently unavailable.'],
+  ]) {
+    const h = articleMediaHarness();
+    const article = mediaArticle([], [], {
+      processing: { state: 'needs_review', job_id: 'private-job', error_code: 'CATALOG_SOURCE_UNAVAILABLE' },
+    });
+    h.render(article);
+    h.context.showArticleReadStatus(article.id, article, timedOut);
+    const status = h.statuses.at(-1);
+    assert.equal(status.message, message);
+    assert.equal(typeof status.options.retry, 'function');
+    assert.equal(h.nodes.get('print').disabled, true);
+  }
+});
+
+test('readable diagrams stay printable and only offer updates when needed', () => {
   for (const code of ['CATALOG_SOURCE_REPROJECTED', 'CATALOG_SOURCE_UNAVAILABLE']) {
     const h = articleMediaHarness();
     const article = mediaArticle([{ type: 'image', asset_id: 'figure' }], [{ id: 'figure', url: mediaURL('exact') }], {
@@ -11718,12 +10985,12 @@ test('stored diagrams and tables are ready while actual source errors still show
     h.context.session.state.mode = 'firebase';
     h.context.renderArticle(article, h.g);
     h.context.showArticleReadStatus('a', article);
-    assert.equal(h.nodes.get('article-note').hidden, reprojected);
+    assert.deepEqual(mediaIDs(h.nodes.get('article-content')), ['figure']);
     assert.equal(h.nodes.get('print').disabled, false);
     assert.equal(h.statuses.at(-1).options.complete, true);
-    assert.equal(h.statuses.at(-1).message, reprojected ? 'Stored source ready.' :
-      'Stored source is readable. Article preparation needs review.');
+    assert.equal(h.statuses.at(-1).message, 'Article ready.');
     assert.equal(Boolean(h.statuses.at(-1).options.retry), !reprojected);
+    assert.equal(h.statuses.at(-1).options.announceOnly, reprojected);
   }
 });
 
@@ -11908,7 +11175,6 @@ test('a fast paid prepare outage opens the exact stored source and its figure', 
         ['POST', `${detailPath}/prepare?region=US`], ['GET', `${detailPath}?region=US`],
       ]);
       assert.equal(h.probeSignal.aborted, true);
-      assert.equal(h.nodes.get('article-kind').textContent, 'Stored source');
       const content = h.nodes.get('article-content');
       assert.match(content.textContent, /Stored Ford procedure/);
       assert.deepEqual(mediaIDs(content), ['figure']);
@@ -12078,7 +11344,7 @@ test('the saved reader uses the authorized configuration and can fall back on an
     assert.equal(h.context.currentArticle, rendered ? article : null);
     assert.equal(h.context.access, rendered ? 'owned' : 'unknown');
     if (rendered) {
-      assert.equal(h.nodes.get('reader-vehicle').textContent, identity);
+      assert.equal(h.nodes.get('reader-vehicle').textContent, '2024 Example Car · 2.0 L / Sport');
       assert.equal(h.nodes.get('reader-engine').textContent, 'US');
       assert.equal(h.nodes.get('purchase-selection').textContent, `${identity} / US`);
     }
@@ -12151,8 +11417,8 @@ test('the same vehicle identity remains visible after its stored article is publ
   h.context.quote = { ...scopedQuoteFixture(), configuration_id: vehicle.id, region: vehicle.region, configuration_label: quotedIdentity };
   h.nodes.get('purchase-selection').textContent = `${quotedIdentity} / CA`;
   h.render({ ...source, content_origin: 'canonical', view_revision: 'published' });
-  assert.equal(sourceLabel, identity);
-  assert.equal(h.nodes.get('reader-vehicle').textContent, identity);
+  assert.equal(sourceLabel, '2025 Example Wagon · 3.0 L / Touring / Estate / AWD');
+  assert.equal(h.nodes.get('reader-vehicle').textContent, sourceLabel);
   assert.equal(h.nodes.get('reader-engine').textContent, 'CA');
   assert.equal(h.nodes.get('purchase-selection').textContent, `${quotedIdentity} / CA`);
 });
@@ -12452,7 +11718,7 @@ for (const mode of ['local', 'firebase', undefined, null, 'LOCAL', 'other']) {
     }
     assert.match(h.nodes.get('article-content').textContent, /Stored procedure/);
     assert.equal(h.context.currentArticle, article);
-    assert.equal(h.nodes.get('reader-vehicle').textContent, 'Example / Car / 2.0 L');
+    assert.equal(h.nodes.get('reader-vehicle').textContent, 'Example Car · 2.0 L');
     assert.equal(h.nodes.get('reader-engine').textContent, 'US');
   });
 }
@@ -12720,141 +11986,4 @@ test('source and published viewers place each occurrence of a shared retained PD
     assert.deepEqual(occurrences.map(image => image.alt), ['Figure from page 1', 'Figure from page 2']);
     assert.equal(occurrences[0].src, occurrences[1].src);
   }
-});
-
-test('first publication keeps the approved source panel and its cited focus', async () => {
-  const review = { available: true, url: mediaSourceURL };
-  const figure = { type: 'image', block_id: 'pinned-figure', asset_id: 'drawing', alt: 'Original drawing' };
-  const images = [{ id: 'drawing', url: mediaURL('original') }];
-  let requests = 0;
-  const h = articleMediaHarness({ requestJSON: async () => {
-    requests++;
-    return { source: { url: mediaSourceURL }, document: { blocks: [figure] }, images };
-  } });
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Original instructions' }], [], { source_review: review }));
-  await h.context.loadSource(mediaSourceURL, h.g, figure.block_id);
-  const frame = h.nodes.get('source-review-frame'), cited = mediaDescendants(frame, 'figure')[0];
-  assert.equal(cited.focusCalls, 1);
-
-  const content = h.render(mediaArticle([{ type: 'paragraph', text: 'Published procedure' }], [], {
-    source_review: review, view_revision: 'view-2', content_origin: 'canonical',
-  }));
-  assert.equal(content.textContent, 'Published procedure');
-  assert.equal(frame.hidden, false);
-  assert.equal(frame.children[0], cited);
-  assert.equal(cited.focusCalls, 1);
-  assert.equal(h.nodes.get('source-review-meta').textContent, 'Stored source loaded.');
-  assert.equal(requests, 1);
-
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Published procedure' }], [], {
-    source_review: { available: false }, view_revision: 'view-2', content_origin: 'canonical',
-  }));
-  assert.equal(frame.hidden, true);
-  assert.equal(frame.children.length, 0);
-});
-
-test('a source review can finish during publication while its approved pin stays the same', async () => {
-  const pending = deferredAuthOperation();
-  const review = { available: true, url: mediaSourceURL };
-  const h = articleMediaHarness({ requestJSON: () => pending.promise });
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Original' }], [], { source_review: review }));
-  const load = h.context.loadSource(mediaSourceURL, h.g);
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Published' }], [], {
-    view_revision: 'view-2', content_origin: 'canonical', source_review: review,
-  }));
-  assert.equal(h.nodes.get('source-review-load').disabled, true);
-  pending.resolve({ source: { url: mediaSourceURL }, document: { blocks: [{ type: 'paragraph', text: 'Original' }] } });
-  await load;
-  assert.equal(h.nodes.get('source-review-frame').hidden, false);
-  assert.equal(h.nodes.get('source-review-frame').textContent, 'Original');
-  assert.equal(h.nodes.get('source-review-load').disabled, false);
-});
-
-test('an in-flight source figure repair uses the new publication anchor for the retained panel', async () => {
-  const stale = deferredAuthOperation();
-  const review = { available: true, url: mediaSourceURL };
-  const figure = { type: 'image', asset_id: 'drawing', alt: 'Original drawing' };
-  const source = token => ({
-    source: { url: mediaSourceURL },
-    document: { blocks: [figure] },
-    images: [{ id: 'drawing', url: mediaURL(token) }],
-  });
-  const requests = [];
-  const h = articleMediaHarness({ requestJSON: async url => {
-    requests.push(url);
-    if (requests.length === 2) return stale.promise;
-    return source(requests.length === 1 ? 'original' : 'published-anchor');
-  } });
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Original' }], [], { source_review: review }));
-  await h.context.loadSource(mediaSourceURL, h.g);
-  const frame = h.nodes.get('source-review-frame'), img = mediaDescendants(frame, 'img')[0];
-  const repair = h.context.renewMedia(h.g, img);
-  assert.equal(requests.length, 2);
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Published' }], [], {
-    view_revision: 'view-2', content_origin: 'canonical', source_review: review,
-  }));
-  stale.resolve(source('stale-anchor'));
-  await repair;
-  assert.equal(mediaDescendants(frame, 'img')[0], img);
-  assert.equal(img.src, 'https://cars.example' + mediaURL('published-anchor'));
-  assert.equal(requests.length, 3);
-});
-
-test('a late stored-source response cannot reopen the panel after the approved pin changes', async () => {
-  const pending = deferredAuthOperation();
-  const h = articleMediaHarness({ requestJSON: () => pending.promise });
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Source displayed' }], [], {
-    source_review: { available: true, url: mediaSourceURL },
-  }));
-  const load = h.context.loadSource(mediaSourceURL, h.g);
-  assert.equal(h.nodes.get('source-review-load').disabled, true);
-  h.render(mediaArticle([{ type: 'paragraph', text: 'Workshop revision' }], [], {
-    view_revision: 'view-2', content_origin: 'canonical',
-    source_review: { available: true, url: mediaSourceURL.replace('11111111-', '22222222-') },
-  }));
-  pending.resolve({
-    source: { url: mediaSourceURL },
-    document: { blocks: [{ type: 'paragraph', text: 'Old source' }] },
-  });
-  await load;
-  assert.equal(h.nodes.get('source-review-frame').hidden, true);
-  assert.equal(h.nodes.get('source-review-frame').textContent, '');
-  assert.equal(h.nodes.get('source-review-load').disabled, false);
-  assert.equal(h.context.sourceURL, '');
-});
-
-test('a stale media renewal cannot clear a newly opened pinned source', async () => {
-  const pending = deferredAuthOperation(), renewalRequested = deferredAuthOperation();
-  const newerURL = mediaSourceURL.replace('11111111-', '22222222-');
-  const calls = [];
-  const source = (url, label) => ({
-    source: { url },
-    document: { blocks: [{ type: 'callout', text: label, images: [{ asset_id: 'stored' }] }] },
-    images: [{ id: 'stored', url: mediaURL(label) }],
-  });
-  const h = articleMediaHarness({
-    requestArticleJSON: async () => renewedArticle(),
-    requestJSON: async url => {
-      calls.push(url);
-      if (calls.length === 2) {
-        renewalRequested.resolve();
-        return pending.promise;
-      }
-      return url === newerURL ? source(newerURL, 'new-source') : source(mediaSourceURL, 'old-source');
-    },
-  });
-  h.render(renewalFixture());
-  await h.context.loadSource(mediaSourceURL, h.g);
-  const frame = h.nodes.get('source-review-frame');
-  const renewal = h.context.renewMedia(h.g, mediaDescendants(frame, 'img')[0]);
-  await renewalRequested.promise;
-  assert.equal(calls.length, 2);
-  await h.context.loadSource(newerURL, h.g);
-  pending.reject(Object.assign(new Error('Expired source'), { status: 403 }));
-  await renewal;
-  assert.match(frame.textContent, /new-source/);
-  assert.equal(mediaDescendants(frame, 'img')[0].src, 'https://cars.example/v1/catalog/images/v2.new-source');
-  assert.equal(h.context.sourceURL, 'https://cars.example' + newerURL);
-  assert.equal(h.g.current(), true);
-  assert.deepEqual(h.shows, []);
 });

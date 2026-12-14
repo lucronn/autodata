@@ -29,7 +29,6 @@ const {
   requestInitialYears,
   requestStoredSelector,
   selectedIndexSessionPreference,
-  sourceReferenceURL,
   trimArticleSearch,
   vehicleSelectorPath,
 } = catalog;
@@ -100,10 +99,7 @@ let vehicle = null,
   searchError = false,
   searchTimer = null,
   currentArticle = null,
-  renderedRevision = "",
-  sourceURL = "",
-  sourceRevision = 0,
-  displayedSourceRevision = 0;
+  renderedRevision = "";
 let quote = null,
   failedQuoteScope = null,
   merchant = null,
@@ -120,10 +116,6 @@ let quote = null,
   retryOnCancelAction = null,
   articleImageRefresh = null,
   deferredArticleFigures = null,
-  sourceFigureLoads = null,
-  sourceImageRefresh = null,
-  sourceDocumentRequest = null,
-  mountedSource = null,
   viewGeneration = null,
   articleIndexOrigin = null,
   articleIndexHistorySession = null,
@@ -266,48 +258,15 @@ function clearLibrary() {
   $("library-more").removeAttribute("aria-disabled");
   $("library-message").textContent = "";
 }
-function setSourceLoading(loading) {
-  $("source-review-load").disabled = loading;
-  $("open-original").disabled = loading;
-  $("open-original").textContent = loading ? "Opening Original…" : "View Original";
-  if (loading) $("original-error").hidden = true;
-}
-function resetSourceReview({ keepControls = false } = {}) {
-  sourceFigureLoads?.stopWatching?.();
-  sourceFigureLoads = null;
-  sourceImageRefresh = null;
-  sourceDocumentRequest = null;
-  mountedSource = null;
-  sourceURL = "";
-  ++sourceRevision;
-  displayedSourceRevision = sourceRevision;
-  delete $("reader").dataset.readingOriginal;
-  if (!keepControls) {
-    $("source-review").hidden = true;
-    $("open-original").hidden = true;
-    $("source-review-link").removeAttribute("href");
-    $("source-review-meta").textContent = "";
-  }
-  $("original-error").hidden = true;
-  $("back-to-article").hidden = true;
-  setSourceLoading(false);
-  $("source-review-frame").replaceChildren();
-  $("source-review-frame").hidden = true;
-}
 function resetReaderContent() {
   currentArticle = null;
   renderedRevision = "";
   articleImageRefresh = null;
   deferredArticleFigures?.stopWatching?.();
   deferredArticleFigures = null;
-  resetSourceReview();
   $("article-content").replaceChildren();
-  $("reference-data").replaceChildren();
-  $("article-reference").hidden = true;
-  $("article-reference").open = false;
   $("article-kind").textContent = "";
-  $("article-note").hidden = true;
-  $("article-note").textContent = "";
+  $("article-limits").hidden = true;
   $("reader-vehicle").textContent = "";
   $("reader-engine").textContent = "";
   $("print").disabled = true;
@@ -980,14 +939,16 @@ function pendingOrderMessage(state, canResume) {
   if (state === "unavailable") return "Checkout status is unavailable. Use Check payment status before starting another payment.";
   return "Payment confirmation is pending. Use Check payment status. Do not pay again.";
 }
-function vehicleIdentityLabel() {
-  return [
-    vehicle?.year,
-    vehicle?.make,
-    vehicle?.model,
-    (vehicle?.engine || vehicle?.engine_variant || vehicle?.trim || vehicle?.body_style || vehicle?.drivetrain) &&
-      configurationLabel(vehicle),
-  ].filter(Boolean).join(" / ") || vehicle?.orderLabel || vehicle?.publicLabel || "";
+function vehicleIdentityLabel(reader = false) {
+  const details = (vehicle?.engine || vehicle?.engine_variant || vehicle?.trim || vehicle?.body_style || vehicle?.drivetrain) &&
+    configurationLabel(vehicle);
+  const model = [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(reader ? " " : " / ");
+  const name = reader ? model.replace(/\b(?:Gmc|Mdx|Awd|Fwd|Rwd|Bmw|Suv)\b/g, word => word.toUpperCase()) : model;
+  return [name, details].filter(Boolean).join(reader ? " · " : " / ") || vehicle?.orderLabel || vehicle?.publicLabel || "";
+}
+function showReaderVehicle() {
+  $("reader-vehicle").textContent = vehicleIdentityLabel(true);
+  $("reader-engine").textContent = vehicle.region;
 }
 function purchaseConfigured() {
   return purchaseConfiguration(merchant, quote, {
@@ -1301,7 +1262,7 @@ async function loadArticles(g, articleID = "", {
         const query = trimArticleSearch($("search").value);
         if (!showedAvailable && !openDemo && !query && articles.length && indexHydrating) {
           showedAvailable = true;
-          status("You can open the articles below while more sources load.", { cancelable: true });
+          status("You can open the articles below while more articles load.", { cancelable: true });
         }
         if (query && (searchQuery !== query ||
           (!searchPending && searchItems === null && !searchError) ||
@@ -1335,7 +1296,7 @@ async function loadArticles(g, articleID = "", {
   if (!g.current()) return;
   const requestedArticle = articles.find((item) => item.id === articleID);
   if (openDemo && requestedArticle && requestedArticle.availability !== 'available') {
-    status('This article is indexed but not readable yet. Choose an available article.', { error: true });
+    status('This article is currently unavailable. Choose another article.', { error: true });
   } else if (articleID && requestedArticle) {
     await loadArticle(articleID, g, { initialDemoDetail: demoDetail, indexedArticle: requestedArticle });
   } else if (articleID && indexComplete) {
@@ -1354,9 +1315,9 @@ function showArticleIndexStatus(articleID = "", refreshFailed = false) {
   } else if (indexFailed) {
     let message = "Your article index could not be prepared.";
     if ((searchItems ?? articles).length)
-      message = "You can open the articles below. Some sources could not be reached.";
+      message = "You can open the articles below. Some articles could not be loaded.";
     else if (articles.length || (!indexLoaded && searchItems))
-      message = "Some sources could not be reached.";
+      message = "Some articles could not be loaded.";
     status(message, { complete: false });
   } else {
     status(refreshFailed
@@ -1517,7 +1478,7 @@ function renderArticleLinks(items) {
     if (link.children[0].textContent !== title) link.children[0].textContent = title;
     if (type.textContent !== label) type.textContent = label;
     ready.hidden = openDemo || item.availability !== "available";
-    const readyLabel = item.source_body_preview ? "Supplier preview ready" : "Ready to read";
+    const readyLabel = item.source_body_preview ? "Preview available" : "Ready to read";
     if (ready.textContent !== readyLabel) ready.textContent = readyLabel;
     url.searchParams.set("article", item.id);
     const href = url.pathname + url.search;
@@ -1589,18 +1550,16 @@ function renderArticles({ keepFocus = true } = {}) {
         ? "Article index could not be prepared."
         : !resultsComplete
           ? `${total} articles so far. Article index is still being prepared.`
-          : openDemo
-            ? `${items.length} available articles · ${indexedCount} indexed`
-            : articleCount;
+          : openDemo ? `${items.length} available articles` : articleCount;
   const localSearchSource = indexPage ? "loaded page" : "loaded index";
   if (items.length && searching && searchPending)
     countText = `${articleCount} from the ${localSearchSource}. Searching…`;
   else if (items.length && searching && searchError)
     countText = `${articleCount} from the ${localSearchSource}. Search could not refresh.`;
   else if (items.length && (indexFailed || (!resultsComplete && !indexHydrating)))
-    countText = `${articleCount} from available sources.`;
+    countText = `${articleCount} available so far.`;
   else if (noPartialMatches && !searchPending && !searchError)
-    countText = "0 articles from available sources.";
+    countText = "0 articles available so far.";
   // Avoid mutating the polite live region with the same pending text on every keystroke.
   if ($("catalog-count").textContent !== countText) $("catalog-count").textContent = countText;
   $("no-results").textContent = indexCatalogEmpty
@@ -1614,7 +1573,7 @@ function renderArticles({ keepFocus = true } = {}) {
           : indexUnavailable
             ? "This article index could not be prepared. Check the status above."
             : noPartialMatches
-              ? "No articles from available sources match this search."
+              ? "No available articles match this search."
               : !resultsComplete
                 ? "This article index is still being prepared. Check again shortly."
                 : query && (articles.length > 0 || !indexLoaded)
@@ -1710,8 +1669,15 @@ function appendFigureLabels(parent, layout, positioned) {
   }
 }
 
+function illustrationLabel(text) {
+  // The illustration library may prefix descriptions with a model-year/platform code.
+  if (typeof text !== "string" || /^image$/i.test(text)) return "";
+  return text.replace(/^(?:\d{2}|\d{4}) GMT\d{3}\s+(?=\S)/, "");
+}
+
 function addImage(parent, image, reference, g, figures = null, useAltCaption = false) {
-  const { caption, alt, figure_layout: layout } = reference || {};
+  const { caption, figure_layout: layout } = reference || {};
+  const alt = illustrationLabel(reference?.alt);
   const figure = element("figure");
   const url = localImageURL(image?.url, location.origin, { authMode: session.state.mode }),
     id = assetID(image);
@@ -1723,8 +1689,8 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
     figure.dataset.assetId = id;
     const img = element("img");
     img.dataset.assetId = id;
-    const imageAlt = alt === undefined ? visibleCaption : alt;
-    img.alt = imageAlt || image.alt || visibleCaption || "Article illustration";
+    const imageAlt = reference?.alt === undefined ? visibleCaption : alt;
+    img.alt = imageAlt || illustrationLabel(image.alt) || visibleCaption || "Article illustration";
     img.decoding = "async";
     img.referrerPolicy = "no-referrer";
     const viewport = element("div", undefined, "figure-viewport");
@@ -1988,18 +1954,6 @@ async function waitForPrintFigures(pending, g, signal) {
     clearTimeout(timer);
   }
 }
-function appendSource(parent, block, review, g) {
-  const href = sourceReferenceURL(review, block);
-  if (!href) return;
-  const link = element("a", "View source", "source-reference");
-  link.href = "#source-review";
-  link.addEventListener("click", (event) => {
-    event.preventDefault();
-    if (g.current())
-      void loadSource(href, g, block.block_id || "").catch((error) => handleSourceError(error, g));
-  });
-  parent.append(link);
-}
 function indexRenderableImages(images) {
   const imagesByID = new Map();
   for (const image of Array.isArray(images) ? images : []) {
@@ -2059,8 +2013,14 @@ function articleReferenceLink(text, target, g) {
   return link;
 }
 
+function readerText(value) {
+  return String(value ?? "")
+    .replace(/\s*\(click here\)/gi, "")
+    .replace(/[ \t]*\(https?:\/\/[^\s()]+\)/gi, "");
+}
+
 function articleLinkText(value, tag, g) {
-  const text = value.text ?? "";
+  const text = readerText(value.text);
   if (value.type === "link") {
     const link = articleReferenceLink(text, value.target_article_id, g);
     if (!link) return element(tag, text);
@@ -2068,7 +2028,7 @@ function articleLinkText(value, tag, g) {
     wrapper.append(link);
     return wrapper;
   }
-  if (typeof text !== "string" || !Array.isArray(value.article_links)) return element(tag, text);
+  if (!Array.isArray(value.article_links)) return element(tag, text);
   const matches = value.article_links.flatMap(reference => {
     const label = reference?.label;
     if (typeof label !== "string" || !label) return [];
@@ -2089,8 +2049,25 @@ function articleLinkText(value, tag, g) {
   if (position < text.length) wrapper.append(element("span", text.slice(position)));
   return wrapper;
 }
-function renderBlocks(parent, blocks, imagesByID, review, g, sourceTargets = null, figures = null,
+const safetyLabel = /^(warning|danger|caution|important)$/i;
+const procedureHeading = /^(?:steps for (?:removal|installation)|(?:removal|installation) procedure|procedure for (?:removal|installation)|(?:removal|installation|disconnection|reconnection)|(?:separating|reattaching) the battery cables)$/i;
+
+function articleParagraph(block, g) {
+  const notice = /^(warning|danger|caution|important|note|hint):\s*/i.exec(block.text);
+  if (!notice || block.type === "link") return articleLinkText(block, "p", g);
+  const paragraph = element("p", undefined, "notice");
+  if (safetyLabel.test(notice[1])) paragraph.dataset.safety = "";
+  paragraph.append(element("strong", notice[0]));
+  const remainder = block.text.slice(notice[0].length);
+  if (remainder) paragraph.append(articleLinkText({ ...block, text: remainder }, "span", g));
+  return paragraph;
+}
+
+function renderBlocks(parent, blocks, imagesByID, g, figures = null,
   outline = articleHeadingOutline(blocks, 3)) {
+  // Some procedures split a run of steps into single-item lists around
+  // illustrations. Continue only implicit ordinals within the same run.
+  let nextStep = 1;
   const isListNumber = value =>
     Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
   const find = (ref) => {
@@ -2103,7 +2080,7 @@ function renderBlocks(parent, blocks, imagesByID, review, g, sourceTargets = nul
     addImage(target, find(ref), ref, g, figures, useAltCaption);
   const renderInline = (target, value, textTag) => {
     if (!value || typeof value !== "object") {
-      target.textContent = String(value ?? "");
+      target.textContent = readerText(value);
       return;
     }
     if (value.text != null) target.append(articleLinkText(value, textTag, g));
@@ -2111,15 +2088,15 @@ function renderBlocks(parent, blocks, imagesByID, review, g, sourceTargets = nul
       addReference(target, value);
     for (const ref of value.images || []) addReference(target, ref);
     if (Array.isArray(value.blocks))
-      renderBlocks(target, value.blocks, imagesByID, review, g, sourceTargets, figures, outline);
+      renderBlocks(target, value.blocks, imagesByID, g, figures, outline);
   };
   for (const block of blocks || []) {
     if (!block || typeof block !== "object") continue;
-    const sourceID = sourceTargets && block.block_id;
-    const childIndex = sourceID ? parent.children.length : 0;
     const type = block.type;
+    if (type !== "ordered_list" && type !== "image") nextStep = 1;
     if (type === "heading" || type === "paragraph" || type === "link") {
-      if (type === "heading") {
+      if (type === "heading" ||
+          type === "paragraph" && !block.article_links?.length && procedureHeading.test(block.text)) {
         const authored = authoredHeadingLevel(block.level);
         const level = authored === null ? outline.base : authored + outline.offset;
         const heading = element(level <= 6 ? `h${level}` : "div", block.text ?? "", "article-heading");
@@ -2129,21 +2106,25 @@ function renderBlocks(parent, blocks, imagesByID, review, g, sourceTargets = nul
           heading.setAttribute("aria-level", String(level));
         }
         parent.append(heading);
-      } else parent.append(articleLinkText(block, "p", g));
+      } else parent.append(articleParagraph(block, g));
       for (const ref of block.images || [])
         addReference(parent, ref, false);
     } else if (type === "callout") {
       const aside = element("aside", undefined, "article-callout");
+      if (safetyLabel.test(block.label)) aside.dataset.safety = "";
+      const scheduleDetail = ["Notes", "Warranty", "Qualifier"].includes(block.label);
+      if (scheduleDetail) aside.className += " schedule-detail";
       const content = element("div");
       // A supplier schedule can carry its footnote line breaks as literal markup.
       const lines = block.label === "Footnote" && typeof block.text === "string"
         ? block.text.split(/<br\s*\/?>/i)
         : [block.text ?? ""];
-      const labelText = element("span", lines[0]);
+      const labelText = articleLinkText({ ...block, text: lines[0] }, "span", g);
       for (const line of lines.slice(1)) labelText.append(element("br"), element("span", line));
       content.append(labelText);
       for (const ref of block.images || []) addReference(content, ref);
-      aside.append(element("strong", block.label ?? "Note"), content);
+      const label = block.label ?? "Note";
+      aside.append(element("strong", scheduleDetail ? label + " " : label), content);
       parent.append(aside);
     } else if (type === "image")
       addReference(parent, block);
@@ -2160,8 +2141,10 @@ function renderBlocks(parent, blocks, imagesByID, review, g, sourceTargets = nul
     } else if (type === "ordered_list" || type === "unordered_list") {
       const ordered = type === "ordered_list";
       const list = element(ordered ? "ol" : "ul");
-      if (ordered && isListNumber(block.start))
-        list.setAttribute("start", String(block.start));
+      const implicitStep = ordered && block.start == null && block.items?.length === 1 && block.items[0]?.number == null;
+      if (ordered && isListNumber(block.start)) list.setAttribute("start", String(block.start));
+      else if (implicitStep && nextStep > 1) list.setAttribute("start", String(nextStep));
+      nextStep = implicitStep ? nextStep + 1 : 1;
       for (const item of block.items || []) {
         const li = element("li");
         if (ordered && isListNumber(item?.number))
@@ -2235,17 +2218,7 @@ function renderBlocks(parent, blocks, imagesByID, review, g, sourceTargets = nul
       }
     } else if (type === "break") parent.append(element("hr"));
     else
-      parent.append(
-        element(
-          "aside",
-          block.text ||
-            block.unavailable_reason ||
-            "This source block needs review.",
-          "article-callout",
-        ),
-      );
-    if (sourceID) sourceTargets.set(sourceID, parent.children[childIndex]);
-    appendSource(parent, block, review, g);
+      parent.append(element("aside", block.text || "Part of this article is unavailable.", "article-callout"));
   }
 }
 function renderContent(parent, article, g, figures = null) {
@@ -2253,17 +2226,9 @@ function renderContent(parent, article, g, figures = null) {
     images = imageMap(article),
     imagesByID = indexRenderableImages(images);
   if (presentation.documentBlocks.length)
-    renderBlocks(
-      parent,
-      presentation.documentBlocks,
-      imagesByID,
-      article.source_review,
-      g,
-      null,
-      figures,
-    );
+    renderBlocks(parent, presentation.documentBlocks, imagesByID, g, figures);
   else if (presentation.steps.length) {
-    renderBlocks(parent, presentation.introBlocks, imagesByID, null, g);
+    renderBlocks(parent, presentation.introBlocks, imagesByID, g);
     for (const step of presentation.steps) {
       const section = element("section", undefined, "procedure-step");
       if (Number.isInteger(step.number))
@@ -2286,10 +2251,12 @@ function renderContent(parent, article, g, figures = null) {
       if (b.type === "step") {
         const section = element("section", undefined, "procedure-step");
         section.append(element("span", `${b.number}.`, "step-number"));
-        for (const part of b.parts || [])
-          section.append(element("p", part.text ?? ""));
+        for (const part of b.parts || []) {
+          if (part.type === "callout") renderBlocks(section, [part], imagesByID, g);
+          else section.append(element("p", part.text ?? ""));
+        }
         parent.append(section);
-      } else renderBlocks(parent, [b], imagesByID, null, g, null, null, outline);
+      } else renderBlocks(parent, [b], imagesByID, g, null, outline);
     }
   } else parent.append(element("p", "No readable content is available yet."));
 }
@@ -2305,7 +2272,6 @@ function retryImage(img, images) {
   return true;
 }
 function showUnavailableImage(img) {
-  if ($("source-review-frame").contains(img)) mountedSource = null;
   const placeholder = element(
     "p",
     "Illustration unavailable. Refresh this article to try again.",
@@ -2343,6 +2309,12 @@ function acceptArticleDetail(order, response) {
   // Overlapping detail reads can arrive in either order. A late success can
   // use the newer accepted view without replaying an earlier snapshot.
   if (order.accepted?.[articleDetailSequence] > response[articleDetailSequence]) return order.accepted;
+  const { article, configuration } = response.data;
+  // Legacy details omit the configuration. When supplied, it must match the
+  // purchased vehicle on initial load, during updates and on diagram renewal.
+  if (article.id !== order.id || configuration &&
+      (configuration.id !== vehicle?.id || configuration.region !== vehicle?.region))
+    throw new Error("The article response does not match the selected vehicle.");
   order.accepted = response;
   return response;
 }
@@ -2350,39 +2322,13 @@ function articleViewRevision(article) {
   return article.view_revision ||
     `${article.content_origin || "legacy"}:${article.source_revision_id || ""}:${article.canonical_revision_id || ""}`;
 }
-function originalSourceReview(article) {
-  return article?.original_source_review?.available ? article.original_source_review : article?.source_review;
-}
-function sourceFingerprint(review) {
-  const digest = review?.available ? review.content_sha256 : "";
-  return typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest) ? digest : "";
-}
 function renderArticle(article, g, redraw = false) {
   if (!g.current() || Object.hasOwn($("reader").dataset, "rechecking")) return;
   const revision = articleViewRevision(article);
-  const review = originalSourceReview(article);
-  const previousOriginal = originalSourceReview(currentArticle);
-  const originalURL = review?.available ? review.url : "";
-  const previousOriginalURL = previousOriginal?.available ? previousOriginal.url : "";
-  const referenceURL = article.source_review?.available ? article.source_review.url : "";
-  const previousReferenceURL = currentArticle?.source_review?.available ? currentArticle.source_review.url : "";
   const sourceChanged = currentArticle?.id !== article.id ||
-    currentArticle?.source_revision_id !== article.source_revision_id || previousReferenceURL !== referenceURL;
+    currentArticle?.source_revision_id !== article.source_revision_id;
   const rebuildArticle = redraw || revision !== renderedRevision || sourceChanged;
   const processing = processingArticle(article);
-  if (renderedRevision && (rebuildArticle || previousOriginalURL !== originalURL)) {
-    const revisionForURL = (url) => validSourceURL(url)?.searchParams.get("source_revision_id");
-    const pins = [referenceURL, originalURL].map(revisionForURL).filter(Boolean);
-    const activeReads = [sourceURL, sourceDocumentRequest?.key].filter(Boolean);
-    if (sourceChanged || !pins.length || activeReads.some((url) => !pins.includes(revisionForURL(url)))) {
-      resetSourceReview();
-    } else if (originalURL === previousOriginalURL && mountedSource?.signal === g.signal &&
-        mountedSource.articleRevision === renderedRevision) {
-      // Publication changed the reader, while Original kept the same pin.
-      // Reopening still checks access and the source projection on the server.
-      mountedSource.articleRevision = revision;
-    }
-  }
   if (rebuildArticle) {
     const fragment = document.createDocumentFragment();
     const figures = (openDemo || session.state.mode === "firebase") && article.document?.blocks?.length ? [] : null;
@@ -2396,7 +2342,6 @@ function renderArticle(article, g, redraw = false) {
     deferredArticleFigures = figures ? startArticleFigures(figures, g, loaded, { loadSecond: true }) : null;
     $("print-status").hidden = true;
     articleImageRefresh = null;
-    sourceImageRefresh = null;
     renderedRevision = revision;
   }
   // A retained preview can outlive the job without changing its view revision.
@@ -2406,92 +2351,32 @@ function renderArticle(article, g, redraw = false) {
       if (placeholder.textContent !== message) placeholder.textContent = message;
     }
   }
-  const sourceHash = sourceFingerprint(article.source_review);
-  const originalHash = sourceFingerprint(review);
-  if (sourceHash !== sourceFingerprint(currentArticle?.source_review) ||
-      originalHash !== sourceFingerprint(previousOriginal)) {
-    const references = [];
-    if (sourceHash) references.push(element("dt", "Source SHA-256"), element("dd", sourceHash));
-    if (originalHash && originalHash !== sourceHash)
-      references.push(element("dt", "Original SHA-256"), element("dd", originalHash));
-    $("reference-data").replaceChildren(...references);
-  }
   currentArticle = article;
   $("article-title").textContent = article.title || "Article";
-  const articleKind =
-    article.source_body_preview
-      ? "Supplier source"
-      : article.content_origin === "canonical"
-      ? "Workshop article"
-      : article.content_origin === "source"
-        ? "Stored source"
-        : "Article";
-  $("article-kind").textContent = [articleKind, article.service_schedule].filter(Boolean).join(" · ");
-  $("reader-vehicle").textContent = vehicleIdentityLabel();
-  $("reader-engine").textContent = vehicle.region;
+  $("article-kind").textContent = article.service_schedule || "";
+  showReaderVehicle();
   const readable = readableArticle(article);
-  const notes = [];
-  if (readable && processing && article.source_body_preview) {
-    notes.push("Showing the supplier text while the full article is prepared.");
-  } else if (readable && processing) {
-    const rewriting = article.content_origin === "source" &&
-      ["normalizing", "rewriting", "validating", "publishing"].includes(article.processing.state);
-    notes.push(rewriting ? "Preparing the Workshop rewrite." : "An update is in progress.");
-  }
-  if (readable && article.review_status === "UNREVIEWED" && !readyReprojectedSource(article) &&
-      (!processing || article.content_origin === "canonical")) {
-    notes.push("Draft content has not been reviewed. Check the stored source before using this procedure.");
-  }
-  $("article-note").hidden = !notes.length;
-  $("article-note").textContent = notes.join(" ");
+  $("article-limits").hidden = !readable || (article.complete !== false && !article.source_body_preview);
   $("print").disabled = !readable;
   document.body.dataset.printable = String(readable);
-  $("article-reference").hidden = !review?.available;
-  $("source-review").hidden = !review?.available;
-  $("open-original").hidden = !originalURL;
-  if (review?.available) {
-    $("source-review-link").href = demoPath(review.url);
-    $("source-review-link").target = "_blank";
-    $("source-review-link").rel = "noopener noreferrer";
-    if (!sourceURL) $("source-review-meta").textContent = "Stored source for this article.";
-  }
   document.title = `${article.title || "Article"} | AutoData`;
 }
 function showArticleReadStatus(id, article, timedOut = false) {
-  if (readyReprojectedSource(article)) {
-    status("Stored source ready.", { complete: true });
+  if (!readableArticle(article)) {
+    const message = timedOut
+      ? "This article is taking longer to load. Try again."
+      : "This article is currently unavailable.";
+    status(message, { retry: () => openArticle(id) });
     return;
   }
-  const readable = readableArticle(article);
-  const checkUpdate = readable && !openDemo && session.state.mode === "firebase" &&
-    (timedOut || article.content_origin === "source")
-    ? () => openArticle(id, null, { refreshOnly: true })
-    : null;
-  const retryText = checkUpdate ? "Check for an update" : undefined;
-  if (awaitingArticleRewrite(article)) {
-    status("Stored source is ready. The Workshop rewrite is pending.", { retry: checkUpdate, retryText });
-    return;
-  }
-  status(
-    timedOut
-      ? readable ? "Article is readable. You can check for an update again." : "Preparation is taking longer. You can check again."
-      : article?.processing?.state === "needs_review"
-        ? readable
-          ? article.content_origin === "source"
-            ? "Stored source is readable. Article preparation needs review."
-            : "Article is readable. An update needs review."
-          : "This article needs review."
-        : article?.processing?.state === "failed"
-          ? readable ? "Preparation could not finish. The available article is still readable." : "Article preparation could not finish."
-          : readable
-            ? "Article ready."
-            : "No readable content is available.",
-    {
-      retry: checkUpdate || (timedOut || !readable ? () => openArticle(id) : null),
-      retryText,
-      complete: readable,
-    },
-  );
+  const canRefresh = !openDemo && session.state.mode === "firebase" &&
+    !readyReprojectedSource(article) && (timedOut || article.content_origin === "source");
+  status("Article ready.", {
+    complete: true,
+    announceOnly: !canRefresh,
+    retry: canRefresh ? () => openArticle(id, null, { refreshOnly: true }) : null,
+    retryText: "Check for an update",
+  });
 }
 async function loadArticle(id, g, options) {
   if ((!openDemo && !session.state.authenticated) || !g.current()) return;
@@ -2525,8 +2410,7 @@ async function loadArticleView(id, g, order, {
     const title = indexedTitle || referenceTitle.trim();
     heading.textContent = title || "Opening article…";
     document.title = title ? `${title} | AutoData` : "AutoData — The workshop reference";
-    $("reader-vehicle").textContent = vehicleIdentityLabel();
-    $("reader-engine").textContent = vehicle.region;
+    showReaderVehicle();
   }
   const backRelated = $("back-related");
   backRelated.hidden = !canReturnToRelatedArticle(id);
@@ -2683,18 +2567,10 @@ async function loadArticleView(id, g, order, {
         paidOrder.configuration_id === selected.id && paidOrder.region === selected.region)
       completePaidOrder(paidOrder.id);
     if (!early && !processingArticle(article)) return;
-    let ready = "";
-    if (readable) {
-      if (article.source_body_preview) ready = "Source text is ready.";
-      else if (article.content_origin === "source") ready = "Stored source is ready.";
-      else ready = "Article is readable.";
-    }
-    const message = ready || (phase === "queued" ? "Waiting for the supplier article…"
-      : phase === "fetching_source" ? "Fetching the supplier article…"
-      : phase === "failed" ? "Waiting to retry article preparation…" : "Preparing the article…");
+    const message = readable ? "Article ready." : "Opening article…";
     if (message === readingStatus) return;
     readingStatus = message;
-    status(message, ready ? { complete: true, cancelable: true } : { busy: true });
+    status(message, readable ? { complete: true, cancelable: true } : { busy: true });
   };
   const canCheckRetained = prepare && session.state.mode === "firebase" &&
     validScope({ configuration_id: selected.id, region: selected.region });
@@ -2887,7 +2763,7 @@ async function loadArticleView(id, g, order, {
       active.processing?.job_id &&
       ["normalizing", "rewriting", "validating", "publishing"].includes(active.processing.state)) {
     // The queued source now has an active rewrite. Follow its usual cadence
-    // while leaving the exact stored source and Original open.
+    // while keeping the current article open.
     let initial = checked;
     checked = await readArticle(async (options) => {
       if (!sourceStillOpen()) throw new DOMException("The open article changed.", "AbortError");
@@ -2945,27 +2821,8 @@ function openArticle(id, indexLink = null, { refreshOnly = false, preferRetained
     () => openArticle(id, null, { refreshOnly, preferRetained, referenceTitle }),
   );
 }
-function validSourceURL(value) {
-  try {
-    const u = new URL(value, location.origin);
-    return u.origin === location.origin &&
-      u.pathname === `${articlePath(currentArticle.id)}/source` &&
-      uuid(u.searchParams.get("source_revision_id"))
-      ? u
-      : null;
-  } catch {
-    return null;
-  }
-}
-const sourceDocumentHeaders = { Prefer: "workshop-source-document" };
 function recentMediaURLs(issuedAt, now) {
   return issuedAt <= now && now - issuedAt < 30_000;
-}
-
-function sourceAssetAvailability(images) {
-  return JSON.stringify([...images].map(([id, image]) => [
-    id, Boolean(localImageURL(image.url, location.origin, { authMode: session.state.mode })),
-  ]));
 }
 
 function refreshPendingFigures(view, images, failed = null) {
@@ -2988,142 +2845,6 @@ function refreshPendingFigures(view, images, failed = null) {
   return true;
 }
 
-function sourceDocumentKey(requested) {
-  const query = new URLSearchParams(requested.search);
-  // The JSON document is independent of the clicked evidence marker.
-  query.delete("evidence_id");
-  query.delete("source_locator");
-  query.sort();
-  return `${requested.pathname}?${query}`;
-}
-
-function matchesMountedSource(key, g) {
-  return !openDemo && session.state.mode === "firebase" && mountedSource?.key === key &&
-    mountedSource.signal === g.signal && mountedSource.articleRevision === renderedRevision;
-}
-
-function requestSourceDocument(path, g, key, sourceView) {
-  const timeout = 10_000;
-  const deadline = performance.now() + timeout;
-  const options = {
-    signal: g.signal,
-    reportBodyNetworkError: true,
-    headers: sourceView ? { ...sourceDocumentHeaders, "X-Workshop-Source-View": sourceView } : sourceDocumentHeaders,
-  };
-  // Give the first attempt time to make progress after headers. Any retry
-  // uses the remaining deadline and repeats the same authorized source read.
-  const response = requestJSON(path, {
-    ...options, timeout: 3_000, readableBodyTimeout: timeout, watchSourceBody: true,
-  }).catch((error) => {
-    g.signal.throwIfAborted();
-    const remaining = Math.floor(deadline - performance.now());
-    if (error.code !== "NETWORK_UNAVAILABLE" || error.status !== 0 || error.retryAfterSeconds || remaining <= 0)
-      throw error;
-    return requestJSON(path, { ...options, timeout: remaining });
-  });
-  return { key, signal: g.signal, sourceView, response };
-}
-
-async function loadSource(value, g, blockID = null, { focusSource = false, forceDocument = false, checkedRead } = {}) {
-  const requested = validSourceURL(value);
-  if (!requested) throw new Error("This source reference is unavailable.");
-  const key = sourceDocumentKey(requested);
-  const selected = ++sourceRevision;
-  setSourceLoading(true);
-  let pending;
-  try {
-    if (checkedRead?.key === key && checkedRead.signal === g.signal) {
-      pending = checkedRead;
-    } else {
-      const sourceView = !forceDocument && matchesMountedSource(key, g) ? mountedSource.revision : "";
-      if (sourceDocumentRequest?.key !== key || sourceDocumentRequest.signal !== g.signal ||
-          sourceDocumentRequest.sourceView !== sourceView) {
-        sourceDocumentRequest = requestSourceDocument(demoPath(requested.pathname + requested.search), g, key, sourceView);
-      }
-      pending = sourceDocumentRequest;
-    }
-    const { sourceView } = pending;
-    const data = await pending.response;
-    if (!g.current() || selected !== sourceRevision) return;
-    const returned = validSourceURL(data.source?.url);
-    if (
-      !returned ||
-      returned.pathname !== requested.pathname ||
-      returned.searchParams.get("source_revision_id") !==
-        requested.searchParams.get("source_revision_id")
-    )
-      throw new Error("The source reference changed. Reload this article.");
-    const blocks = data.document?.blocks;
-    const images = indexRenderableImages(data.images);
-    const revision = data.view_revision;
-    const unchanged = data.document_unchanged === true && sourceView === revision;
-    const stable = !openDemo && session.state.mode === "firebase" && (blocks?.length || unchanged) &&
-      typeof revision === "string" && revision;
-    const assets = stable && sourceAssetAvailability(images);
-    // After a fresh authorized read, keep images already fetching for the same
-    // source projection. Media URLs rotate even when the displayed view agrees.
-    const keep = stable && matchesMountedSource(key, g) && mountedSource.revision === revision && mountedSource.assets === assets;
-    if (data.document_unchanged === true && (!unchanged || !keep)) {
-      // The mounted view may have changed while this request was in flight.
-      if (sourceView) return loadSource(value, g, blockID, { focusSource, forceDocument: true });
-      throw new Error("The stored source response is incomplete. Try again.");
-    }
-    let targets = mountedSource?.targets;
-    if (!keep) {
-      const fragment = document.createDocumentFragment();
-      const figures = openDemo || session.state.mode === "firebase" ? [] : null;
-      targets = stable || blockID !== null ? new Map() : null;
-      if (blocks?.length)
-        renderBlocks(fragment, blocks, images, null, g, targets, figures, articleHeadingOutline(blocks, 4));
-      else if (data.source?.format === "json")
-        fragment.append(element("pre", data.content ?? ""));
-      else fragment.append(element("p", "Stored source is unavailable."));
-      sourceFigureLoads?.stopWatching?.();
-      $("source-review-frame").replaceChildren(fragment);
-      // The freshly authorized Original can use an identical figure already
-      // displayed in this navigation. Keep its own URL for a fresh transfer.
-      const sameSource = returned.searchParams.get("source_revision_id") === currentArticle.source_revision_id;
-      const loaded = sameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
-      sourceFigureLoads = figures ? startArticleFigures(figures, g, loaded) : null;
-      mountedSource = stable ? {
-        key, signal: g.signal, articleRevision: renderedRevision, revision, assets, targets, figures,
-        imagesRefreshedAt: Date.now(),
-      } : null;
-      sourceImageRefresh = null;
-      displayedSourceRevision = selected;
-    } else if (refreshPendingFigures(mountedSource, images)) {
-      displayedSourceRevision = selected;
-      sourceImageRefresh = null;
-    }
-    $("source-review-frame").hidden = false;
-    $("back-to-article").hidden = false;
-    sourceURL = demoPath(requested.href);
-    $("article-reference").open = true;
-    $("source-review-meta").textContent = "Stored source loaded.";
-    if (blockID !== null || focusSource) {
-      const target = targets?.get(blockID) || $("source-review-title");
-      target.setAttribute("tabindex", "-1");
-      if (focusSource) $("reader").dataset.readingOriginal = "true";
-      target.focus({ preventScroll: focusSource });
-      if (focusSource) target.scrollIntoView({ behavior: "instant", block: "start" });
-    }
-  } catch (error) {
-    if (g.current() && selected === sourceRevision) throw error;
-  } finally {
-    if (sourceDocumentRequest === pending) sourceDocumentRequest = null;
-    if (g.current() && selected === sourceRevision) setSourceLoading(false);
-  }
-}
-function handleSourceError(error, g) {
-  if (!g.current()) return;
-  if ([401, 403, 410].includes(error.status)) {
-    invalidate();
-    show("welcome");
-  } else if (error.status === 404 && error.code === "CATALOG_NOT_FOUND") {
-    resetSourceReview();
-  }
-  status(error.message || "Stored source is unavailable.", { error: true });
-}
 function recentImageRefresh(previous, refresh, preemptive) {
   const startedAt = Date.now();
   // Offscreen figures may first load long after the previous renewal's signed URLs have expired.
@@ -3137,42 +2858,15 @@ async function renewMedia(g, failed, cause = "error") {
     if (!preemptive) showUnavailableImage(failed);
     return;
   }
-  const stored = $("source-review-frame").contains(failed);
   const attemptedURL = failed.src;
   const revision = renderedRevision;
-  const sourceSelection = displayedSourceRevision;
-  const selectedSourceURL = sourceURL;
   const id = currentArticle.id;
   const detailPath = articleRequestPath(id);
   const sameArticle = () => g.current() && currentArticle?.id === id && articleRequestPath(id) === detailPath;
-  const visible = () => sameArticle() && failed.isConnected &&
-    (!stored || displayedSourceRevision === sourceSelection);
+  const visible = () => sameArticle() && failed.isConnected;
   const current = () => visible() && renderedRevision === revision;
   const refresh = async () => {
     try {
-      if (stored) {
-        const requested = validSourceURL(selectedSourceURL);
-        if (!requested) return [];
-        const key = sourceDocumentKey(requested);
-        const source = matchesMountedSource(key, g) ? mountedSource : null;
-        const read = requestSourceDocument(selectedSourceURL, g, key, source?.revision ?? "");
-        const data = await read.response;
-        if (!current()) return [];
-        const returned = validSourceURL(data.source?.url);
-        if (
-          !returned ||
-          returned.searchParams.get("source_revision_id") !==
-            requested.searchParams.get("source_revision_id")
-        )
-          throw new Error("The stored source changed.");
-        if (source && mountedSource === source && data.document_unchanged === true &&
-            data.view_revision === source.revision) {
-          const images = indexRenderableImages(data.images);
-          if (sourceAssetAvailability(images) === source.assets)
-            refreshPendingFigures(source, images, failed);
-        }
-        return data.images || [];
-      }
       const figures = deferredArticleFigures;
       const order = articleDetailOrder(g, id);
       const canRefreshView = (openDemo || session.state.mode === "firebase") && Boolean(currentArticle.view_revision) &&
@@ -3211,38 +2905,30 @@ async function renewMedia(g, failed, cause = "error") {
       // An earlier response can renew the same projection's capabilities.
       return imageMap(article.id === id && articleViewRevision(article) === renderedRevision ? article : currentArticle);
     } catch (error) {
-      if (stored ? !current() : !sameArticle()) return [];
+      if (!sameArticle()) return [];
       if ([401, 403, 410].includes(error.status)) {
-        handleSourceError(error, g);
+        invalidate();
+        show("welcome");
+        status(error.message || "This article is currently unavailable.", { error: true });
       } else if (error.status === 404 && error.code === "CATALOG_NOT_FOUND") {
-        if (stored) handleSourceError(error, g);
-        else {
-          // Cancel any concurrent read of the article that just became unavailable.
-          navigation.clear();
-          clearUnavailableArticle();
-          status(error.message, { error: true });
-        }
+        // Cancel any concurrent read of the article that just became unavailable.
+        navigation.clear();
+        clearUnavailableArticle();
+        status(error.message, { error: true });
       }
       return [];
     }
   };
   // Coalesce a burst of failed figures while keeping later scrolls eligible for a fresh read.
-  const pending = stored
-    ? (sourceImageRefresh = recentImageRefresh(sourceImageRefresh, refresh, preemptive))
-    : (articleImageRefresh = recentImageRefresh(articleImageRefresh, refresh, preemptive));
+  const pending = recentImageRefresh(articleImageRefresh, refresh, preemptive);
+  articleImageRefresh = pending;
   const images = await pending.images;
-  if (!visible() || failed.dataset.replacement === "1" || failed.src !== attemptedURL ||
+  if (!current() || failed.dataset.replacement === "1" || failed.src !== attemptedURL ||
       cause !== "error" && failed.complete && failed.naturalWidth) return;
-  if (!current()) {
-    // Media issued for the pre-publication view has a stale anchor.
-    if (stored) return renewMedia(g, failed, cause);
-    return;
-  }
   if (retryImage(failed, images)) return;
   if (pending.preemptive) {
     // An image error may have joined this renewal before its failure arrived.
-    if (stored && sourceImageRefresh === pending) sourceImageRefresh = null;
-    if (!stored && articleImageRefresh === pending) articleImageRefresh = null;
+    if (articleImageRefresh === pending) articleImageRefresh = null;
     if (!preemptive) return renewMedia(g, failed, cause);
     return;
   }
@@ -3318,7 +3004,7 @@ async function library(g, append = false, {
       summary = "Articles available. Some service information may be missing.";
     } else if (item.access_state === "preparing") {
       if (item.content_error_code === "CATALOG_PREPARATION_REVIEW") {
-        summary = "Article preparation needs review.";
+        summary = "Some articles are currently unavailable.";
       } else if (["CATALOG_PREPARATION_UNAVAILABLE", "CATALOG_SOURCE_UNAVAILABLE"].includes(item.content_error_code)) {
         summary = "Articles are temporarily unavailable.";
       }
@@ -4246,29 +3932,6 @@ $("cancel").addEventListener("click", (event) => {
     button.focus({ preventScroll: true });
   }
 });
-function openOriginal(focusSource) {
-  const g = viewGeneration;
-  if (currentArticle && g?.current())
-    void loadSource(originalSourceReview(currentArticle)?.url, g, null, { focusSource }).catch((error) => {
-      handleSourceError(error, g);
-      if (focusSource && g.current() && !$("open-original").hidden) {
-        $("original-error").textContent = error.message || "Stored source is unavailable.";
-        $("original-error").hidden = false;
-      }
-    });
-}
-$("source-review-load").addEventListener("click", () => openOriginal(false));
-$("open-original").addEventListener("click", () => openOriginal(true));
-$("back-to-article").addEventListener("click", () => {
-  if (!viewGeneration?.current()) return;
-  delete $("reader").dataset.readingOriginal;
-  const title = $("article-title");
-  title.focus({ preventScroll: true });
-  title.scrollIntoView({ behavior: "instant", block: "start" });
-});
-$("article-reference").addEventListener("toggle", () => {
-  if (!$("article-reference").open) delete $("reader").dataset.readingOriginal;
-});
 function rememberIndexArticleReadiness(response, g) {
   const origin = articleIndexOrigin;
   if (origin?.generation !== g || !canReuseArticleIndex(origin) || !g.current()) return;
@@ -4503,43 +4166,19 @@ async function recheckReader(g) {
     if (reader.contains(focused) && document.activeElement === document.body)
       focused.focus({ preventScroll: true });
   };
-  // Reopening a folded source will request a fresh authorized copy.
-  const pinned = sourceURL && $("article-reference").open ? validSourceURL(sourceURL) : null;
-  if (sourceURL && !pinned) resetSourceReview({ keepControls: true });
-  const pin = pinned?.searchParams.get("source_revision_id");
-  const stagedPin = validSourceURL(opened.original_source_review?.url)?.searchParams.get("source_revision_id");
-  const checkedSourceRevision = sourceRevision;
   const order = articleDetailOrder(g, opened.id);
   const { signal } = g;
-  const sourceFrame = $("source-review-frame");
-  const backToArticle = $("back-to-article");
-  const layout = pinned
-    ? [reader, ...[sourceFrame, backToArticle].filter((node) => !node.hidden)]
-    : [reader];
-  const releaseLayout = () => {
-    for (const node of layout) delete node.dataset.rechecking;
-  };
+  const releaseLayout = () => { delete reader.dataset.rechecking; };
   signal.addEventListener("abort", releaseLayout, { once: true });
-  // Each view stays hidden until its own read verifies current access.
-  for (const node of layout) node.dataset.rechecking = "";
+  // Preserve the reading position while rechecking access.
+  reader.dataset.rechecking = "";
   reader.hidden = true;
   document.body.dataset.printable = "false";
-  if (pinned) {
-    sourceFrame.hidden = true;
-    backToArticle.hidden = true;
-    setSourceLoading(true);
-    $("source-review-meta").textContent = "Checking the stored source…";
-  }
   try {
     const csrf = session.state.csrf;
-    const articleRead = requestArticleDetail(order, articleRequestPath(opened.id), {
+    const detail = await requestArticleDetail(order, articleRequestPath(opened.id), {
       signal, preferShortPublicationCheck: true, retainedReaderSession: true,
     });
-    const sourceKey = pinned && sourceDocumentKey(pinned);
-    const sourceRead = pinned && requestSourceDocument(pinned.pathname + pinned.search, g, sourceKey,
-      matchesMountedSource(sourceKey, g) ? mountedSource.revision : "");
-    const sourceFailure = sourceRead?.response.then(() => null, (error) => error);
-    const detail = await articleRead;
     if (!g.current()) return;
     const checked = acceptArticleDetail(order, detail);
     // The authorized detail can bind itself to the session already held by this tab.
@@ -4571,28 +4210,6 @@ async function recheckReader(g) {
       void loadArticle(opened.id, g, { verifiedDetail: checked })
         .catch((error) => handleReaderCheckError(error, g, true));
     }
-    if (!sourceRead) return;
-    let error = await sourceFailure;
-    if (!g.current()) return;
-    if ([401, 403, 410].includes(error?.status)) throw error;
-    if (sourceRevision !== checkedSourceRevision) return;
-    if (!error) {
-      try {
-        await loadSource(pinned.href, g, null, { checkedRead: sourceRead });
-      } catch (failure) {
-        error = failure;
-      }
-    }
-    if (!g.current()) return;
-    if ([401, 403, 410].includes(error?.status)) throw error;
-    if (error) {
-      resetSourceReview();
-      renderArticle(currentArticle, g);
-      const stagedUnavailable = pin === stagedPin && error?.status === 404 && error.code === "CATALOG_NOT_FOUND";
-      if (!stagedUnavailable && !$("source-review").hidden)
-        $("source-review-meta").textContent = "The stored source could not be checked. Load it again to retry.";
-    }
-    restoreFocus();
   } catch (error) {
     await handleReaderCheckError(error, g);
   } finally {
@@ -4613,7 +4230,7 @@ function recheckOnFocus() {
   if (!g?.current() || lifecycleCheck || !sessionEstablished || openDemo || signingIn ||
       document.visibilityState === "hidden" || !session.state.authenticated ||
       session.state.mode !== "firebase" || $("reader").hidden || !readableArticle(currentArticle) ||
-      sourceDocumentRequest || document.body.dataset.busy === "true") {
+      document.body.dataset.busy === "true") {
     void recheck();
     return;
   }

@@ -26,7 +26,9 @@ from autodata_ingestion.commerce_service import configured_commerce
 from lifecycle_support import LifecycleRuntime, fresh_database, seed_configuration, seed_vehicle
 from test_catalog_api_integration import Bridge, GO_NAMES, serve
 from test_paid_catalog_api_integration import configure_scoped_runtime
-from workshop_browser_smoke import API_CASES, APIFixture, api_control, api_measure, api_signin, fixture_origin
+from workshop_browser_smoke import (
+    API_CASES, APIFixture, api_control, api_measure, api_signin, expect_consumer_reader, fixture_origin,
+)
 
 
 def retained_list_start_fixture(runtime, monkeypatch):
@@ -100,34 +102,33 @@ def retained_list_start_fixture(runtime, monkeypatch):
     return prior, publish
 
 
-async def verify_list_start_reader(page, owner, detail, expected, pins, *, original=False):
+async def verify_list_start_reader(page, owner, detail, expected, pins):
     from playwright.async_api import expect
 
-    if original:
-        async with page.expect_response(lambda response: urlsplit(response.url).path == urlsplit(detail).path + "/source") as pending:
-            await page.locator("#open-original").click()
-        response = await pending.value
-        assert response.ok
-        source = (await response.json())["source"]
-        assert f"source_revision_id={pins['source_revision_id']}" in source["url"]
-        content = page.locator("#source-review-frame")
-        await expect(content).to_contain_text("Remove the pump.")
-    else:
-        response = await owner.request.get(detail)
-        assert response.ok
-        article = (await response.json())["article"]
-        assert all(article[name] == str(pins[name]) for name in ("source_revision_id", "canonical_revision_id"))
-        content = page.locator("#article-content")
-        await expect(content).to_contain_text("Take off the pump.")
-    await expect(content.locator("ol")).to_have_count(2)
-    assert await content.locator("ol").evaluate_all("lists => lists.map(list => list.start)") == expected
-    image = content.locator("ol:first-of-type > li figure img")
-    assert await image.evaluate("(node) => node.decode().then(() => node.naturalWidth > 0)")
-    asset = await owner.request.get(await image.evaluate("(node) => node.currentSrc"))
-    assert asset.ok and asset.headers["content-type"].startswith("image/png")
-    digest = sha256(await asset.body()).hexdigest()
-    if original:
-        await page.locator("#back-to-article").click()
+    response = await owner.request.get(detail)
+    assert response.ok
+    article = (await response.json())["article"]
+    assert all(article[name] == str(pins[name]) for name in ("source_revision_id", "canonical_revision_id"))
+
+    async def check(content, instruction):
+        await expect(content).to_contain_text(instruction)
+        await expect(content.locator("ol")).to_have_count(2)
+        assert await content.locator("ol").evaluate_all("lists => lists.map(list => list.start)") == expected
+        image = content.locator("ol").first.locator("li figure img")
+        assert await image.evaluate("(node) => node.decode().then(() => node.naturalWidth > 0)")
+        asset = await owner.request.get(await image.evaluate("(node) => node.currentSrc"))
+        assert asset.ok and asset.headers["content-type"].startswith("image/png")
+        return sha256(await asset.body()).hexdigest()
+
+    digest = await check(page.locator("#article-content"), "Take off the pump.")
+    source_url = article["source_review"]["url"]
+    assert f"source_revision_id={pins['source_revision_id']}" in source_url
+    raw_page = await owner.new_page()
+    try:
+        assert (await raw_page.goto(urljoin(detail, source_url))).ok
+        assert await check(raw_page.locator("article"), "Remove the pump.") == digest
+    finally:
+        await raw_page.close()
     return digest
 
 
@@ -269,7 +270,7 @@ async def verify_authored_table(page, detail, *, restored=True, table_lists=Fals
         await expect(table.locator("caption")).to_have_text("Service check")
         assert await table.evaluate("""table => [...table.rows].map(row => [...row.cells].map(cell => {
             const ownContent = cell.cloneNode(true);
-            ownContent.querySelectorAll('figure, table, .source-reference').forEach(node => node.remove());
+            ownContent.querySelectorAll('figure, table').forEach(node => node.remove());
             const walker = document.createTreeWalker(ownContent, NodeFilter.SHOW_TEXT);
             const parts = [];
             while (walker.nextNode()) parts.push(walker.currentNode.nodeValue.trim());
@@ -302,12 +303,9 @@ async def verify_authored_table(page, detail, *, restored=True, table_lists=Fals
     assert await reader.locator(".table-scroll").first.evaluate(
         "node => node.getBoundingClientRect().right <= document.documentElement.clientWidth"
     )
-    async with page.expect_response(lambda response: urlsplit(response.url).path == urlsplit(detail).path + "/source") as pending:
-        await page.locator("#open-original").click()
-    response = await pending.value
+    response = await page.context.request.get(detail)
     assert response.ok
-    source = (await response.json())["source"]
-    assert await check(page.locator("#source-review-frame")) == reader_asset
+    source = (await response.json())["article"]["source_review"]
     raw_page = await page.context.new_page()
     try:
         raw = await raw_page.goto(urljoin(detail, source["url"]))
@@ -315,7 +313,6 @@ async def verify_authored_table(page, detail, *, restored=True, table_lists=Fals
         assert await check(raw_page.locator("body")) == reader_asset
     finally:
         await raw_page.close()
-    await page.locator("#back-to-article").click()
     return reader_asset
 
 
@@ -1688,15 +1685,6 @@ async def verify_figure_transport_retry(browser, url, storage, fixture_route, de
         assert len(media) == 2 and media[0] == media[1] and reads == [detail_path]
         await verify_body(await pending.value)
 
-        # Exercise an Original transfer with no reusable Reader image.
-        await page.locator("#article-content img").first.evaluate("image => image.removeAttribute('src')")
-        media.clear()
-        async with page.expect_response(image_response) as pending:
-            await page.locator("#open-original").click()
-            await page.locator("#source-review-frame img").first.scroll_into_view_if_needed()
-        await page.wait_for_function("document.querySelector('#source-review-frame img')?.naturalWidth > 0")
-        assert len(media) == 2 and media[0] == media[1] and reads == [detail_path, source_path]
-        await verify_body(await pending.value)
     finally:
         await context.close()
 
@@ -1720,23 +1708,21 @@ async def verify_loaded_figure_reuse(browser, entry, storage, detail, digest, en
 
         page.on("request", observe_media)
         started = time.monotonic()
-        async with page.expect_response(lambda response: urlsplit(response.url).path == detail_path + "/source") as pending:
-            await page.locator("#open-original").click()
-        original = await pending.value
-        assert original.ok and "no-store" in original.headers["cache-control"]
-        data = await original.json()
-        assert data["images"][0]["content_sha256"] == digest
-        assert urljoin(entry, data["images"][0]["url"]) != loaded_url
-        figure = page.locator("#source-review-frame img").first
-        assert await figure.evaluate("async image => { await image.decode(); return image.currentSrc; }") == loaded_url
+        async with page.expect_response(lambda response: urlsplit(response.url).path == detail_path) as pending:
+            await page.evaluate("window.dispatchEvent(new Event('focus'))")
+        refreshed = await pending.value
+        assert refreshed.ok and "no-store" in refreshed.headers["cache-control"]
+        assert (await refreshed.json())["article"]["images"][0]["content_sha256"] == digest
+        await expect_consumer_reader(page)
+        assert await image.evaluate("async image => { await image.decode(); return image.currentSrc; }") == loaded_url
         assert not media
         elapsed = round((time.monotonic() - started) * 1000)
         asset = await context.request.get(loaded_url)
         assert asset.ok and sha256(await asset.body()).hexdigest() == digest
-        print("WORKSHOP_ORIGINAL_FIGURE_REUSE " + json.dumps({
-            "engine": engine, "headed": True, "original_ms": elapsed,
+        print("WORKSHOP_READER_FIGURE_REUSE " + json.dumps({
+            "engine": engine, "headed": True, "refocus_ms": elapsed,
             "revision": os.environ["AUTODATA_R3_CANDIDATE_SHA"],
-            "fresh_original_read": True, "additional_media_gets": len(media), "exact_bytes": True,
+            "fresh_reader_check": True, "additional_media_gets": len(media), "exact_bytes": True,
         }), flush=True)
     finally:
         await context.close()
@@ -1747,19 +1733,12 @@ async def verify_banktwo_guid_reader(page, scope):
 
     chain = scope["authored_guid"]
     content = page.locator("#article-content")
-    original = page.locator("#source-review-frame")
     series = (("Pump service options", chain["index"]), ("Pump seal removal", chain["child"]))
     for title, target in series:
-        await page.locator("#open-original").click()
-        for container in (content, original):
-            link = container.get_by_role("link", name=title, exact=True, include_hidden=True)
-            href = parse_qs(urlsplit(await link.get_attribute("href")).query)
-            assert href == {"configuration": [scope["configuration"]], "region": ["US"], "article": [target]}
-        if target == chain["index"]:
-            await page.locator("#back-to-article").click()
-            await content.get_by_role("link", name=title, exact=True).click()
-        else:
-            await original.get_by_role("link", name=title, exact=True).click()
+        link = content.get_by_role("link", name=title, exact=True)
+        href = parse_qs(urlsplit(await link.get_attribute("href")).query)
+        assert href == {"configuration": [scope["configuration"]], "region": ["US"], "article": [target]}
+        await link.click()
         await expect(page.locator("#article-title")).to_have_text(title)
 
     async def verify_figure(container, before, after):
@@ -1795,12 +1774,8 @@ async def verify_banktwo_guid_reader(page, scope):
     if chain["child_published"]:
         visible_url = await verify_figure(content, "Begin by disconnecting the pump.", "Take off the pump seal.")
     else:
-        await expect(page.locator("#article-kind")).to_have_text("Stored source")
         visible_url = await verify_figure(content, "Disconnect the pump.", "Remove the pump seal.")
-    await page.locator("#open-original").click()
-    await expect(original).to_contain_text("Disconnect the pump.")
-    await verify_figure(original, "Disconnect the pump.", "Remove the pump seal.")
-    await page.locator("#back-to-article").click()
+    await expect_consumer_reader(page)
     return visible_url
 
 
@@ -2174,17 +2149,16 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
             if cold_index:
                 media_gate = asyncio.Event()
             await article_link.click()
-            article_kind = "Stored source" if table_variant == "source-table" else "Workshop article"
-            await expect(page.locator("#article-kind")).to_have_text(article_kind, timeout=18000)
+            expected_text = "Remove the pump." if table_variant == "source-table" else "Take off the pump."
+            await expect(page.locator("#article-content")).to_contain_text(expected_text, timeout=18000)
+            await expect_consumer_reader(page)
             if repair is not None:
                 prior, publish = repair
                 previous_reader = await verify_list_start_reader(page, owner, detail, [1, 1], prior)
-                previous_original = await verify_list_start_reader(page, owner, detail, [1, 1], prior, original=True)
                 corrected = await asyncio.to_thread(publish)
                 await page.reload()
                 corrected_reader = await verify_list_start_reader(page, owner, detail, [1, 7], corrected)
-                corrected_original = await verify_list_start_reader(page, owner, detail, [1, 7], corrected, original=True)
-                assert previous_reader == previous_original == corrected_reader == corrected_original
+                assert previous_reader == corrected_reader
                 print(json.dumps({"case": "banktwo-list-starts", "engine": engine, "headed": True,
                                   "starts": [1, 7], "figure_sha256": corrected_reader,
                                   "publication_retry_and_rollback_verified": True}), flush=True)
@@ -2194,7 +2168,7 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 previous_digest = await verify_authored_table(page, detail, restored=False, table_lists=table_lists)
                 result_pins = await asyncio.to_thread(restore)
                 await page.reload()
-                await expect(page.locator("#article-kind")).to_have_text(article_kind)
+                await expect(page.locator("#article-content")).to_contain_text(expected_text)
                 assert await verify_authored_table(page, detail, table_lists=table_lists) == previous_digest
                 article = (await (await owner.request.get(detail)).json())["article"]
                 assert article["source_revision_id"] == result_pins["source_revision_id"] != str(before["source_revision_id"])
@@ -2208,8 +2182,6 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 digest = await verify_authored_table(page, detail)
                 print(json.dumps({"case": "authored-table", "engine": engine, "headed": True,
                                   "header_cells": 6, "spans": 2, "figure_sha256": digest}), flush=True)
-            expected_text = "Remove the pump." if table_variant == "source-table" else "Take off the pump."
-            await expect(page.locator("#article-content")).to_contain_text(expected_text)
             image = page.locator("#article-content img").first
             if cold_index:
                 await verify_reserved_figure(image, media_gate, cold_index["figure_dimensions"])
@@ -2261,18 +2233,13 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 assert rendered.index("Do not reuse the seal.") < rendered.index("Take off the pump.") < rendered.index("Fit the replacement unit.")
                 figure_step = "(node) => node.closest('.procedure-step, li')?.textContent ?? ''"
                 assert "Take off the pump." in await image.evaluate(figure_step)
-                # Hold a fresh Original transfer for the geometry check.
-                await image.evaluate("image => image.removeAttribute('src')")
-                media_gate = asyncio.Event()
-                await page.locator("#open-original").click()
-                await expect(page.locator("#source-review-frame")).to_contain_text("Remove the pump.")
-                await expect(page.locator("#source-review-frame")).to_contain_text("Do not reuse the seal.")
-                await expect(page.locator("#reference-data")).to_contain_text(cold_index["body_sha"])
-                source_image = page.locator("#source-review-frame img").first
-                await verify_reserved_figure(source_image, media_gate, cold_index["figure_dimensions"])
-                assert await source_image.evaluate("(img) => img.decode().then(() => img.naturalWidth > 0)")
-                assert "Remove the pump." in await source_image.evaluate(figure_step)
-                original_image = await owner.request.get(await source_image.evaluate("(img) => img.currentSrc"))
+                source = await owner.request.get(urljoin(detail, new_article["source_review"]["url"]),
+                                                 headers={"Accept": "application/json"})
+                assert source.ok
+                data = await source.json()
+                assert data["source"]["content_sha256"] == cold_index["body_sha"]
+                assert "Remove the pump." in data["content"] and "Do not reuse the seal." in data["content"]
+                original_image = await owner.request.get(urljoin(detail, data["images"][0]["url"]))
                 assert original_image.ok and sha256(await original_image.body()).hexdigest() == cold_index["figure_sha"]
                 if scope.get("retry_workshop_entry"):
                     await verify_loaded_figure_reuse(
@@ -2325,7 +2292,7 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 warm_index_ms = round((time.monotonic() - warm_started) * 1000)
                 warm_started = time.monotonic()
                 await article_link.click()
-                await expect(page.locator("#article-kind")).to_have_text("Workshop article")
+                await expect_consumer_reader(page)
                 await expect(page.locator("#article-content")).to_contain_text(expected_text)
                 await expect(image).to_be_visible()
                 assert await image.evaluate("(node) => node.decode().then(() => node.naturalWidth > 0)")
@@ -2342,7 +2309,7 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                     "independent_supplier_still_running_when_index_visible": bool(bankone_hold),
                     "stored_page_before_completion": True, "complete_rows": 2,
                     "source_prose_warning_order_and_asset_matched": True, "figure_placement_and_source_sha_matched": True,
-                    "reader_and_original_reserved_figure_space": True,
+                    "reader_reserved_figure_space": True,
                 }), flush=True)
                 if scope.get("retry_workshop_entry"):
                     storage = await owner.storage_state()
@@ -2355,7 +2322,7 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                     await verify_checkout_return_entry(browser, origin, storage, route_fixture, result, article, engine)
                     await verify_figure_transport_retry(browser, page.url, storage, route_fixture, detail, cold_index["figure_sha"])
                     print(json.dumps({"case": "workshop-figure-transport-retry", "engine": engine, "headed": True,
-                                      "reader_and_original_verified": True}), flush=True)
+                                      "reader_verified": True}), flush=True)
                     async with retry_workshop_entry(browser, page.url, storage, route_fixture) as saved:
                         await expect(saved.locator("#article-content")).to_contain_text(expected_text)
                         await saved.locator("#article-content img").first.scroll_into_view_if_needed()
@@ -2385,6 +2352,12 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
                 child_detail = detail.replace(article, chain["child"])
                 child = (await (await owner.request.get(child_detail)).json())["article"]
                 assert child["source_revision_id"] == chain["source_revision"]
+                source = await owner.request.get(urljoin(detail, child["source_review"]["url"]),
+                                                 headers={"Accept": "application/json"})
+                assert source.ok
+                original = await source.json()
+                assert "Disconnect the pump." in original["content"] and "Remove the pump seal." in original["content"]
+                assert original["images"][0]["content_sha256"] == chain["figure_sha256"]
                 assert bool(child.get("canonical_revision_id")) == chain["child_published"]
             if scope.get("index_history"):
                 await verify_repeated_index_history(page, configuration, article, engine)

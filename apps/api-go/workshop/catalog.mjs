@@ -57,26 +57,6 @@ export function filterArticles(items, query) {
   });
 }
 
-export function sourceReferenceURL(sourceReview, block) {
-  if (!sourceReview?.url || (!Array.isArray(block?.evidence_ids) && !String(block?.source_locator || '').trim())) return null;
-  try {
-    const origin = globalThis.location?.origin || 'http://localhost';
-    const url = new URL(sourceReview.url, origin);
-    if (url.origin !== origin) return null;
-    const evidenceID = Array.isArray(block.evidence_ids) ? String(block.evidence_ids.find(Boolean) || '') : '';
-    const locator = String(block.source_locator || '').trim();
-    if (evidenceID) url.searchParams.set('evidence_id', evidenceID);
-    if (locator) url.searchParams.set('source_locator', locator);
-    return `${url.pathname}${url.search}${url.hash}`;
-  } catch {
-    return null;
-  }
-}
-
-export function hasSourceReference(block) {
-  return Boolean(Array.isArray(block?.evidence_ids) && block.evidence_ids.some(Boolean)) || Boolean(String(block?.source_locator || '').trim());
-}
-
 function normalizedArticleText(value) {
   return String(value || '')
     .replace(/\u00a0/g, ' ')
@@ -235,19 +215,81 @@ function legacyIntroductionBlocks(body, steps) {
   return blocks;
 }
 
+// Only collapse text-only title repeats in the introduction. Titles elsewhere
+// can identify sections, and even a repeated heading can carry a diagram.
+function readerBlocks(blocks, title) {
+  if (!blocks.length) return blocks;
+  const heading = normalizedArticleText(title).toLowerCase();
+  return blocks.filter((block, index) => {
+    if (index > 1 || !['paragraph', 'heading'].includes(block?.type) ||
+        block.images?.length || block.article_links?.length || block.target_article_id) return true;
+    const text = normalizedArticleText(block.text);
+    if (index === 0 && (text === 'This article describes the service information that follows.' ||
+        text === 'This article describes service information.')) return false;
+    return !heading || text.toLowerCase() !== heading;
+  });
+}
+
+function serviceScheduleBlocks(blocks) {
+  // The maintenance adapter appends an operation or component ID to each
+  // level 2/3 heading. Only remove matching name-and-ID pairs in the summary.
+  const headings = new Map();
+  const result = [];
+  for (const block of blocks) {
+    if (block?.type === 'heading' && [2, 3].includes(block.level)) {
+      const match = /^(.+) \((\d+)\)$/.exec(block.text);
+      if (match) {
+        headings.set(block.text.toLowerCase(), match[1].length);
+        result.push({ ...block, text: match[1] });
+        continue;
+      }
+    }
+    result.push(block);
+  }
+  const lead = result[0];
+  if (lead?.type === 'paragraph' && typeof lead.text === 'string' && !lead.article_links?.length) {
+    let text = lead.text;
+    for (const [label, length] of headings) {
+      const start = text.toLowerCase().indexOf(label);
+      if (start >= 0 && (start === 0 || /\s/.test(text[start - 1])))
+        text = text.slice(0, start + length) + text.slice(start + label.length);
+    }
+    result[0] = { ...lead, text };
+  }
+
+  // Inline terms without a Workshop destination split one note into several
+  // blocks. Rejoin only plain fragments, leaving links and illustrations intact.
+  const joined = [];
+  const plain = block => block && typeof block.text === 'string' && !block.images?.length &&
+    !block.article_links?.length && !block.target_article_id;
+  const note = block => plain(block) && block.type === 'callout' && block.label === 'Notes';
+  for (let i = 0; i < result.length; i++) {
+    const block = result[i];
+    const term = result[i + 1];
+    const tail = result[i + 2];
+    if (note(block) && plain(term) && term.type === 'link' && note(tail)) {
+      const text = [block.text.trim(), term.text.trim(), tail.text.trim()].join(' ').replace(/ ([,.;:!?])/g, '$1');
+      result[i + 2] = { ...block, text };
+      i++;
+    } else joined.push(block);
+  }
+  return joined;
+}
+
 export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
-  const documentBlocks = Array.isArray(article.document?.blocks) ? article.document.blocks : [];
+  const document = Array.isArray(article.document?.blocks) ? article.document.blocks : [];
+  const documentBlocks = readerBlocks(document, article.title);
   // A partly empty legacy sequence must not silently discard its missing text.
   const usable = steps.length > 0 && steps.every(step =>
     step.action?.trim() || step.heading?.trim() || step.instructions?.some(text => typeof text === 'string' && text.trim()));
   const body = String(article.body || '');
   return {
     steps: usable ? steps : [],
-    documentBlocks,
+    documentBlocks: article.service_schedule ? serviceScheduleBlocks(documentBlocks) : documentBlocks,
     body,
-    introBlocks: !documentBlocks.length && usable ? legacyIntroductionBlocks(body, steps) : [],
-    blocks: documentBlocks.length || usable ? [] : legacyArticleBlocks(body),
+    introBlocks: !document.length && usable ? readerBlocks(legacyIntroductionBlocks(body, steps), article.title) : [],
+    blocks: document.length || usable ? [] : readerBlocks(legacyArticleBlocks(body), article.title),
     legacy: steps.length > 0 && !usable,
   };
 }
@@ -422,7 +464,7 @@ function safeRequestMessage(status) {
   if (status === 401 || status === 403) return 'Your session cannot access this catalog. Sign in or check your access.';
   if (status === 404) return 'This article or vehicle could not be found. Return to the index.';
   if (status === 410) return 'This article is no longer available.';
-  if (status === 409) return 'This article needs review before it can be opened.';
+  if (status === 409) return 'This article is currently unavailable.';
   return 'AutoData is temporarily unavailable. Try again.';
 }
 const shortSourceCheckPreference = 'workshop-short-source-check';
