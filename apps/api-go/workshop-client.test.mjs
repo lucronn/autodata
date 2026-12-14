@@ -62,10 +62,10 @@ test('loading progress uses fixed ordered stages and caps incomplete hydration',
   assert.equal(partial.percent, null);
 });
 
-test('selector labels distinguish regional evidence from worldwide model names', () => {
-  assert.equal(selectorLabel('model', { name: 'Avanza', market_unverified: true }), 'Avanza · market unverified');
+test('selectable makes and models show just their names regardless of regional evidence', () => {
+  assert.equal(selectorLabel('model', { name: 'Avanza', market_unverified: true }), 'Avanza');
   assert.equal(selectorLabel('model', { name: '4Runner' }), '4Runner');
-  assert.equal(selectorLabel('make', { name: 'Toyota', market_unverified: true }), 'Toyota · market unverified');
+  assert.equal(selectorLabel('make', { name: 'Toyota', market_unverified: true }), 'Toyota');
   assert.equal(selectorLabel('year', { year: 2024 }), '2024');
   assert.equal(selectorLabel('configuration', { engine: '2.0' }), '2.0 L');
 });
@@ -2910,7 +2910,7 @@ test('the engine picker displays an unverified variant without allowing selectio
   const select = h.element('configuration');
   assert.deepEqual(Array.from(select.options.slice(1), ({ text, value, disabled }) => [text, value, disabled]), [
     ['6.0 L / Base', routeConfiguration, false],
-    ['6.0 L CNG / Base · market unverified', previousConfiguration, true],
+    ['6.0 L CNG / Base · Unavailable', previousConfiguration, true],
   ]);
   assert.equal(select.value, '');
   h.context.populate('configuration', [legacy, variant], previousConfiguration);
@@ -9296,7 +9296,7 @@ test('a delayed unverified engine variant appends disabled and keeps the exact s
   await reopening;
   assert.deepEqual(select.options.map(choice => choice.value), [first.id, sibling.id]);
   assert.equal(select.options[0], option);
-  assert.equal(select.options[1].text, '6.0 L CNG · market unverified');
+  assert.equal(select.options[1].text, '6.0 L CNG · Unavailable');
   assert.equal(select.options[1].disabled, true);
   assert.equal(select.value, first.id);
   assert.equal(h.statuses.length, statuses);
@@ -9315,7 +9315,7 @@ test('a picker refresh enables the same engine variant when its market is verifi
   select.value = first.id;
   const originalOption = select.options[1];
 
-  assert.equal(originalOption.text, '6.0 L CNG · market unverified');
+  assert.equal(originalOption.text, '6.0 L CNG · Unavailable');
   await h.context.refreshPicker('configuration');
 
   assert.equal(select.value, first.id);
@@ -9336,7 +9336,7 @@ test('an unverified base choice stays visible and cannot replace the selected ex
   await h.load(exact.id);
   const select = h.$('configuration');
   const option = select.options[1];
-  assert.equal(option.text, 'Base configuration · unverified');
+  assert.equal(option.text, 'Base configuration · Unavailable');
   assert.equal(option.disabled, true);
   assert.equal(select.value, exact.id);
 
@@ -9347,13 +9347,13 @@ test('an unverified base choice stays visible and cannot replace the selected ex
   assert.equal(option.disabled, false);
 });
 
-test('an unresolved saved base choice displays the missing evidence and remains unselected', async () => {
+test('an unavailable saved base choice stays unselected and offers an alternative', async () => {
   const unresolved = { id: 'base', configuration_unresolved: true, complete: true };
   const h = selectorOptionsHarness({ items: [unresolved], complete: true });
   await h.load(unresolved.id);
   assert.equal(h.$('configuration').value, '');
   assert.equal(h.$('configuration').options[0].disabled, true);
-  assert.match(h.statuses.at(-1).text, /saved configuration is unverified/);
+  assert.match(h.statuses.at(-1).text, /saved engine or trim is unavailable/);
 });
 
 test('raw engine choices render while one discovery request looks for a verified option', async () => {
@@ -9364,7 +9364,7 @@ test('raw engine choices render while one discovery request looks for a verified
   h = selectorOptionsHarness(path => {
     const current = h.$('configuration').options;
     assert.equal(current.length, 1);
-    assert.equal(current[0].text, 'Base configuration · unverified');
+    assert.equal(current[0].text, 'Base configuration · Unavailable');
     assert.equal(current[0].disabled, true);
     if (path.includes('stored_only')) return { items: [unresolved, verified], complete: true };
     return { ...preview, hydrating: true };
@@ -9372,7 +9372,7 @@ test('raw engine choices render while one discovery request looks for a verified
   await h.load('', undefined, Promise.resolve(preview));
   assert.deepEqual(h.requests, ['/choices', '/choices?stored_only=1']);
   assert.deepEqual(h.waits, [350]);
-  assert.ok(h.statuses.some(entry => entry.text === 'Checking sources for a verified engine or trim…'));
+  assert.ok(h.statuses.some(entry => entry.text === 'Checking available engines and trims…'));
   assert.ok(!h.statuses.some(entry => entry.text.includes('You can choose an available option')));
   assert.equal(h.$('configuration').options[1].disabled, false);
 });
@@ -9386,7 +9386,7 @@ test('a completed empty provider check keeps a raw-only picker visible without r
   await h.context.refreshPicker('configuration');
   assert.deepEqual(h.requests, ['/choices', '/choices?stored_only=1']);
   assert.equal(h.$('configuration').options[0].disabled, true);
-  assert.match(h.statuses.at(-1).text, /No verified engine or trim is available/);
+  assert.match(h.statuses.at(-1).text, /Repair coverage is unavailable for this vehicle/);
 });
 
 test('an engine reopen follows existing discovery through an idle peer using stored reads', async () => {
@@ -9505,7 +9505,7 @@ test('a model picker refreshes stored choices only while that make is still sele
   }
 });
 
-test('a refreshed make or model displays the current market label in place', async () => {
+test('a make or model keeps its name and selection when regional evidence changes', async () => {
   for (const [name, id, label] of [
     ['make', 'buick-truck', 'Buick Truck'],
     ['model', 'encore-gx-fwd', 'Encore GX FWD'],
@@ -9518,7 +9518,8 @@ test('a refreshed make or model displays the current market label in place', asy
     const select = h.$(name);
     select.value = id;
     const option = select.options[0];
-    assert.equal(option.text, `${label} · market unverified`);
+    assert.equal(option.text, label);
+    assert.equal(option.disabled, false);
 
     const reopening = h.context.refreshPicker(name);
     assert.equal(select.disabled, false);

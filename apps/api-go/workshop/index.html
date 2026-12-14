@@ -251,8 +251,7 @@
             if (available && performance.now() < makeSnapshotExpires) {
               if (makePicker) {
                 makePlaceholder = new Option('Choose make', '');
-                makePicker.replaceChildren(makePlaceholder, ...available.items.map(item =>
-                  new Option(item.market_unverified === true ? `${item.name} · market unverified` : item.name, item.id)));
+                makePicker.replaceChildren(makePlaceholder, ...available.items.map(item => new Option(item.name, item.id)));
                 makePicker.disabled = false;
                 makeYear = year;
               }
