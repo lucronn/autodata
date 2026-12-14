@@ -240,9 +240,7 @@ export function createSession({
       const error = session.status === "rejected" ? session.reason : null;
       const guest = error?.status === 401;
       state.ready = keepGuestSignIn && guest && state.available;
-      state.message = state.available && guest
-        ? "Sign in with Google to open your articles."
-        : authMessage(error);
+      state.message = state.available && guest ? "" : authMessage(error);
       changed();
       if (state.available && guest && !state.ready) await prepare(current);
     },

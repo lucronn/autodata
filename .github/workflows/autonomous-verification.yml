@@ -87,7 +87,7 @@ jobs:
           if grep -Eq '^(apps/api-go/.*\.go$|apps/api-go/go\.(mod|sum)$|apps/api-go/Dockerfile$|packages/contracts/|scripts/contracts/|db/migrations/)' "$changed"; then
             echo 'go=true' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(apps/api-go/workshop/|apps/api-go/workshop-client/|apps/api-go/workshop-client\.test\.mjs$|scripts/dev/test_workshop_browser_smoke\.py$)' "$changed"; then
+          if grep -Eq '^(apps/api-go/workshop/|apps/api-go/workshop-client/|apps/api-go/workshop-(client|demo)\.test\.mjs$|scripts/dev/test_workshop_browser_smoke\.py$)' "$changed"; then
             echo 'workshop_client=true' >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^(packages/contracts/|scripts/contracts/)' "$changed"; then
@@ -115,7 +115,7 @@ jobs:
         run: |
           npm --prefix apps/api-go/workshop-client ci --ignore-scripts --no-audit --no-fund
           node apps/api-go/workshop-client/build.mjs --check
-          node --test apps/api-go/workshop-client.test.mjs
+          node --test apps/api-go/workshop-client.test.mjs apps/api-go/workshop-demo.test.mjs
           python -m unittest scripts/dev/test_workshop_browser_smoke.py -v
 
       - name: Run Go API tests

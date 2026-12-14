@@ -28,7 +28,6 @@ document.querySelector('.region-note').textContent = 'Fictional sample catalog';
 $('picker-title').textContent = 'Try the sample vehicle';
 $('welcome-title').textContent = 'Explore the sample manual.';
 document.querySelector('#welcome p').textContent = 'Choose the fictional year, make, model, and demonstration trim above. All choices stay in this page.';
-document.querySelector('.welcome-note').textContent = 'Sample content only.';
 $('search').placeholder = 'Try “understanding”';
 $('search').setAttribute('spellcheck', 'false');
 $('search').setAttribute('autocapitalize', 'off');

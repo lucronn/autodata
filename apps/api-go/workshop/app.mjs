@@ -80,6 +80,7 @@ const searchNavigation = new NavigationGeneration();
 const checkout = createCheckout();
 let testStripeMode = $("test-banner").hidden === false;
 let checkoutModeReady = null;
+let selectPreview = null;
 let vehicle = null,
   articles = [],
   demoIndexedCount = null,
@@ -885,6 +886,7 @@ function renderPurchase() {
     !confirming && !canResume && !paymentReceived && ["unknown", "missing"].includes(access);
   const purchaseLabel = vehicle?.orderLabel || (priced ? quote.configuration_label : vehicleIdentityLabel());
   $("purchase").hidden = !validScope(scope());
+  selectPreview?.(!session.state.authenticated && !currentOrder ? scope() : null);
   $("purchase-selection").textContent =
     [purchaseLabel, vehicle?.region].filter(Boolean).join(" / ");
   $("purchase-consent").hidden = !canPurchase;
@@ -3747,8 +3749,16 @@ async function signIn() {
 }
 export async function bootstrap(initialYears, initialAccount, {
   preservePicker = false, initialSelectors = null, testCheckout, initialDemoIndex = null, initialYearPicker = null,
-  initialPurchaseConfig = null, initialReaderRequest = null,
+  initialPurchaseConfig = null, initialReaderRequest = null, publicAccess = null,
 } = {}) {
+  publicAccess?.then(async enabled => {
+    if (!enabled) return;
+    const { showPublicManuals } = await import("./public-manuals.mjs");
+    selectPreview = showPublicManuals();
+    renderPurchase();
+  }).catch(() => {
+    // The picker and account flow work independently of the public index.
+  });
   if (testCheckout) checkoutModeReady = testCheckout.then(enabled => {
     testStripeMode = enabled;
     $("test-banner").hidden = !enabled;
@@ -4130,6 +4140,7 @@ for (const [index, name] of names.entries()) {
     invalidate();
     vehicle = null;
     quote = null;
+    selectPreview?.(null);
     $("purchase").hidden = true;
     for (const next of names.slice(index + 1)) {
       rows[next] = [];

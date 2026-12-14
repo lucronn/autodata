@@ -514,7 +514,7 @@
     <script id="workshop-bootstrap" type="module" async src="/workshop/bootstrap.mjs"></script>
   </head>
   <body>
-    <a class="skip-link" href="#vehicle-picker">Skip to vehicle selection</a>
+    <a class="skip-link" href="#workspace">Skip to Workshop</a>
     <aside id="demo-banner" class="demo-banner" aria-label="Fictional sample" hidden>
       <strong>Sample — fictional content. No purchase or vehicle access is granted.</strong>
       <span>Illustrative content authored for this sample; not supplied by Bankone or Banktwo. Not vehicle service information.</span>
@@ -525,9 +525,8 @@
       <span>The vehicle catalog and eligible service articles are real. Sign in and use a Stripe test card; access is granted only after verified test settlement.</span>
     </aside>
     <aside id="open-demo-banner" class="demo-banner" aria-label="Real-data demo" hidden>
-      <strong>Real-data demo — no account or payment needed.</strong>
-      <span>Browse the available stored articles. Some content and illustrations are still being prepared; draft text has not been reviewed.</span>
-      <span>Try a live vehicle: <a href="/workshop?demo=1&amp;configuration=c54c88f0-5d0a-5f45-979b-6804a08bad1f&amp;region=US">2015 GMC Terrain (Bankone)</a> or <a href="/workshop?demo=1&amp;configuration=cf544dfd-4570-589f-b3b4-23487d14e591&amp;region=US">2015 Acura MDX AWD (Banktwo)</a>.</span>
+      <span><strong>Public preview.</strong> Some articles and illustrations are incomplete. Drafts await review.</span>
+      <a href="/workshop">Return to Workshop</a>
     </aside>
     <div class="page">
       <header class="site-header">
@@ -556,7 +555,7 @@
         <a href="/workshop">Open the regular Workshop</a>
       </section>
 
-      <main>
+      <main id="workspace" tabindex="-1">
         <section class="masthead" aria-labelledby="page-title">
           <div>
             <h1 id="page-title">
@@ -655,6 +654,7 @@
         >
           <h2 id="purchase-title">Your selected vehicle</h2>
           <p id="purchase-selection"></p>
+          <a id="selected-preview" hidden></a>
           <p id="purchase-price"></p>
           <p id="purchase-message"></p>
           <div id="purchase-terms" hidden>
@@ -688,18 +688,27 @@
           <p id="library-message"></p>
           <button id="library-more" type="button" hidden>Load more</button>
         </section>
-        <section id="welcome" class="welcome" aria-labelledby="welcome-title">
-          <div class="index-glyph" aria-hidden="true">
-            <span></span><span></span><span></span><i>↳</i>
+        <section id="welcome" class="welcome" aria-label="Workshop manuals">
+          <div class="welcome-intro" id="welcome-intro">
+            <div class="index-glyph" aria-hidden="true">
+              <span></span><span></span><span></span><i>↳</i>
+            </div>
+            <div>
+              <h2 id="welcome-title">Your manual starts here.</h2>
+              <p>Choose your vehicle above to check article access.</p>
+            </div>
           </div>
-          <div>
-            <h2 id="welcome-title">Your manual starts here.</h2>
-            <p>
-              Choose a year, make, model, and engine above to open the vehicle’s
-              article index.
-            </p>
+          <div id="public-manuals" hidden>
+            <h2>Browse without signing in</h2>
+            <div class="manual-links">
+              <a href="/workshop?demo=1&amp;configuration=c54c88f0-5d0a-5f45-979b-6804a08bad1f&amp;region=US">
+                2015 GMC Terrain <span>Open articles</span>
+              </a>
+              <a href="/workshop?demo=1&amp;configuration=cf544dfd-4570-589f-b3b4-23487d14e591&amp;region=US">
+                2015 Acura MDX AWD <span>Open articles</span>
+              </a>
+            </div>
           </div>
-          <span class="welcome-note">Less searching.<br />More fixing.</span>
         </section>
 
         <section

@@ -145,6 +145,30 @@ intended domain defaults do not prove live DNS or service availability.
 Runtime source access uses the shared Source Connector v1 contract and does
 not require a bank service to be built into the AutoData stack.
 
+## Work on Workshop against the VPS
+
+Run `python3 scripts/dev/workshop_preview.py` in the VPS checkout. Forward
+port 18081 over SSH with `ssh -N -L 18081:127.0.0.1:18081 <vps>` and open
+[Workshop](http://127.0.0.1:18081/workshop). Edit the files in
+`apps/api-go/workshop/` and reload the browser. The preview serves those
+files directly and forwards anonymous reads to the public Workshop API.
+Use the hosted integration suite below for sign-in, orders and grants.
+
+For a repeatable check, install the existing browser dependencies once in
+a Python virtual environment and run the last command after each change.
+
+```sh
+python -m pip install -r scripts/dev/requirements-workshop-browser.txt
+python -m playwright install chromium --only-shell
+python scripts/dev/workshop_preview.py --check
+```
+
+The check starts a temporary preview, selects a 2015 GMC Terrain, searches
+the public index, opens a repair article, decodes a diagram and verifies
+reload and return to the filtered index. It uses live catalog data. Run
+`node --test apps/api-go/workshop-{client,demo}.test.mjs` for the offline
+client checks. Production serves the same UI files embedded in the Go API.
+
 ## Test Workshop in a browser
 
 From the repository root, run the purchase and article flow in Chromium,

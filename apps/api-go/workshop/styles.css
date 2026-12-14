@@ -167,11 +167,11 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 50px 0 42px;
+  padding: 28px 0;
   gap: 32px;
 }
 .masthead h1 {
-  font-size: clamp(56px, 6.8vw, 90px);
+  font-size: clamp(56px, 5.6vw, 82px);
   font-weight: 550;
   letter-spacing: -5px;
   line-height: 0.98;
@@ -182,10 +182,10 @@ button {
 }
 .masthead p {
   font-size: 19px;
-  margin-top: 25px;
+  margin-top: 15px;
 }
 .mechanism {
-  width: 270px;
+  width: 220px;
   flex-shrink: 0;
   color: var(--blue);
   align-self: center;
@@ -296,6 +296,9 @@ select:enabled:hover {
   padding: 13px 0;
   min-height: 50px;
 }
+#activity-text {
+  max-width: calc(100% - 16px);
+}
 .activity-dot {
   width: 6px;
   height: 6px;
@@ -338,10 +341,44 @@ select:enabled:hover {
   text-decoration-thickness: 2px;
 }
 .welcome {
+  padding: 16px 0 40px;
+}
+.welcome-intro {
   display: flex;
   align-items: center;
   gap: 28px;
-  padding: 54px 0 65px;
+}
+.manual-links {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+  margin-top: 12px;
+}
+.manual-links a {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  border-top: 1px solid var(--rule);
+  padding: 12px 0;
+  font-size: 18px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.manual-links span {
+  color: var(--quiet);
+  font-size: 14px;
+  font-weight: 400;
+}
+.manual-links a:hover {
+  border-color: currentColor;
+  text-decoration: underline;
+}
+#selected-preview {
+  display: inline-block;
+  margin: 8px 0;
+  font-weight: 600;
 }
 .welcome h2 {
   font-size: 24px;
@@ -352,12 +389,6 @@ select:enabled:hover {
   color: var(--quiet);
   max-width: 420px;
   font-size: 15px;
-}
-.welcome-note {
-  margin-left: auto;
-  font-size: 15px;
-  color: var(--quiet);
-  text-align: right;
 }
 .index-glyph {
   width: 62px;
@@ -908,12 +939,6 @@ footer {
     opacity: 0.3;
   }
 }
-@media (min-width: 1400px) {
-  .masthead {
-    padding-top: 60px;
-    padding-bottom: 50px;
-  }
-}
 @media (max-width: 900px) {
   .page {
     padding: 0 32px;
@@ -937,8 +962,9 @@ footer {
     grid-template-columns: 125px minmax(0, 1fr);
     gap: 25px;
   }
-  .welcome-note {
-    display: none;
+  .manual-links {
+    grid-template-columns: 1fr;
+    gap: 0;
   }
   .catalog-header {
     gap: 24px;
@@ -1016,8 +1042,7 @@ footer {
     align-items: baseline;
     gap: 7px;
   }
-  .welcome {
-    padding: 36px 0 46px;
+  .welcome-intro {
     gap: 17px;
     align-items: start;
   }
@@ -1306,6 +1331,9 @@ footer {
 #purchase:has(+ #library:not([hidden])) {
   display: none;
 }
+#account-status:empty {
+  display: none;
+}
 #account-status {
   font-size: 13px;
   color: var(--quiet);
@@ -1401,6 +1429,20 @@ button {
   border-bottom: 2px solid #234bd8;
   font-size: 14px;
   line-height: 1.4;
+}
+#open-demo-banner {
+  position: static;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  justify-content: space-between;
+}
+[data-workshop-mode="open-demo"] .account-actions,
+[data-workshop-mode="open-demo"] main:has(#catalog:not([hidden]), #reader:not([hidden])) .masthead {
+  display: none;
+}
+[data-workshop-mode="open-demo"] main:has(#year:disabled):has(#catalog:not([hidden]), #reader:not([hidden])) .vehicle-picker {
+  display: none;
 }
 .demo-banner[hidden] { display: none; }
 .demo-banner a { color: inherit; width: fit-content; }

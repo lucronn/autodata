@@ -14,6 +14,7 @@ const paidPagePreferences = 'workshop-index-pages, workshop-index-live-pages';
 // paid path unless a test explicitly opts into the open demo.
 function runInNewContext(code, context) {
   context.openDemo ??= false;
+  context.selectPreview ??= null;
   context.resumableCheckoutURL ??= resumableCheckoutURL;
   context.sameScope ??= sameScope;
   context.validScope ??= validScope;
