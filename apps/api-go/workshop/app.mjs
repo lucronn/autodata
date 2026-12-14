@@ -2309,6 +2309,12 @@ function acceptArticleDetail(order, response) {
   // Overlapping detail reads can arrive in either order. A late success can
   // use the newer accepted view without replaying an earlier snapshot.
   if (order.accepted?.[articleDetailSequence] > response[articleDetailSequence]) return order.accepted;
+  const { article, configuration } = response.data;
+  // Legacy details omit the configuration. When supplied, it must match the
+  // purchased vehicle on initial load, during updates and on diagram renewal.
+  if (article.id !== order.id || configuration &&
+      (configuration.id !== vehicle?.id || configuration.region !== vehicle?.region))
+    throw new Error("The article response does not match the selected vehicle.");
   order.accepted = response;
   return response;
 }

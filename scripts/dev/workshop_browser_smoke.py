@@ -318,7 +318,16 @@ class DTOFixture:
                 state, origin = 'running', 'source'
             if self.scenario == 'source-rewrite-failure': state,origin='failed','source'
             if self.scenario == 'review-required': state,origin='needs_review','source'
-            data = {'article':article(state,origin,self.scenario in {'missing-media','media-renew-coalesced'})}
+            # A retry restores the saved URL, which requires the detail's vehicle
+            # identity before the reader can accept the article.
+            configuration = dict(id=CONFIG, year=2024, make='Fixture Make', model='Fixture Model',
+                                 region='US', engine='Engine', trim='Base')
+            if OTHER in path:
+                configuration.update(id=OTHER, engine='Other Engine', trim='Sport')
+            data = {
+                'article': article(state, origin, self.scenario in {'missing-media', 'media-renew-coalesced'}),
+                'configuration': configuration,
+            }
             if self.scenario in ('source-to-canonical', 'source-review-change-in-flight') and self.detail_count:
                 if self.scenario == 'source-review-change-in-flight':
                     self.detail_started.set()
@@ -745,8 +754,14 @@ async def dto_case(browser, origin, name, output, *, diagnostics=None):
                         await page.evaluate('window.dispatchEvent(new PageTransitionEvent("pageshow",{persisted:true}))');await expect(page.locator('#article-content')).to_be_empty()
                     if name=='keyboard-print-mobile':
                         await expect(page.locator('#print')).to_be_enabled();await page.emulate_media(media='print');await expect(page.locator('#article-content')).to_be_visible();assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-                    if name=='cancel-and-retry':
-                        await page.locator('#cancel').click();await assert_text(page,'#activity-text','Loading stopped');await page.locator('#retry').click();await assert_text(page,'#activity-text','Article ready.');assert fixture.prepare_count==2
+                    if name == 'cancel-and-retry':
+                        await page.locator('#cancel').click()
+                        await assert_text(page, '#activity-text', 'Loading stopped')
+                        await page.locator('#retry').click()
+                        await assert_text(page, '#activity-text', 'Article ready.')
+                        await expect(page.locator('#reader-vehicle')).to_have_text('2024 Fixture Make Fixture Model · Engine / Base')
+                        await expect(page.locator('#reader-engine')).to_have_text('US')
+                        assert fixture.prepare_count == 2
         diagnostics.stage = 'assertions'
         assert not fixture.unexpected, f'unexpected external/application requests: {fixture.unexpected}'
         assert not fixture.errors, f'browser errors: {fixture.errors}'

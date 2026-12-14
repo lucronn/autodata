@@ -9001,7 +9001,7 @@ test('a figure that fails later reuses the refreshed article links', async () =>
   assert.equal(requests, 1);
 });
 
-test('a matching article detail refresh renews other unloaded figures', async t => {
+test('only a matching article detail can renew failed or unloaded figures', async t => {
   const blocks = Array.from({ length: 7 }, (_, n) => ({ type: 'image', asset_id: `figure-${n}` }));
   const images = suffix => blocks.map(({ asset_id: id }) => ({ id, url: mediaURL(`${id}-${suffix}`) }));
   for (const region of ['US', 'CA']) {
@@ -9025,12 +9025,18 @@ test('a matching article detail refresh renews other unloaded figures', async t 
       await h.context.renewMedia(h.g, failed);
 
       assert.equal(reads, 1);
-      assert.deepEqual(mediaDescendants(content, 'img'), figures);
       assert.ok(decoded.src.endsWith('figure-0-old'));
-      assert.ok(failed.src.endsWith('figure-1-new'));
-      assert.equal(failed.dataset.replacement, '1');
-      assert.ok(deferred.src.endsWith(region === 'US' ? 'figure-6-new' : 'figure-6-old'));
       assert.equal(deferred.dataset.replacement, undefined);
+      if (region === 'US') {
+        assert.deepEqual(mediaDescendants(content, 'img'), figures);
+        assert.ok(failed.src.endsWith('figure-1-new'));
+        assert.equal(failed.dataset.replacement, '1');
+        assert.ok(deferred.src.endsWith('figure-6-new'));
+      } else {
+        assert.equal(failed.isConnected, false);
+        assert.match(content.textContent, /Illustration unavailable/);
+        assert.ok(figures.every(img => img.src.endsWith('-old')));
+      }
     });
   }
 });
@@ -10911,6 +10917,21 @@ test('a stale retained index entry can start preparation once', async t => {
       assert.equal(h.calls[1].headers['X-CSRF-Token'], 'csrf');
       assert.equal(h.nodes.get('article-content').textContent, 'Newly available Ford source.');
     });
+  }
+});
+
+test('a first article open cannot show a different procedure, vehicle or market', async () => {
+  const article = mediaArticle([{ type: 'paragraph', text: 'Unrelated procedure.' }]);
+  const selected = { id: routeConfiguration, region: 'US' };
+  for (const data of [
+    { article: { ...article, id: 'b' }, configuration: selected },
+    { article, configuration: { ...selected, id: 'other' } },
+    { article, configuration: { ...selected, region: 'CA' } },
+  ]) {
+    const h = retainedReaderHarness(() => ({ status: 200, data }));
+    await assert.rejects(h.context.loadArticle('a', h.g), /does not match/);
+    assert.equal(h.nodes.get('article-content').textContent, '');
+    assert.equal(h.nodes.get('print').disabled, true);
   }
 });
 
