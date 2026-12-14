@@ -455,7 +455,7 @@ async def verify_late_grouped_models(page, origin, *, signed_in=False):
         try:
             release_group.set()
             release_account.set()
-            await expect(page.locator("#activity-text")).to_contain_text("No verified engine or trim")
+            await expect(page.locator("#activity-text")).to_contain_text("Choose an individual model to see available engines and trims")
             if signed_in:
                 await expect(account_status).to_have_text("Signed in.")
                 await expect(page.locator("#signin")).to_be_hidden()
@@ -538,7 +538,7 @@ async def verify_drivetrain_model_choices(page, origin, engine):
             started = time.monotonic()
             await model.select_option("trail")
             await expect(alternatives.get_by_role("button")).to_have_text(
-                ["Trail Awd · market unverified", "Trail - Fwd"], timeout=4000,
+                ["Trail Awd", "Trail - Fwd"], timeout=4000,
             )
             choices_ms = round((time.monotonic() - started) * 1000)
             if not finish_discovery:
@@ -564,7 +564,7 @@ async def verify_drivetrain_model_choices(page, origin, engine):
         late_models = True
         await page.goto(f"{origin}/workshop/?year=2024&make=example&model=ridge")
         await expect(model).to_have_value("ridge")
-        await expect(page.locator("#activity-text")).to_contain_text("No verified engine or trim is available")
+        await expect(page.locator("#activity-text")).to_contain_text("Repair coverage is unavailable for this vehicle")
         await expect(alternatives).to_be_hidden()
         await expect(model.locator('option[value="ridge-awd"]')).to_have_count(0)
         started = time.monotonic()

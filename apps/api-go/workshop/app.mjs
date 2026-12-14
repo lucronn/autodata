@@ -410,10 +410,12 @@ function populate(name, items, desired = "", placeholder = `Choose ${name === "c
   select.disabled = !items.length;
 }
 function pickerChoice(name, item) {
+  const disabled = name === "configuration" && configurationChoiceDisabled(item);
+  const label = selectorLabel(name, item);
   return {
     value: String(item.id ?? item.year),
-    label: selectorLabel(name, item),
-    disabled: name === "configuration" && configurationChoiceDisabled(item),
+    label: disabled ? `${label} · Unavailable` : label,
+    disabled,
   };
 }
 function configurationChoiceDisabled(item) {
@@ -542,14 +544,14 @@ async function refreshPicker(name, { followDiscovery = false, waitForDiscovery =
         if (!data.items.length) return;
         picker.incomplete = data.complete !== true;
         rememberSelector(picker.path, name, data);
-        const refreshMarketLabels = name === "make" || name === "model";
-        if (refreshMarketLabels || (name === "configuration" && rows[name].some(configurationChoiceDisabled))) {
+        const refreshParentChoices = name === "make" || name === "model";
+        if (refreshParentChoices || (name === "configuration" && rows[name].some(configurationChoiceDisabled))) {
           const refreshed = new Map(data.items.map((item) => [String(item.id), item]));
           const options = new Map(Array.from(select.options, (option) => [option.value, option]));
           rows[name] = rows[name].map((item) => {
             const current = refreshed.get(String(item.id));
             if (!current) return item;
-            if (!refreshMarketLabels &&
+            if (!refreshParentChoices &&
                 (!configurationChoiceDisabled(item) || current.engine_variant !== item.engine_variant)) return item;
             const choice = pickerChoice(name, current);
             const option = options.get(choice.value);
@@ -624,7 +626,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
       (data.complete !== true && Boolean(data.hydrating || data.discovering));
     const hasChoices = pickerHasChoices(name, data.items);
     const reference = name === "configuration" && !hasChoices ? data.vehicle_reference : null;
-    const placeholder = reference ? `${reference.powertrain} · verified powertrain` : undefined;
+    const placeholder = reference?.powertrain;
     populate(name, data.items, desired, placeholder);
     if (!(data.hydrating || data.discovering)) return;
     if (modelAlternatives && !hasChoices) return;
@@ -633,7 +635,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
       ? "Checking engines and trims. You can choose a drivetrain-specific model."
       : hasChoices ? `More ${label} choices are loading. You can choose an available option.`
       : reference ? "Checking repair coverage for this vehicle…"
-      : data.items.length ? "Checking sources for a verified engine or trim…" : `Loading ${label} choices…`;
+      : data.items.length ? "Checking available engines and trims…" : `Loading ${label} choices…`;
     if (hasChoices && parentMarketUnverified) message = `More engine or trim choices are loading. ${enginePrompt}`;
     if (message === loadingStatus) return;
     loadingStatus = message;
@@ -747,7 +749,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
     if (!g.current()) return;
   }
   if (modelAlternatives && !pickerHasChoices(name, result.items)) {
-    status("No verified engine or trim loaded for this group. Choose an individual model.",
+    status("Choose an individual model to see available engines and trims.",
       { modelAlternatives, retry: incomplete ? retry : null });
     return;
   }
@@ -768,14 +770,14 @@ async function loadOptions(name, g, desired = "", initial = null, {
     if (!desired && result.items.length) {
       const message = pickerHasChoices(name, result.items)
         ? `Choose an available ${label}. Some choices could not be loaded.`
-        : "No verified engine or trim loaded. Try again.";
+        : "Engines and trims could not be loaded. Try again.";
       status(message, { retry });
       return;
     }
     throw new Error(
       result.items.length
-        ? "Some choices loaded, but the source catalog could not finish loading. Choose an available option or try again."
-        : "The source catalog could not finish loading these choices. Try again.",
+        ? "Some choices could not be loaded. Choose an available option or try again."
+        : "These choices could not be loaded. Try again.",
     );
   }
   if (desired && !selected)
@@ -785,9 +787,9 @@ async function loadOptions(name, g, desired = "", initial = null, {
   if (name === "configuration") {
     const desiredChoice = desired && result.items.find(choice);
     if (desiredChoice && configurationChoiceDisabled(desiredChoice))
-      throw new Error("This saved configuration is unverified. Choose an available engine or trim.");
+      throw new Error("This saved engine or trim is unavailable. Choose an available option.");
     if (result.items.length && result.items.every(configurationChoiceDisabled)) {
-      status("No verified engine or trim is available for this vehicle. Choose another vehicle.");
+      status("Repair coverage is unavailable for this vehicle. Choose another vehicle.");
       return;
     }
     if (parentMarketUnverified && result.items.length) {

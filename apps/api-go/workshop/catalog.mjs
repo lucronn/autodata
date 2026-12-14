@@ -8,12 +8,8 @@ export function configurationLabel(item) {
 
 export function selectorLabel(name, item) {
   if (name === 'year') return String(item.year);
-  if (name === 'configuration') {
-    const label = configurationLabel(item);
-    if (item.engine_variant_market_unverified === true) return `${label} · market unverified`;
-    return item.configuration_unresolved === true ? `${label} · unverified` : label;
-  }
-  return item.market_unverified === true ? `${item.name} · market unverified` : item.name;
+  if (name === 'configuration') return configurationLabel(item);
+  return item.name;
 }
 
 const articleSearchWhitespace = /\p{White_Space}+/u;
