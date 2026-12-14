@@ -206,6 +206,7 @@ class DTOFixture:
         self.authenticated = scenario not in {'google-popup-exchange','google-popup-blocked','google-popup-cancelled','google-stale-reauthentication','firebase-memory-persistence','signin-unavailable-local','signin-malformed-config'}
         self.detail_count = self.checkout_count = self.exchange_count = self.prepare_count = self.index_count = 0
         self.images_release = asyncio.Event()
+        self.detail_started = asyncio.Event()
         self.keys, self.checkout_bodies = [], []
         self.renewed = False
         self.prepared = False
@@ -313,19 +314,23 @@ class DTOFixture:
                 assert self.prepared, 'detail polling must follow CSRF prepare'
             state, origin = 'completed','canonical'
             if self.scenario == 'pending-no-content' or self.scenario=='cancel-and-retry' and self.prepare_count==1: state='queued'
-            if self.scenario == 'source-to-canonical' and not self.detail_count: state,origin='running','source'
+            if self.scenario in ('source-to-canonical', 'source-review-change-in-flight') and not self.detail_count:
+                state, origin = 'running', 'source'
             if self.scenario == 'source-rewrite-failure': state,origin='failed','source'
             if self.scenario == 'review-required': state,origin='needs_review','source'
             data = {'article':article(state,origin,self.scenario in {'missing-media','media-renew-coalesced'})}
+            if self.scenario in ('source-to-canonical', 'source-review-change-in-flight') and self.detail_count:
+                if self.scenario == 'source-review-change-in-flight':
+                    self.detail_started.set()
+                    await asyncio.sleep(1)
+                data['article']['document']['blocks'][1]['text'] = 'Keep the terminals apart.'
+            if self.scenario == 'source-media-isolation':
+                data['article']['source_review'].update(json.loads((FIXTURES / 'hostile_source.json').read_text()))
             if self.scenario == 'pending-no-content': data['article'].pop('document')
             if self.scenario == 'withdrawal': status,data = 410, {'error':{'code':'ARTICLE_WITHDRAWN'}}
             if self.scenario == 'session-expired': self.authenticated=False;status,data=401,{'error':{'code':'UNAUTHENTICATED'}}
             if self.scenario == 'media-renew-coalesced' and self.detail_count:
                 for image in data['article']['images']: image['url']=image['url'].replace('expired','renewed')
-        elif path.endswith('/source'):
-            if self.scenario == 'source-review-change-in-flight': await asyncio.sleep(1)
-            hostile=json.loads((FIXTURES/'hostile_source.json').read_text())
-            data={'version':'v1','source':{'available':True,'snapshot_id':REVISION,'version':'v1','content_sha256':'a'*64,'format':'json','url':path+'?source_revision_id='+REVISION},'content':'Stored source',**hostile}
         elif path.startswith('/v1/catalog/images/'):
             if 'renewed' in path:
                 await route.fulfill(status=200,content_type='image/svg+xml',body='<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>'); return
@@ -710,15 +715,22 @@ async def dto_case(browser, origin, name, output, *, diagnostics=None):
                 elif name=='withdrawal': await expect(page.locator('#article-content')).to_be_empty();await assert_text(page,'#activity-text','no longer available')
                 else:
                     await assert_text(page,'#article-content','Disconnect battery');await expect(page.locator('#article-content td').nth(0)).to_have_text('0');await expect(page.locator('#article-content td').nth(1)).to_have_text('false')
-                    if name=='source-to-canonical': await expect(page.locator('#article-kind')).to_have_text('Workshop article')
+                    await expect_consumer_reader(page)
+                    if name == 'source-to-canonical':
+                        await assert_text(page, '#article-content', 'Keep the terminals apart.')
                     if name in {'source-rewrite-failure','review-required'}: await expect(page.locator('#print')).to_be_enabled()
-                    if name in {'source-media-isolation','source-review-change-in-flight'}:
-                        await page.locator('#article-reference summary').click();await page.locator('#source-review-load').click()
-                        if name=='source-review-change-in-flight':
-                            await page.locator('#back').click();await asyncio.sleep(1.1);await expect(page.locator('#source-review-frame')).to_be_empty()
-                        else:
-                            await assert_text(page,'#source-review-frame','<script>');assert await page.evaluate('globalThis.hostileExecuted') is None
-                            assert await page.locator('#source-review-frame img').count()==0
+                    if name == 'source-review-change-in-flight':
+                        await asyncio.wait_for(fixture.detail_started.wait(), timeout=5)
+                        await page.locator('#back').click()
+                        await asyncio.sleep(1.1)
+                        await expect(page.locator('#article-content')).to_be_empty()
+                        await expect(page.locator('#catalog')).to_be_visible()
+                    if name == 'source-media-isolation':
+                        assert await page.evaluate('globalThis.hostileExecuted') is None
+                        await expect(page.locator('#article-content img')).to_have_count(0)
+                        await expect(page.locator('#reader')).not_to_contain_text('Stored source heading')
+                    if name in {'source-media-isolation', 'source-review-change-in-flight'}:
+                        assert not any(row['path'].endswith('/source') for row in fixture.requests)
                     if name=='media-renew-coalesced':
                         await expect(page.locator('#article-content img')).to_have_count(2)
                         original=await page.locator('#article-content h3').first.element_handle()
@@ -1439,11 +1451,7 @@ class APIAssertions(dict):
 async def expect_figure_after_text(figure, text):
     assert await figure.evaluate(
         """(node, text) => {
-            let previous = node.previousElementSibling;
-            while (previous?.classList.contains('source-reference')) {
-                previous = previous.previousElementSibling;
-            }
-            return previous?.textContent.includes(text) === true;
+            return node.previousElementSibling?.textContent.includes(text) === true;
         }""",
         text,
     )
@@ -1474,99 +1482,38 @@ async def expect_linked_pdf(article, *, rewritten=False):
     await expect(figures.last.locator('img')).to_have_js_property('naturalWidth', 128)
 
 
-async def expect_original_figure_continuity(page, context, origin, source_path, expected_bytes, assertions):
+async def expect_consumer_reader(page):
     from playwright.async_api import expect
 
-    # Exercise continuity during a fresh transfer after checking the decoded
-    # Reader figure and its protected response bytes.
-    reader_figure = page.locator('#article-content img[alt="Figure from page 1"]').first
-    await reader_figure.evaluate("image => image.removeAttribute('src')")
-    await expect(reader_figure).to_have_js_property('naturalWidth', 0)
+    await expect(page.locator('#article-content')).to_be_visible()
+    await expect(page.locator(
+        '#open-original, #article-reference, #source-review-frame, #reader .source-reference, '
+        '#reader a[href*="/source"], #reader a[href*="source_revision_id"]'
+    )).to_have_count(0)
+    await expect(page.locator('#reader')).not_to_contain_text(
+        re.compile(r'Stored source|Supplier source|View original|View source|Workshop rewrite|content_sha256', re.I)
+    )
 
-    source = urlsplit(source_path)
-    pinned_query = parse_qs(source.query)
-    [revision] = pinned_query['source_revision_id']
-    assert not source.scheme and not source.netloc
-    assert re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', revision)
-    image_route = re.compile('^' + re.escape(origin) + r'/v1/catalog/images/v2\.[a-zA-Z0-9_-]+$')
-    image_url = asyncio.get_running_loop().create_future()
-    arrived, forward = asyncio.Event(), asyncio.Event()
-    source_reads, figure_requests = [], []
 
-    def record_source(request):
-        target = urlsplit(request.url)
-        if request.url.startswith(origin + '/') and target.path == source.path and request.method == 'GET':
-            source_reads.append((parse_qs(target.query), time.monotonic()))
-
-    async def hold_figure(route):
-        # Resolve the target from the mounted Original, before forwarding any
-        # image it starts. Other images use the existing fixture transport.
-        target = await asyncio.shield(image_url)
-        if route.request.method == 'GET' and route.request.url == target:
-            figure_requests.append(route.request)
-            arrived.set()
-            await forward.wait()
-        await route.fallback()
-
-    await page.route(image_route, hold_figure)
-    page.on('request', record_source)
-    try:
-        await page.locator('#open-original').click()
-        frame = page.locator('#source-review-frame')
-        await expect(frame).to_be_visible()
-        await expect(frame).to_contain_text('Remove the pump.')
-        await expect(frame).to_contain_text('Remove the cover while the ignition is off.')
-        await expect(frame).to_contain_text('Install a new oil seal after the flange is dry.')
-        await expect(page.locator('#source-review-title')).to_be_focused()
-        figure = frame.locator('ol[start="4"] > li[value="9"] table td img[alt="Figure from page 1"]').first
-        await expect(figure).to_have_attribute('src', image_route)
-        url = await figure.get_attribute('src')
-        original = await figure.element_handle()
-        image_url.set_result(url)
-        await figure.evaluate("image => image.closest('figure').scrollIntoView({block: 'nearest'})")
-        await asyncio.wait_for(arrived.wait(), timeout=5)
-        await expect(figure).to_have_js_property('naturalWidth', 0)
-
-        assertions['paid_source_and_actual_s3_image'] = True
-        await api_control(context, origin, 'control/release-model', 'release-model-control')
-        await expect(page.locator('#article-kind')).to_have_text('Workshop article', timeout=15000)
-        published = time.monotonic()
-        await expect(page.locator('#reader')).to_have_attribute('data-reading-original', 'true')
-        await expect(page.locator('#article-content')).to_be_hidden()
-        await expect(frame).to_be_visible()
-        assert await figure.evaluate('(node, original) => node === original', original)
-        assert await figure.get_attribute('src') == url
-        assert await figure.evaluate('image => image.naturalWidth') == 0
-
-        async with page.expect_response(lambda response: response.url == url, timeout=5000) as pending:
-            forwarded = time.monotonic()
-            forward.set()
-        delivered = await pending.value
-        assert delivered.status == 200 and delivered.request is figure_requests[0]
-        await asyncio.wait_for(figure.evaluate('image => image.decode()'), timeout=5)
-        decoded = time.monotonic()
-        body = await delivered.body()
-        assert body == expected_bytes
-        await expect_linked_pdf(frame)
-        assert await figure.evaluate('(node, original) => node === original', original)
-        assert await figure.get_attribute('src') == url
-        assert len(source_reads) == len(figure_requests) == 1
-        assert source_reads[0][0] == pinned_query
-        return url, {
-            'source_request_to_decode_ms': round((decoded - source_reads[0][1]) * 1000),
-            'publication_to_decode_ms': round((decoded - published) * 1000),
-            'forward_to_decode_ms': round((decoded - forwarded) * 1000),
-            'pinned_source_reads': len(source_reads),
-            'original_figure_requests': len(figure_requests),
-            'figure_sha256': hashlib.sha256(body).hexdigest(),
-            'figure_bytes': len(body),
-        }
-    finally:
-        if not image_url.done():
-            image_url.set_result(None)
-        forward.set()
-        page.remove_listener('request', record_source)
-        await page.unroute(image_route, hold_figure)
+async def read_pinned_source(context, origin, configuration, article_id):
+    # Verify the owner's immutable revision via the API, independently of the reader.
+    detail = f'/v1/catalog/vehicles/{configuration}/articles/{article_id}'
+    response = await context.request.get(origin + detail + '?region=US')
+    assert response.status == 200
+    article = (await response.json())['article']
+    assert article['id'] == article_id and article['content_origin'] == 'source'
+    source_path = article['source_review']['url']
+    assert source_path == detail + '/source?source_revision_id=' + article['source_revision_id']
+    response = await api21_get(context, origin + source_path, phase='source-review-http',
+                               headers={'Accept': 'application/json'})
+    assert response.status == 200
+    source = await response.json()
+    assert source['source']['url'] == source_path
+    document = json.dumps(source['document'])
+    for instruction in ('Remove the pump.', 'Remove the cover while the ignition is off.',
+                        'Install a new oil seal after the flange is dry.', 'Tighten the cover bolts to 18 Nm.'):
+        assert instruction in document
+    return source_path, source
 
 
 async def expect_html_table_figure(article):
@@ -1595,7 +1542,7 @@ async def expect_html_list_figure(article):
         f'{figure} > .figure-viewport > img[alt="Shim"]',
     )).to_have_js_property('naturalWidth', 1)
     await expect(article.locator(
-        f'{figure} + .table-scroll > table, {figure} + a.source-reference + .table-scroll > table',
+        f'{figure} + .table-scroll > table',
     )).to_have_count(1)
 
 
@@ -1638,7 +1585,7 @@ async def expect_paid_table_caption_search(page, origin, configuration, article_
     article = page.locator('#article-content')
     if retained is None:
         await links.click()
-        await expect(page.locator('#article-kind')).to_have_text('Workshop article')
+        await expect_consumer_reader(page)
         await expect_html_table_figure(article)
         return
 
@@ -1663,7 +1610,7 @@ async def expect_paid_table_caption_search(page, origin, configuration, article_
         def image_references(view):
             return [{key: value for key, value in image.items() if key != 'url'} for image in view['images']]
         assert image_references(actual) == image_references(retained)
-        await expect(page.locator('#article-kind')).to_have_text('Workshop article')
+        await expect_consumer_reader(page)
         await expect_html_table_figure(article)
         await expect_linked_pdf(article, rewritten=True)
         assert requests == [('GET', detail, {'region': ['US']})]
@@ -1675,11 +1622,7 @@ async def expect_paid_reader_refocus(page, configuration, article_id):
     from playwright.async_api import expect
 
     reader = page.locator('#reader')
-    source = page.locator('#source-review-frame')
-    await page.locator('#article-reference summary').click()
-    await page.locator('#source-review-load').click()
-    await expect(source).to_contain_text('Remove the pump.')
-    await page.locator('#source-review-load').focus()
+    await page.locator('#print').focus()
     detail = f'/v1/catalog/vehicles/{configuration}/articles/{article_id}'
     checks = []
 
@@ -1694,20 +1637,16 @@ async def expect_paid_reader_refocus(page, configuration, article_id):
         async with page.expect_response(lambda reply: urlsplit(reply.url).path == detail) as confirmed:
             assert await page.evaluate("""() => {
                 const view = document.querySelector('#article-content').firstElementChild;
-                const source = document.querySelector('#source-review-frame').firstElementChild;
-                window.checkedWorkshopView = () =>
-                    view === document.querySelector('#article-content').firstElementChild &&
-                    source === document.querySelector('#source-review-frame').firstElementChild;
+                window.checkedWorkshopView = () => view === document.querySelector('#article-content').firstElementChild;
                 window.dispatchEvent(new Event('focus'));
                 return document.querySelector('#reader').hidden && document.body.dataset.printable === 'false';
             }""")
         response = await confirmed.value
         assert response.ok and len(response.headers.get("workshop-reader-session", "")) == 64
         await expect(reader).to_be_visible()
-        await expect(source).to_be_visible()
-        await expect(page.locator('#source-review-load')).to_be_focused()
+        await expect(page.locator('#print')).to_be_focused()
         assert await page.evaluate('window.checkedWorkshopView()')
-        assert sorted(checks) == sorted([('GET', detail), ('GET', detail + '/source')])
+        assert checks == [('GET', detail)]
     finally:
         page.remove_listener('request', record)
 
@@ -1745,7 +1684,7 @@ async def expect_paid_same_index_reopen(page, origin, scope, link, index_url, so
         assert article['id'] == scope['article'] and article['content_origin'] == 'canonical'
         assert article['availability'] == 'available' and article['canonical_revision_id']
         assert article['source_revision_id'] == source_revision
-        await expect(page.locator('#article-kind')).to_have_text('Workshop article')
+        await expect_consumer_reader(page)
         await expect(page.locator('#article-content')).to_contain_text('Take off the pump.')
         figure = page.locator('#article-content figure:has(img[alt="Alignment marks"])')
         await expect_figure_after_text(figure, 'Check the pump alignment marks')
@@ -1767,7 +1706,7 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
     from playwright.async_api import expect
     context=page=None;failure=None;result=None
     transport=APIFixture(origin,name,observations=observations)
-    assertions=APIAssertions(observations);restart_receipt={};warm_receipt={};original_figure_receipt=None
+    assertions=APIAssertions(observations);restart_receipt={};warm_receipt={}
     try:
         if observations:observations.note_lifecycle('setup','context-create','requested')
         context=await browser.new_context(ignore_https_errors=True,viewport={'width':1280,'height':900})
@@ -1923,14 +1862,13 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
             else:
                 first_open = len(transport.requests)
                 await page.goto(route+'&article='+article_id)
-            await expect(page.locator('#article-kind')).to_have_text('Stored source',timeout=15000)
+            article_content = page.locator('#article-content')
+            await expect(article_content).to_contain_text('Inspect the alignment marks before removing the pump.', timeout=15000)
+            await expect_consumer_reader(page)
             if verify_paid_reader_requests:
                 assert {'method': 'POST', 'path': '/v1/catalog/vehicles/{uuid}/articles/{uuid}/prepare'} in transport.requests[first_open:]
-            await expect(page.locator('#activity-text')).to_have_text('Stored source is ready.')
+            await expect(page.locator('#activity-text')).to_have_text('Article ready.')
             await expect(page.locator('#loading-progress')).to_be_hidden()
-            await expect(page.locator('#article-note')).to_have_text('Preparing the Workshop rewrite.')
-            article_content = page.locator('#article-content')
-            await expect(article_content).to_contain_text('Inspect the alignment marks before removing the pump.')
             await expect(article_content).to_contain_text('Remove the pump.')
             await expect(article_content).to_contain_text('Do not run the pump dry.')
             await expect(article_content).to_contain_text('Remove the cover while the ignition is off.')
@@ -1966,39 +1904,18 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
             image_url=await article_content.locator(image_locator).first.get_attribute('src')
             assert urlsplit(image_url).path.startswith('/v1/catalog/images/v2.')
             image=await api21_get(context,image_url,phase='source-image-http');assert image.status==200 and len(await image.body())>0
-            source_path=await page.locator('#source-review-link').get_attribute('href')
-            assert parse_qs(urlsplit(source_path).query).get('source_revision_id')
-            if observations:observations.phase='source-review-http'
+            source_path, source = await read_pinned_source(context, origin, configuration, article_id)
             if linked_pdf:
-                original_image_url, original_figure_receipt = await expect_original_figure_continuity(
-                    page, context, origin, source_path, await image.body(), assertions,
-                )
-                source_frame = page.locator('#source-review-frame')
-                await expect_html_table_figure(source_frame)
-                await expect_html_list_figure(source_frame)
-                await page.locator('#back-to-article').click()
-                await expect(article_content).to_be_visible()
-                await expect(page.locator('#article-title')).to_be_focused()
+                digest = hashlib.sha256(await image.body()).hexdigest()
+                pinned_image = next(item for item in source['images'] if item.get('content_sha256') == digest)
+                assert pinned_image['url'].startswith('/v1/catalog/images/v2.')
+                original_image_url = origin + pinned_image['url']
             else:
-                await expect(page.locator('#article-reference')).to_have_js_property('open', False)
-                await page.locator('#open-original').click()
-                await expect(page.locator('#source-review-frame')).to_contain_text('Remove the pump.')
-                await expect(page.locator('#source-review-frame')).to_contain_text('Remove the cover while the ignition is off.')
-                await expect(page.locator('#source-review-frame')).to_contain_text('Install a new oil seal after the flange is dry.')
-                stored_figure = page.locator(
-                    '#source-review-frame ol[start="4"] > li[value="9"] table td figure img[alt="Drive alignment"]'
-                )
-                await expect(stored_figure).to_have_count(1)
-                await expect(article_content).to_be_hidden()
-                await expect(page.locator('#source-review-title')).to_be_focused()
-                await page.locator('#back-to-article').click()
-                await expect(article_content).to_be_visible()
-                await expect(page.locator('#article-title')).to_be_focused()
-                assertions['paid_source_and_actual_s3_image']=True
-                await api_control(context,origin,'control/release-model','release-model-control')
-            await expect(page.locator('#article-kind')).to_have_text('Workshop article',timeout=15000)
-            await expect(article_content).to_contain_text('This procedure covers pump removal.')
-            await expect(page.locator('#article-note')).to_contain_text('has not been reviewed')
+                assert 'Drive alignment' in json.dumps(source['document'])
+            assertions['paid_source_and_actual_s3_image'] = True
+            await api_control(context, origin, 'control/release-model', 'release-model-control')
+            await expect(article_content).to_contain_text('This procedure covers pump removal.', timeout=15000)
+            await expect_consumer_reader(page)
             await expect(page.locator('#reader-vehicle')).to_contain_text('2.0 L')
             await expect(page.locator('#reader-engine')).to_have_text('US')
             await expect(article_content).to_contain_text('Take off the pump.')
@@ -2023,16 +1940,14 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
             else:
                 await expect(page.locator(nested_figure + " figcaption")).to_have_text("Drive alignment reference")
                 await expect(page.locator(nested_item + " aside")).to_contain_text("Keep the drive seal in place.")
-            await expect(page.locator('#article-content .source-reference').first).to_be_visible()
-            await expect(page.locator('#source-review-frame')).to_be_visible()
-            await expect(page.locator('#source-review-frame')).to_contain_text('Remove the pump.')
+            if linked_pdf:
+                # A protected figure issued before publication must still deliver the same bytes.
+                original_image = await context.request.get(original_image_url)
+                assert original_image.status == 200 and await original_image.body() == await image.body()
             if same_index_reopen:
                 await expect_paid_same_index_reopen(
                     page, origin, scope, link, index_url, source_path, await image.body(),
                 )
-            if linked_pdf and observations:
-                # The later keyboard check deliberately opens Original again.
-                observations.phase = 'warm-before-snapshot'
             warm_before=await api_snapshot(context,origin,'warm-before-snapshot')
             reader_before=(await api_measure(context,origin,'reader-before-measurement'))['image_reads']
             index_before_reader = []
@@ -2041,7 +1956,8 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
                     index_before_reader.append(True)
             if linked_pdf:
                 page.on('request', record_index)
-            await page.reload();await expect(page.locator('#article-kind')).to_have_text('Workshop article')
+            await page.reload()
+            await expect_consumer_reader(page)
             if linked_pdf:
                 page.remove_listener('request', record_index)
                 assert not index_before_reader, 'saved reader requested the article index before rendering'
@@ -2098,11 +2014,7 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
                 finally:
                     await other.close()
                 assertions['linked_pdf_figure_reused_and_private'] = True
-                source_link = page.locator(nested_item + ' table td figure + .source-reference').last
-                await source_link.press('Enter')
-                await expect(source_frame.locator('table td figure').last).to_be_focused()
-                await expect_linked_pdf(source_frame)
-                await page.locator('#back').click()
+                await page.locator('#back').press('Enter')
                 await expect(page.locator('#catalog')).to_be_visible()
                 await expect(page.locator(f'#articles a[href*="article={article_id}"]')).to_be_visible()
                 await expect(page.locator('#catalog-title')).to_be_focused()
@@ -2134,7 +2046,7 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
                 # Sign-in restores the saved reader in place.
                 assert parse_qs(urlsplit(page.url).query).get('article') == [article_id]
                 await api_signin(page)
-                await expect(page.locator('#article-kind')).to_have_text('Workshop article')
+                await expect_consumer_reader(page)
                 await expect(page.locator('#article-content')).to_contain_text('Take off the pump.')
                 await api_control(context,origin,'disable','disable-control')
                 assert (await api21_get(context,image_url,phase='disabled-image-denial',actor='disabled')).status==401
@@ -2185,8 +2097,6 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
         observations.complete_case(name)
         result['observations']=observations.snapshot()
         if observations.primary:result['status']='failed'
-    if result['status']=='passed' and original_figure_receipt is not None:
-        print('WORKSHOP_ORIGINAL_FIGURE_CONTINUITY '+json.dumps(original_figure_receipt, sort_keys=True), flush=True)
     return result
 
 

@@ -432,6 +432,9 @@ class DTOBrowser:
 
 
 class DTOExpectation:
+    async def to_be_visible(self): pass
+    async def to_have_count(self, value): pass
+    async def not_to_contain_text(self, value): pass
     async def to_contain_text(self, value): pass
     async def to_have_text(self, value): pass
 
@@ -1351,6 +1354,22 @@ class API21FakeContext:
         elif phase=='warm-page-http':
             assert path == f'/v1/catalog/vehicles/{smoke.CONFIG}/articles/{smoke.ARTICLE}'
             data={'article':{'content_origin':'canonical'}}
+        elif path == f'/v1/catalog/vehicles/{smoke.CONFIG}/articles/{smoke.ARTICLE}':
+            assert self.signed and self.browser.paid and not self.other
+            data = {'article': {**smoke.article(origin='source'), 'source_revision_id': smoke.REVISION}}
+        elif phase == 'source-review-http':
+            assert kwargs.get('headers') == {'Accept': 'application/json'}
+            assert path == f'/v1/catalog/vehicles/{smoke.CONFIG}/articles/{smoke.ARTICLE}/source'
+            data = {
+                'source': {'url': path + '?source_revision_id=' + smoke.REVISION},
+                'document': {'blocks': [
+                    {'text': 'Remove the pump.'}, {'text': 'Remove the cover while the ignition is off.'},
+                    {'text': 'Install a new oil seal after the flange is dry.'},
+                    {'text': 'Tighten the cover bolts to 18 Nm.'}, {'alt': 'Drive alignment'},
+                ]},
+                'images': [{'url': '/v1/catalog/images/v2.fake-original',
+                            'content_sha256': smoke.hashlib.sha256(b'image-original-bytes').hexdigest()}],
+            }
         elif phase=='warm-pinned-source-http':
             assert kwargs.get('headers') == {'Accept':'application/json'}
             data={'source':{'url':smoke.urlsplit(url).path+'?'+smoke.urlsplit(url).query}}
@@ -1462,18 +1481,12 @@ class API21FakeLocator:
         assert self.selector.endswith('ol[start="4"] > li[value="9"] table td')
         return self.locator('a')
     async def press(self, key):
-        assert key == 'Enter' and self.selector.endswith('table td figure + .source-reference')
-        self.page.emit(
-            'https://127.0.0.1:32001/v1/catalog/vehicles/'+smoke.CONFIG+'/articles/'+smoke.ARTICLE+'/source',
-            {'source':'Remove the pump.'},
-        )
+        assert key == 'Enter' and self.selector == '#back'
     async def click(self,**kwargs):
         context=self.page.context;browser=context.browser
         if self.selector=='#signin':context.signed=True
         elif self.selector=='#signout':context.signed=False
         elif self.selector=='#my-vehicles':self.page.library()
-        elif self.selector in ('#source-review-load', '#open-original'):
-            self.page.emit('https://127.0.0.1:32001/v1/catalog/vehicles/'+smoke.CONFIG+'/articles/'+smoke.ARTICLE+'/source',{'source':'Remove the pump.'})
         elif self.selector in ('#purchase-action','#retry'):
             route=CheckoutRoute()
             [order_id] = smoke.parse_qs(smoke.urlsplit(self.page.url).query).get('order', [''])
@@ -1503,8 +1516,8 @@ class API21FakeLocator:
             {'id':scope['article'],'content_origin':'canonical'},
         ]})
     async def get_attribute(self,name):
-        if name=='src':return 'https://127.0.0.1:32001/v1/catalog/images/v2.fake-capability'
-        return '/v1/catalog/vehicles/'+smoke.CONFIG+'/articles/'+smoke.ARTICLE+'/source?source_revision_id='+smoke.REVISION
+        assert name == 'src'
+        return 'https://127.0.0.1:32001/v1/catalog/images/v2.fake-capability'
     async def evaluate(self, expression, text):
         assert self.selector == '#article-content figure:has(img[alt="Alignment marks"])'
         assert 'previousElementSibling' in expression
@@ -1697,14 +1710,6 @@ class API21ObservationsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(value['results'][0]['observations']['primary_failure'],'source_binding_failed')
 
     async def test_actual_api_case_all_21_scripted_surfaces_retain_phase_matrix(self):
-        async def original_figure_continuity(page, context, origin, source, expected, assertions):
-            # The phase matrix uses scripted surfaces. The actual browser
-            # integration owns the paused request and decode assertions.
-            await page.locator('#open-original').click()
-            assertions['paid_source_and_actual_s3_image'] = True
-            await smoke.api_control(context, origin, 'control/release-model', 'release-model-control')
-            return await page.locator('#source-review-frame img').get_attribute('src'), None
-
         matrix=json.loads((smoke.ROOT/'docs/agents/specs/2026-11-04-workshop-api21-producer-observability.json').read_text())['phase_matrix']
         count=0
         for name in smoke.API_CASES:
@@ -1713,7 +1718,6 @@ class API21ObservationsTests(unittest.IsolatedAsyncioTestCase):
                     binding=self.binding();binding.update(root=name,engine=engine,bank=bank)
                     buffer=smoke.APIObservations(binding);browser=API21FakeBrowser(name,bank)
                     with self.subTest(name=name,engine=engine,bank=bank),TemporaryDirectory() as temp, \
-                            patch.object(smoke,'expect_original_figure_continuity',original_figure_continuity), \
                             patch.dict(sys.modules,{'playwright.async_api':SimpleNamespace(expect=lambda value:value)}):
                         result=await smoke.api_case(browser,'https://127.0.0.1:32001',name,Path(temp),observations=buffer)
                         self.assertEqual(result['status'],'passed',buffer.snapshot())
@@ -1743,14 +1747,14 @@ class API21ObservationsTests(unittest.IsolatedAsyncioTestCase):
             buffer=self.buffer();browser=API21FakeBrowser(name);seen=[]
             def emit(page,url,data,request=None):
                 original(page,url,data,request)
-                if buffer.phase in ('source-page-http','source-review-http','warm-page-http'):
+                if buffer.phase == 'source-page-http':
                     seen.append(buffer.phase)
                     original(page,'https://127.0.0.1:32001/v1/catalog/images/v2.automatic',b'actual automatic image bytes')
             with self.subTest(name=name),TemporaryDirectory() as temp, \
                     patch.dict(sys.modules,{'playwright.async_api':SimpleNamespace(expect=lambda value:value)}),patch.object(API21FakePage,'emit',emit):
                 result=await smoke.api_case(browser,'https://127.0.0.1:32001',name,Path(temp),observations=buffer)
             self.assertEqual(result['status'],'passed',buffer.primary)
-            self.assertEqual(set(seen),{'source-page-http','source-review-http'})
+            self.assertEqual(set(seen), {'source-page-http'})
             images=[e['phase'] for e in buffer.events if e['payload']['kind']=='http' and e['payload']['route_template']=='/v1/catalog/images/{capability}']
             self.assertEqual(images[:2],['source-image-http','warm-image-http'])
 
