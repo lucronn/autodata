@@ -111,6 +111,7 @@ if (params.get('sample') === '1' && !wantsDemo) {
       initialReaderRequest: pickerStartup?.retainedReader,
       testCheckout: wantsDemo ? undefined : modeRequest.then(mode => mode.testCheckout === true),
       initialDemoIndex: openDemo ? demoIndex : null,
+      publicAccess: wantsDemo ? null : modeRequest.then(mode => mode.openDemo === true),
     });
   }
 }

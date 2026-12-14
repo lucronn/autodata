@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { publicArticleCount } from './workshop/public-manuals.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -83,7 +84,8 @@ test('entry starts matching stored reads and the saved selector consumes them on
   assert.equal(calls.at(-1).path, '/workshop/demo-mode.json');
   assert.deepEqual(await restored.reads.configuration, { items: [{ path: savedPaths[3] }] });
   restored.abort();
-  assert.ok(calls.slice(0, -1).every(({ options }) => options.signal.aborted));
+  assert.equal(calls[0].options.signal.aborted, false, 'the shared year list survives a selection change');
+  assert.ok(calls.slice(1, -1).every(({ options }) => options.signal.aborted));
 });
 
 test('the picker restores the complete entry snapshot and fetches when no usable snapshot exists', async () => {
@@ -446,7 +448,7 @@ test('a confirmed public demo link starts the exact detail without reading the i
   const detailPath = `${base}/${article}?region=US&demo=1`;
   assert.deepEqual(calls.map(({ path }) => path), [detailPath]);
   assert.equal(context.workshopDemoIndex.detail.path, detailPath);
-  assert.equal(calls[0].options.headers.Prefer, 'workshop-short-publication-check, workshop-demo-fitment');
+  assert.equal(calls[0].options.headers.Prefer, 'workshop-short-publication-check, workshop-demo-fitment, workshop-preload-lead-image');
   assert.equal(calls[0].options.cache, 'no-store');
   context.workshopDemoIndex.abort();
   assert.ok(calls.every(({ options }) => options.signal.aborted));
@@ -478,7 +480,7 @@ test('real demo uses the ordinary app only in test mode; sample stays separate',
     const main = { hidden: false };
     const nav = { hidden: false };
     await runInNewContext(`(async () => { ${bootstrapCode} })()`, {
-      AbortSignal, URL, URLSearchParams, location: { search }, document: {
+      AbortSignal, URL, URLSearchParams, Event, dispatchEvent() {}, location: { search }, document: {
         documentElement: { dataset: {} },
         createElement: tag => ({ tag }),
         head: { append: element => preload.push(element) },
@@ -530,7 +532,7 @@ test('real demo request fails closed on unavailable or malformed mode signal', a
     const nodes = new Map(['test-banner', 'open-demo-banner', 'test-unavailable'].map(id => [id, { hidden: true }]));
     const main = { hidden: false };
     await runInNewContext(`(async () => { ${bootstrapCode} })()`, {
-      AbortSignal, URLSearchParams, location: { search: '?demo=1' },
+      AbortSignal, URLSearchParams, Event, dispatchEvent() {}, location: { search: '?demo=1' },
       document: { documentElement: { dataset: {} }, getElementById: id => nodes.get(id), querySelector: () => main },
       fetch: response, loadModule: async path => loaded.push(path),
     });
@@ -587,6 +589,26 @@ test('regular startup opens the app with the first reads while checkout mode is 
   await started;
   assert.equal(await modeConfirmation, true);
 });
+test('public previews count only readable rows for the exact selection and omit cookies', async t => {
+  const scope = { configuration_id: 'c54c88f0-5d0a-5f45-979b-6804a08bad1f', region: 'US' };
+  const configuration = { id: scope.configuration_id, region: scope.region };
+  const items = [
+    { id: '1cae3450-955a-5807-b72f-91010d396008', availability: 'available' },
+    { id: '2cae3450-955a-5807-b72f-91010d396008', availability: 'pending' },
+  ];
+  const read = t.mock.method(globalThis, 'fetch', async (path, init) => {
+    assert.equal(path, `/v1/catalog/vehicles/${scope.configuration_id}/articles?region=US&demo=1`);
+    assert.equal(init.headers.Prefer, 'workshop-demo-readable-index');
+    assert.equal(init.credentials, 'omit');
+    return Response.json({ configuration, items, indexed_count: 500 });
+  });
+  assert.equal(await publicArticleCount(scope), 1);
+  configuration.region = 'CA';
+  assert.equal(await publicArticleCount(scope), null);
+  assert.equal(await publicArticleCount({ ...scope, configuration_id: 'invalid' }), null);
+  assert.equal(read.mock.callCount(), 2);
+});
+
 test('open demo handshake loads the real app without test checkout UI', async () => {
   const loaded = [];
   const nodes = new Map(['test-banner', 'open-demo-banner', 'test-unavailable'].map(id => [id, { hidden: true }]));
