@@ -13,8 +13,8 @@ flowchart LR
   B1[Bankone service\nlucronn/bankone]
   B2[Banktwo service\nlucronn/banktwo]
   P[AutoData persistence\nsnapshots, normalized data, jobs]
-  AD -->|HTTPS /v1| B1
-  AD -->|HTTPS /v1| B2
+  AD -->|Source Connector v1| B1
+  AD -->|Source Connector v1| B2
   B1 -. implements .-> C
   B2 -. implements .-> C
   AD --> P
@@ -36,16 +36,14 @@ the contract is not a runtime service.
 | AutoData catalog callers | `workers/ingestion-python/src/autodata_ingestion/catalog_service.py`, `catalog_sync.py`, `catalog_years.py` |
 | AutoData bank batch execution and tooling | `workers/ingestion-python/src/autodata_ingestion/bankone_batch.py` (canonical aliases `BankBatch`, `execute_bank_batch`, `build_bank_batch_plan`), `scripts/dev/ingest_bankone_service.py`, `scripts/dev/ingest_bankone_batch.py`, `scripts/dev/ingest_banktwo_service.py` |
 | AutoData generic fetch-job store and additive import | `workers/ingestion-python/src/autodata_ingestion/source_job_persistence.py`, `db/migrations/036_source_fetch_jobs.sql` |
-| AutoData runtime origin defaults | `.env.example`, `infra/compose/compose.yaml`, `infra/k8s/base.yaml` |
+| AutoData runtime base URL defaults | `.env.example`, `infra/compose/compose.yaml`, `infra/k8s/base.yaml` |
 | Bankone source API and deployment | Independent repository [`lucronn/bankone`](https://github.com/lucronn/bankone); its checkout is not part of this AutoData tree |
 | Banktwo source API and deployment | Independent repository [`lucronn/banktwo`](https://github.com/lucronn/banktwo); its checkout is not part of this AutoData tree |
 
 The contract defines `GET /v1/capabilities`, `GET /v1/catalog/{scope}`,
 `POST /v1/vehicle-resolutions`, vehicle-scoped article list/search, and
 `GET /v1/resources/{opaqueRef}`. Its probes are `/healthz` and `/readyz`.
-The OpenAPI document defines these paths; their live availability has not been
-verified in this worktree.
-
+Append each path to the connector's full base URL.
 
 ## AutoData repository boundary
 
@@ -54,8 +52,8 @@ contexts. The historical `services/autodbtwo` submodule path is removed. Local
 clones of [`lucronn/bankone`](https://github.com/lucronn/bankone) or
 [`lucronn/banktwo`](https://github.com/lucronn/banktwo) may exist beside this
 repository for operator convenience, but they are not required to build, test,
-or run AutoData. AutoData reaches each bank only through configured
-`BANKONE_BASE_URL` / `BANKTWO_BASE_URL` HTTPS origins.
+or run AutoData. AutoData reaches each bank through its configured
+`BANKONE_BASE_URL` or `BANKTWO_BASE_URL`.
 
 Tracked in [Issue #132](https://github.com/lucronn/autodata/issues/132) and
 [Project #8](https://github.com/users/lucronn/projects/8).
@@ -86,22 +84,13 @@ credentials.
 
 ## Local configuration and live status
 
-The AutoData defaults are `https://bankone.cars.tk` and
-`https://banktwo.cars.tk`, configured independently with `BANKONE_BASE_URL` and
+The public defaults are `https://cars.tk/bankone` and
+`https://cars.tk/banktwo`, configured independently with `BANKONE_BASE_URL` and
 `BANKTWO_BASE_URL`. Compose passes both values to ingestion services, Kubernetes
 sets both values in its ConfigMap, and `.env.example` documents the defaults.
-The client can also read `BANKONE_API_TOKEN` and `BANKTWO_API_TOKEN` from its
-environment when an origin requires bearer authentication; no token values are
-committed in the example configuration.
-
-These are configured origins, not proof of live domains. As of this document's
-local repository inspection, production DNS ownership, Vercel domain
-attachments, TLS, deployed health/readiness, connector authentication, release,
-and independent Bankone/Banktwo canaries remain **pending**. No production
-deployment or live canary is claimed here. The old `cars.tk/bankone` and
-`cars.tk/banktwo` shared-path arrangement and Banktwo-owned Bankone rewrite are
-not the current target topology; do not infer that the apex or either subdomain
-is attached to a particular project.
+Nginx routes each prefix to the corresponding service on the VPS. The ingestion
+workers on that host connect over loopback. Each bank requires its own API key
+for `/v1` calls.
 
 See the [design spec](../superpowers/specs/2026-10-08-independent-bank-connectors-design.md),
 [implementation plan](../superpowers/plans/2026-10-08-independent-bank-connectors.md),

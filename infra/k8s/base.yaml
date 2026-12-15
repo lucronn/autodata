@@ -24,8 +24,8 @@ data:
   AUTODATA_DEEP_CONSUMER_DURABLE: autodata-deep-sections
   AUTODATA_DEEP_CONSUMER_MAX_DELIVERIES: "3"
   AUTODATA_SOURCE_BUCKET: autodata-sources
-  BANKONE_BASE_URL: https://bankone.cars.tk
-  BANKTWO_BASE_URL: https://banktwo.cars.tk
+  BANKONE_BASE_URL: https://cars.tk/bankone
+  BANKTWO_BASE_URL: https://cars.tk/banktwo
   AUTODATA_INGESTION_URL: http://autodata-ingestion-http:8081
   AUTODATA_INGESTION_HTTP_ADDR: ":8081"
   AUTODATA_SOURCE_REGION: US

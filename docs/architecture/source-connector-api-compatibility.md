@@ -62,21 +62,17 @@ database keys and migration names retain their original spellings; this is
 compatibility behavior, not evidence that the current services are named
 AutoDBone or AutoDBtwo.
 
-AutoData reads `BANKONE_BASE_URL` and `BANKTWO_BASE_URL` independently. Local
-Compose defaults and Kubernetes config point to `https://bankone.cars.tk` and
-`https://banktwo.cars.tk`; `.env.example` shows the same origins. Optional
-`BANKONE_API_TOKEN` and `BANKTWO_API_TOKEN` values are read from the runtime
-environment. No example token is checked in. A configured URL or token does
-not establish that the domain, authentication policy, or remote API is live.
+AutoData reads `BANKONE_BASE_URL` and `BANKTWO_BASE_URL` independently.
+Compose, Kubernetes, and `.env.example` default to `https://cars.tk/bankone`
+and `https://cars.tk/banktwo`. Append each route in the table above to the
+full base URL so the request includes the bank prefix. Each service validates
+its own bearer keys. The client reads `AUTODATA_BANKONE_API_KEY` and
+`AUTODATA_BANKTWO_API_KEY` from the runtime environment, with
+`BANKONE_API_TOKEN` and `BANKTWO_API_TOKEN` as the respective fallbacks.
 
-The contract's corresponding source implementations are in the independent
-[`lucronn/bankone`](https://github.com/lucronn/bankone) and
-[`lucronn/banktwo`](https://github.com/lucronn/banktwo) repositories. They do
-not live under an AutoDBone/AutoDBtwo path in this repository. AutoData no longer
-uses a Git submodule or builds either bank as a Compose service. Live DNS,
-Vercel ownership, TLS, auth, deployment, canary, and release verification remain
-pending; contract and local configuration inspection do not prove live service
-compatibility.
+Each bank has its own repository and deployment. AutoData Compose connects
+to the running services over HTTP or HTTPS.
+[Bankone source](https://github.com/lucronn/bankone) · [Banktwo source](https://github.com/lucronn/banktwo)
 
 ## AutoData persistence boundary
 

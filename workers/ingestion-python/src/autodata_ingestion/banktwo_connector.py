@@ -13,6 +13,7 @@ from typing import Any, Mapping
 
 from .article_document import ConnectorArticleLink, ConnectorBankoneGraphic, ConnectorDocumentEmbed, list_number
 from .source_connector_client import (
+    DEFAULT_BANK_BASE_URLS,
     SourceConnectorClient,
     SourceConnectorError,
     SourceEnvelopeV1,
@@ -1218,7 +1219,7 @@ class BanktwoConnector:
         elif opener is None and base_url is None:
             self.client = source_connector_registry(include_defaults=True)["banktwo"]
         else:
-            configured = os.getenv("BANKTWO_BASE_URL", "https://banktwo.cars.tk")
+            configured = os.getenv("BANKTWO_BASE_URL", DEFAULT_BANK_BASE_URLS["banktwo"])
             self.client = SourceConnectorClient(
                 base_url or configured,
                 token=source_connector_token("banktwo"),

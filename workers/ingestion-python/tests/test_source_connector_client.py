@@ -250,7 +250,7 @@ class SourceConnectorClientTests(unittest.TestCase):
             registry = source_connector_registry(include_defaults=True)
         for provider, client in registry.items():
             def capture(request, timeout, provider=provider):
-                self.assertEqual(request.host, f"{provider}.cars.tk")
+                self.assertEqual(request.full_url, f"https://cars.tk/{provider}/v1/capabilities")
                 expected = "managed-one-test" if provider == "bankone" else "managed-two-test"
                 self.assertEqual(request.get_header("Authorization"), f"Bearer {expected}")
                 return _Response(_envelope(provider, capabilities=["catalog"]), url=request.full_url)
@@ -278,6 +278,14 @@ class SourceConnectorClientTests(unittest.TestCase):
         with patch.dict("os.environ", {"AUTODATA_BANKTWO_API_KEY": "managed-two-test"}, clear=True):
             connector = BanktwoConnector("http://127.0.0.1:4202", opener=capture)
         self.assertEqual(connector.client.capabilities().provider, "banktwo")
+
+    def test_public_bank_routes_are_bound_to_the_requested_provider(self):
+        client = SourceConnectorClient("https://cars.tk/banktwo/")
+        self.assertEqual(client.provider, "banktwo")
+        self.assertEqual(client.base_url, "https://cars.tk/banktwo")
+        for base in ("https://cars.tk/banktwo", "https://cars.tk/bankone/v1", "https://other.test/bankone"):
+            with self.subTest(base=base), self.assertRaises(ValueError):
+                SourceConnectorClient(base, provider="bankone")
 
     def test_registry_uses_separate_origins_and_tokens(self):
         env = {
