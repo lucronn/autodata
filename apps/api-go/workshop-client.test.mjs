@@ -9292,19 +9292,61 @@ test('Buick Envision offers only eligible engines from the matching truck model 
     signal: new AbortController().signal, onChoices: rows => choices.push(...rows),
     async request(path) {
       requests.push(path);
-      const items = path === base + '?region=US'
+      const items = path === base + '?region=US&stored_only=1'
         ? [{ id: 'envision-awd' }, { id: 'envista' }]
         : [...ineligible, engine, engine];
-      return { items, complete: true };
+      return { items, complete: false, hydrating: false };
     },
   });
-  assert.deepEqual(requests, [base + '?region=US', base + '/envision-awd/configurations?region=US']);
+  assert.deepEqual(requests, [base + '?region=US&stored_only=1', base + '/envision-awd/configurations?region=US&stored_only=1']);
   assert.deepEqual(choices, [{ ...engine, selector: { year: '2024', make: 'buick-truck', model: 'envision-awd' } }]);
   const option = selectorOptionsHarness().context.pickerChoice('configuration', choices[0]);
   assert.equal(option.value, engine.id);
   assert.equal(option.disabled, false);
   assert.match(option.label, /2\.0 L/);
   assert.match(option.label, /AWD/);
+});
+
+test('only missing models and unresolved engines schedule additional supplier work', async () => {
+  const base = '/v1/catalog/years/2022/makes/cadillac-truck/models';
+  const engines = base + '/xt4-awd/configurations?region=US';
+  const requests = [], choices = [];
+  const row = {
+    id: routeConfiguration, year: 2022, region: 'US', make: 'Cadillac Truck', model: 'XT4 AWD',
+    engine: '2.0', complete: true,
+  };
+  await loadModelVariants({ year: '2022', make: 'cadillac', model: 'xt4' }, {
+    makes: [{ id: 'cadillac-truck' }], models: [{ id: 'xt4' }],
+    signal: new AbortController().signal, onChoices: items => choices.push(...items),
+    async request(path) {
+      requests.push(path);
+      if (path === base + '?region=US&stored_only=1') return { items: [{ id: 'xt6-awd' }], complete: false };
+      if (path === base + '?region=US') return { items: [{ id: 'xt4-awd' }], complete: false };
+      if (path === engines + '&stored_only=1') return { items: [{ ...row, configuration_unresolved: true }], complete: false };
+      return { items: [row], complete: true };
+    },
+  });
+  assert.deepEqual(requests, [base + '?region=US&stored_only=1', base + '?region=US', engines + '&stored_only=1', engines]);
+  assert.deepEqual(choices.map(item => item.id), [row.id]);
+});
+
+test('an active variant lookup shares the existing work until its engine arrives', async () => {
+  const requests = [], choices = [];
+  await loadModelVariants({ year: '2015', make: 'cadillac', model: 'ats' }, {
+    makes: [{ id: 'cadillac' }], models: [{ id: 'ats-sedan-rwd' }],
+    signal: new AbortController().signal, onChoices: items => choices.push(...items),
+    async request(path) {
+      requests.push(path);
+      if (requests.length === 1) return { items: [], hydrating: true, complete: false };
+      return { items: [{
+        id: routeConfiguration, year: 2015, make: 'Cadillac', model: 'ATS Sedan RWD',
+        region: 'US', engine: '2.5', complete: true,
+      }], complete: true };
+    },
+  });
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(path => path.endsWith('&stored_only=1')));
+  assert.deepEqual(choices.map(item => item.id), [routeConfiguration]);
 });
 
 test('Cadillac ATS keeps coupe and sedan drives distinct without including other model lines', async () => {
@@ -9326,7 +9368,7 @@ test('Cadillac ATS keeps coupe and sedan drives distinct without including other
   });
   const expected = ['ats-coupe-rwd', 'ats-sedan-awd'];
   assert.deepEqual(requests.sort(), expected.map(id =>
-    `/v1/catalog/years/2015/makes/cadillac/models/${id}/configurations?region=US`));
+    `/v1/catalog/years/2015/makes/cadillac/models/${id}/configurations?region=US&stored_only=1`));
   assert.deepEqual(choices.map(row => row.selector.model).sort(), expected);
 });
 
@@ -9340,7 +9382,7 @@ test('an unresolved sibling still allows a separately labelled Escalade drive fr
       if (path.includes('/cadillac/')) {
         return { items: [{ configuration_unresolved: true }], complete: true };
       }
-      if (path.endsWith('/models?region=US')) {
+      if (path.endsWith('/models?region=US&stored_only=1')) {
         return { items: ['escalade-awd', 'escalade-esv-awd', 'escalade-rwd'].map(id => ({ id })), complete: true };
       }
       return { items: [{
@@ -9388,7 +9430,7 @@ test('changing vehicles discards a late Ford F-150 engine and skips Raptor and F
     signal: controller.signal, onChoices: rows => choices.push(...rows),
     async request(path) {
       requests.push(path);
-      if (path === base + '?region=US') {
+      if (path === base + '?region=US&stored_only=1') {
         const items = ['f-150-4wd', 'f-150-4wd-raptor', 'f-250-4wd'].map(id => ({ id }));
         return { items, complete: true };
       }
@@ -9402,7 +9444,7 @@ test('changing vehicles discards a late Ford F-150 engine and skips Raptor and F
     model: 'F-150 4WD', engine: '3.5', complete: true,
   }], complete: true });
   await loading;
-  assert.deepEqual(requests, [base + '?region=US', base + '/f-150-4wd/configurations?region=US']);
+  assert.deepEqual(requests, [base + '?region=US&stored_only=1', base + '/f-150-4wd/configurations?region=US&stored_only=1']);
   assert.deepEqual(choices, []);
 });
 

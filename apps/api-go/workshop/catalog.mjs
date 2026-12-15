@@ -905,20 +905,24 @@ export async function loadModelVariants(selection, {
   const choices = new Set();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
 
-  // One scheduling read per exact scope. Subsequent reads only observe existing work.
+  // A supplier can leave a scope incomplete even when its peer already
+  // supplied the requested model or engine. Schedule only genuine misses.
   async function read(name, target, update) {
     const path = vehicleSelectorPath(name, target);
-    if (storedOnly) {
-      const data = await requestStoredSelector(path, { signal: deadline }, request);
-      if (!deadline.aborted) update(data.items);
+    const options = { signal: deadline };
+    const saved = await requestStoredSelector(path, options, request);
+    deadline.throwIfAborted();
+    if (storedOnly || saved.complete) {
+      update(saved.items);
       return;
     }
+    const active = saved.hydrating || saved.discovering;
+    if (!active && update(saved.items)) return;
     let first = true;
-    await readCollection(timeout => {
-      const options = { signal: deadline, timeout };
+    await readCollection(() => {
       if (!first) return requestStoredSelector(path, options, request);
       first = false;
-      return request(path, options);
+      return active ? saved : request(path, options);
     }, {
       signal: deadline, interval: 400, attempts: 16,
       onUpdate: data => update(data.items),
@@ -926,8 +930,10 @@ export async function loadModelVariants(selection, {
   }
   function queueModels(makeId, items) {
     if (deadline.aborted) return;
+    let matched = false;
     for (const item of items) {
       if (!modelVariant(model, item.id) || (makeId === make && item.id === model)) continue;
+      matched = true;
       const key = makeId + '/' + item.id;
       if (lookups.has(key) || lookups.size >= 6) continue;
       const target = { year, make: makeId, model: item.id };
@@ -942,10 +948,12 @@ export async function loadModelVariants(selection, {
           added.push({ ...row, selector: target });
         }
         if (added.length) onChoices(added);
+        return added.length > 0;
       });
       // An unavailable sibling must not cancel the other exact lookups.
       lookups.set(key, lookup.catch(() => null));
     }
+    return matched;
   }
 
   queueModels(make, models);
