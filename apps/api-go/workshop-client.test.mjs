@@ -32,6 +32,9 @@ function runInNewContext(code, context) {
   context.paidOrder ??= null;
   context.articleIndexOrigin ??= null;
   context.articlePage ??= 0;
+  context.articleCategory ??= '';
+  context.articleCategories ??= [];
+  context.indexCategory ??= '';
   context.articleIndexPagePreferences ??= paidPagePreferences;
   context.indexPage ??= null;
   context.pendingIndexPage ??= null;
@@ -5866,6 +5869,116 @@ test('a saved search on a settled partial index loads the full index only when c
   }
 });
 
+test('article category controls filter the readable demo and search matches together', async () => {
+  const brakes = { id: 'a', title: 'Brake pads', availability: 'available', category: 'brakes' };
+  const engine = { id: 'b', title: 'Oil pump', availability: 'available', category: 'engine' };
+  const unavailable = { ...engine, id: 'c', availability: 'unavailable' };
+  const categories = [{ id: 'brakes', label: 'Brakes', count: 1 }, { id: 'engine', label: 'Engine', count: 1 }];
+  const h = articleIndexHarness([
+    { ...indexResponse('completed', { complete: true, items: [brakes, engine, unavailable] }), categories },
+    indexResponse('completed', { complete: true, items: [engine, unavailable] }),
+  ], { openDemo: true });
+  await h.load();
+  const buttons = h.$('category-list').children;
+  const select = h.$('article-category');
+  const rows = h.$('articles').firstElementChild;
+  assert.deepEqual(select.children.map(option => option.textContent), ['All articles (2)', 'Brakes (1)', 'Engine (1)']);
+  buttons[1].events.click();
+  assert.equal(select.value, 'brakes');
+  assert.equal(buttons[1].getAttribute('aria-pressed'), 'true');
+  assert.equal(rows.children.length, 1);
+  assert.equal(rows.firstElementChild.firstElementChild.children[1].firstElementChild.textContent, 'Brakes');
+  assert.equal(h.requests.length, 1);
+  h.$('search').value = 'oil';
+  h.$('search').events.input();
+  await new Promise(setImmediate);
+  assert.equal(rows.children.length, 0);
+  assert.match(h.$('no-results').textContent, /All articles/);
+  assert.deepEqual(select.children.map(option => option.textContent), ['All articles (1)', 'Brakes (0)', 'Engine (1)']);
+  select.value = 'engine';
+  select.events.change();
+  assert.equal(rows.firstElementChild.dataset.articleId, engine.id);
+  assert.equal(rows.children.length, 1);
+  assert.equal(h.requests.length, 2);
+  h.context.invalidate();
+  assert.equal(h.context.articleCategory, '');
+  assert.equal(h.$('category-list').children.length, 0);
+  assert.equal(select.children.length, 0);
+  assert.equal(h.$('article-categories').hidden, true);
+});
+
+test('article categories use the whole paid index before paging and restore after search', async () => {
+  const descriptors = pageFixtureArticles.map((article, i) => ({ ...article, category: i < 102 ? 'engine' : 'brakes' }));
+  const brakes = descriptors.slice(102);
+  const categories = [{ id: 'brakes', label: 'Brakes', count: 103 }, { id: 'engine', label: 'Engine', count: 102 }];
+  const page = (offset, items) => ({ ...pagedIndexResponse(offset, { descriptors: items }), categories });
+  const h = articleIndexHarness([
+    page(0, descriptors), page(0, brakes), page(100, brakes),
+    indexResponse('completed', { complete: true, items: [descriptors[0], brakes[0]] }),
+    page(0, descriptors.slice(0, 102)), page(0, descriptors),
+  ]);
+  h.context.vehicle = { id: scope.configuration_id, region: scope.region };
+  await h.load();
+  const rows = h.$('articles').firstElementChild;
+  assert.equal(h.$('article-category').children[1].textContent, 'Brakes (103)');
+  await h.context.chooseArticleCategory('brakes');
+  assert.equal(h.requests[1].path.split('?')[1], 'category=brakes&region=US');
+  assert.equal(h.$('article-page-range').textContent, '1–100 of 103');
+  assert.equal(rows.firstElementChild.dataset.articleId, brakes[0].id);
+  await h.context.moveArticlePage(1);
+  assert.equal(h.requests[2].path.split('?')[1], 'offset=100&category=brakes&region=US');
+  assert.equal(rows.children.length, 3);
+  h.$('search').value = 'service';
+  h.$('search').events.input();
+  await new Promise(setImmediate);
+  assert.equal(rows.firstElementChild.dataset.articleId, brakes[0].id);
+  await h.context.chooseArticleCategory('engine');
+  assert.equal(rows.firstElementChild.dataset.articleId, descriptors[0].id);
+  h.$('search').value = '';
+  h.$('search').events.input();
+  await new Promise(setImmediate);
+  assert.equal(h.requests[4].path.split('?')[1], 'category=engine&region=US');
+  assert.equal(h.$('article-page-range').textContent, '1–100 of 102');
+  await h.context.chooseArticleCategory('');
+  assert.equal(h.requests[5].path.split('?')[1], 'region=US');
+  assert.equal(h.$('article-page-range').textContent, '1–100 of 205');
+});
+
+test('a saved article category skips the unfiltered bundle and ignores a superseded category read', async () => {
+  const configuration = { id: 'B', region: 'US' };
+  const stale = deferredAuthOperation();
+  const categories = [{ id: 'brakes', label: 'Brakes', count: 1 }, { id: 'engine', label: 'Engine', count: 1 }];
+  const response = (category) => ({
+    ...indexResponse('completed', { complete: true, items: [{ id: category, title: category, category }] }),
+    configuration, categories,
+  });
+  const h = articleIndexHarness([response('brakes'), () => stale.promise, response('brakes')]);
+  h.context.articleCategory = 'brakes';
+  await h.context.loadArticles(h.navigation.next(), '', { firstIndex: { value: response('engine') } });
+  assert.equal(h.requests[0].path.split('?')[1], 'category=brakes&region=US');
+  const pending = h.context.chooseArticleCategory('engine');
+  await h.context.chooseArticleCategory('brakes');
+  stale.resolve(response('engine'));
+  await pending;
+  assert.equal(h.requests[1].signal.aborted, true);
+  assert.equal(h.$('article-category').value, 'brakes');
+  assert.equal(h.$('articles').firstElementChild.firstElementChild.dataset.articleId, 'brakes');
+});
+
+test('an unavailable category read discards the previous protected index', async () => {
+  const h = articleIndexHarness([
+    { ...pagedIndexResponse(0), categories: [{ id: 'engine', label: 'Engine', count: 205 }] },
+    () => Promise.reject(new CatalogRequestError('Vehicle unavailable', { status: 404 })),
+  ]);
+  h.context.vehicle = { id: scope.configuration_id, region: scope.region };
+  await h.load();
+  await h.context.chooseArticleCategory('engine');
+  assert.equal(h.context.access, 'unknown');
+  assert.equal(h.context.articles.length, 0);
+  assert.equal(h.$('article-categories').hidden, true);
+  assert.equal(h.shown.at(-1), 'welcome');
+});
+
 test('open demo requests the real index and shows only readable articles', async () => {
   const ready = { id: 'ready', title: 'Stored procedure', availability: 'available' };
   const waiting = { id: 'waiting', title: 'Index only', availability: 'unavailable' };
@@ -7320,6 +7433,7 @@ function articleMediaHarness(overrides = {}) {
   const body = new ArticleMediaNode('body'), nodes = new Map();
   const ids = ['articles', 'article-content', 'library-items',
     'article-title', 'catalog-count', 'article-pages', 'article-page-range', 'article-prev', 'article-next',
+    'article-categories', 'category-list', 'article-category',
     'print', 'print-status',
     'welcome', 'reader', 'catalog', 'library', 'reader-vehicle', 'reader-engine', 'purchase', 'purchase-selection',
     'article-kind', 'article-limits', 'check-order',
@@ -9305,6 +9419,70 @@ test('Buick Envision offers only eligible engines from the matching truck model 
   assert.equal(option.disabled, false);
   assert.match(option.label, /2\.0 L/);
   assert.match(option.label, /AWD/);
+});
+
+test('2022 Defender V8 trims replace unresolved options with the exact wheelbase and P525 configuration', async () => {
+  const vehicles = [
+    { wheelbase: '110', id: '998fb0f9-4ba8-5d44-8c44-164569bc4471' },
+    { wheelbase: '90', id: 'be8f9e4d-6b1a-526a-9601-b4bea7dad556' },
+  ];
+  for (const { wheelbase, id } of vehicles) {
+    const canonical = `defender-${wheelbase}-p525-l663`;
+    const engine = {
+      id, year: 2022, make: 'Land Rover', model: `Defender ${wheelbase} P525 L663`,
+      engine: '5.0', region: 'US', complete: true,
+    };
+    for (const carpathian of [true, false]) {
+      const model = `defender-${wheelbase}-v8` + (carpathian ? '-carpathian-edition' : '');
+      const h = selectorOptionsHarness(path => {
+        const placeholder = { id: 'unresolved', complete: true, configuration_unresolved: true };
+        return { items: [path === '/choices' ? placeholder : engine], complete: true };
+      });
+      h.$('year').value = '2022';
+      h.$('make').value = 'land-rover';
+      h.$('model').value = model;
+      h.context.rows.make = [{ id: 'land-rover' }];
+      h.context.rows.model = [model, 'defender-110-p525-l663', 'defender-90-p525-l663',
+        `defender-${wheelbase}-p300-l663`, `defender-${wheelbase}-p400-l663`].map(id => ({ id }));
+      await h.load();
+      assert.deepEqual(h.requests, ['/choices',
+        `/v1/catalog/years/2022/makes/land-rover/models/${canonical}/configurations?region=US&stored_only=1`]);
+      const picker = h.$('configuration');
+      assert.equal(picker.disabled, false);
+      assert.equal(picker.options.length, 1);
+      assert.equal(picker.options[0].value, id);
+      assert.equal(picker.options[0].disabled, false);
+      const trim = carpathian ? ' / Carpathian Edition' : '';
+      assert.equal(picker.options[0].text, `5.0 L V8${trim} · ${engine.model}`);
+      assert.deepEqual(h.context.rows.configuration[0].selector, { year: '2022', make: 'land-rover', model: canonical });
+    }
+  }
+});
+
+test('2022 Defender V8 rejects mismatched P525 engines and limits the alias to the verified year and trim', async () => {
+  const selection = { year: '2022', make: 'land-rover', model: 'defender-110-v8-carpathian-edition' };
+  const engine = {
+    year: 2022, make: 'Land Rover', model: 'Defender 110 P525 L663', engine: '5.0', region: 'US', complete: true,
+  };
+  const items = [
+    { engine: '3.0' }, { engine_variant: 'V6' }, { model: 'Defender 90 P525 L663' },
+    { model: 'Defender 110 P400 L663' }, { year: 2023 }, { region: 'CA' }, { configuration_unresolved: true },
+  ].map((mismatch, index) => ({ ...engine, id: `mismatch-${index}`, ...mismatch }));
+  const requests = [], choices = [];
+  for (const change of [{}, { year: '2023' }, { model: 'defender-110-x' }, { make: 'other' }]) {
+    await loadModelVariants({ ...selection, ...change }, {
+      makes: [], models: [{ id: 'defender-110-p525-l663' }],
+      signal: new AbortController().signal, onChoices: rows => choices.push(...rows),
+      async request(path) {
+        requests.push(path);
+        return { items, complete: true };
+      },
+    });
+  }
+  assert.deepEqual(requests, [
+    '/v1/catalog/years/2022/makes/land-rover/models/defender-110-p525-l663/configurations?region=US&stored_only=1',
+  ]);
+  assert.deepEqual(choices, []);
 });
 
 test('only missing models and unresolved engines schedule additional supplier work', async () => {

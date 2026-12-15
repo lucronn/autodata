@@ -120,7 +120,7 @@
           return;
         }
         if (uuid(configuration) && /^[A-Z]{2}$/.test(region || '') &&
-            !['year', 'view', 'order', 'article', 'q'].some(key => params.has(key)) &&
+            !['year', 'view', 'order', 'article', 'q', 'category'].some(key => params.has(key)) &&
             ['configuration', 'region'].every(key => params.getAll(key).length === 1)) {
           const scope = new URLSearchParams({ configuration_id: configuration, region });
           startAccount('/auth/session?' + scope, sessionMode + ', workshop-session-article-index');
@@ -732,18 +732,29 @@
               /></label>
             </search>
           </div>
-          <nav id="article-pages" class="article-pages" aria-label="Article pages" hidden>
-            <button id="article-prev" class="text-button" type="button" aria-controls="articles">Previous</button>
-            <span id="article-page-range" aria-live="polite"></span>
-            <button id="article-next" class="text-button" type="button" aria-controls="articles">Next</button>
-          </nav>
-          <div id="article-list-heading" class="list-heading" aria-hidden="true">
-            <span>Article</span><span>Type</span>
+          <div class="catalog-layout">
+            <nav id="article-categories" aria-label="Article categories" hidden>
+              <h3>Categories</h3>
+              <div id="category-list"></div>
+              <label for="article-category">Category
+                <select id="article-category" aria-controls="articles"></select>
+              </label>
+            </nav>
+            <div class="catalog-results">
+              <nav id="article-pages" class="article-pages" aria-label="Article pages" hidden>
+                <button id="article-prev" class="text-button" type="button" aria-controls="articles">Previous</button>
+                <span id="article-page-range" aria-live="polite"></span>
+                <button id="article-next" class="text-button" type="button" aria-controls="articles">Next</button>
+              </nav>
+              <div id="article-list-heading" class="list-heading" aria-hidden="true">
+                <span>Article</span><span>Category / type</span>
+              </div>
+              <div id="articles" class="article-groups"></div>
+              <p id="no-results" class="empty-results" hidden>
+                No articles to show yet.
+              </p>
+            </div>
           </div>
-          <div id="articles" class="article-groups"></div>
-          <p id="no-results" class="empty-results" hidden>
-            No articles to show yet.
-          </p>
         </section>
 
         <section

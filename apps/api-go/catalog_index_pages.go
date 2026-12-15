@@ -64,18 +64,18 @@ func parseCatalogIndexPageRequest(filters url.Values) (catalogIndexPageRequest, 
 // never affect a page revision.
 func catalogIndexRevision(items []CatalogArticle) string {
 	type descriptor struct {
-		ID, Title, Kind, Component, Availability, ContentStatus string
-		ServiceSchedule                                         string `json:",omitempty"`
-		SourceRevisionID, CanonicalRevisionID, ViewRevision     *string
-		ContentOrigin, Review                                   *string
-		Complete                                                bool
+		ID, Title, Kind, Component, Category, Availability, ContentStatus string
+		ServiceSchedule                                                   string `json:",omitempty"`
+		SourceRevisionID, CanonicalRevisionID, ViewRevision               *string
+		ContentOrigin, Review                                             *string
+		Complete                                                          bool
 	}
 	sum := sha256.New()
 	encoder := json.NewEncoder(sum)
 	var projection descriptor
 	for _, item := range items {
 		projection = descriptor{
-			ID: item.ID, Title: item.Title, Kind: item.Kind, Component: item.Component,
+			ID: item.ID, Title: item.Title, Kind: item.Kind, Component: item.Component, Category: item.Category,
 			ServiceSchedule: item.ServiceSchedule,
 			Availability:    item.Availability, ContentStatus: item.ContentStatus,
 			SourceRevisionID: item.SourceRevisionID, CanonicalRevisionID: item.CanonicalRevisionID,

@@ -65,6 +65,7 @@ type CatalogConfigurationsResponse struct {
 type CatalogArticlesResponse struct {
 	Version       string                   `json:"version"`
 	Items         []CatalogArticle         `json:"items"`
+	Categories    []CatalogArticleCategory `json:"categories"`
 	Complete      bool                     `json:"complete"`
 	Hydrating     bool                     `json:"hydrating"`
 	Progress      *CatalogArticleProgress  `json:"progress,omitempty"`
@@ -348,6 +349,11 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 		writeAPIError(response, request, http.StatusUnprocessableEntity, "INVALID_REQUEST", "article search query is invalid", false)
 		return
 	}
+	category := filters.Get("category")
+	if filters.Has("category") && (len(filters["category"]) != 1 || len(category) > 64 || !catalogArticleCategoryPattern.MatchString(category)) {
+		writeAPIError(response, request, http.StatusUnprocessableEntity, "INVALID_REQUEST", "article category is invalid", false)
+		return
+	}
 	var pagePreference string
 	switch {
 	case catalogReadPreferenceRequested(request, catalogIndexLivePagesPreference):
@@ -399,7 +405,7 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 	var release func()
 	offersIndexWait := s.catalogIndexChanges != nil && paid && scoped && !scope.openDemo &&
 		pagePreference == catalogIndexLivePagesPreference && pageRequest == (catalogIndexPageRequest{}) &&
-		!filters.Has("q") && !filters.Has("title")
+		!filters.Has("q") && !filters.Has("title") && !filters.Has("category")
 	if offersIndexWait && catalogReadPreferenceRequested(request, catalogIndexWaitPreference) {
 		// Subscribe before the snapshot so a commit between the read and wait
 		// cannot leave an already available first page sleeping.
@@ -500,19 +506,20 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 			items = slices.DeleteFunc(items, func(article CatalogArticle) bool { return article.Availability != "available" })
 			response.Header().Add("Preference-Applied", catalogDemoReadableIndexPreference)
 		}
+	}
+	items, categories := categorizeCatalogArticles(items, category, scoped && scope.openDemo)
+	if scoped && paid && !scope.openDemo && pagePreference != "" && !filters.Has("q") && !filters.Has("title") {
 		settled := progress != nil && (progress.Complete || (progress.Status == "failed" && !progress.Retryable))
-		if paid && !scope.openDemo && pagePreference != "" && !filters.Has("q") && !filters.Has("title") {
-			if pagePreference == catalogIndexLivePagesPreference {
-				readableArticlesFirst(items)
-			}
-			if len(items) > catalogIndexPageSize && (pagePreference == catalogIndexLivePagesPreference || settled) {
-				items, page = pageRequest.selectPage(items)
-				response.Header().Add("Preference-Applied", pagePreference)
-			}
+		if pagePreference == catalogIndexLivePagesPreference {
+			readableArticlesFirst(items)
+		}
+		if len(items) > catalogIndexPageSize && (pagePreference == catalogIndexLivePagesPreference || settled) {
+			items, page = pageRequest.selectPage(items)
+			response.Header().Add("Preference-Applied", pagePreference)
 		}
 	}
 	writeJSON(response, http.StatusOK, CatalogArticlesResponse{
-		Version: "v1", Items: items, Complete: progress != nil && progress.Complete,
+		Version: "v1", Items: items, Categories: categories, Complete: progress != nil && progress.Complete,
 		Hydrating: catalogIndexHydrating(progress), Progress: progress, Configuration: configuration, Page: page, IndexedCount: indexedCount,
 	})
 }

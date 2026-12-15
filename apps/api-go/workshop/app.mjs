@@ -86,6 +86,9 @@ let vehicle = null,
   articles = [],
   demoIndexedCount = null,
   articlePage = 0,
+  articleCategory = "",
+  articleCategories = [],
+  indexCategory = "",
   indexPage = null,
   pendingIndexPage = null,
   indexLoaded = false,
@@ -232,6 +235,8 @@ function clearProtected() {
   articles = [];
   demoIndexedCount = null;
   articlePage = 0;
+  articleCategories = [];
+  indexCategory = "";
   indexPage = null;
   pendingIndexPage = null;
   indexLoaded = false;
@@ -241,6 +246,9 @@ function clearProtected() {
   indexFailed = false;
   resetReaderContent();
   $("articles").replaceChildren();
+  $("article-categories").hidden = true;
+  $("category-list").replaceChildren();
+  $("article-category").replaceChildren();
   $("article-title").textContent = "";
   $("catalog-count").textContent = "";
   $("article-page-range").textContent = "";
@@ -282,6 +290,7 @@ function clearUnavailableArticle() {
 }
 function invalidate() {
   navigation.clear();
+  articleCategory = "";
   failedQuoteScope = null;
   cancelPickerRefreshes();
   currentOrder = "";
@@ -368,6 +377,7 @@ function updateURL({ article = "", replace = false, library = false, previousArt
   }
   if (article) p.set("article", article);
   if ($("search").value) p.set("q", $("search").value);
+  if (articleCategory && vehicle?.id && !library) p.set("category", articleCategory);
   if (library) p.set("view", "library");
   if (!article && currentOrder && new URLSearchParams(location.search).get("order") === currentOrder)
     p.set("order", currentOrder);
@@ -1127,6 +1137,7 @@ async function loadSavedSearch(g, query, focusArticle = "") {
   vehicle = result.configuration;
   searchQuery = query;
   searchItems = result.items;
+  articleCategories = result.categories ?? [];
   searchComplete = result.complete === true;
   indexComplete = searchComplete;
   indexCatalogEmpty = searchComplete && result.items.length === 0 && result.progress?.catalog_empty === true;
@@ -1185,6 +1196,10 @@ async function loadArticles(g, articleID = "", {
     !trimArticleSearch($("search").value);
   // A saved-link fallback needs the requested descriptor even when its body is unavailable.
   const compactDemo = openDemo && !articleID;
+  // Demo and search responses already contain all matches. A paid page
+  // needs the category applied to the whole index before taking its slice.
+  const requestedCategory = !openDemo && !articleID && !trimArticleSearch($("search").value) ? articleCategory : "";
+  if (requestedCategory) firstIndex = null;
   let showedAvailable = false;
   const pageQuery = indexAnchor ? { anchor: indexAnchor } : offset !== null ? { offset } : undefined;
   const previousFocus = focusArticle ? document.activeElement : null;
@@ -1199,7 +1214,9 @@ async function loadArticles(g, articleID = "", {
     cancelable: true,
   });
   const requestIndex = (timeout, waitForRows = false) => {
-    const path = articleRequestPath(undefined, "", offerPaging ? pageQuery : undefined);
+    const filters = offerPaging ? { ...pageQuery } : {};
+    if (requestedCategory) filters.category = requestedCategory;
+    const path = articleRequestPath(undefined, "", filters);
     const options = { signal: g.signal, timeout };
     const prefer = [
       includePurchaseQuote && "workshop-purchase-quote",
@@ -1269,7 +1286,8 @@ async function loadArticles(g, articleID = "", {
       emptyProbe: waitingForOwnedRows ? probeIndex : undefined,
       onUpdate(result) {
         if (!g.current()) return;
-        if (pageQuery && (result.configuration?.id !== selected.id || result.configuration.region !== selected.region))
+        if ((pageQuery || requestedCategory) &&
+            (result.configuration?.id !== selected.id || result.configuration.region !== selected.region))
           throw new Error("The catalog returned the wrong vehicle. Try again.");
         const page = indexResponsePage(result, offerPaging, selected, offset, indexAnchor);
         // A legacy server can deliver a large full index while another source
@@ -1283,14 +1301,17 @@ async function loadArticles(g, articleID = "", {
           result.items.length !== articles.length ||
           result.items.some((item, index) => !sameArticleDescriptor(item, articles[index]));
         const completenessChanged = indexComplete !== (result.complete === true);
-        if (wasPaged && !page) articlePage = (offset ?? indexPage.offset) / articlePageSize;
+        if (wasPaged && !page && requestedCategory === indexCategory)
+          articlePage = (offset ?? indexPage.offset) / articlePageSize;
+        indexCategory = requestedCategory;
+        articleCategories = result.categories ?? [];
         indexPage = page;
         articles = result.items;
         demoIndexedCount = openDemo && Number.isSafeInteger(result.indexed_count) &&
           result.indexed_count >= articles.length ? result.indexed_count : null;
         indexLoaded = true;
         indexComplete = result.complete === true;
-        indexCatalogEmpty = indexComplete && (demoIndexedCount ?? articles.length) === 0;
+        indexCatalogEmpty = indexComplete && !articleCategories.length && (demoIndexedCount ?? articles.length) === 0;
         indexHydrating = !indexComplete && result.hydrating === true;
         indexFailed =
           result.progress?.status === "failed" &&
@@ -1308,7 +1329,7 @@ async function loadArticles(g, articleID = "", {
           (!searchPending && searchItems === null && !searchError) ||
           indexChanged ||
           completenessChanged)) {
-          if (searchQuery === query && (wasPaged || page)) {
+          if (searchQuery === query && (wasPaged || page || indexCategory)) {
             // A partial page cannot revalidate results elsewhere in the index.
             searchNavigation.clear();
             searchPending = false;
@@ -1370,7 +1391,7 @@ function showArticleIndexStatus(articleID = "", refreshFailed = false) {
 }
 
 const articleDescriptorFields = [
-  "id", "title", "kind", "component", "service_schedule", "availability", "content_status",
+  "id", "title", "kind", "component", "category", "service_schedule", "availability", "content_status",
   "source_revision_id", "canonical_revision_id", "view_revision", "review_status", "source_body_preview",
 ];
 
@@ -1422,6 +1443,7 @@ function scheduleArticleSearch({ fromIndex = false, immediate = false, restoreFo
       searchItems = searchRefreshPending ? searchHitsOnCurrentIndex(items) : items;
       searchComplete = result.complete === true;
       if (!indexLoaded) {
+        articleCategories = result.categories ?? [];
         const exact = result.configuration?.id === vehicleID && result.configuration.region === region;
         indexComplete = searchComplete;
         indexFailed = exact && hasSettledPartialSearch(result);
@@ -1514,7 +1536,8 @@ function renderArticleLinks(items) {
       ? item.kind.trim().replace(/[_-]+/g, " ").replace(/\s+/g, " ")
       : "";
     const title = item.title || "Untitled article";
-    const label = item.service_schedule || (kind ? kind[0].toUpperCase() + kind.slice(1) : "Article");
+    const category = articleCategories.find(({ id }) => id === item.category);
+    const label = item.service_schedule || category?.label || (kind ? kind[0].toUpperCase() + kind.slice(1) : "Article");
     if (link.children[0].textContent !== title) link.children[0].textContent = title;
     if (type.textContent !== label) type.textContent = label;
     ready.hidden = openDemo || item.availability !== "available";
@@ -1549,8 +1572,10 @@ function renderArticles({ keepFocus = true } = {}) {
   if (indexCatalogEmpty && focusedSearch) focusArticleIndex();
   const searching = Boolean(query && searchQuery === query);
   const localSearch = searching && searchItems === null;
-  const page = query ? null : indexPage;
-  const items = indexCatalogEmpty ? [] : articleIndexItems(query);
+  renderArticleCategories(searching && searchItems !== null);
+  const changingCategory = !query && needsCategoryIndex();
+  const page = query || changingCategory ? null : indexPage;
+  const items = indexCatalogEmpty || changingCategory ? [] : articleIndexItems(query);
   if (items.length && !localSearch && access === "owned" && paidOrder?.id === currentOrder &&
       vehicle?.id === paidOrder.configuration_id && vehicle?.region === paidOrder.region) {
     clearPaidOrderAction(currentOrder);
@@ -1580,7 +1605,7 @@ function renderArticles({ keepFocus = true } = {}) {
   const articleCount = `${total} ${total === 1 ? "article" : "articles"}`;
   const resultsComplete = indexComplete && (indexCatalogEmpty || !searching || searchComplete);
   const indexedCount = demoIndexedCount ?? articles.length;
-  const indexUnavailable = indexFailed && !articles.length && (indexLoaded || !searchItems);
+  const indexUnavailable = indexFailed && !articles.length && !articleCategories.length && (indexLoaded || !searchItems);
   const noPartialMatches = searching && indexFailed && !indexUnavailable && !items.length;
   let countText = searching && searchPending
     ? "Searching articles…"
@@ -1600,6 +1625,7 @@ function renderArticles({ keepFocus = true } = {}) {
     countText = `${articleCount} available so far.`;
   else if (noPartialMatches && !searchPending && !searchError)
     countText = "0 articles available so far.";
+  if (changingCategory) countText = "Loading articles…";
   // Avoid mutating the polite live region with the same pending text on every keystroke.
   if ($("catalog-count").textContent !== countText) $("catalog-count").textContent = countText;
   $("no-results").textContent = indexCatalogEmpty
@@ -1619,7 +1645,11 @@ function renderArticles({ keepFocus = true } = {}) {
                 : query && (articles.length > 0 || !indexLoaded)
                   ? "No articles match this search. Try a component name or a shorter phrase."
                   : "No articles are currently available for this vehicle.";
-  $("no-results").hidden = items.length > 0;
+  if (articleCategory && !items.length && !searchPending && !searchError && (resultsComplete || indexFailed) && articleCategories.length)
+    $("no-results").textContent = query
+      ? "No matches in this category. Try All articles or change your search."
+      : "No articles in this category. Try All articles.";
+  $("no-results").hidden = items.length > 0 || changingCategory;
   $("article-list-heading").hidden = items.length === 0;
 }
 
@@ -1642,7 +1672,103 @@ function focusArticleIndex(id) {
 }
 const articlePageSize = 100;
 const articleIndexPagePreferences = "workshop-index-pages, workshop-index-live-pages";
+function renderArticleCategories(showMatches) {
+  const nav = $("article-categories");
+  nav.hidden = indexCatalogEmpty || (!articleCategories.length && !articleCategory);
+  if (nav.hidden) return;
+  const counts = new Map();
+  if (showMatches) {
+    for (const item of searchItems) {
+      if (openDemo && item.availability !== "available") continue;
+      counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
+    }
+  }
+  const options = articleCategories.map(({ id, label, count }) => ({
+    id, label, count: showMatches ? counts.get(id) ?? 0 : count,
+  }));
+  if (articleCategory && !options.some(({ id }) => id === articleCategory))
+    options.push({ id: articleCategory, label: "Selected category", count: 0 });
+  const total = options.reduce((sum, category) => sum + category.count, 0);
+  options.unshift({ id: "", label: "All articles", count: total });
+
+  const buttons = $("category-list");
+  const select = $("article-category");
+  // Keep the active button in place while search counts change.
+  if (buttons.children.length !== options.length ||
+      options.some(({ id, label }, i) => buttons.children[i].value !== id || buttons.children[i].dataset.label !== label)) {
+    const focused = buttons.contains(document.activeElement) ? document.activeElement.value : null;
+    buttons.replaceChildren();
+    select.replaceChildren();
+    for (const { id, label } of options) {
+      const button = element("button", label);
+      button.type = "button";
+      button.value = id;
+      button.dataset.label = label;
+      button.setAttribute("aria-controls", "articles");
+      button.append(element("span"));
+      button.addEventListener("click", () => chooseArticleCategory(id));
+      buttons.append(button);
+      const option = element("option");
+      option.value = id;
+      select.append(option);
+    }
+    if (focused !== null) {
+      const index = options.findIndex(({ id }) => id === focused);
+      buttons.children[Math.max(0, index)].focus({ preventScroll: true });
+    }
+  }
+  options.forEach(({ id, label, count }, i) => {
+    const button = buttons.children[i];
+    button.setAttribute("aria-pressed", String(id === articleCategory));
+    button.firstElementChild.textContent = String(count);
+    select.children[i].textContent = `${label} (${count})`;
+  });
+  select.value = articleCategory;
+}
+
+function needsCategoryIndex() {
+  return Boolean((indexPage || indexCategory) && indexCategory !== articleCategory);
+}
+
+function chooseArticleCategory(id) {
+  if (articleCategory === id && (!needsCategoryIndex() || pendingIndexPage?.current())) return;
+  articleCategory = id;
+  articlePage = 0;
+  updateURL({ replace: true });
+  renderArticles({ keepFocus: false });
+  if (trimArticleSearch($("search").value) || openDemo) return;
+  if (needsCategoryIndex() || pendingIndexPage?.current() || indexHydrating)
+    return loadIndexPage();
+}
+
+function loadIndexPage(offset = null, retry = () => restoreRoute()) {
+  return operation(async (g) => {
+    pendingIndexPage = g;
+    try {
+      await loadArticles(g, "", { offset });
+    } catch (error) {
+      if (g.current() && error.status === 404) {
+        clearProtected();
+        show("welcome");
+        renderPurchase();
+      }
+      throw error;
+    } finally {
+      if (pendingIndexPage === g) {
+        pendingIndexPage = null;
+        if (needsCategoryIndex() && !trimArticleSearch($("search").value))
+          $("catalog-count").textContent = "Couldn’t load this category. Try again.";
+      }
+    }
+  }, retry);
+}
+
 function articleIndexItems(query) {
+  const items = articleMatches(query);
+  return articleCategory ? items.filter((item) => item.category === articleCategory) : items;
+}
+
+function articleMatches(query) {
   const visible = openDemo ? articles.filter((item) => item.availability === "available") : articles;
   if (!query) return visible;
   if (query === searchQuery && searchItems !== null) {
@@ -1660,21 +1786,7 @@ function moveArticlePage(direction) {
       if (access !== "owned" || $("catalog").hidden || !sameScope(selected, scope()) ||
           trimArticleSearch($("search").value) || pendingIndexPage?.current() ||
           !indexPage || offset < 0 || offset >= indexPage.total) return;
-      return operation(async (g) => {
-        pendingIndexPage = g;
-        try {
-          await loadArticles(g, "", { offset });
-        } catch (error) {
-          if (g.current() && error.status === 404) {
-            clearProtected();
-            show("welcome");
-            renderPurchase();
-          }
-          throw error;
-        } finally {
-          if (pendingIndexPage === g) pendingIndexPage = null;
-        }
-      }, () => indexPage ? load() : restoreRoute());
+      return loadIndexPage(offset, () => indexPage ? load() : restoreRoute());
     };
     return load();
   }
@@ -3062,6 +3174,7 @@ async function library(g, append = false, {
         // browse hierarchy can belong to a different vehicle and must be cleared.
         for (const name of names) populate(name, []);
         $("search").value = "";
+        articleCategory = "";
         vehicle = {
           id: item.configuration_id,
           region: item.region,
@@ -3431,7 +3544,7 @@ async function signIn() {
   };
   const canConfirmIndex = () => generation?.current() && !sessionRequest &&
     typeof selectedIndexSessionPreference === "string" && session.state.mode === "firebase" &&
-    !params.has("q") && matchesSelection();
+    !params.has("q") && !params.has("category") && matchesSelection();
   let firstIndex, currentAttempt;
   try {
     firstIndex = await session.signIn(canConfirmIndex() ? {
@@ -3464,7 +3577,7 @@ async function signIn() {
   }
   if (!currentAttempt || !session.state.authenticated) return;
   if (!merchant || merchant.checkout_mode === "simulation") loadPurchaseConfiguration();
-  if (matchesSelection()) {
+  if (matchesSelection() && !params.has("category")) {
     // Apply access only for the public selection retained through sign-in.
     const confirmed = canConfirmIndex() ? firstIndex : null;
     invalidate();
@@ -3641,6 +3754,9 @@ async function restoreRoute(initialYears = null, {
     populate(name, []);
   }
   $("search").value = params.get("q") || "";
+  const category = params.get("category") || "";
+  if (params.has("configuration") && category.length <= 64 && /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(category))
+    articleCategory = category;
   vehicle = null;
   quote = null;
   renderPurchase();
@@ -3726,7 +3842,7 @@ async function restoreRoute(initialYears = null, {
           (!hasHierarchy || scopedSearch || (uuid(articleID) && validScope(exact)))) {
         vehicle = { id: exact.configuration_id, region: exact.region };
         let firstIndex = null;
-        if (!openDemo && initialAccountCheck && !hasHierarchy && !articleID && !params.has("q") && validScope(exact)) {
+        if (!openDemo && initialAccountCheck && !hasHierarchy && !articleID && !params.has("q") && !articleCategory && validScope(exact)) {
           if (sessionRequest) status("Checking your account…", { busy: true });
           const result = await initialAccountCheck;
           if (!g.current()) return;
@@ -3937,7 +4053,7 @@ $("search").addEventListener("input", (event) => {
     showArticleIndexStatus();
   }
   updateURL({ replace: true });
-  const loadIndex = !query && !indexLoaded && access === "owned";
+  const loadIndex = !query && (!indexLoaded || needsCategoryIndex()) && access === "owned";
   if (loadIndex) {
     indexComplete = false;
     indexFailed = false;
@@ -3945,13 +4061,14 @@ $("search").addEventListener("input", (event) => {
   const immediate = !event?.isComposing &&
     ["insertFromPaste", "insertFromDrop", "insertReplacementText"].includes(event?.inputType);
   scheduleArticleSearch({ immediate });
-  if (loadIndex) void operation((g) => loadArticles(g), () => restoreRoute());
+  if (loadIndex) void loadIndexPage();
 });
 $("search").addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.isComposing || searchTimer === null) return;
   event.preventDefault();
   scheduleArticleSearch({ immediate: true });
 });
+$("article-category").addEventListener("change", () => chooseArticleCategory($("article-category").value));
 $("retry").addEventListener("click", () => retryAction?.());
 $("cancel").addEventListener("click", (event) => {
   const retry = retryOnCancelAction ?? (() => restoreRoute());
