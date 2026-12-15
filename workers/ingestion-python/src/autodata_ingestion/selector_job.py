@@ -13,10 +13,19 @@ import sys
 import time
 from threading import Event, RLock
 
+LOCAL_DISPATCH_INTERVAL = 0.25
+LOCAL_EMPTY_RETRY_SECONDS = 2
+DEFAULT_DISPATCH_INTERVAL = 6
 MAX_OUTPUT = 4 * 1024 * 1024
 MAX_PROGRESS = 128 * 1024
 STOP_REASONS = frozenset({'elapsed', 'request_limit', 'byte_limit', 'response_limit', 'row_limit',
                           'rate_limited', 'output_limit', 'child_failed', 'invalid_result'})
+
+
+def local_connectors():
+    """Only the VPS pair has local connector caches and their own shared request limits."""
+    return (os.getenv('BANKONE_BASE_URL', '').strip().removesuffix('/') == 'http://127.0.0.1:3101'
+            and os.getenv('BANKTWO_BASE_URL', '').strip().removesuffix('/') == 'http://127.0.0.1:3102')
 
 
 class SelectorJobStopped(Exception):
@@ -28,7 +37,7 @@ class SelectorJobStopped(Exception):
 class SelectorJobControl:
     initial_selector_budget = True
 
-    def __init__(self, deadline, *, clock=None, sleep=None, dispatch_interval=6):
+    def __init__(self, deadline, *, clock=None, sleep=None, dispatch_interval=None):
         self.deadline = deadline
         self.clock = clock or time.monotonic
         self._lock = RLock()
@@ -36,6 +45,8 @@ class SelectorJobControl:
         self._stop_reason = None
         self.sleep = sleep or self._stopped.wait
         self._first_dispatch = None
+        if dispatch_interval is None:
+            dispatch_interval = LOCAL_DISPATCH_INTERVAL if local_connectors() else DEFAULT_DISPATCH_INTERVAL
         self.dispatch_interval = dispatch_interval
         self.next_dispatch = 0.0
         self.requests = self.bytes = self.rows = 0
@@ -104,7 +115,10 @@ class SelectorAdmission:
     """Process-global admission, independent of caller-controlled idempotency keys."""
     def __init__(self, *, clock=None):
         self.clock, self.lock = clock or time.monotonic, RLock()
-        self.active = None
+        self.local = local_connectors()
+        # A make refresh and the brand's car and truck models can overlap.
+        self.limit = 3 if self.local else 1
+        self.active = {}
         self.next_attempt = 0.0
         self.cooldowns = {}
 
@@ -113,28 +127,37 @@ class SelectorAdmission:
         with self.lock:
             now = self.clock()
             self.cooldowns = {k: v for k, v in self.cooldowns.items() if v > now}
-            if self.active is not None or now < self.next_attempt or key in self.cooldowns:
+            if (len(self.active) >= self.limit or key in self.active
+                    or now < self.next_attempt or key in self.cooldowns):
                 return None
             token = (object(), key)
-            self.active = token
+            self.active[key] = token
             return token
 
-    def release(self, token, *, complete):
+    def release(self, token, *, complete, rate_limited=False, empty_progress=False):
         with self.lock:
-            if self.active is not token:
+            key = token[1]
+            if self.active.get(key) is not token:
                 raise RuntimeError('selector admission ownership mismatch')
             now = self.clock()
-            self.next_attempt = now + 6
+            # A successful peer finishing later must not reset a global backoff.
+            if not self.local or rate_limited:
+                self.next_attempt = now + DEFAULT_DISPATCH_INTERVAL
             if not complete:
-                self.cooldowns[token[1]] = now + 30
-            self.active = None
+                retry_empty = self.local and empty_progress and not rate_limited
+                self.cooldowns[key] = now + (LOCAL_EMPTY_RETRY_SECONDS if retry_empty else 30)
+            del self.active[key]
 
     def retry_after_ms(self, request):
+        key = scope_key(request)
         with self.lock:
-            if self.active is not None:
-                return None
-            available = max(self.next_attempt, self.cooldowns.get(scope_key(request), 0.0))
-            return max(1, ceil((available - self.clock()) * 1000))
+            available = max(self.next_attempt, self.cooldowns.get(key, 0.0))
+            now = self.clock()
+            if len(self.active) >= self.limit or key in self.active:
+                if not self.local:
+                    return None
+                available = max(available, now + LOCAL_DISPATCH_INTERVAL)
+            return max(1, ceil((available - now) * 1000))
 
 
 ADMISSION = SelectorAdmission()

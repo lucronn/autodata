@@ -39,6 +39,107 @@ def test_shared_control_counts_requests_repairs_bytes_rows_and_time():
     with pytest.raises(job.SelectorJobStopped, match='row_limit'): control.consume_rows(1)
 
 
+@pytest.fixture
+def loopback_pair(monkeypatch):
+    monkeypatch.setenv('BANKONE_BASE_URL', 'http://127.0.0.1:3101/')
+    monkeypatch.setenv('BANKTWO_BASE_URL', 'http://127.0.0.1:3102')
+
+
+def test_local_dispatch_remains_paced_and_requires_both_local_banks(loopback_pair, monkeypatch):
+    clock = Clock()
+    control = job.SelectorJobControl(20, clock=clock, sleep=clock.sleep)
+    for _ in range(12):
+        control.before_request()
+    assert clock.now == 2.75
+    with pytest.raises(job.SelectorJobStopped, match='request_limit'):
+        control.before_request()
+    monkeypatch.setenv('BANKTWO_BASE_URL', 'https://cars.tk/banktwo')
+    external = job.SelectorJobControl(20, clock=clock, sleep=clock.sleep)
+    external.before_request()
+    external.before_request()
+    assert clock.now == 8.75
+    gate = job.SelectorAdmission(clock=clock)
+    assert gate.acquire({'scope': 'years'})
+    assert gate.acquire({'scope': 'makes', 'year': 2018}) is None
+
+
+def test_local_jobs_coalesce_per_scope_and_bound_parallelism(loopback_pair):
+    clock = Clock()
+    gate = job.SelectorAdmission(clock=clock)
+    first = {'scope': 'models', 'year': 2024, 'make': 'Buick'}
+    duplicate = {**first, 'make': ' buick ', 'region': 'us'}
+    second = {**first, 'make': 'Cadillac'}
+    third = {**first, 'year': 2021}
+    a = gate.acquire(first)
+    assert a and gate.acquire(duplicate) is None
+    b = gate.acquire(second)
+    makes = gate.acquire({'scope': 'makes', 'year': 2024})
+    assert b and makes and gate.acquire(third) is None
+    assert gate.retry_after_ms(third) == 250
+    gate.release(a, complete=True)
+    replacement = gate.acquire(duplicate)
+    assert replacement
+    with pytest.raises(RuntimeError, match='ownership mismatch'):
+        gate.release(a, complete=True)
+    assert gate.acquire(third) is None
+    gate.release(replacement, complete=False)
+    assert gate.retry_after_ms(first) == 30_000
+    assert gate.acquire(duplicate) is None
+    assert gate.acquire(third)
+    gate.release(b, complete=True)
+    clock.now = 30
+    assert gate.acquire(first)
+
+
+@pytest.mark.parametrize(('scope', 'provenance', 'delay_ms'), [
+    ('makes', [{'provider': 'autoapi'}], 2_000),
+    ('models', [{'provider': 'autoapi'}], 2_000),
+    ('models', [], 30_000),
+])
+def test_local_empty_progress_can_retry_earlier(loopback_pair, monkeypatch, scope, provenance, delay_ms):
+    clock = Clock()
+    gate = job.SelectorAdmission(clock=clock)
+    monkeypatch.setattr(job, 'ADMISSION', gate)
+    monkeypatch.setattr(catalog, '_HYDRATION_RESULTS', {})
+    monkeypatch.setattr(catalog, '_configured_catalog_providers', lambda: (object(),))
+    monkeypatch.setattr(catalog, '_persist_hydration_scope', lambda *args, **kwargs: {})
+    monkeypatch.setattr(job, 'run_owned', lambda *args, **kwargs: {
+        'rows': [], 'complete': False, 'provenance': provenance, 'missing_scopes': [scope],
+    })
+    request = {'scope': scope, 'year': 2024, 'make': 'Buick'}
+    result = catalog._ensure_initial_selector(request, 'empty-progress')
+    assert not result['complete']
+    assert gate.retry_after_ms(request) == delay_ms
+    assert gate.acquire(request) is None
+    clock.now = delay_ms / 1000
+    assert gate.acquire(request)
+
+
+def test_local_rate_limit_blocks_new_work_even_if_peer_succeeds(loopback_pair, monkeypatch):
+    clock = Clock()
+    gate = job.SelectorAdmission(clock=clock)
+    monkeypatch.setattr(job, 'ADMISSION', gate)
+    monkeypatch.setattr(catalog, '_HYDRATION_RESULTS', {})
+    monkeypatch.setattr(catalog, '_configured_catalog_providers', lambda: (object(),))
+
+    def limited(*args, **kwargs):
+        raise job.SelectorJobStopped('rate_limited')
+
+    monkeypatch.setattr(job, 'run_owned', limited)
+    first = {'scope': 'models', 'year': 2024, 'make': 'Buick'}
+    second = {**first, 'make': 'Cadillac'}
+    peer = gate.acquire(second)
+    result = catalog._ensure_initial_selector(first, 'models-2024-buick')
+    assert result['stop_reason'] == 'rate_limited'
+    clock.now = 1
+    gate.release(peer, complete=True)
+    assert gate.acquire(second) is None
+    assert gate.retry_after_ms(second) == 5_000
+    assert gate.retry_after_ms(first) == 29_000
+    clock.now = 6
+    assert gate.acquire(second)
+
+
 def test_global_admission_cooldown_and_normalized_scope():
     clock = Clock(); gate = job.SelectorAdmission(clock=clock)
     first = {'scope':'models','year':2024,'make':'Acura','region':'us'}

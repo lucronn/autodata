@@ -15,6 +15,7 @@ const {
   articlePresentation,
   articleSearchParams,
   configurationLabel,
+  loadModelVariants,
   DEFAULT_COLLECTION_POLL_INTERVAL_MS,
   selectorLabel,
   delay,
@@ -73,7 +74,8 @@ const rows = Object.fromEntries(names.map((name) => [name, []]));
 const pickerStates = new Map();
 const selectorCache = new Map();
 const selectorCacheLifetime = 30_000;
-const selectorCacheSize = 32;
+// Keep the startup year list and its make snapshots alongside recent selections.
+const selectorCacheSize = 96;
 const navigation = new NavigationGeneration();
 const searchNavigation = new NavigationGeneration();
 const checkout = createCheckout();
@@ -357,6 +359,10 @@ function updateURL({ article = "", replace = false, library = false, previousArt
   if (openDemo) p.set('demo', '1');
   for (const name of names) if ($(name).value) p.set(name, $(name).value);
   if (vehicle?.id) {
+    if (vehicle.selector) {
+      p.set("make", vehicle.selector.make);
+      p.set("model", vehicle.selector.model);
+    }
     p.set("configuration", vehicle.id);
     p.set("region", vehicle.region);
   }
@@ -620,14 +626,40 @@ async function loadOptions(name, g, desired = "", initial = null, {
       picker.discoveryInstance = response.discovery_instance;
     return response;
   }
+  const variantPrompt = "Check the model and drivetrain, then choose an engine or trim.";
+  const variants = [];
+  let variantLookup;
+  let directItems;
+  function engineOptions(items) {
+    return variants.length ? [...items.filter(item => !configurationChoiceDisabled(item)), ...variants] : items;
+  }
   function showChoices(data) {
     if (!g.current()) return;
+    directItems = data.items;
+    if (suggestDrivetrains && !variantLookup && rows.make?.length && !pickerHasChoices(name, directItems)) {
+      const selection = { year: $("year").value, make: $("make").value, model: $("model").value };
+      variantLookup = loadModelVariants(selection, {
+        makes: rows.make, models: rows.model, signal: g.signal,
+        refreshModels(update) {
+          void refreshPicker("model", {
+            followDiscovery: true, startDiscovery: true, onChoices: () => update(rows.model),
+          });
+        },
+        onChoices(items) {
+          if (!g.current() || pickerStates.get(name) !== picker) return;
+          if (!variants.length && pickerHasChoices(name, directItems)) return;
+          variants.push(...items);
+          populate(name, engineOptions(directItems));
+          status(variantPrompt);
+        },
+      });
+    }
     picker.incomplete = data.complete === false ||
       (data.complete !== true && Boolean(data.hydrating || data.discovering));
-    const hasChoices = pickerHasChoices(name, data.items);
+    const options = engineOptions(data.items);
+    const hasChoices = pickerHasChoices(name, options);
     const reference = name === "configuration" && !hasChoices ? data.vehicle_reference : null;
-    const placeholder = reference?.powertrain;
-    populate(name, data.items, desired, placeholder);
+    populate(name, options, desired, reference?.powertrain);
     if (!(data.hydrating || data.discovering)) return;
     if (modelAlternatives && !hasChoices) return;
     const drivetrainChoices = !hasChoices && suggestDrivetrains ? drivetrainModelChoices() : null;
@@ -695,6 +727,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
       backoffWithChoices: true,
       backoffWithoutChoices: name !== "year",
       retryEmptyTransientRead: name === "model",
+      emptyProbeDelays: name === "model" || name === "configuration" ? [350, 800] : undefined,
       stopWithChoices,
       hasChoices: data => pickerHasChoices(name, data.items),
       nextEmptyRead: name === "make" || name === "configuration" ? nextHydrationRead : undefined,
@@ -712,23 +745,17 @@ async function loadOptions(name, g, desired = "", initial = null, {
   ).finally(() => { picker.loading = null; });
   if (!g.current()) return;
   if (result !== cached) rememberSelector(path, name, result);
+  if (variantLookup && !variants.length && !pickerHasChoices(name, result.items)) {
+    await variantLookup;
+    if (!g.current()) return;
+  }
+  if (variants.length) {
+    status(variantPrompt);
+    return;
+  }
   const selected = desired && result.items.some(choice);
   const choicesReady = stopWithChoices && result.items.length > 0;
   const incomplete = result.refreshFailed || result.timedOut || (result.complete === false && !choicesReady);
-  if (name === "configuration" && !desired && result.vehicle_reference && !pickerHasChoices(name, result.items)) {
-    status(incomplete ? "Workshop could not verify repair coverage. Try again."
-      : "Repair coverage is unavailable for this vehicle.", { retry: incomplete ? retry : null });
-    const source = result.vehicle_reference.powertrain_source;
-    if (typeof source === "string" && source.startsWith("https://vpic.nhtsa.dot.gov/")) {
-      const link = document.createElement("a");
-      link.href = source;
-      link.textContent = "NHTSA vehicle record";
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      $("activity-text").append(" ", link);
-    }
-    return;
-  }
   if (groupNames && modelAlternatives?.length !== groupNames.length &&
       !pickerHasChoices(name, result.items) && pickerStates.get("model")?.incomplete) {
     let announcedChoices;
@@ -765,6 +792,11 @@ async function loadOptions(name, g, desired = "", initial = null, {
     const shown = picker.onModelChoices();
     if (pickerStates.get("model")?.incomplete) void refreshPicker("model", { followDiscovery: true });
     if (shown) return;
+  }
+  if (name === "configuration" && !desired && result.vehicle_reference && !pickerHasChoices(name, result.items)) {
+    status(incomplete ? "Workshop could not verify repair coverage. Try again."
+      : "Repair coverage is unavailable for this vehicle.", { retry: incomplete ? retry : null });
+    return;
   }
   if (!selected && incomplete) {
     if (!desired && result.items.length) {

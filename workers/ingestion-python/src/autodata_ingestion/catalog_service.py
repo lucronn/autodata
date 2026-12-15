@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from . import selector_job
 from .catalog_market import NON_US_MODEL_QUALIFIER, explicit_source_region, model_visible_in_market
-from .vehicle_identity import engine_variant_for_row
+from .vehicle_identity import _extract_engine_displacement, engine_variant_for_row
 
 
 _LOG = logging.getLogger(__name__)
@@ -126,6 +126,11 @@ def canonical_catalog_id(row: Mapping[str, Any]) -> str:
         for key in ("year", "make", "model", "region", "engine", "trim")
         if row.get(key) not in (None, "")
     }
+    # Identity persistence also accepts a displacement supplied only in the label.
+    if "engine" not in identity and isinstance(row.get("engine_label"), str):
+        displacement = _extract_engine_displacement(row["engine_label"])
+        if displacement is not None:
+            identity["engine"] = displacement
     if row.get("engine") or row.get("engine_label") or row.get("engine_variant"):
         if variant := engine_variant_for_row(row):
             identity["engine_variant"] = variant.casefold()
@@ -147,7 +152,10 @@ class CacheFirstCatalogService:
         self._providers = tuple(providers)
         self._cache_writer = cache_writer
 
-    def resolve(self, request: CatalogRequest, *, on_progress: Callable[[CatalogResult], None] | None = None) -> CatalogResult:
+    def resolve(
+        self, request: CatalogRequest, *, on_progress: Callable[[CatalogResult], None] | None = None,
+        parallel: bool = False,
+    ) -> CatalogResult:
         cached = self._cache_reader(request)
         if _is_complete(cached):
             result = _result_from_payload(cached, cache_hit=True, scope=request.scope)
@@ -162,9 +170,14 @@ class CacheFirstCatalogService:
             rows.extend(_canonical_rows(cached.get("rows", cached.get("records", [])), scope=request.scope))
             provenance.extend(_provenance(cached.get("provenance", ())))
 
+        reads = None
+        if parallel:
+            reads = _read_provider_pair(request, self._providers, on_progress)
+            # Progress was emitted in completion order. Merge in provider order.
+            on_progress = None
         for index, provider in enumerate(self._providers):
             try:
-                payload = _call_provider(provider, request)
+                payload = reads[index].result() if reads is not None else _call_provider(provider, request)
             except (_SelectorDeepeningStopped, selector_job.SelectorJobStopped):
                 raise
             except _ConfigurationProviderBudgetExhausted as error:
@@ -230,6 +243,12 @@ _HYDRATION_RESULTS: dict[str, tuple[float, dict[str, Any]]] = {}
 # transient source failure (rate limit, upstream outage) must never brick
 # the scope for the lifetime of the process.
 _HYDRATION_INCOMPLETE_TTL_SECONDS = 20.0
+
+
+def _empty_selector_progress(result: Mapping[str, Any]) -> bool:
+    """A healthy supplier returned no rows while the other supplier is incomplete."""
+    return (not result.get("complete") and not result.get("rows") and bool(result.get("provenance"))
+            and result.get("scope") in {"makes", "models", "configurations"})
 
 
 def _configuration_completion_cached(result: Mapping[str, Any]) -> bool:
@@ -359,7 +378,10 @@ def ensure_catalog_hydration(serialized_request: str) -> dict[str, Any]:
             cached_at, cached_result = previous
             complete = (_configuration_completion_cached(cached_result) if scope == "configurations"
                         else cached_result.get("complete"))
-            if complete or time.monotonic() - cached_at < _HYDRATION_INCOMPLETE_TTL_SECONDS:
+            ttl = _HYDRATION_INCOMPLETE_TTL_SECONDS
+            if selector_job.local_connectors() and _empty_selector_progress(cached_result):
+                ttl = selector_job.LOCAL_EMPTY_RETRY_SECONDS
+            if complete or time.monotonic() - cached_at < ttl:
                 return deepcopy(cached_result)
 
     cached = request.get("cache")
@@ -428,7 +450,10 @@ def ensure_catalog_hydration(serialized_request: str) -> dict[str, Any]:
                 providers=providers,
             )
             stage = "resolve"
-            resolved = service.resolve(request_model, on_progress=persist_progress)
+            resolved = service.resolve(
+                request_model, on_progress=persist_progress,
+                parallel=len(providers) == 2 and selector_job.local_connectors(),
+            )
             configuration_control.remaining()
             stage = "row_persistence"
             persistence = progress_persistence
@@ -572,7 +597,10 @@ def _ensure_initial_selector(request, key):
                        scope, stage, type(error).__name__)
         raise
     finally:
-        selector_job.ADMISSION.release(token, complete=complete)
+        selector_job.ADMISSION.release(
+            token, complete=complete, rate_limited=result.get("stop_reason") == "rate_limited",
+            empty_progress=_empty_selector_progress(result),
+        )
     with _HYDRATION_LOCK:
         _HYDRATION_RESULTS[key] = (time.monotonic(), deepcopy(result))
     return result
@@ -610,13 +638,15 @@ class _ConfigurationHydrationControl:
         self.started_at = time.monotonic()
         self.deadline = self.started_at + 20.0
         self.remaining_attempts = 12
+        self._lock = RLock()
         self.attempt = uuid4().hex[:16]
         self.stop_reason = None
 
     def stop(self, reason):
-        self.stop_reason = self.stop_reason or reason
-        self.cancelled.set()
-        raise _ConfigurationHydrationStopped(self.stop_reason)
+        with self._lock:
+            self.stop_reason = self.stop_reason or reason
+            self.cancelled.set()
+            raise _ConfigurationHydrationStopped(self.stop_reason)
 
     def remaining(self):
         if self.cancelled.is_set():
@@ -627,15 +657,16 @@ class _ConfigurationHydrationControl:
         return seconds
 
     def before_request(self):
-        remaining = self.remaining()
-        if self.remaining_attempts <= 0:
-            self.stop("request_limit")
-        self.remaining_attempts -= 1
-        return remaining
+        with self._lock:
+            remaining = self.remaining()
+            if self.remaining_attempts <= 0:
+                self.stop("request_limit")
+            self.remaining_attempts -= 1
+            return remaining
 
 
 class _ConfigurationProviderBudgetExhausted(Exception):
-    """The first provider's share ended while the overall lookup can continue."""
+    """One provider's share ended while the overall lookup can continue."""
 
 
 class _ConfigurationProviderBudget:
@@ -645,7 +676,7 @@ class _ConfigurationProviderBudget:
         self._control = control
         # Reserve half the shared time and attempts for the independent provider.
         self._deadline = (control.started_at + control.deadline) / 2
-        self._reserved_attempts = control.remaining_attempts // 2
+        self._remaining_attempts = control.remaining_attempts // 2
 
     def remaining(self):
         overall = self._control.remaining()
@@ -656,8 +687,9 @@ class _ConfigurationProviderBudget:
 
     def before_request(self):
         remaining = self.remaining()
-        if self._control.remaining_attempts <= self._reserved_attempts:
+        if self._remaining_attempts <= 0:
             raise _ConfigurationProviderBudgetExhausted()
+        self._remaining_attempts -= 1
         return min(remaining, self._control.before_request())
 
     def stop(self, reason):
@@ -1817,8 +1849,11 @@ def _configured_catalog_providers(*, deepening_control: _SelectorDeepeningContro
     clients = tuple(source_connector_registry().values())
     if len(clients) == 2 and getattr(deepening_control, "configuration_budget", False):
         first, second = clients
+        # Concurrent loopback reads get equal shares. Sequential reads can pass
+        # the unused portion of the first supplier's budget to its peer.
+        peer_budget = _ConfigurationProviderBudget(deepening_control) if selector_job.local_connectors() else deepening_control
         return (_SourceCatalogProvider(first, deepening_control=_ConfigurationProviderBudget(deepening_control)),
-                _SourceCatalogProvider(second, deepening_control=deepening_control))
+                _SourceCatalogProvider(second, deepening_control=peer_budget))
     return tuple(_SourceCatalogProvider(client, deepening_control=deepening_control) for client in clients)
 
 
@@ -1831,7 +1866,7 @@ def _resolve_initial_catalog(request, control, *, on_progress=None):
                 and tuple(provider.client.provider for provider in providers) == ("bankone", "banktwo")):
             bankone, banktwo = providers
             if not _banktwo_only_catalog_year(request.year):
-                return _resolve_paced_makes(request, control, bankone, banktwo, first_deadline, on_progress)
+                return _resolve_paced_selectors(request, control, bankone, banktwo, first_deadline, on_progress)
             providers = (bankone, _read_preferred_makes(request, banktwo, first_deadline, on_progress))
         else:
             first, *peers = providers
@@ -1839,49 +1874,55 @@ def _resolve_initial_catalog(request, control, *, on_progress=None):
     elif (on_progress is not None and request.scope == "models"
         and tuple(provider.client.provider for provider in providers) == ("bankone", "banktwo")):
         bankone, banktwo = providers
+        if selector_job.local_connectors():
+            first_deadline = control.deadline - control.dispatch_interval - 3
+            return _resolve_paced_selectors(request, control, bankone, banktwo, first_deadline, on_progress)
         providers = (bankone, _read_preferred_models(request, banktwo, control, on_progress))
     return CacheFirstCatalogService(cache_reader=lambda _: None, providers=providers).resolve(
         request, on_progress=on_progress,
     )
 
 
-def _resolve_paced_makes(request, control, bankone, banktwo, first_deadline, on_progress):
+def _resolve_paced_selectors(request, control, bankone, banktwo, first_deadline, on_progress):
     """Let the second supplier use the next paced slot while the first read is pending."""
     first_dispatch = control.share_dispatch()
 
-    def read_first():
+    def read_first(request):
         try:
             return bankone.resolve_catalog(request, provider_deadline=first_deadline)
         finally:
             first_dispatch.set()
 
-    def read_peer():
+    def read_peer(request):
         if not first_dispatch.wait(control.remaining()):
             control.stop("elapsed")
         return banktwo.resolve_catalog(request)
 
+    return CacheFirstCatalogService(
+        cache_reader=lambda _: None, providers=(read_first, read_peer),
+    ).resolve(request, on_progress=on_progress, parallel=True)
+
+
+def _read_provider_pair(request, providers, on_progress):
+    """Publish the first nonempty complete response while its peer is in flight."""
     with ThreadPoolExecutor(max_workers=2) as executor:
-        reads = (executor.submit(read_first), executor.submit(read_peer))
+        reads = tuple(executor.submit(_call_provider, provider, request) for provider in providers)
         for read in as_completed(reads):
             error = read.exception()
-            if isinstance(error, selector_job.SelectorJobStopped):
+            if isinstance(error, (selector_job.SelectorJobStopped, _SelectorDeepeningStopped)):
                 raise error
             if error is not None or on_progress is None:
                 continue
             payload = read.result()
-            if _is_complete(payload) and payload["rows"] and payload["provenance"]:
+            if _is_complete(payload) and payload.get("rows") and payload.get("provenance"):
                 on_progress(CatalogResult(
-                    rows=tuple(_canonical_rows(payload["rows"], scope="makes")),
+                    rows=tuple(_canonical_rows(payload["rows"], scope=request.scope)),
                     complete=False,
-                    missing_scopes=("makes",),
+                    missing_scopes=(request.scope,),
                     provenance=tuple(_provenance(payload["provenance"])),
                 ))
                 break
-        # Merge in supplier order regardless of which completed response was shown first.
-        return CacheFirstCatalogService(
-            cache_reader=lambda _: None,
-            providers=tuple(lambda _, read=read: read.result() for read in reads),
-        ).resolve(request)
+        return reads
 
 
 def _banktwo_only_catalog_year(year: int) -> bool:

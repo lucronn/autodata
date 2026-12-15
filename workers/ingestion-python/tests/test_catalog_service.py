@@ -544,6 +544,95 @@ from lifecycle_support import fresh_database
 import pytest
 
 
+@pytest.mark.parametrize("scope", ["models", "configurations"])
+def test_local_peer_is_visible_before_slower_supplier_finishes(scope, monkeypatch):
+    from threading import Event
+    from time import monotonic
+
+    from autodata_ingestion import catalog_service as service, source_connector_client
+    from test_source_connector_client import _Response, _envelope
+
+    visible = Event()
+    published = []
+    clients = {}
+
+    def open_page(provider):
+        def read(request, timeout):
+            if provider == "bankone":
+                assert visible.wait(2), "Banktwo's result did not reach the picker"
+            engine = "1.2L" if provider == "bankone" else "1.3L"
+            item = {
+                "year": 2024, "make": "Buick Truck", "model": "Encore GX FWD",
+                "opaque_ref": provider, "label": provider,
+            }
+            if scope == "configurations":
+                item["configuration"] = f"L3-{engine} Turbo"
+            return _Response(_envelope(provider, scope=scope, items=[item], complete=True), url=request.full_url)
+        return read
+
+    for provider, port in (("bankone", 3101), ("banktwo", 3102)):
+        origin = f"http://127.0.0.1:{port}"
+        monkeypatch.setenv(f"{provider.upper()}_BASE_URL", origin)
+        clients[provider] = source_connector_client.SourceConnectorClient(
+            origin, provider=provider, opener=open_page(provider),
+        )
+    monkeypatch.setattr(source_connector_client, "source_connector_registry", lambda: clients)
+    monkeypatch.setattr(service, "_stored_banktwo_make_label", lambda *_: "Buick Truck")
+
+    def publish(rows, *, provenance, **kwargs):
+        published.append((rows, provenance))
+        visible.set()
+        return {"status": "persisted"}
+
+    if scope == "models":
+        result = service._resolve_initial_catalog(
+            CatalogRequest(2024, "buick truck", "unknown", scope=scope),
+            service.selector_job.SelectorJobControl(monotonic() + 20),
+            on_progress=lambda partial: publish(partial.rows, provenance=partial.provenance),
+        )
+        assert result.complete and len(result.rows) == 1
+        assert [mapping["provider_id"] for mapping in result.rows[0]["provider_mappings"]] == ["bankone", "banktwo"]
+    else:
+        monkeypatch.setattr(service, "_HYDRATION_RESULTS", {})
+        monkeypatch.setattr(service, "_persist_resolved_catalog_rows", publish)
+        monkeypatch.setattr(service, "_persist_hydration_scope", lambda *_: {"status": "persisted"})
+        result = ensure_catalog_hydration(json.dumps({
+            "idempotency_key": "local-engines", "scope": scope,
+            "year": 2024, "make": "buick truck", "model": "encore gx fwd",
+        }))
+        assert result["complete"] and len(published) == 2
+        assert [row["engine_label"] for row in result["rows"]] == ["L3-1.2L Turbo", "L3-1.3L Turbo"]
+        assert [row["provider_mappings"][0]["provider_id"] for row in result["rows"]] == ["bankone", "banktwo"]
+    first_rows, first_provenance = published[0]
+    assert len(first_rows) == 1
+    assert [source["provider"] for source in first_provenance] == ["autoapitwo"]
+
+
+def test_local_empty_configurations_retry_only_after_brief_partial_cache(monkeypatch):
+    from autodata_ingestion import catalog_service as service
+
+    now = [0.0]
+    calls = []
+
+    def provider(request):
+        calls.append(request)
+        return {"complete": len(calls) > 1, "rows": [], "provenance": [{"provider": "autoapi"}]}
+
+    monkeypatch.setattr(service, "_HYDRATION_RESULTS", {})
+    monkeypatch.setattr(service, "_configured_catalog_providers", lambda **_: (provider,))
+    monkeypatch.setattr(service, "_persist_hydration_scope", lambda *_: {"status": "persisted"})
+    monkeypatch.setattr(service.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(service.selector_job, "local_connectors", lambda: True)
+    request = json.dumps({"idempotency_key": "local-empty", "scope": "configurations"})
+    assert not ensure_catalog_hydration(request)["complete"]
+    now[0] = 1
+    assert not ensure_catalog_hydration(request)["complete"] and len(calls) == 1
+    now[0] = 2
+    assert ensure_catalog_hydration(request)["complete"] and len(calls) == 2
+    now[0] = 60
+    assert ensure_catalog_hydration(request)["complete"] and len(calls) == 2
+
+
 def test_banktwo_exact_make_label_uses_latest_proof_for_same_market_and_connector(fresh_database, monkeypatch):
     from autodata_ingestion import catalog_service, catalog_sync
 
