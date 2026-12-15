@@ -9,7 +9,7 @@ export function configurationLabel(item) {
 export function selectorLabel(name, item) {
   if (name === 'year') return String(item.year);
   if (name === 'configuration') {
-    const label = configurationLabel(item);
+    const label = item.variantLabel ?? configurationLabel(item);
     if (!item.selector) return label;
     const variant = item.model.replace(/\b(?:awd|fwd|rwd|2wd|4wd|ats|cts|xts|ct\d|xt\d|gx|gs|mdx|rdx|esv)\b/gi,
       word => word.toUpperCase());
@@ -891,6 +891,15 @@ function modelVariant(parent, child) {
   return !body || /^(?:sedan|coupe|wagon|convertible|hatchback|sportback|tourx|gs)$/.test(body);
 }
 
+// For US 2022 Defenders the service catalog calls both V8 trims P525.
+// The 90 and 110 have separate repair coverage.
+function defenderV8Variant({ year, make, model }) {
+  if (year !== '2022' || make !== 'land-rover') return null;
+  const match = /^(defender-(?:90|110))-v8(-carpathian-edition)?$/.exec(model);
+  if (!match) return null;
+  return { model: match[1] + '-p525-l663', trim: match[2] ? 'Carpathian Edition' : '' };
+}
+
 function selectorSlug(value) {
   return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }
@@ -900,7 +909,8 @@ export async function loadModelVariants(selection, {
 }) {
   const { year, make, model } = selection;
   if (storedOnly && /-(?:awd|fwd|rwd|2wd|4wd|4x2|4x4)$/.test(model)) return;
-  const related = alternateMakes(make).filter(id => makes.some(item => item.id === id));
+  const defender = defenderV8Variant(selection);
+  const related = defender ? [] : alternateMakes(make).filter(id => makes.some(item => item.id === id));
   const lookups = new Map();
   const choices = new Set();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
@@ -932,7 +942,8 @@ export async function loadModelVariants(selection, {
     if (deadline.aborted) return;
     let matched = false;
     for (const item of items) {
-      if (!modelVariant(model, item.id) || (makeId === make && item.id === model)) continue;
+      const matches = defender ? item.id === defender.model : modelVariant(model, item.id);
+      if (!matches || (makeId === make && item.id === model)) continue;
       matched = true;
       const key = makeId + '/' + item.id;
       if (lookups.has(key) || lookups.size >= 6) continue;
@@ -944,8 +955,13 @@ export async function loadModelVariants(selection, {
               selectorSlug(row.make) !== makeId || selectorSlug(row.model) !== item.id ||
               !row.complete || row.configuration_unresolved || row.engine_variant_market_unverified ||
               !(row.engine || row.engine_variant || row.trim || row.drivetrain)) continue;
+          const choice = { ...row, selector: target };
+          if (defender) {
+            if (!/^5\.0(?:\s*L)?$/i.test(row.engine) || (row.engine_variant && row.engine_variant !== 'V8')) continue;
+            choice.variantLabel = configurationLabel({ ...row, engine_variant: 'V8', trim: defender.trim || row.trim });
+          }
           choices.add(row.id);
-          added.push({ ...row, selector: target });
+          added.push(choice);
         }
         if (added.length) onChoices(added);
         return added.length > 0;

@@ -265,6 +265,7 @@ type CatalogArticle struct {
 	Title                    string               `json:"title"`
 	Kind                     string               `json:"kind,omitempty"`
 	Component                string               `json:"component,omitempty"`
+	Category                 string               `json:"category,omitempty"`
 	ServiceSchedule          string               `json:"service_schedule,omitempty"`
 	ContentStatus            string               `json:"content_status"`
 	Complete                 bool                 `json:"complete"`

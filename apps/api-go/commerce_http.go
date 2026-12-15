@@ -152,13 +152,14 @@ func (s *Server) workshopArticleIndex(ctx context.Context, p Principal, configur
 	if err != nil || len(items) == 0 || ctx.Err() != nil {
 		return CatalogArticlesResponse{}, false
 	}
+	items, categories := categorizeCatalogArticles(items, "", false)
 	readableArticlesFirst(items)
 	var page *CatalogArticleIndexPage
 	if len(items) > catalogIndexPageSize {
 		items, page = requested.selectPage(items)
 	}
 	return CatalogArticlesResponse{
-		Version: "v1", Items: items, Configuration: &configuration, Page: page,
+		Version: "v1", Items: items, Categories: categories, Configuration: &configuration, Page: page,
 		Complete: progress != nil && progress.Complete, Hydrating: catalogIndexHydrating(progress), Progress: progress,
 	}, ctx.Err() == nil
 }

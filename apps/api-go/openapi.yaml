@@ -43,8 +43,8 @@ paths:
           component, and current readable article text. At most eight
           whitespace-separated words. In Firebase mode the current exact
           configuration grant is checked before searching; results remain
-          metadata-only descriptors in index order. An empty query retains the
-          unfiltered index. Cannot be combined with title.
+          metadata-only descriptors in index order. An empty query skips text
+          filtering. Cannot be combined with title.
       - name: title
         in: query
         required: false
@@ -55,6 +55,15 @@ paths:
         description: Optional exact case-insensitive match of the displayed article
           title after trimming surrounding whitespace. Matches title metadata only
           and returns descriptors in index order. Cannot be combined with q.
+      - name: category
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/CatalogArticleCategoryId'
+        description: Show articles in one category for this vehicle. Use an id
+          from categories. A category can narrow a q or title search. Paging
+          applies within the chosen category. A valid but unknown id returns
+          an empty list. Repeated or malformed values return 422.
       - name: offset
         in: query
         schema:
@@ -77,14 +86,14 @@ paths:
         schema:
           type: string
         description: Workshop can request workshop-index-live-pages to page a large
-          unfiltered paid index even while sources are still loading or progress is
-          unavailable. The live index lists readable articles first, preserving
+          paid index or category even while articles are still loading or progress
+          is unavailable. The live index lists readable articles first, preserving
           the catalog order within each group. workshop-index-pages pages only
           settled indexes. When both are requested, workshop-index-live-pages
           takes precedence.
           workshop-confirm-session and workshop-purchase-quote apply on the exact
           selected configuration and region.
-          workshop-demo-readable-index limits an unfiltered open demo index to
+          workshop-demo-readable-index limits the open demo index to
           readable articles and returns the total indexed count.
       - name: X-CSRF-Token
         in: header
@@ -143,9 +152,9 @@ paths:
         purchasing for the checked configuration. The workshop-confirm-session
         preference confirms the exchanged cookie for the exact unfiltered index
         and returns Workshop-Session-Expires alongside the usual grant outcome.
-        Pages apply to authorized nondemo, unfiltered indexes with more than
-        100 eligible descriptors when progress is complete or has failed with
-        retryable false. A page contains 100 descriptors or the final remainder.
+        Paging applies to paid indexes and categories with more than
+        100 eligible descriptors when q and title are omitted.
+        A page contains 100 descriptors or the final remainder.
         Each request checks the current grant. Requests without the paging
         preference retain the full index and ignore offset and anchor.
   /v1/catalog/vehicles/{vehicle_id}/articles/{article_id}:
@@ -2155,6 +2164,12 @@ components:
         caption:
           type: string
       description: Localized image metadata; storage keys are deliberately not part of this schema.
+    CatalogArticleCategoryId:
+      type: string
+      maxLength: 64
+      pattern: ^[a-z][a-z0-9]*(-[a-z0-9]+)*$
+      example: brakes
+      description: Category identifier for a Workshop article.
     CatalogArticle:
       type: object
       additionalProperties: false
@@ -2175,6 +2190,8 @@ components:
           type: string
         component:
           type: string
+        category:
+          $ref: '#/components/schemas/CatalogArticleCategoryId'
         service_schedule:
           type: string
           enum:
@@ -2424,6 +2441,24 @@ components:
           $ref: '#/components/schemas/CatalogConfiguration'
         page:
           $ref: '#/components/schemas/CatalogArticleIndexPage'
+        categories:
+          type: array
+          description: Categories with matching articles for this vehicle, in
+            display order. Counts reflect q or title before category selection
+            and pagination. Demo counts include only readable articles.
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, label, count]
+            properties:
+              id:
+                $ref: '#/components/schemas/CatalogArticleCategoryId'
+              label:
+                type: string
+                example: Brakes
+              count:
+                type: integer
+                minimum: 1
         indexed_count:
           type: integer
           minimum: 0

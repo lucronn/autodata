@@ -53,7 +53,7 @@ function sessionReadTarget({ includeLibrary = false, libraryLimit, route } = {})
     prefer += ", workshop-session-library";
     if (Number.isSafeInteger(libraryLimit) && libraryLimit > 20 && libraryLimit <= 50)
       path += `?limit=${libraryLimit}`;
-  } else if (route && !["year", "view", "order", "article", "q"].some(key => route.has(key))) {
+  } else if (route && !["year", "view", "order", "article", "q", "category"].some(key => route.has(key))) {
     const scope = { configuration_id: route.get("configuration"), region: route.get("region") };
     if (validScope(scope) && route.getAll("configuration").length === 1 && route.getAll("region").length === 1) {
       path += "?" + new URLSearchParams(scope);
