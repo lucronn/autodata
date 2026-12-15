@@ -23,6 +23,7 @@ from autodata_ingestion.bankone_batch import (  # noqa: E402
     execute_bankone_batch,
 )
 from autodata_ingestion.source_connector_client import (  # noqa: E402
+    DEFAULT_BANK_BASE_URLS,
     SourceConnectorClient,
     source_connector_token,
 )
@@ -126,7 +127,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--base-url",
-        default=os.getenv("BANKONE_BASE_URL", "https://bankone.cars.tk"),
+        default=os.getenv("BANKONE_BASE_URL", DEFAULT_BANK_BASE_URLS["bankone"]),
     )
     parser.add_argument(
         "--source-version",

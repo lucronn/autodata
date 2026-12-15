@@ -15,7 +15,7 @@ from threading import RLock
 from typing import Any, Iterable, Mapping
 
 from .banktwo_connector import BanktwoConnector, SourceUnavailable
-from .source_connector_client import source_connector_registry
+from .source_connector_client import DEFAULT_BANK_BASE_URLS, source_connector_registry
 from .vehicle_identity import canonicalize_vehicle_observation, stable_vehicle_identity_id
 
 
@@ -36,7 +36,7 @@ _CONFIGURED_CONNECTOR_LOCK = RLock()
 
 def _configured_connector() -> BanktwoConnector:
     global _CONFIGURED_CONNECTOR, _CONFIGURED_CONNECTOR_BASE
-    base_url = os.getenv("BANKTWO_BASE_URL", "https://banktwo.cars.tk")
+    base_url = os.getenv("BANKTWO_BASE_URL", DEFAULT_BANK_BASE_URLS["banktwo"])
     with _CONFIGURED_CONNECTOR_LOCK:
         if _CONFIGURED_CONNECTOR is None or _CONFIGURED_CONNECTOR_BASE != base_url:
             registry = source_connector_registry(include_defaults=True)

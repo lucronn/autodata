@@ -34,7 +34,10 @@ DEFAULT_MAX_BYTES = 20_000_000
 _BANKTWO_BATCH_MIN_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 25.0
 _PROVIDERS = {"bankone": "autoapi", "banktwo": "autoapitwo"}
-_ORIGINS = {"bankone": "https://bankone.cars.tk", "banktwo": "https://banktwo.cars.tk"}
+DEFAULT_BANK_BASE_URLS = {
+    "bankone": "https://cars.tk/bankone",
+    "banktwo": "https://cars.tk/banktwo",
+}
 _CAPABILITIES = {"catalog", "vehicle_resolution", "article_list", "article_search", "resource_read"}
 _SCOPES = {"years", "makes", "models", "configurations"}
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
@@ -144,7 +147,7 @@ def catalog_selector_slug(label: str) -> str:
 
 
 class SourceConnectorClient:
-    """Read a single bank origin using the shared `/v1` operations only."""
+    """Read a single bank using the shared `/v1` operations only."""
 
     def __init__(
         self,
@@ -161,10 +164,16 @@ class SourceConnectorClient:
         if (
             not (parsed.scheme == "https" or local_http)
             or not parsed.hostname or parsed.username or parsed.password
-            or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+            or parsed.query or parsed.fragment
             or parsed.port is not None and not 1 <= parsed.port <= 65535
         ):
             raise ValueError("source connector base URL must be a credential-free HTTPS origin")
+        # Only the two public routes use a path prefix. Bind each to its own provider.
+        if parsed.path not in {"", "/"}:
+            if provider is None:
+                provider = parsed.path.strip("/")
+            if parsed.geturl().removesuffix("/") != DEFAULT_BANK_BASE_URLS.get(provider):
+                raise ValueError("source connector path must match the provider's public base URL")
         if provider is not None and provider not in _PROVIDERS:
             raise ValueError("unknown source connector provider")
         if timeout <= 0 or max_bytes <= 0:
@@ -587,7 +596,7 @@ def source_connector_registry(*, include_defaults: bool = False) -> dict[str, So
         if not base_url and not include_defaults:
             continue
         result[provider] = SourceConnectorClient(
-            base_url or _ORIGINS[provider],
+            base_url or DEFAULT_BANK_BASE_URLS[provider],
             token=source_connector_token(provider),
             provider=provider,
         )

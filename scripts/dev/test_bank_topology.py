@@ -1,4 +1,4 @@
-"""Guard AutoData's direct, independently configurable bank connector origins."""
+"""Guard AutoData's independently configurable bank connector base URLs."""
 
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ sys.path.insert(0, str(ROOT / "scripts/dev"))
 sys.path.insert(0, str(ROOT / "workers/ingestion-python/src"))
 COMPOSE = ROOT / "infra/compose/compose.yaml"
 K8S = ROOT / "infra/k8s/base.yaml"
-DEFAULT_ORIGINS = {
-    "BANKONE_BASE_URL": "https://bankone.cars.tk",
-    "BANKTWO_BASE_URL": "https://banktwo.cars.tk",
+DEFAULT_BASE_URLS = {
+    "BANKONE_BASE_URL": "https://cars.tk/bankone",
+    "BANKTWO_BASE_URL": "https://cars.tk/banktwo",
 }
 REQUIRED_COMPOSE_ENV = {
     "AUTODATA_POSTGRES_PASSWORD": "compose-test-postgres",
@@ -37,10 +37,11 @@ class BankTopologyTests(unittest.TestCase):
     def compose_config(self, overrides: dict[str, str] | None = None) -> dict:
         environment = os.environ.copy()
         environment.update(REQUIRED_COMPOSE_ENV)
-        environment.update(DEFAULT_ORIGINS)
+        for variable in DEFAULT_BASE_URLS:
+            environment.pop(variable, None)
         environment.update(overrides or {})
         result = subprocess.run(
-            ["docker", "compose", "-f", str(COMPOSE), "config", "--format", "json"],
+            ["docker", "compose", "--env-file", os.devnull, "-f", str(COMPOSE), "config", "--format", "json"],
             cwd=ROOT,
             env=environment,
             check=True,
@@ -49,14 +50,14 @@ class BankTopologyTests(unittest.TestCase):
         )
         return json.loads(result.stdout)
 
-    def test_origins_default_to_independent_bank_domains(self):
+    def test_base_urls_default_to_public_bank_paths(self):
         config = self.compose_config()
         for service_name in ("ingestion-worker", "ingestion-http"):
             environment = config["services"][service_name]["environment"]
-            self.assertEqual(environment["BANKONE_BASE_URL"], DEFAULT_ORIGINS["BANKONE_BASE_URL"])
-            self.assertEqual(environment["BANKTWO_BASE_URL"], DEFAULT_ORIGINS["BANKTWO_BASE_URL"])
+            self.assertEqual(environment["BANKONE_BASE_URL"], DEFAULT_BASE_URLS["BANKONE_BASE_URL"])
+            self.assertEqual(environment["BANKTWO_BASE_URL"], DEFAULT_BASE_URLS["BANKTWO_BASE_URL"])
 
-    def test_each_origin_can_be_overridden_without_changing_the_other(self):
+    def test_each_base_url_can_be_overridden_without_changing_the_other(self):
         overrides = {
             "BANKONE_BASE_URL": "http://bankone.test:4101",
             "BANKTWO_BASE_URL": "http://banktwo.test:4202",
@@ -69,7 +70,7 @@ class BankTopologyTests(unittest.TestCase):
                     self.assertEqual(environment[variable], override)
                     other = set(overrides) - {variable}
                     for other_variable in other:
-                        self.assertEqual(environment[other_variable], DEFAULT_ORIGINS[other_variable])
+                        self.assertEqual(environment[other_variable], DEFAULT_BASE_URLS[other_variable])
 
     def test_compose_has_no_bank_runtime_or_build_coupling(self):
         config = self.compose_config()
@@ -103,18 +104,18 @@ class BankTopologyTests(unittest.TestCase):
         ]
         self.assertEqual(bank_gitlinks, [])
 
-    def test_kubernetes_config_has_independent_direct_origins_and_no_bank_workload(self):
+    def test_kubernetes_config_has_public_bank_paths_and_no_bank_workload(self):
         text = K8S.read_text()
-        self.assertIn("BANKONE_BASE_URL: https://bankone.cars.tk", text)
-        self.assertIn("BANKTWO_BASE_URL: https://banktwo.cars.tk", text)
+        self.assertIn("BANKONE_BASE_URL: https://cars.tk/bankone", text)
+        self.assertIn("BANKTWO_BASE_URL: https://cars.tk/banktwo", text)
         self.assertNotRegex(text, r"(?im)^\s*image:.*bank(one|two)")
         self.assertNotRegex(text, r"(?i)bank(one|two)-(?:api|service|deployment|worker)")
         self.assertNotRegex(text, r"(?i)BANK(ONE|TWO)_(?:API_TOKEN|POSTGRES|S3|MINIO)")
 
     def test_env_example_uses_client_names_and_contains_no_credentials(self):
         example = (ROOT / ".env.example").read_text()
-        self.assertIn("BANKONE_BASE_URL=https://bankone.cars.tk", example)
-        self.assertIn("BANKTWO_BASE_URL=https://banktwo.cars.tk", example)
+        self.assertIn("BANKONE_BASE_URL=https://cars.tk/bankone", example)
+        self.assertIn("BANKTWO_BASE_URL=https://cars.tk/banktwo", example)
         self.assertNotRegex(example, r"(?i)(?:TOKEN|PASSWORD|SECRET|CREDENTIAL)")
 
     def test_compose_does_not_inject_retired_autoapi_origins(self):

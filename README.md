@@ -64,15 +64,14 @@ For the authoritative technical details, use the linked documents under
 
 AutoData calls the independent Bankone and Banktwo services through the shared
 provider-neutral [Source Connector v1 contract](packages/contracts/source-connector/v1/openapi.yaml).
-The configured defaults are `https://bankone.cars.tk` and
-`https://banktwo.cars.tk`, set independently by `BANKONE_BASE_URL` and
-`BANKTWO_BASE_URL`. AutoData owns source snapshots, normalization, provenance,
-and persisted jobs; each bank owns its upstream access and connector API. Wire
-slugs `bankone` and `banktwo` map to historical stored IDs `autoapi` and
-`autoapitwo`. DNS ownership, Vercel attachment, TLS, live authentication,
-deployments, and canaries remain pending. See the
-[connector architecture](docs/architecture/independent-bank-connectors.md)
-for component locations and current status.
+`BANKONE_BASE_URL` defaults to `https://cars.tk/bankone` and
+`BANKTWO_BASE_URL` defaults to `https://cars.tk/banktwo`. Configure each
+independently. AutoData owns source snapshots, normalization, provenance,
+and persisted jobs. Each bank owns its upstream access and connector API.
+Wire slugs `bankone` and `banktwo` map to historical stored IDs `autoapi` and
+`autoapitwo`. See the [connector architecture](docs/architecture/independent-bank-connectors.md)
+and the live API explorers for [Bankone](https://cars.tk/bankone/docs) and
+[Banktwo](https://cars.tk/banktwo/docs).
 
 ## Current development slice
 
@@ -84,9 +83,8 @@ through versioned `/v1/catalog/*` routes. Workshop at `/workshop/` is the
 operator UI for the same cascade. The chatbot is not part of the active
 product path ([Issue #113](https://github.com/lucronn/autodata/issues/113)).
 
-Source material comes from independent Bankone and Banktwo connectors through
-Source Connector v1. Configure `BANKONE_BASE_URL` and `BANKTWO_BASE_URL`
-independently. Live DNS, deployments, and service access remain unverified.
+The VPS ingestion workers call each connector directly over loopback.
+[Bankone and Banktwo routing](docs/architecture/bankone-banktwo-domain-routing.md)
 
 Normalized articles keep source order, store images locally behind opaque
 tokens, and retain immutable original provider content for review. Multi-
@@ -140,8 +138,7 @@ selectors, quotes, and OpenAPI documents with cookies omitted. Customer
 sessions, purchases, Library entries, articles, and article media use the
 Workshop origin.
 
-Configure `BANKONE_BASE_URL` and `BANKTWO_BASE_URL` independently; these
-intended domain defaults do not prove live DNS or service availability.
+When overriding a connector URL, use its base URL without the `/v1` suffix.
 Runtime source access uses the shared Source Connector v1 contract and does
 not require a bank service to be built into the AutoData stack.
 
