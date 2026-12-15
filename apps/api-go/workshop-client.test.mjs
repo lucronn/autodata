@@ -9354,6 +9354,30 @@ test('an unresolved sibling still allows a separately labelled Escalade drive fr
   assert.equal(choices[0].selector.model, 'escalade-awd');
 });
 
+test('a stored Ford base engine keeps both drives available on a repeat visit', async () => {
+  const direct = { id: 'direct', engine: '5.0', complete: true };
+  const h = selectorOptionsHarness(path => {
+    if (path === '/choices') return { items: [direct], complete: true };
+    if (path.endsWith('/models?region=US&stored_only=1')) {
+      return { items: [{ id: 'f-150-2wd' }, { id: 'f-150-4wd' }] };
+    }
+    const drive = path.includes('2wd') ? '2WD' : '4WD';
+    return { items: [{
+      id: drive, engine: '3.5', year: 2020, make: 'Ford Truck', model: 'F-150 ' + drive, region: 'US', complete: true,
+    }] };
+  });
+  h.$('year').value = '2020';
+  h.$('make').value = 'ford';
+  h.$('model').value = 'f-150';
+  h.context.rows.make = [{ id: 'ford' }, { id: 'ford-truck' }];
+  h.context.rows.model = [{ id: 'f-150' }];
+  await h.load();
+  await new Promise(setImmediate);
+  assert.deepEqual(Array.from(h.$('configuration').options, option => option.text),
+    ['5.0 L', '3.5 L · F-150 2WD', '3.5 L · F-150 4WD']);
+  assert.ok(h.requests.slice(1).every(path => path.endsWith('&stored_only=1')));
+});
+
 test('changing vehicles discards a late Ford F-150 engine and skips Raptor and F-250 lookups', async () => {
   const controller = new AbortController();
   const pending = deferredAuthOperation();

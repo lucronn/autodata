@@ -631,15 +631,22 @@ async function loadOptions(name, g, desired = "", initial = null, {
   let variantLookup;
   let directItems;
   function engineOptions(items) {
-    return variants.length ? [...items.filter(item => !configurationChoiceDisabled(item)), ...variants] : items;
+    if (!variants.length) return items;
+    const direct = pickerHasChoices(name, items) ? items : [];
+    return [...direct, ...variants];
   }
   function showChoices(data) {
     if (!g.current()) return;
     directItems = data.items;
-    if (suggestDrivetrains && !variantLookup && rows.make?.length && !pickerHasChoices(name, directItems)) {
+    if (suggestDrivetrains && !variantLookup && rows.make?.length &&
+        (directItems.length <= 1 || !pickerHasChoices(name, directItems))) {
       const selection = { year: $("year").value, make: $("make").value, model: $("model").value };
       variantLookup = loadModelVariants(selection, {
-        makes: rows.make, models: rows.model, signal: g.signal,
+        makes: rows.make, models: rows.model, signal: g.signal, request: requestJSON,
+        // A recorded engine may cover just one trim. Keep the other stored
+        // drives available on repeat visits without starting more discovery.
+        storedOnly: directItems.some(item => !configurationChoiceDisabled(item) &&
+          (item.engine || item.engine_variant || item.trim || item.drivetrain)),
         refreshModels(update) {
           void refreshPicker("model", {
             followDiscovery: true, startDiscovery: true, onChoices: () => update(rows.model),
@@ -647,7 +654,6 @@ async function loadOptions(name, g, desired = "", initial = null, {
         },
         onChoices(items) {
           if (!g.current() || pickerStates.get(name) !== picker) return;
-          if (!variants.length && pickerHasChoices(name, directItems)) return;
           variants.push(...items);
           populate(name, engineOptions(directItems));
           status(variantPrompt);

@@ -895,8 +895,11 @@ function selectorSlug(value) {
   return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }
 
-export async function loadModelVariants(selection, { makes, models, refreshModels, signal, onChoices, request = requestJSON }) {
+export async function loadModelVariants(selection, {
+  makes, models, refreshModels, signal, onChoices, storedOnly = false, request = requestJSON,
+}) {
   const { year, make, model } = selection;
+  if (storedOnly && /-(?:awd|fwd|rwd|2wd|4wd|4x2|4x4)$/.test(model)) return;
   const related = alternateMakes(make).filter(id => makes.some(item => item.id === id));
   const lookups = new Map();
   const choices = new Set();
@@ -905,6 +908,11 @@ export async function loadModelVariants(selection, { makes, models, refreshModel
   // One scheduling read per exact scope. Subsequent reads only observe existing work.
   async function read(name, target, update) {
     const path = vehicleSelectorPath(name, target);
+    if (storedOnly) {
+      const data = await requestStoredSelector(path, { signal: deadline }, request);
+      if (!deadline.aborted) update(data.items);
+      return;
+    }
     let first = true;
     await readCollection(timeout => {
       const options = { signal: deadline, timeout };
@@ -942,7 +950,7 @@ export async function loadModelVariants(selection, { makes, models, refreshModel
 
   queueModels(make, models);
   // A partial parent picker can add more models in the background.
-  refreshModels?.(items => queueModels(make, items));
+  if (!storedOnly) refreshModels?.(items => queueModels(make, items));
   await Promise.all(lookups.values());
   if (choices.size || deadline.aborted) return;
   await Promise.allSettled(related.map(makeId =>
