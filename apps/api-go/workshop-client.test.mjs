@@ -5,7 +5,7 @@ import { runInNewContext as runVM } from 'node:vm';
 import { NavigationGeneration, awaitingArticleRewrite, processingArticle, readableArticle, readyReprojectedSource } from './workshop/article-read.mjs';
 import { pollOrder, purchaseConfiguration, quoteConfigurationLabel, readOrder, resumableCheckoutURL, sameScope, uuid, validQuote, validScope, validLibrary } from './workshop/commerce.mjs';
 import { articlePresentation, articleSearchParams, CatalogRequestError, configurationLabel, DEFAULT_COLLECTION_POLL_INTERVAL_MS, delay, filterArticles, legacyArticleBlocks, localImageURL, prioritizeReadableTitle, readCollection, requestArticleJSON, requestInitialYears, requestJSON, requestStoredSelector, selectedIndexSessionPreference, selectorLabel, startSavedSelectorReads, trimArticleSearch, vehicleSelectorPath } from './workshop/catalog.mjs';
-import { matchesRetainedReaderSession, retainedReaderBodyComplete } from './workshop/catalog.mjs';
+import { loadModelVariants, matchesRetainedReaderSession, retainedReaderBodyComplete } from './workshop/catalog.mjs';
 import { LOAD_STAGES, loadingProgress } from './workshop/progress.mjs';
 
 const paidPagePreferences = 'workshop-index-pages, workshop-index-live-pages';
@@ -27,6 +27,7 @@ function runInNewContext(code, context) {
   context.requestInitialYears ??= params => requestInitialYears(params, context.requestJSON);
   context.requestStoredSelector ??= requestStoredSelector;
   context.vehicleSelectorPath ??= vehicleSelectorPath;
+  context.loadModelVariants ??= loadModelVariants;
   context.deferredArticleFigures ??= null;
   context.paidOrder ??= null;
   context.articleIndexOrigin ??= null;
@@ -9273,6 +9274,138 @@ test('retrying a model picker after a make change leaves its parent selectors al
   assert.deepEqual(h.requests, ['/2010/buick-truck/models', '/2010/buick-truck/models']);
 });
 
+test('Buick Envision offers only eligible engines from the matching truck model and year', async () => {
+  const selection = { year: '2024', make: 'buick', model: 'envision' };
+  const base = '/v1/catalog/years/2024/makes/buick-truck/models';
+  const engine = {
+    id: '228f3733-070f-5a76-a853-0ac676a5ea27', year: 2024, region: 'US',
+    make: 'Buick Truck', model: 'Envision Awd', engine: '2.0', complete: true,
+  };
+  const ineligible = [
+    { year: 2023 }, { region: 'CA' }, { make: 'Buick' }, { model: 'Envision FWD' },
+    { complete: false }, { engine: '' }, { configuration_unresolved: true },
+    { engine_variant: 'CNG', engine_variant_market_unverified: true },
+  ].map((change, index) => ({ ...engine, id: `00000000-0000-4000-8000-00000000000${index}`, ...change }));
+  const requests = [], choices = [];
+  await loadModelVariants(selection, {
+    makes: [{ id: 'buick' }, { id: 'buick-truck' }], models: [{ id: 'envision' }],
+    signal: new AbortController().signal, onChoices: rows => choices.push(...rows),
+    async request(path) {
+      requests.push(path);
+      const items = path === base + '?region=US'
+        ? [{ id: 'envision-awd' }, { id: 'envista' }]
+        : [...ineligible, engine, engine];
+      return { items, complete: true };
+    },
+  });
+  assert.deepEqual(requests, [base + '?region=US', base + '/envision-awd/configurations?region=US']);
+  assert.deepEqual(choices, [{ ...engine, selector: { year: '2024', make: 'buick-truck', model: 'envision-awd' } }]);
+  const option = selectorOptionsHarness().context.pickerChoice('configuration', choices[0]);
+  assert.equal(option.value, engine.id);
+  assert.equal(option.disabled, false);
+  assert.match(option.label, /2\.0 L/);
+  assert.match(option.label, /AWD/);
+});
+
+test('Cadillac ATS keeps coupe and sedan drives distinct without including other model lines', async () => {
+  const requests = [], choices = [];
+  const models = ['ats', 'ats-coupe-rwd', 'ats-sedan-awd', 'ats-v-sedan-awd', 'cts-sedan-awd'];
+  await loadModelVariants({ year: '2015', make: 'cadillac', model: 'ats' }, {
+    makes: [{ id: 'cadillac' }], models: models.map(id => ({ id })),
+    signal: new AbortController().signal, onChoices: rows => choices.push(...rows),
+    async request(path) {
+      requests.push(path);
+      const coupe = path.includes('/ats-coupe-rwd/');
+      const row = {
+        id: coupe ? routeConfiguration : '3429997f-e7e7-59c7-869a-6f577e6a6ee7',
+        year: 2015, make: 'Cadillac', model: coupe ? 'ATS Coupe RWD' : 'ATS Sedan AWD',
+        engine: '3.6', region: 'US', complete: true,
+      };
+      return { items: [row], complete: true };
+    },
+  });
+  const expected = ['ats-coupe-rwd', 'ats-sedan-awd'];
+  assert.deepEqual(requests.sort(), expected.map(id =>
+    `/v1/catalog/years/2015/makes/cadillac/models/${id}/configurations?region=US`));
+  assert.deepEqual(choices.map(row => row.selector.model).sort(), expected);
+});
+
+test('an unresolved sibling still allows a separately labelled Escalade drive from the truck catalog', async () => {
+  const choices = [];
+  await loadModelVariants({ year: '2018', make: 'cadillac', model: 'escalade-4wd' }, {
+    makes: [{ id: 'cadillac' }, { id: 'cadillac-truck' }],
+    models: [{ id: 'escalade-4wd' }, { id: 'escalade-awd' }],
+    signal: new AbortController().signal, onChoices: rows => choices.push(...rows),
+    async request(path) {
+      if (path.includes('/cadillac/')) {
+        return { items: [{ configuration_unresolved: true }], complete: true };
+      }
+      if (path.endsWith('/models?region=US')) {
+        return { items: ['escalade-awd', 'escalade-esv-awd', 'escalade-rwd'].map(id => ({ id })), complete: true };
+      }
+      return { items: [{
+        id: routeConfiguration, year: 2018, region: 'US', make: 'Cadillac Truck',
+        model: 'Escalade Awd', engine: '6.2', complete: true,
+      }], complete: true };
+    },
+  });
+  assert.equal(choices.length, 1);
+  assert.equal(selectorLabel('configuration', choices[0]), '6.2 L · Escalade AWD');
+  assert.equal(choices[0].selector.model, 'escalade-awd');
+});
+
+test('a stored Ford base engine keeps both drives available on a repeat visit', async () => {
+  const direct = { id: 'direct', engine: '5.0', complete: true };
+  const h = selectorOptionsHarness(path => {
+    if (path === '/choices') return { items: [direct], complete: true };
+    if (path.endsWith('/models?region=US&stored_only=1')) {
+      return { items: [{ id: 'f-150-2wd' }, { id: 'f-150-4wd' }] };
+    }
+    const drive = path.includes('2wd') ? '2WD' : '4WD';
+    return { items: [{
+      id: drive, engine: '3.5', year: 2020, make: 'Ford Truck', model: 'F-150 ' + drive, region: 'US', complete: true,
+    }] };
+  });
+  h.$('year').value = '2020';
+  h.$('make').value = 'ford';
+  h.$('model').value = 'f-150';
+  h.context.rows.make = [{ id: 'ford' }, { id: 'ford-truck' }];
+  h.context.rows.model = [{ id: 'f-150' }];
+  await h.load();
+  await new Promise(setImmediate);
+  assert.deepEqual(Array.from(h.$('configuration').options, option => option.text),
+    ['5.0 L', '3.5 L · F-150 2WD', '3.5 L · F-150 4WD']);
+  assert.ok(h.requests.slice(1).every(path => path.endsWith('&stored_only=1')));
+});
+
+test('changing vehicles discards a late Ford F-150 engine and skips Raptor and F-250 lookups', async () => {
+  const controller = new AbortController();
+  const pending = deferredAuthOperation();
+  const requests = [], choices = [];
+  const base = '/v1/catalog/years/2020/makes/ford-truck/models';
+  const loading = loadModelVariants({ year: '2020', make: 'ford', model: 'f-150' }, {
+    makes: [{ id: 'ford' }, { id: 'ford-truck' }], models: [{ id: 'f-150' }],
+    signal: controller.signal, onChoices: rows => choices.push(...rows),
+    async request(path) {
+      requests.push(path);
+      if (path === base + '?region=US') {
+        const items = ['f-150-4wd', 'f-150-4wd-raptor', 'f-250-4wd'].map(id => ({ id }));
+        return { items, complete: true };
+      }
+      return pending.promise;
+    },
+  });
+  await new Promise(setImmediate);
+  controller.abort();
+  pending.resolve({ items: [{
+    id: routeConfiguration, year: 2020, region: 'US', make: 'Ford Truck',
+    model: 'F-150 4WD', engine: '3.5', complete: true,
+  }], complete: true });
+  await loading;
+  assert.deepEqual(requests, [base + '?region=US', base + '/f-150-4wd/configurations?region=US']);
+  assert.deepEqual(choices, []);
+});
+
 test('a delayed unverified engine variant appends disabled and keeps the exact selected option', async () => {
   const first = { id: 'engine-a', engine: '6.0', complete: true };
   const sibling = {
@@ -9633,7 +9766,7 @@ test('an empty model still polls and settles as soon as stored rows become usabl
   const h = selectorOptionsHarness(() => responses.shift());
   await h.load('', null, null, 'model');
   assert.deepEqual(h.requests, ['/choices', '/choices?stored_only=1', '/choices?stored_only=1']);
-  assert.deepEqual(h.waits, [350, 1150]);
+  assert.deepEqual(h.waits, [350, 450]);
   assert.deepEqual(h.displayed, [[], partial.items]);
   assert.equal(h.$('model').disabled, false);
   assert.equal(h.$('retry').hidden, true);
@@ -9660,7 +9793,7 @@ test('a live prefetch is the only discovery request when a model list stays empt
   const h = selectorOptionsHarness(() => replies.shift());
   await h.load('', null, Promise.resolve(pending), 'model', { initialIsLive: true });
   assert.deepEqual(h.requests, ['/choices?stored_only=1', '/choices?stored_only=1']);
-  assert.deepEqual(h.waits, [350, 1150]);
+  assert.deepEqual(h.waits, [350, 450]);
   assert.equal(h.$('retry').hidden, false);
 });
 

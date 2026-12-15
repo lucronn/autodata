@@ -8,7 +8,13 @@ export function configurationLabel(item) {
 
 export function selectorLabel(name, item) {
   if (name === 'year') return String(item.year);
-  if (name === 'configuration') return configurationLabel(item);
+  if (name === 'configuration') {
+    const label = configurationLabel(item);
+    if (!item.selector) return label;
+    const variant = item.model.replace(/\b(?:awd|fwd|rwd|2wd|4wd|ats|cts|xts|ct\d|xt\d|gx|gs|mdx|rdx|esv)\b/gi,
+      word => word.toUpperCase());
+    return label + ' · ' + variant;
+  }
   return item.name;
 }
 
@@ -861,6 +867,95 @@ export async function requestJSON(path, options = {}) {
     if (isMake) rememberSameOriginMake(path);
     return fallback.data;
   }
+}
+
+// Some catalogs list SUVs under a separate truck make and split a model
+// into body and drive variants. Resolve only named children of the chosen model.
+function alternateMakes(make) {
+  if (make.endsWith('-truck')) return [];
+  if (make === 'chevrolet') return ['chevy-truck'];
+  if (make === 'dodge' || make === 'ram') return ['dodge-or-ram-truck'];
+  if (make === 'nissan') return ['nissan-datsun', 'nissan-datsun-truck'];
+  return [make + '-truck'];
+}
+
+function modelVariant(parent, child) {
+  if (child === parent) return true;
+  // Offer separately labelled drive choices for broad two- and four-wheel
+  // categories. Selection always uses the specific model's own ID.
+  if (parent.endsWith('-2wd')) return ['rwd', 'fwd'].some(drive => child === parent.slice(0, -3) + drive);
+  if (parent.endsWith('-4wd')) return child === parent.slice(0, -3) + 'awd';
+  if (!child.startsWith(parent + '-')) return false;
+  const suffix = child.slice(parent.length + 1);
+  const body = suffix.replace(/(?:^|-)(?:awd|fwd|rwd|2wd|4wd|4x2|4x4)$/, '');
+  return !body || /^(?:sedan|coupe|wagon|convertible|hatchback|sportback|tourx|gs)$/.test(body);
+}
+
+function selectorSlug(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+export async function loadModelVariants(selection, {
+  makes, models, refreshModels, signal, onChoices, storedOnly = false, request = requestJSON,
+}) {
+  const { year, make, model } = selection;
+  if (storedOnly && /-(?:awd|fwd|rwd|2wd|4wd|4x2|4x4)$/.test(model)) return;
+  const related = alternateMakes(make).filter(id => makes.some(item => item.id === id));
+  const lookups = new Map();
+  const choices = new Set();
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+
+  // One scheduling read per exact scope. Subsequent reads only observe existing work.
+  async function read(name, target, update) {
+    const path = vehicleSelectorPath(name, target);
+    if (storedOnly) {
+      const data = await requestStoredSelector(path, { signal: deadline }, request);
+      if (!deadline.aborted) update(data.items);
+      return;
+    }
+    let first = true;
+    await readCollection(timeout => {
+      const options = { signal: deadline, timeout };
+      if (!first) return requestStoredSelector(path, options, request);
+      first = false;
+      return request(path, options);
+    }, {
+      signal: deadline, interval: 400, attempts: 16,
+      onUpdate: data => update(data.items),
+    });
+  }
+  function queueModels(makeId, items) {
+    if (deadline.aborted) return;
+    for (const item of items) {
+      if (!modelVariant(model, item.id) || (makeId === make && item.id === model)) continue;
+      const key = makeId + '/' + item.id;
+      if (lookups.has(key) || lookups.size >= 6) continue;
+      const target = { year, make: makeId, model: item.id };
+      const lookup = read('configuration', target, configurations => {
+        const added = [];
+        for (const row of configurations) {
+          if (!row.id || choices.has(row.id) || row.region !== 'US' || String(row.year) !== year ||
+              selectorSlug(row.make) !== makeId || selectorSlug(row.model) !== item.id ||
+              !row.complete || row.configuration_unresolved || row.engine_variant_market_unverified ||
+              !(row.engine || row.engine_variant || row.trim || row.drivetrain)) continue;
+          choices.add(row.id);
+          added.push({ ...row, selector: target });
+        }
+        if (added.length) onChoices(added);
+      });
+      // An unavailable sibling must not cancel the other exact lookups.
+      lookups.set(key, lookup.catch(() => null));
+    }
+  }
+
+  queueModels(make, models);
+  // A partial parent picker can add more models in the background.
+  if (!storedOnly) refreshModels?.(items => queueModels(make, items));
+  await Promise.all(lookups.values());
+  if (choices.size || deadline.aborted) return;
+  await Promise.allSettled(related.map(makeId =>
+    read('model', { year, make: makeId }, items => queueModels(makeId, items))));
+  await Promise.all(lookups.values());
 }
 
 export function vehicleSelectorPath(name, selection) {
