@@ -7550,7 +7550,7 @@ test('procedure summaries, section labels and required actions are concise witho
   assert.equal(shown[1].start, 3);
   assert.deepEqual(shown[1].items, ['Remove the cover (1) and bolts (2).',
     { text: 'Install the new cap. See Cover fitting.', article_links: [link] },
-    ...items.slice(2, 5), 'Tighten the pin to 10 N·m.', 'Remove the wire cover.', 'Lower the vehicle.', items[8]]);
+    ...items.slice(2, 5), 'Tighten the pin to 10 N·m.', 'Take off the wire cover.', 'Lower the vehicle.', items[8]]);
   assert.equal(items[0], 'The cover (1) and bolts (2) must be removed.');
   assert.deepEqual(present(blocks.slice(1)), blocks.slice(1));
   for (const suffix of [' for equipped vehicles.', ' at 40 °C.', ' only if needed.', '. Read the safety notice.']) {

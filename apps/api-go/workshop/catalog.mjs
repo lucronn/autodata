@@ -236,8 +236,6 @@ function directInstruction(value) {
   if (clause && !/\b(?:if|unless|not|never|that|which|when|whether|until|or|while|only|without)\b/i.test(clause[1])) {
     const verb = requiredAction.get(clause[2]);
     if (verb) direct = verb + ' the ' + clause[1] + text.slice(clause[0].length);
-  } else if (text.startsWith('Take off the ')) {
-    direct = 'Remove the ' + text.slice('Take off the '.length);
   } else if (text === 'Bring the vehicle down.') {
     direct = 'Lower the vehicle.';
   } else {
