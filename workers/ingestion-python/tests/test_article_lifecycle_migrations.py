@@ -95,7 +95,8 @@ def test_empty_bootstrap_and_untracked_application_rejection(fresh_database, emp
     assert applied(run_driver(repo)) == MIGRATION_NAMES
     assert len(versions(repo)) == len(MIGRATION_NAMES)
     for table in ('vehicles', 'canonical_article_revisions', 'customer_accounts', 'auth_sessions',
-                  'workshop_orders', 'workshop_checkout_requests', 'canonical_article_link_bindings'):
+                  'workshop_orders', 'workshop_checkout_requests', 'canonical_article_link_bindings',
+                  'workshop_tool_evidence'):
         untracked = fresh_database(through=0)
         with untracked.connect() as conn:
             if empty_ledger:
@@ -446,18 +447,17 @@ def test_retained_article_link_bindings_upgrade_from_populated_052(fresh_databas
 
     before, old_ledger, old_read = lifecycle_history(repo), versions(repo), legacy_read()
     assert old_read["canonical_revision_id"] == revision
-    assert applied(run_driver(repo)) == [
+    pending = [
         "053_canonical_article_link_bindings.sql",
         "054_canonical_article_inline_link_bindings.sql",
         "055_banktwo_authored_article_referrals.sql",
         "056_vehicle_electric_engine_variant.sql",
+        "057_workshop_tool_evidence.sql",
     ]
+    assert applied(run_driver(repo)) == pending
     ledger = versions(repo)
-    assert ledger[:-4] == old_ledger
-    assert [entry["version"] for entry in ledger[-4:]] == [
-        "053_canonical_article_link_bindings", "054_canonical_article_inline_link_bindings",
-        "055_banktwo_authored_article_referrals", "056_vehicle_electric_engine_variant",
-    ]
+    assert ledger[:len(old_ledger)] == old_ledger
+    assert [entry["version"] for entry in ledger[len(old_ledger):]] == [Path(name).stem for name in pending]
     assert snapshot(repo) == snapshot(fresh_database())
 
     binding = {

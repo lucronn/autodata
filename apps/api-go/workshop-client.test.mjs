@@ -7527,6 +7527,65 @@ test('reader removes introductory duplicates without dropping technical content 
   assert.deepEqual(shown.documentBlocks, [summary, titled]);
 });
 
+test('procedure summaries, section labels and required actions are concise without changing scope or references', () => {
+  const summary = { type: 'paragraph', block_id: 'full-prose:introduction:1',
+    text: 'This document provides the procedure for removing the cover, including steps for lifting the cover.' };
+  const link = { label: 'Cover fitting', target_article_id: routeArticle };
+  const items = [
+    'The cover (1) and bolts (2) must be removed.',
+    { text: 'The new cap must be installed. See Cover fitting.', article_links: [link] },
+    'The cap must not be installed.',
+    'The cover should be fitted.',
+    'The part that must be removed is shown below.',
+    'The pin must be tightened to 10 N·m.',
+    'Take off the wire cover.',
+    'Bring the vehicle down.',
+    { text: 'The cover must be removed.', article_links: [{ ...link, label: 'The cover' }] },
+  ];
+  const blocks = [summary, { type: 'paragraph', text: 'Procedure for removal' },
+    { type: 'ordered_list', start: 3, items }, { type: 'heading', level: 3, text: 'Installation Procedure' }];
+  const present = blocks => articlePresentation({ document: { blocks } }).documentBlocks;
+  const shown = present(blocks);
+  assert.deepEqual(shown.map(item => item.text), ['Removal', undefined, 'Installation']);
+  assert.equal(shown[1].start, 3);
+  assert.deepEqual(shown[1].items, ['Remove the cover (1) and bolts (2).',
+    { text: 'Install the new cap. See Cover fitting.', article_links: [link] },
+    ...items.slice(2, 5), 'Tighten the pin to 10 N·m.', 'Take off the wire cover.', 'Lower the vehicle.', items[8]]);
+  assert.equal(items[0], 'The cover (1) and bolts (2) must be removed.');
+  assert.deepEqual(present(blocks.slice(1)), blocks.slice(1));
+  for (const suffix of [' for equipped vehicles.', ' at 40 °C.', ' only if needed.', '. Read the safety notice.']) {
+    const lead = { ...summary, text: summary.text.slice(0, -1) + suffix };
+    assert.deepEqual(present([lead, ...blocks.slice(1)])[0], lead);
+  }
+});
+
+test('reader keeps exact tool sizes and ranges together without changing instructions or referral links', () => {
+  const linked = 'Use a 10 mm socket. See Seal removal. Tighten to 27 N⋅m (20 lb ft).';
+  const text = 'Check 5 ± 0.5 mm at −12 °C. Wait 15 seconds.';
+  const remaining = 'Inspect (2) and (3). Measure 3/8-inch and 4–7 mm. Check P0300 and 2 in the diagram.';
+  const article = mediaArticle([
+    { type: 'ordered_list', items: [
+      { text: linked, article_links: [{ label: 'Seal removal', target_article_id: routeArticle }] },
+      'Warning: Keep clear.',
+    ] },
+    { type: 'step', number: 3, instructions: ['Caution: ' + text] },
+    { type: 'paragraph', text: remaining },
+  ]);
+  const content = articleMediaHarness({
+    openDemo: true, scope: () => scope, validScope, vehicle: { id: routeConfiguration, region: 'US' },
+  }).render(article);
+  const [first, second] = mediaDescendants(content, 'li');
+  assert.equal(first.textContent, linked);
+  assert.equal(second.textContent, 'Warning: Keep clear.');
+  assert.equal(second.children[0].dataset.safety, '');
+  assert.equal(mediaDescendants(content, 'section')[0].children[1].dataset.safety, '');
+  assert.equal(content.children.at(-1).textContent, remaining);
+  assert.deepEqual(mediaDescendants(first, 'a').map(link => link.textContent), ['Seal removal']);
+  const measurements = mediaDescendants(content, 'span').filter(span => span.className === 'service-value');
+  assert.deepEqual(measurements.map(span => span.textContent),
+    ['10 mm', '27 N⋅m', '20 lb ft', '5 ± 0.5 mm', '−12 °C', '15 seconds', '3/8-inch', '4–7 mm']);
+});
+
 test('service schedules keep intervals, qualifiers, warranty and linked procedures while removing catalog IDs', () => {
   const title = '60000 Miles';
   const blocks = [
