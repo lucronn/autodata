@@ -7409,6 +7409,8 @@ class ArticleMediaNode {
   dispatch(name, event = {}) { for (const handler of this.handlers.get(name) || []) handler(event); }
   dispatchEvent(event) { this.dispatch(event.type, event); }
   querySelectorAll(selector) {
+    if (selector === ':scope > h3.article-heading')
+      return this.children.filter(node => node.tagName === 'h3' && node.className === 'article-heading');
     if (selector === '[data-pending-source-image]')
       return mediaDescendants(this, 'p').filter(node => 'pendingSourceImage' in node.dataset);
     assert.equal(selector, 'figure');
@@ -7434,7 +7436,7 @@ function articleMediaHarness(overrides = {}) {
   const ids = ['articles', 'article-content', 'library-items',
     'article-title', 'catalog-count', 'article-pages', 'article-page-range', 'article-prev', 'article-next',
     'article-categories', 'category-list', 'article-category',
-    'print', 'print-status',
+    'print', 'print-status', 'reader-sections',
     'welcome', 'reader', 'catalog', 'library', 'reader-vehicle', 'reader-engine', 'purchase', 'purchase-selection',
     'article-kind', 'article-limits', 'check-order',
     'library-more', 'library-message', 'library-title', 'back-related'];
@@ -7473,6 +7475,7 @@ function articleMediaHarness(overrides = {}) {
     appSection('function hasRetainedArticleRevision(', 'function renderArticleLinks('),
     appSection('const assetID =', 'async function loadArticle('),
     appSection('function rememberIndexArticleReadiness(', 'function returnToArticleIndex('),
+    appSection('$("reader-sections")?.addEventListener(', '$("back").addEventListener('),
     appSection('function recentMediaURLs(', 'async function library('),
   ].join('\n'), context);
   return { context, g, nodes, navigation, shows, statuses,
@@ -8065,6 +8068,40 @@ test('clearing protected state also clears an earlier Library message and Load m
   assert.equal(more.hidden, true);
   assert.equal(more.getAttribute('aria-disabled'), null);
   assert.equal(message.textContent, '');
+});
+
+test('reader sections jump to top-level headings and clear on article replacement or access loss', () => {
+  for (const openDemo of [false, true]) {
+    const h = articleMediaHarness({ openDemo });
+    const sections = h.nodes.get('reader-sections');
+    const article = mediaArticle([
+      { type: 'heading', text: ' Inspection ', level: 1 },
+      { type: 'heading', text: 'Fasteners', level: 2 },
+      { type: 'heading', text: '  ', level: 1 },
+      { type: 'ordered_list', items: [{ blocks: [{ type: 'heading', text: 'Inside a list', level: 1 }] }] },
+      { type: 'paragraph', text: 'Installation procedure' },
+    ]);
+    const content = h.render(article);
+    assert.equal(sections.hidden, false);
+    assert.deepEqual(sections.children.map(option => option.textContent), ['Sections', 'Inspection', 'Installation procedure']);
+    sections.selectedIndex = 2;
+    sections.dispatch('change');
+    const heading = content.children.at(-1);
+    assert.equal(heading.tabIndex, -1);
+    assert.equal(heading.focusCalls, 1);
+    assert.equal(heading.lastScroll.behavior, 'instant');
+    assert.equal(heading.lastScroll.block, 'start');
+    assert.equal(sections.selectedIndex, 0);
+
+    h.render(mediaArticle([{ type: 'heading', text: 'Only section' }], [], { view_revision: 'view-2' }));
+    assert.equal(sections.hidden, true);
+    assert.equal(sections.children.length, 0);
+    h.render(article);
+    assert.equal(sections.hidden, false);
+    h.context.clearProtected();
+    assert.equal(sections.hidden, true);
+    assert.equal(sections.children.length, 0);
+  }
 });
 
 test('the retained Ford heading outline stays hierarchical in the reader', () => {

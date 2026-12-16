@@ -225,7 +225,7 @@ test('the early picker enables stored makes and hands off the current model read
   yearPicker.value = '2016';
   yearPicker.change();
   assert.equal(makePicker.disabled, false);
-  assert.deepEqual(makePicker.options.map(({ text }) => text), ['Choose make', 'Ford Truck', 'Chevy Truck']);
+  assert.deepEqual(makePicker.options.map(({ text }) => text), ['Select', 'Ford Truck', 'Chevy Truck']);
   assert.equal(calls.length, entrySettingsPaths.length);
   for (const make of ['ford-truck', 'chevy-truck']) {
     makePicker.value = make;

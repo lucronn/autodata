@@ -241,7 +241,7 @@
             modelRead?.abort();
             modelRead = null;
             if (makeYear) {
-              makePicker.replaceChildren(new Option('Choose year first', ''));
+              makePicker.replaceChildren(new Option('Select', ''));
               makePicker.disabled = true;
             }
             makeYear = null;
@@ -250,7 +250,7 @@
             const available = makeSnapshots.get(year);
             if (available && performance.now() < makeSnapshotExpires) {
               if (makePicker) {
-                makePlaceholder = new Option('Choose make', '');
+                makePlaceholder = new Option('Select', '');
                 makePicker.replaceChildren(makePlaceholder, ...available.items.map(item => new Option(item.name, item.id)));
                 makePicker.disabled = false;
                 makeYear = year;
@@ -268,7 +268,7 @@
             if (!select?.options.length) return;
             observer.disconnect();
             picker = select;
-            placeholder = new Option('Choose year', '');
+            placeholder = new Option('Select', '');
             picker.replaceChildren(placeholder, ...values.map(year => new Option(year, year)));
             picker.addEventListener('change', chooseYear);
             makePicker = document.getElementById('make');
@@ -403,6 +403,9 @@
         const savedRead = !params.has('order') && (savedScope || savedLibrary) &&
           ['configuration', 'region', 'article', 'view', 'demo'].every(key => params.getAll(key).length <= 1);
         savedReader = Boolean(article && savedScope && savedRead && !savedLibrary);
+        // Skip the vehicle artwork while a saved manual or library opens.
+        if (savedRead && (savedReader || !params.has('year')))
+          document.documentElement.dataset.openingManual = 'true';
         if (savedReader) {
           // Keep the Reader contained if the browser unblocks paint before
           // delivering the stylesheet's error event.
@@ -508,7 +511,7 @@
     <link rel="stylesheet" href="/workshop/styles.css" id="workshop-styles" />
     <script id="workshop-bootstrap" type="module" async src="/workshop/bootstrap.mjs"></script>
   </head>
-  <body>
+  <body id="top">
     <a class="skip-link" href="#workspace">Skip to Workshop</a>
     <aside id="demo-banner" class="demo-banner" aria-label="Fictional sample" hidden>
       <strong>Sample — fictional content. No purchase or vehicle access is granted.</strong>
@@ -526,12 +529,12 @@
     <div class="page">
       <header class="site-header">
         <a class="wordmark" href="/workshop" aria-label="AutoData home"
-          ><span class="brand-symbol" aria-hidden="true">a<span>↗</span></span
-          >AutoData<span class="brand-note"> / workshop</span></a
+          ><span class="brand-symbol" aria-hidden="true"></span
+          >AutoData<span class="brand-note">Workshop</span></a
         >
         <nav aria-label="Primary">
           <button id="browse" type="button" class="text-button">Browse</button>
-          <button id="my-vehicles" type="button" class="text-button">My vehicles</button>
+          <button id="my-vehicles" title="My vehicles" type="button" class="text-button"><span>My vehicles</span></button>
           <div class="account-actions">
             <button id="signin" type="button" disabled>Sign in with Google</button>
             <button id="signout" type="button" hidden>Sign out</button>
@@ -553,36 +556,10 @@
       <main id="workspace" tabindex="-1">
         <section class="masthead" aria-labelledby="page-title">
           <div>
-            <h1 id="page-title">
-              The workshop<br />reference<span class="full-stop">.</span>
-            </h1>
-            <p>Find your vehicle. Get to work.</p>
+            <h1 id="page-title">Workshop manuals</h1>
+            <p>Find repair procedures, diagrams and service schedules for your vehicle.</p>
           </div>
-          <div class="mechanism" aria-hidden="true">
-            <svg viewBox="0 0 270 210" fill="none">
-              <path class="guide" d="M20 105h235M140 12v187M46 181l178-151" />
-              <g class="wheel">
-                <circle cx="140" cy="105" r="74" />
-                <circle cx="140" cy="105" r="65" />
-                <circle cx="140" cy="105" r="29" />
-                <circle cx="140" cy="105" r="13" />
-                <path
-                  d="m133 32-5 42m24-41 1 43m53 6-42 6m45 13-40 8m-33 69-1-43m24 40-12-40m-70-43 39 6m-44 14 44-3"
-                />
-                <circle cx="140" cy="61" r="4" />
-                <circle cx="182" cy="119" r="4" />
-                <circle cx="114" cy="141" r="4" />
-              </g>
-              <path
-                d="M37 68v74m-6-74h12m-12 74h12M83 191h113m-113-6v12m113-12v12"
-              />
-              <path class="pointer" d="m203 49 35-24h20M199 51l9-2-5-7" />
-              <circle cx="140" cy="105" r="3" fill="currentColor" />
-            </svg>
-            <span class="drawing-caption"
-              >A little knowledge. A lot of possibility.</span
-            >
-          </div>
+          <div class="blueprint" aria-hidden="true"></div>
         </section>
 
         <section
@@ -592,34 +569,42 @@
           aria-labelledby="picker-title"
         >
           <div class="section-heading">
-            <h2 id="picker-title">Start with your vehicle</h2>
+            <h2 id="picker-title">Select your vehicle</h2>
             <span class="region-note">U.S. catalog</span>
           </div>
           <div class="selectors">
-            <label
-              ><span><small>1</small> Year</span
-              ><select id="year" disabled>
-                <option value="">Loading years…</option>
-              </select></label
-            >
-            <label
-              ><span><small>2</small> Make</span
-              ><select id="make" disabled>
-                <option value="">Choose year first</option>
-              </select></label
-            >
-            <label
-              ><span><small>3</small> Model</span
-              ><select id="model" disabled>
-                <option value="">Choose make first</option>
-              </select></label
-            >
-            <label
-              ><span><small>4</small> Engine / trim</span
-              ><select id="configuration" disabled>
-                <option value="">Choose model first</option>
-              </select></label
-            >
+            <label>
+              <span><small aria-hidden="true">1</small> Year</span>
+              <span class="select-field">
+                <select id="year" disabled>
+                  <option value="">Loading…</option>
+                </select>
+              </span>
+            </label>
+            <label>
+              <span><small aria-hidden="true">2</small> Make</span>
+              <span class="select-field">
+                <select id="make" disabled>
+                  <option value="">Select</option>
+                </select>
+              </span>
+            </label>
+            <label>
+              <span><small aria-hidden="true">3</small> Model</span>
+              <span class="select-field">
+                <select id="model" disabled>
+                  <option value="">Select</option>
+                </select>
+              </span>
+            </label>
+            <label>
+              <span><small aria-hidden="true">4</small> Engine / trim</span>
+              <span class="select-field">
+                <select id="configuration" disabled>
+                  <option value="">Select</option>
+                </select>
+              </span>
+            </label>
           </div>
         </section>
 
@@ -647,7 +632,7 @@
           hidden
           aria-labelledby="purchase-title"
         >
-          <h2 id="purchase-title">Your selected vehicle</h2>
+          <h2 id="purchase-title">Selected vehicle</h2>
           <p id="purchase-selection"></p>
           <a id="selected-preview" hidden></a>
           <p id="purchase-price"></p>
@@ -685,22 +670,20 @@
         </section>
         <section id="welcome" class="welcome" aria-label="Workshop manuals">
           <div class="welcome-intro" id="welcome-intro">
-            <div class="index-glyph" aria-hidden="true">
-              <span></span><span></span><span></span><i>↳</i>
-            </div>
-            <div>
-              <h2 id="welcome-title">Your manual starts here.</h2>
-              <p>Choose your vehicle above to check article access.</p>
-            </div>
+            <h2 id="welcome-title">Access your manuals</h2>
+            <p>Sign in to open your purchases in My vehicles.</p>
           </div>
           <div id="public-manuals" hidden>
-            <h2>Browse without signing in</h2>
+            <div class="section-heading">
+              <h2>Preview a manual</h2>
+              <p>No sign-in required</p>
+            </div>
             <div class="manual-links">
-              <a href="/workshop?demo=1&amp;configuration=c54c88f0-5d0a-5f45-979b-6804a08bad1f&amp;region=US">
-                2015 GMC Terrain <span>Open articles</span>
+              <a class="terrain" href="/workshop?demo=1&amp;configuration=c54c88f0-5d0a-5f45-979b-6804a08bad1f&amp;region=US">
+                2015 GMC Terrain <span>View articles</span>
               </a>
-              <a href="/workshop?demo=1&amp;configuration=cf544dfd-4570-589f-b3b4-23487d14e591&amp;region=US">
-                2015 Acura MDX AWD <span>Open articles</span>
+              <a class="mdx" href="/workshop?demo=1&amp;configuration=cf544dfd-4570-589f-b3b4-23487d14e591&amp;region=US">
+                2015 Acura MDX AWD <span>View articles</span>
               </a>
             </div>
           </div>
@@ -715,16 +698,16 @@
           <div class="catalog-header">
             <div>
               <p id="vehicle-caption" class="caption"></p>
-              <h2 id="catalog-title" tabindex="-1">Article index</h2>
+              <h2 id="catalog-title" tabindex="-1">Articles</h2>
               <p id="catalog-count" class="catalog-count" aria-live="polite"></p>
             </div>
             <search id="article-search" class="article-search">
               <label class="search-label" for="search"
-                >Find an article<input
+                ><span>Search articles</span><input
                   id="search"
                   type="search"
                   name="q"
-                  placeholder="Try “oil pump”"
+                  placeholder="Search articles, e.g. oil pump"
                   autocomplete="off"
                   autocorrect="off"
                   autocapitalize="none"
@@ -747,7 +730,7 @@
                 <button id="article-next" class="text-button" type="button" aria-controls="articles">Next</button>
               </nav>
               <div id="article-list-heading" class="list-heading" aria-hidden="true">
-                <span>Article</span><span>Category / type</span>
+                <span>Article</span><span>Category</span>
               </div>
               <div id="articles" class="article-groups"></div>
               <p id="no-results" class="empty-results" hidden>
@@ -764,14 +747,12 @@
           hidden
         >
           <nav class="reader-nav" aria-label="Article">
+            <button id="back" class="text-button" type="button">Back to articles</button>
             <button id="back-related" class="text-button" type="button" hidden>
-              ← Back to previous article
+              Previous article
             </button>
-            <button id="back" class="text-button" type="button">
-              ← Back to article index</button
-            ><button id="print" class="text-button" type="button">
-              Print / save PDF
-            </button>
+            <select id="reader-sections" aria-label="Jump to article section" hidden></select>
+            <button id="print" class="text-button" type="button">Print / PDF</button>
           </nav>
           <p id="print-status" class="article-note" role="status" hidden></p>
           <article class="document">
@@ -796,8 +777,8 @@
         >
       </main>
       <footer>
-        <span>AutoData. Keep good information close.</span
-        ><a href="#page-title">Back to top ↑</a>
+        <span>AutoData Workshop</span>
+        <a href="#top">Back to top</a>
       </footer>
     </div>
   </body>
