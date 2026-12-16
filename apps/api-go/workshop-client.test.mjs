@@ -2890,6 +2890,22 @@ function loginRouteHarness(search, { authenticate = true, signInError = null, lo
   return { context, calls, element };
 }
 
+test('the engine picker opens only once a selectable configuration arrives', () => {
+  const h = loginRouteHarness('');
+  const select = h.element('configuration');
+  const pending = { id: previousConfiguration, configuration_unresolved: true };
+  h.context.populate('configuration', [pending]);
+  assert.equal(select.disabled, true);
+  assert.equal(select.value, '');
+
+  const resolved = { id: routeConfiguration, engine: '6.2' };
+  h.context.populate('configuration', [pending, resolved]);
+  assert.equal(select.disabled, false);
+  assert.equal(select.options[1].disabled, true);
+  assert.equal(select.options[2].disabled, false);
+  assert.equal(select.options[2].text, '6.2 L');
+});
+
 test('the engine picker distinguishes configurations that share a displacement and trim', () => {
   const h = loginRouteHarness('');
   const shared = { engine: '2.0', trim: 'Sport' };
@@ -9364,7 +9380,7 @@ function selectorOptionsHarness(response) {
     const selected = desired || select.value;
     context.rows[name] = items;
     displayed.push(items);
-    select.disabled = !items.length;
+    select.disabled = !context.pickerHasChoices(name, items);
     select.options = items.map(item => context.pickerOption(context.pickerChoice(name, item)));
     select.value = select.options.some(option => option.value === selected && !option.disabled) ? selected : '';
   },

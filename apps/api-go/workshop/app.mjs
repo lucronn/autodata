@@ -440,7 +440,7 @@ function populate(name, items, desired = "", placeholder = "Select") {
   }
   const nextValue = options.some(({ value, disabled }) => value === selected && !disabled) ? selected : "";
   if (select.value !== nextValue) select.value = nextValue;
-  select.disabled = !items.length;
+  select.disabled = options.every(option => option.disabled);
   showPickerSelection(select);
 }
 function pickerChoice(name, item) {
@@ -1021,7 +1021,7 @@ function vehicleIdentityLabel() {
   const details = (vehicle?.engine || vehicle?.engine_variant || vehicle?.trim || vehicle?.body_style || vehicle?.drivetrain) &&
     configurationLabel(vehicle);
   const model = [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(" ");
-  const name = model.replace(/\b(?:Gmc|Mdx|Awd|Fwd|Rwd|Bmw|Suv)\b/g, word => word.toUpperCase());
+  const name = model.replace(/\b(?:Gmc|Mdx|Awd|Fwd|Rwd|2wd|4wd|Bmw|Suv)\b/g, word => word.toUpperCase());
   return [name, details].filter(Boolean).join(" · ") || vehicle?.orderLabel || vehicle?.publicLabel || "";
 }
 function showReaderVehicle() {
