@@ -219,6 +219,60 @@ function legacyIntroductionBlocks(body, steps) {
   return blocks;
 }
 
+const taskHeading = /^(?:(?:steps|procedure) for (removal|installation|draining|filling|bleeding)|(removal|installation|draining|filling|bleeding) procedure)$/i;
+const requiredAction = new Map([
+  ['installed', 'Install'], ['removed', 'Remove'], ['started', 'Start'], ['replaced', 'Replace'],
+  ['lubricated', 'Lubricate'], ['filled', 'Fill'], ['disconnected', 'Disconnect'], ['connected', 'Connect'],
+  ['tightened', 'Tighten'], ['inspected', 'Inspect'], ['cleaned', 'Clean'], ['fitted', 'Fit'],
+]);
+
+function directInstruction(value) {
+  const text = typeof value === 'string' ? value : value?.text;
+  if (typeof text !== 'string') return value;
+  // Only a mandatory, simple opening clause can be made imperative. Keep
+  // locations, tool details, callout numbers and subsequent sentences intact.
+  const clause = /^The ([\w ()/-]{1,95}) must be ([a-z]+)(?=[.]| (?:with|along with|to|on|in|from|using|before|after) )/.exec(text);
+  let direct = text;
+  if (clause && !/\b(?:if|unless|not|never|that|which|when|whether|until|or|while|only|without)\b/i.test(clause[1])) {
+    const verb = requiredAction.get(clause[2]);
+    if (verb) direct = verb + ' the ' + clause[1] + text.slice(clause[0].length);
+  } else if (text.startsWith('Take off the ')) {
+    direct = 'Remove the ' + text.slice('Take off the '.length);
+  } else if (text === 'Bring the vehicle down.') {
+    direct = 'Lower the vehicle.';
+  } else {
+    // A lifting reference belongs with the action it explains.
+    direct = text.replace(/^(?:Lift and secure|Raise and support) the vehicle, then consult (Lifting and Jacking[^.]+)\.$/,
+      'Follow $1 to raise and support the vehicle.');
+  }
+  if (direct === text) return value;
+  if (value.article_links?.some(link => !direct.includes(link.label))) return value;
+  return typeof value === 'string' ? direct : { ...value, text: direct };
+}
+
+function procedureBlock(block) {
+  if (block?.type === 'ordered_list' && Array.isArray(block.items))
+    return { ...block, items: block.items.map(directInstruction) };
+  if (block?.type === 'step') return directInstruction(block);
+  if (!['heading', 'paragraph'].includes(block?.type) || block.article_links?.length ||
+      block.target_article_id || block.images?.length) return block;
+  const match = taskHeading.exec(block.text);
+  if (!match) return block;
+  const action = match[1] || match[2];
+  return { ...block, type: 'heading', text: action[0].toUpperCase() + action.slice(1).toLowerCase() };
+}
+
+function generatedTaskSummary(block, text, blocks) {
+  if (!block.block_id?.startsWith('full-prose:introduction:') ||
+      !/^This (?:article|document) (?:provides|describes|details|covers) the [^.]*\bprocedures?\b[^.]*\.$/i.test(text))
+    return false;
+  // Omit boilerplate only when the actual procedure follows. Retain scope,
+  // warnings, specifications and any additional sentences.
+  if (/\d|[;:]|\b(?:if|except|only|must|never|required|single-use|not|without|before|after|unless|warning|caution|safety|applies|equipped|special)\b/i.test(text))
+    return false;
+  return blocks.some(item => item?.type === 'ordered_list' || item?.type === 'step');
+}
+
 // Only collapse text-only title repeats in the introduction. Titles elsewhere
 // can identify sections, and even a repeated heading can carry a diagram.
 function readerBlocks(blocks, title) {
@@ -228,7 +282,8 @@ function readerBlocks(blocks, title) {
     if (index > 1 || !['paragraph', 'heading'].includes(block?.type) ||
         block.images?.length || block.article_links?.length || block.target_article_id) return true;
     const text = normalizedArticleText(block.text);
-    if (index === 0 && (text === 'This article describes the service information that follows.' ||
+    if (index === 0 && (generatedTaskSummary(block, text, blocks) ||
+        text === 'This article describes the service information that follows.' ||
         text === 'This article describes service information.')) return false;
     return !heading || text.toLowerCase() !== heading;
   });
@@ -283,7 +338,10 @@ function serviceScheduleBlocks(blocks) {
 export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
   const document = Array.isArray(article.document?.blocks) ? article.document.blocks : [];
-  const documentBlocks = readerBlocks(document, article.title);
+  const visible = readerBlocks(document, article.title);
+  const procedure = !article.service_schedule && (article.content_origin === 'canonical' ||
+    document[0]?.block_id?.startsWith('full-prose:introduction:'));
+  const documentBlocks = procedure ? visible.map(procedureBlock) : visible;
   // A partly empty legacy sequence must not silently discard its missing text.
   const usable = steps.length > 0 && steps.every(step =>
     step.action?.trim() || step.heading?.trim() || step.instructions?.some(text => typeof text === 'string' && text.trim()));

@@ -84,6 +84,7 @@ class MigrationPlanTests(unittest.TestCase):
                 "054_canonical_article_inline_link_bindings.sql",
                 "055_banktwo_authored_article_referrals.sql",
                 "056_vehicle_electric_engine_variant.sql",
+                "057_workshop_tool_evidence.sql",
             ],
         )
 
@@ -95,7 +96,8 @@ class MigrationPlanTests(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertNotIn("auth_login_transactions", text)
         driver = (ROOT / "scripts/dev/migrate_sql.sh").read_text()
-        self.assertEqual(driver.count("036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*"), 4)
+        audited = "|".join(f"{path.name[:3]}_*" for path in migration_files(ROOT / "db/migrations")[35:])
+        self.assertEqual(driver.count(audited + ")"), 4)
         self.assertNotIn("036_*|037_*|038_*)", driver)
         for table in ("customer_accounts", "auth_sessions"):
             self.assertIn("'" + table + "'", driver)
@@ -297,6 +299,8 @@ class SharedDriverTests(unittest.TestCase):
         self.assertIn("AUTODATA_APPLIED 054_canonical_article_inline_link_bindings.sql", result.stdout)
         self.assertIn("AUTODATA_APPLIED 055_banktwo_authored_article_referrals.sql", result.stdout)
         self.assertIn("AUTODATA_APPLIED 056_vehicle_electric_engine_variant.sql", result.stdout)
+        self.assertIn("AUTODATA_APPLIED 057_workshop_tool_evidence.sql", result.stdout)
+        self.assertIn("'workshop_tool_evidence'", result.stdout)
 
     def test_manifest_rejects_holes_unsafe_names_symlinks_and_wrong_stems(self):
         names = [p.name for p in migration_files(ROOT / "db/migrations")]

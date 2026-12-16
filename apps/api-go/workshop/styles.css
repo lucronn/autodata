@@ -853,89 +853,155 @@ select:enabled:hover, .search-label input:hover {
   margin: 0 0 20px;
 }
 .article-content {
+  --step-gutter: 2.5em;
+  --figure-height: 490px;
   font-size: 17px;
-  line-height: 1.75;
+  line-height: 1.65;
   overflow-wrap: anywhere;
 }
 .article-content p {
-  margin: 0 0 18px;
+  margin: 0 0 1em;
   white-space: pre-wrap;
 }
+.article-content .service-value {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-weight: 680;
+}
 .article-heading {
-  margin: 1.4em 0 0.5em;
-  font-size: 1.15em;
-  font-weight: 600;
+  margin: 1.25em 0 0.6em;
+  font-size: 1.14em;
+  font-weight: 650;
+  letter-spacing: -0.015em;
   line-height: 1.35;
-}
-.article-content > .article-heading:first-child {
-  margin-top: 0;
-}
-.article-content > h3.article-heading + h4.article-heading {
-  margin-top: 0.75em;
+  text-wrap: pretty;
 }
 .article-content > h3.article-heading {
-  font-size: 1.35em;
-  letter-spacing: -0.02em;
+  font-size: 1.4em;
+  letter-spacing: -0.025em;
+  margin-top: 0;
 }
-.article-content > :is(h5, h6, [role="heading"]).article-heading {
+.article-content > h3.article-heading:not(:first-child) {
+  margin-top: 1.5em;
+  border-top: 1px solid var(--rule);
+  padding-top: 1.05em;
+}
+.article-heading + .article-heading {
+  margin-top: 0.7em;
+}
+.article-content :is(h5, h6, [role="heading"]).article-heading {
   font-size: 1em;
 }
 .article-content :is(ol, ul) {
-  padding-inline-start: 1.65em;
-  margin-block: 0 1em;
+  padding-inline-start: 1.5em;
+  margin-block: 0 1.15em;
 }
 .article-content li {
-  margin-bottom: 0.65em;
-  padding-inline-start: 0.25em;
+  margin-bottom: 0.6em;
+  padding-inline-start: 0.2em;
 }
 .article-content li::marker {
   color: var(--blue);
   font-weight: 600;
 }
-.article-content li > p:last-child,
+.article-content li > :last-child,
 .article-table :is(td, th) > :last-child {
   margin-bottom: 0;
+}
+.article-content li > p:empty {
+  display: none;
+}
+.article-content li > p:has(+ :is(ul, ol)) {
+  margin-bottom: 0.5em;
+}
+.procedure-step {
+  position: relative;
+  margin-block: 1.3em;
+}
+.procedure-step:has(.step-number) {
+  padding-inline-start: var(--step-gutter);
 }
 .step-number {
   position: absolute;
   left: 0;
-  top: 2px;
+  top: 0;
+  font-weight: 650;
   color: var(--blue);
-  font:
-    13px/1.7 ui-monospace,
-    monospace;
 }
 .procedure-step h3 {
-  font-size: 21px;
+  font-size: 1.14em;
   line-height: 1.4;
-  margin-bottom: 12px;
-  letter-spacing: -0.4px;
+  margin-bottom: 0.55em;
+  letter-spacing: -0.015em;
+}
+@media screen {
+  .article-content > ol {
+    padding-inline-start: var(--step-gutter);
+  }
+  .article-content > ol > li {
+    position: relative;
+    margin-bottom: 1em;
+    padding-inline-start: 0;
+  }
+  .article-content > ol:has(> li[value]) > li {
+    padding-inline-start: 0.3em;
+  }
+}
+@media screen and (forced-colors: none) {
+  /* CSS counters can diverge from the native sequence after an explicit li value. */
+  @supports (content: counter(list-item) / "") and selector(:has(*)) {
+    .article-content > ol:not(:has(> li[value])) > li::marker {
+      color: transparent;
+    }
+    .article-content > ol:not(:has(> li[value])) > li::before, .step-number {
+      display: grid;
+      place-items: center;
+      position: absolute;
+      inset-inline-end: calc(100% + 0.75em);
+      top: 0;
+      min-width: 2em;
+      min-height: 2em;
+      border-radius: 1em;
+      white-space: nowrap;
+      font-size: 0.84em;
+      font-weight: 680;
+      font-variant-numeric: tabular-nums;
+      color: var(--blue);
+      background: var(--selection);
+    }
+    .article-content > ol:not(:has(> li[value])) > li::before {
+      content: counter(list-item) / "";
+    }
+    .step-number {
+      inset-inline-end: auto;
+    }
+  }
 }
 .article-content figure {
-  margin: 20px 0 28px;
+  margin: 1.2em 0 1.55em;
 }
 .article-content img {
   display: block;
   max-width: 100%;
   height: auto;
-  max-height: 650px;
+  max-height: var(--figure-height);
   object-fit: contain;
   background: white;
-  border: 1px solid var(--rule);
+  margin-inline: auto;
+}
+/* Reserve the fitted width while tall raster images are still decoding. */
+.article-content img[data-raster-pending] {
+  max-width: min(100%, calc(var(--figure-height) * var(--figure-ratio)));
 }
 .article-content img[data-figure-pending]:not([data-raster-pending]) {
   inline-size: min(100%, 20rem);
   block-size: 8rem;
 }
-@media screen {
-  .article-content .figure-viewport[data-raster-pending] {
-    padding-block-start: 32px;
-  }
-}
 .article-content .positioned-figure {
   position: relative;
   container-type: inline-size;
-  inline-size: min(100%, var(--figure-width), calc(650px * var(--figure-ratio)));
+  inline-size: min(100%, var(--figure-width), calc(var(--figure-height) * var(--figure-ratio)));
+  margin-inline: auto;
 }
 .article-content .positioned-figure img {
   inline-size: 100%;
@@ -956,16 +1022,61 @@ select:enabled:hover, .search-label input:hover {
   line-height: normal;
 }
 .article-content figcaption {
-  font-size: 12px;
+  font-size: 14px;
   color: var(--quiet);
-  margin-top: 8px;
-}
-.article-content .figure-size {
-  min-height: 44px;
-  margin-bottom: 4px;
-  font-size: 15px;
+  line-height: 1.4;
+  margin-top: 6px;
 }
 @media screen {
+  .article-content figure[data-asset-id] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 6.5rem;
+    grid-template-rows: minmax(44px, auto) auto;
+    align-items: center;
+    border: 1px solid var(--rule);
+    border-radius: 12px 12px 0 0;
+    background: var(--subtle);
+  }
+  .article-content figure[data-asset-id] figcaption {
+    grid-area: 1 / 1;
+    margin: 0;
+    padding: 8px 0 8px 14px;
+    font-weight: 600;
+  }
+  .article-content .figure-viewport {
+    grid-area: 2 / 1 / 3 / -1;
+    min-width: 0;
+    background: white;
+    border-top: 1px solid var(--rule);
+  }
+  .article-content .figure-size {
+    grid-area: 1 / 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding-inline: 14px;
+    min-height: 44px;
+    font-size: 14px;
+    border-radius: 9px;
+  }
+  .article-content .figure-size::before {
+    content: "";
+    width: 14px;
+    height: 14px;
+    background:
+      linear-gradient(currentColor 0 0) center / 8px 2px no-repeat,
+      linear-gradient(currentColor 0 0) center / 2px 8px no-repeat;
+    border: 1px solid;
+    border-radius: 50%;
+  }
+  .article-content .figure-size[aria-pressed="true"] {
+    color: white;
+    background: var(--blue);
+  }
+  .article-content .figure-size[aria-pressed="true"]::before {
+    background-size: 8px 2px, 0 0;
+  }
   .figure-viewport[data-full-size] {
     contain: inline-size;
     max-block-size: min(70vh, 650px);
@@ -990,37 +1101,40 @@ select:enabled:hover, .search-label input:hover {
   padding-top: 8px;
   border-top: 1px solid var(--rule);
 }
+.table-scroll {
+  overflow-x: auto;
+  max-inline-size: 100%;
+  margin: 1.1em 0 1.55em;
+}
 .article-table {
   width: 100%;
   border-collapse: collapse;
-  margin: 22px 0 30px;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.45;
-  background: #fff;
+  font-variant-numeric: tabular-nums;
+  background: white;
 }
 .article-table caption {
   text-align: left;
-  font-weight: 600;
-  color: var(--quiet);
-  padding: 0 0 8px;
+  font-size: 1.1em;
+  font-weight: 650;
+  padding-bottom: 10px;
 }
 .article-table th,
 .article-table td {
   border: 1px solid var(--rule);
-  padding: 10px 12px;
+  padding: 11px 14px;
   text-align: left;
   vertical-align: top;
 }
-.article-table th {
+.article-table tr:nth-child(even) > td {
   background: var(--subtle);
-  color: var(--quiet);
 }
-.article-table thead th {
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+.article-table th {
+  background: #eaf1fb;
+  font-weight: 650;
 }
-.article-table :is(td, th) figure {
+.article-table :is(td, th) :is(figure, .table-scroll) {
   margin: 0 0 8px;
 }
 .article-table :is(td, th) img {
@@ -1028,6 +1142,19 @@ select:enabled:hover, .search-label input:hover {
   max-height: 130px;
 }
 @media screen {
+  .article-table :is(td, th) {
+    min-inline-size: 6em;
+  }
+  .article-table figure[data-asset-id] {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .article-table figure[data-asset-id] figcaption {
+    order: -1;
+    padding: 6px;
+    text-align: center;
+  }
   .article-table :is(td, th) .figure-viewport {
     contain: inline-size;
     contain-intrinsic-inline-size: min(25vw, 130px);
@@ -1038,23 +1165,36 @@ select:enabled:hover, .search-label input:hover {
 }
 .article-callout,
 .article-content p.notice {
-  margin-block: 1em;
+  margin-block: 1.15em;
   padding: 12px 16px;
-  border-left: 3px solid var(--blue);
-  background: #edf1fc;
+  background: var(--selection);
+  border-inline-start: 4px solid var(--blue);
+  border-radius: 0 9px 9px 0;
   line-height: 1.55;
   break-inside: avoid;
 }
-.article-callout strong {
+.article-callout > strong, .article-content p.notice > strong {
   display: block;
-  margin-bottom: 4px;
+  color: var(--blue);
+  font-weight: 680;
+  margin-bottom: 3px;
+  white-space: normal;
 }
 .article-content :is(p, aside)[data-safety] {
-  background: #fff2dc;
-  border-color: #b45912;
+  background: #fff4e4;
+  border-color: #bd5507;
 }
-.article-content [data-safety] strong {
+.article-content :is(p, aside)[data-safety] > strong {
   color: #873c03;
+}
+.article-content p.notice:has(> strong:only-child) {
+  width: fit-content;
+  margin-bottom: 0.55em;
+  padding: 4px 12px;
+  break-after: avoid;
+}
+.article-content p.notice > strong:only-child {
+  margin: 0;
 }
 .article-callout.schedule-detail {
   background: none;
@@ -1077,15 +1217,6 @@ select:enabled:hover, .search-label input:hover {
   margin-top: 16px;
 }
 
-.procedure-step {
-  position: relative;
-  padding-left: 34px;
-  margin-block: 22px;
-}
-.table-scroll {
-  overflow-x: auto;
-  max-inline-size: 100%;
-}
 footer {
   border-top: 1px solid var(--rule);
   display: flex;
@@ -1434,11 +1565,26 @@ footer a {
     margin-bottom: 20px;
   }
   .article-content {
+    --step-gutter: 2.25em;
     font-size: 16px;
-    line-height: 1.65;
+  }
+  .article-content > h3.article-heading {
+    font-size: 1.3em;
+  }
+  .article-callout, .article-content p.notice {
+    padding: 10px 12px;
+  }
+  .article-content figure[data-asset-id] figcaption {
+    padding-inline-start: 10px;
+  }
+  .article-content .figure-size {
+    padding-inline: 10px;
+  }
+  .article-table {
+    font-size: 14px;
   }
   .article-table th, .article-table td {
-    padding: 7px;
+    padding: 8px;
   }
   footer {
     padding: 8px 0;
@@ -1530,17 +1676,26 @@ footer a {
     font-size: 26pt;
   }
   .article-content {
+    --figure-height: 500px;
     font-size: 11pt;
     line-height: 1.5;
   }
-  .article-content figure {
+  .article-content figure,
+  .article-content li,
+  .article-table tr {
     break-inside: avoid;
   }
-  .article-content img {
-    max-height: 500px;
+  .table-scroll {
+    overflow: visible;
   }
-  .article-content .positioned-figure {
-    inline-size: min(100%, var(--figure-width), calc(500px * var(--figure-ratio)));
+  .article-content .service-value {
+    white-space: normal;
+  }
+  .article-table {
+    font-size: 10pt;
+  }
+  .article-table th, .article-table td {
+    padding: 4pt;
   }
   h2,
   h3,

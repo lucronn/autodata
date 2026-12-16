@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from uuid import UUID, uuid4
 from .article_document import has_ordered_list_numbering, has_structured_list_items
+from .workshop_tool_evidence import index_tool_evidence
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
@@ -466,6 +467,9 @@ def _persist_article_capture(cur, canonical_article_id, job_id, generation, capt
             captured.projection_version,
         ),
     ).fetchone()
+    if row is not None and context.key.vehicle_configuration_id is not None:
+        index_tool_evidence(cur, revision_id, canonical_article_id, captured.source_document,
+                            context.descriptor.get("title") or "", context.vehicle)
     if row is None:
         row = cur.execute(
             """SELECT source_revision_id, source_document FROM canonical_article_source_revisions

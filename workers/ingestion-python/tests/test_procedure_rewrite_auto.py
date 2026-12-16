@@ -137,6 +137,54 @@ def test_standalone_authored_note_is_retained_without_exempting_prose(profile, m
     assert result.document == source
 
 
+@pytest.mark.parametrize(("profile", "previous_hash"), [
+    (PROFILE, "1093ab56f175c2022b5632a69346fcef5c8cccf012343116677b70411a3914f0"),
+    (SOURCE_BOUND_REWRITE_PROFILE, "c354207b035a0c037a043246972f8c058bb9791f61da2e04d580067d8fa4f2ef"),
+])
+def test_workshop_style_preserves_saved_prompts_and_rejects_guessed_sizes(profile, previous_hash):
+    from autodata_ingestion import procedure_rewrite_auto as auto
+
+    warning = "Never lift the vehicle by the axle."
+    source = document("Use the proper size socket to loosen the wheel nuts.",
+                      "Remove the 2 clips holding the cable.", warning)
+    prompt = rewrite.build_rewrite_prompt(source, context={}, profile_version=profile)
+    payload = json.loads(prompt)
+    rules = " ".join(payload["rules"])
+    assert "direct verbs and short sentences" in rules
+    assert "Never guess a socket size" in rules
+    assert [slot["required_action"] for slot in payload["slots"]] == ["rewrite", "rewrite", "retain"]
+    current_hash = sha256(prompt.encode()).hexdigest()
+    assert current_hash != previous_hash
+    for digest in (previous_hash, current_hash):
+        assert auto._auto_prompt_version(
+            source, context={}, prompt_hash=digest, profile_version=profile,
+        ) == payload["prompt_version"]
+
+    draft = response("Loosen the wheel nuts with the proper size socket.",
+                     "Take off the 2 clips that hold the cable.", warning,
+                     introduction="Wheel nut service and cable removal are covered.")
+    draft["replacements"][2].update(action="retain", reason="Keep the warning.")
+    result = rewrite.rewrite_ordered_document(source, client=Draft(draft), context={}, profile_version=profile)
+    assert result.error_code is None
+    assert result.document["blocks"][-1]["text"] == warning
+    draft["replacements"][0]["text"] = "Loosen the wheel nuts with a 19 mm socket."
+    result = rewrite.rewrite_ordered_document(source, client=Draft(draft), context={}, profile_version=profile)
+    assert result.error_code == "REWRITE_TECHNICAL_MUTATION"
+    assert result.document == source
+
+
+def test_workshop_style_never_displaces_required_tokens_at_the_prompt_limit():
+    from autodata_ingestion import procedure_rewrite_auto as auto
+
+    source = document("Remove the 2 clips holding the cable.")
+    context = {"vehicle": ""}
+    base = auto._encode_automatic_prompt(source, context=context, include_unique_tokens=True)
+    context["vehicle"] = "x" * (200 * 1024 - len(base.encode()))
+    prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=PROFILE)
+    assert len(prompt.encode()) == 200 * 1024
+    assert json.loads(prompt)["technical_tokens_by_path"] == {"/blocks/0/text": ["2 clips"]}
+
+
 @pytest.mark.parametrize("profile", [PROFILE, SOURCE_BOUND_REWRITE_PROFILE])
 def test_automatic_prompt_lists_each_required_technical_token_and_replays_previous_attempts(profile):
     from autodata_ingestion import procedure_rewrite_auto as auto

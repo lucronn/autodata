@@ -23,6 +23,7 @@ from .procedure_rewrite_fidelity import (
 from .vehicle_lifting_recovery import recast_reviewed_hood_precaution
 
 PROFILE = AUTOMATIC_REWRITE_PROFILE
+_MAX_PROMPT_BYTES = 200 * 1024
 PROCEDURE_CONDITION_MUTATION = "REWRITE_PROCEDURE_CONDITION_MUTATION"
 _PROSE_PROMPT_V4 = "full-prose-auto-prompt-v4"
 _PROSE_PROMPT_V5 = "full-prose-auto-prompt-v5"
@@ -2181,7 +2182,7 @@ def _encode_automatic_prompt(document, *, context, retain_service_labels=True, i
     )
 
 
-def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
+def _base_auto_prompt(document, *, context, profile_version, include_unique_tokens):
     if profile_version == PROFILE:
         return _encode_automatic_prompt(document, context=context, include_unique_tokens=include_unique_tokens)
     if profile_version != SOURCE_BOUND_REWRITE_PROFILE:
@@ -2192,6 +2193,34 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
         allow_spaced_rotation=True, include_technical_tokens=True, retain_standalone_notes=True,
         recast_short_actions=True, recast_filter_preparation=True, retain_service_labels=True,
     )
+
+
+def _with_workshop_style(prompt):
+    """Apply editorial guidance only when it fits alongside all source constraints."""
+    payload = json.loads(prompt)
+    if not payload["slots"]:
+        return prompt
+    payload["rules"].extend([
+        "Write for a vehicle owner. Open with one short sentence naming the job and the part or system. "
+        "Skip generic lead-ins like 'This article explains' and avoid repeating the title.",
+        "For editable instructions, use direct verbs and short sentences. Put a condition before the "
+        "action it governs when the sequence permits. Keep simultaneous actions together and optional "
+        "steps optional. Keep descriptions and labels descriptive.",
+        "Use the same precise name for each part throughout. Recast the sentence around technical terms "
+        "instead of swapping synonyms. Keep each step in its slot. Add no numbering, headings or Markdown.",
+        "Keep the source's tool wording and fastener name when a size is missing. Never guess a socket "
+        "size, torque or other specification. Copy required_text and retained passages exactly.",
+    ])
+    styled = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return styled if len(styled.encode("utf-8")) <= _MAX_PROMPT_BYTES else prompt
+
+
+def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
+    prompt = _base_auto_prompt(
+        document, context=context, profile_version=profile_version, include_unique_tokens=include_unique_tokens,
+    )
+    # Historical callers reproduce saved attempts without the current drafting guidance.
+    return _with_workshop_style(prompt) if include_unique_tokens else prompt
 
 
 def _build_source_bound_prompt(
@@ -2499,7 +2528,7 @@ def _encode_prompt_with_technical_tokens(payload, *, retain_standalone_notes=Fal
             {**payload, "rules": rules + payload["rules"], "technical_tokens_by_path": tokens_by_path},
             sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
         )
-        if len(prompt.encode("utf-8")) <= 200 * 1024:
+        if len(prompt.encode("utf-8")) <= _MAX_PROMPT_BYTES:
             return prompt
         if include_unique_tokens:
             return _encode_prompt_with_technical_tokens(payload)
@@ -2518,9 +2547,13 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     """Identify the rules bound to the saved model attempt."""
     if profile_version not in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE):
         return None
-    current = build_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
-    current_version = json.loads(current)["prompt_version"]
-    if sha256(current.encode()).hexdigest() == prompt_hash:
+    base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
+    current_version = json.loads(base)["prompt_version"]
+    # Both editorial variants use the same source-bound validation grammar.
+    if prompt_hash in (
+        sha256(base.encode()).hexdigest(),
+        sha256(_with_workshop_style(base).encode()).hexdigest(),
+    ):
         return current_version
     if profile_version == PROFILE:
         previous = _encode_automatic_prompt(document, context=context)

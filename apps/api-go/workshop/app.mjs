@@ -1895,9 +1895,9 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
       img.width = dimensions.width;
       img.height = dimensions.height;
       img.dataset.rasterPending = "";
-      viewport.dataset.rasterPending = "";
+      img.style.setProperty("--figure-ratio", String(dimensions.width / dimensions.height));
       const settleGeometry = () => {
-        delete viewport.dataset.rasterPending;
+        img.style.removeProperty("--figure-ratio");
         delete img.dataset.rasterPending;
         img.removeAttribute("width");
         img.removeAttribute("height");
@@ -2213,6 +2213,28 @@ function readerText(value) {
     .replace(/[ \t]*\(https?:\/\/[^\s()]+\)/gi, "");
 }
 
+// Emphasize supplied values verbatim. Keep numeric ranges, tolerances and
+// their units together, and leave referral text to the existing link renderer.
+const quantity = String.raw`[+−-]?(?:\d+(?:[.,/]\d+)?|\.\d+)`;
+const torqueUnit = String.raw`N[ .·⋅-]?m|(?:ft|in)[ ·⋅-]?lb[sf]?|lb[sf]?[ ·⋅-]?(?:ft|in)`;
+const serviceUnit = String.raw`${torqueUnit}|mm|cm|-?inch(?:es)?|psi|kPa|MPa|°[CF]?|rpm|seconds?|minutes?`;
+const serviceValue = new RegExp(
+  String.raw`(?<![\w./])${quantity}(?:[ \t]*[–—±-][ \t]*${quantity})?[ \t\u00a0]*(?:${serviceUnit})(?!\w)`,
+  "gi",
+);
+function measuredText(tag, text) {
+  const wrapper = element(tag);
+  let position = 0;
+  for (const match of text.matchAll(serviceValue)) {
+    if (match.index > position) wrapper.append(element("span", text.slice(position, match.index)));
+    wrapper.append(element("span", match[0], "service-value"));
+    position = match.index + match[0].length;
+  }
+  if (!position) wrapper.textContent = text;
+  else if (position < text.length) wrapper.append(element("span", text.slice(position)));
+  return wrapper;
+}
+
 function articleLinkText(value, tag, g) {
   const text = readerText(value.text);
   if (value.type === "link") {
@@ -2222,7 +2244,7 @@ function articleLinkText(value, tag, g) {
     wrapper.append(link);
     return wrapper;
   }
-  if (!Array.isArray(value.article_links)) return element(tag, text);
+  if (!Array.isArray(value.article_links)) return measuredText(tag, text);
   const matches = value.article_links.flatMap(reference => {
     const label = reference?.label;
     if (typeof label !== "string" || !label) return [];
@@ -2232,15 +2254,15 @@ function articleLinkText(value, tag, g) {
     return link ? [{ start, end: start + label.length, link }] : [];
   }).sort((a, b) => a.start - b.start);
   if (!matches.length || matches.some((match, i) => i && match.start < matches[i - 1].end))
-    return element(tag, text);
+    return measuredText(tag, text);
   const wrapper = element(tag);
   let position = 0;
   for (const { start, end, link } of matches) {
-    if (start > position) wrapper.append(element("span", text.slice(position, start)));
+    if (start > position) wrapper.append(measuredText("span", text.slice(position, start)));
     wrapper.append(link);
     position = end;
   }
-  if (position < text.length) wrapper.append(element("span", text.slice(position)));
+  if (position < text.length) wrapper.append(measuredText("span", text.slice(position)));
   return wrapper;
 }
 const safetyLabel = /^(warning|danger|caution|important)$/i;
@@ -2274,10 +2296,12 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
     addImage(target, find(ref), ref, g, figures, useAltCaption);
   const renderInline = (target, value, textTag) => {
     if (!value || typeof value !== "object") {
-      target.textContent = readerText(value);
+      if (textTag === "p") target.append(articleParagraph({ text: value }, g));
+      else target.textContent = readerText(value);
       return;
     }
-    if (value.text != null) target.append(articleLinkText(value, textTag, g));
+    if (value.text != null)
+      target.append(textTag === "p" ? articleParagraph(value, g) : articleLinkText(value, textTag, g));
     if (value.asset_id || value.image_id || value.status === "unavailable")
       addReference(target, value);
     for (const ref of value.images || []) addReference(target, ref);
@@ -2326,10 +2350,10 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
       const section = element("section", undefined, "procedure-step");
       if (Number.isInteger(block.number))
         section.append(element("span", `${block.number}.`, "step-number"));
-      if (block.text) section.append(element("p", block.text));
+      if (block.text) section.append(articleParagraph(block, g));
       if (block.action) section.append(element("h3", block.action));
       for (const text of block.instructions || [])
-        section.append(element("p", text));
+        section.append(articleParagraph({ text }, g));
       for (const ref of block.images || []) addReference(section, ref);
       parent.append(section);
     } else if (type === "ordered_list" || type === "unordered_list") {
@@ -2430,7 +2454,7 @@ function renderContent(parent, article, g, figures = null) {
       if (step.action || step.heading)
         section.append(element("h3", step.action || step.heading));
       for (const text of step.instructions || [])
-        section.append(element("p", text));
+        section.append(articleParagraph({ text }, g));
       for (const image of step.images || [])
         addImage(section, image, { alt: image.alt }, g, null, true);
       for (const id of step.image_ids || []) {
@@ -2447,7 +2471,7 @@ function renderContent(parent, article, g, figures = null) {
         section.append(element("span", `${b.number}.`, "step-number"));
         for (const part of b.parts || []) {
           if (part.type === "callout") renderBlocks(section, [part], imagesByID, g);
-          else section.append(element("p", part.text ?? ""));
+          else section.append(articleParagraph(part, g));
         }
         parent.append(section);
       } else renderBlocks(parent, [b], imagesByID, g, null, outline);

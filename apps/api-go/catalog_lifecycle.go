@@ -369,9 +369,13 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 	article.canonicalVehicleID = row.VehicleID
 	article.canonicalConfigurationID = row.ConfigurationID
 	var links catalogArticleLinkProjection
+	var tools map[string]*socketBlock
 	if paid && row.Takedown == "active" && scope.identity != nil &&
 		scope.configuration.ID == v && row.ConfigurationID != nil && *row.ConfigurationID == v &&
 		row.CanonicalArticleID == scope.identity.CanonicalArticleID {
+		if row.SourceRevisionID != nil && row.Availability == "available" && vagueSocket.Match(row.Document) {
+			tools = s.catalogSocketEdits(ctx, v, *row.SourceRevisionID)
+		}
 		links.resolve = s.authoredArticleLinkResolver(ctx, *scope.identity, scope.openDemo)
 		if links.resolve != nil && scope.identity.ProviderSlug == "banktwo" {
 			links.inline = decodeBanktwoAuthoredLinkSlots(authoredLinkSlots)
@@ -380,7 +384,11 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 				row.CanonicalRevisionID, article.sourceContentSHA256)
 		}
 	}
-	article.Document = projectStoredCatalogDocument(document, row.Document, links)
+	if len(tools) > 0 {
+		article.Document = projectCatalogReaderDocument(row.Document, links, tools)
+	} else {
+		article.Document = projectStoredCatalogDocument(document, row.Document, links)
+	}
 	article = catalogArticleLifecycle(article)
 	view := CatalogArticleView{Article: article, Withdrawn: row.Takedown != "active", CanSchedule: row.JobID == nil && row.Takedown == "active"}
 	if originalRevision != nil && !view.Withdrawn {
@@ -747,6 +755,10 @@ func publicCatalogDocument(document *CatalogDocument) *CatalogDocument {
 }
 
 func projectCatalogDocument(raw []byte, links catalogArticleLinkProjection) *CatalogDocument {
+	return projectCatalogReaderDocument(raw, links, nil)
+}
+
+func projectCatalogReaderDocument(raw []byte, links catalogArticleLinkProjection, tools map[string]*socketBlock) *CatalogDocument {
 	var value any
 	if json.Unmarshal(raw, &value) != nil {
 		return nil
@@ -824,7 +836,15 @@ func projectCatalogDocument(raw []byte, links catalogArticleLinkProjection) *Cat
 			if retainedMatches != nil {
 				collectRetainedCatalogLink(links.retained, retainedMatches, node, out)
 			}
-			if blockID, _ := node["block_id"].(string); len(links.inline[blockID]) != 0 {
+			blockID, _ := node["block_id"].(string)
+			if tool := tools[blockID]; tool != nil {
+				if tool.node != nil || node["protected_text"] != nil {
+					delete(tools, blockID)
+				} else {
+					tool.node = out
+				}
+			}
+			if len(links.inline[blockID]) != 0 {
 				if _, duplicate := inlineMatches[blockID]; duplicate {
 					inlineMatches[blockID] = nil
 				} else {
@@ -863,6 +883,9 @@ func projectCatalogDocument(raw []byte, links catalogArticleLinkProjection) *Cat
 	if len(slots) != 0 && len(slots) <= maxCatalogArticleLinkTargets {
 		resolved := addResolvedCatalogArticleLinks(slots, links.resolve)
 		applyRetainedInlineCatalogLinks(links.inline, inlineMatches, resolved)
+	}
+	for _, tool := range tools {
+		tool.apply()
 	}
 	raw, err := json.Marshal(projectedValue)
 	if err != nil {
