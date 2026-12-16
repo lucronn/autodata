@@ -8,6 +8,8 @@ export function configurationLabel(item) {
 
 export function selectorLabel(name, item) {
   if (name === 'year') return String(item.year);
+  if (name === 'model' && item.id === 'cruze-gen-ii-vin-b') return 'Cruze (Gen II – VIN B)';
+  if (name === 'model' && item.id === 'cruze-vin-p') return 'Cruze (VIN P)';
   if (name === 'configuration') {
     const label = item.variantLabel ?? configurationLabel(item);
     if (!item.selector) return label;
@@ -900,6 +902,15 @@ function defenderV8Variant({ year, make, model }) {
   return { model: match[1] + '-p525-l663', trim: match[2] ? 'Carpathian Edition' : '' };
 }
 
+// The two US 2016 body generations share a 1.4 L displacement, but use
+// different engines. VIN character four distinguishes their service manuals.
+function cruzeVinVariant({ year, make, model }) {
+  if (year !== '2016' || make !== 'chevrolet') return null;
+  if (model === 'cruze-gen-ii-vin-b') return { model: 'cruze', engines: ['1.4'] };
+  if (model === 'cruze-vin-p') return { model: 'cruze-limited', engines: ['1.4', '1.8'] };
+  return null;
+}
+
 function selectorSlug(value) {
   return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }
@@ -910,7 +921,9 @@ export async function loadModelVariants(selection, {
   const { year, make, model } = selection;
   if (storedOnly && /-(?:awd|fwd|rwd|2wd|4wd|4x2|4x4)$/.test(model)) return;
   const defender = defenderV8Variant(selection);
-  const related = defender ? [] : alternateMakes(make).filter(id => makes.some(item => item.id === id));
+  const cruze = cruzeVinVariant(selection);
+  const serviceModel = defender?.model ?? cruze?.model;
+  const related = serviceModel ? [] : alternateMakes(make).filter(id => makes.some(item => item.id === id));
   const lookups = new Map();
   const choices = new Set();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
@@ -942,7 +955,7 @@ export async function loadModelVariants(selection, {
     if (deadline.aborted) return;
     let matched = false;
     for (const item of items) {
-      const matches = defender ? item.id === defender.model : modelVariant(model, item.id);
+      const matches = serviceModel ? item.id === serviceModel : modelVariant(model, item.id);
       if (!matches || (makeId === make && item.id === model)) continue;
       matched = true;
       const key = makeId + '/' + item.id;
@@ -955,6 +968,7 @@ export async function loadModelVariants(selection, {
               selectorSlug(row.make) !== makeId || selectorSlug(row.model) !== item.id ||
               !row.complete || row.configuration_unresolved || row.engine_variant_market_unverified ||
               !(row.engine || row.engine_variant || row.trim || row.drivetrain)) continue;
+          if (cruze && !cruze.engines.includes(String(row.engine).replace(/\s*L$/i, ''))) continue;
           const choice = { ...row, selector: target };
           if (defender) {
             if (!/^5\.0(?:\s*L)?$/i.test(row.engine) || (row.engine_variant && row.engine_variant !== 'V8')) continue;
