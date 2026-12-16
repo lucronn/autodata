@@ -29,16 +29,6 @@ export function showPublicManuals() {
   document.getElementById("welcome-intro").hidden = true;
   manuals.hidden = false;
 
-  for (const link of manuals.querySelectorAll("a")) {
-    const params = new URL(link.href).searchParams;
-    const scope = { configuration_id: params.get("configuration"), region: params.get("region") };
-    publicArticleCount(scope).then(count => {
-      if (count > 0) link.querySelector("span").textContent = articleCount(count);
-    }).catch(() => {
-      // The full index can retry an unavailable count when the link is opened.
-    });
-  }
-
   let pending;
   let currentKey;
   return function selectPreview(scope) {

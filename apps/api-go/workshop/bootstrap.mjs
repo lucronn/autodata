@@ -104,14 +104,18 @@ if (params.get('sample') === '1' && !wantsDemo) {
     const purchasePath = '/workshop/purchase-config.json';
     const initialPurchaseConfig = pickerStartup?.has(purchasePath)
       ? initial?.request(purchasePath) : null;
-    await bootstrap(initial?.years, initialAccount, {
-      initialSelectors: initial?.selectors,
-      initialYearPicker: pickerStartup?.takeYearPicker?.(initial?.rememberSameOriginMake),
-      initialPurchaseConfig,
-      initialReaderRequest: pickerStartup?.retainedReader,
-      testCheckout: wantsDemo ? undefined : modeRequest.then(mode => mode.testCheckout === true),
-      initialDemoIndex: openDemo ? demoIndex : null,
-      publicAccess: wantsDemo ? null : modeRequest.then(mode => mode.openDemo === true),
-    });
+    try {
+      await bootstrap(initial?.years, initialAccount, {
+        initialSelectors: initial?.selectors,
+        initialYearPicker: pickerStartup?.takeYearPicker?.(initial?.rememberSameOriginMake),
+        initialPurchaseConfig,
+        initialReaderRequest: pickerStartup?.retainedReader,
+        testCheckout: wantsDemo ? undefined : modeRequest.then(mode => mode.testCheckout === true),
+        initialDemoIndex: openDemo ? demoIndex : null,
+        publicAccess: wantsDemo ? null : modeRequest.then(mode => mode.openDemo === true),
+      });
+    } finally {
+      delete entry.openingManual;
+    }
   }
 }

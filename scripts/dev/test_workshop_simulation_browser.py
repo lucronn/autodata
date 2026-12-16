@@ -2003,7 +2003,7 @@ async def exercise_simulated_payment(origin, scope, customer_account, repair=Non
             )
             if cold_index:
                 await expect(page.locator("#purchase-selection")).to_have_text(
-                    "2005 / Cadillac Truck / Escalade Esv Awd / 6.0 L / US"
+                    "2005 Cadillac Truck Escalade ESV AWD · 6.0 L / US"
                 )
                 picker_ms = round((time.monotonic() - picker_started) * 1000)
             quote_interruption = scope.get("purchase_quote_interruption")

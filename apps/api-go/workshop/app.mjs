@@ -145,7 +145,9 @@ const session = createSession({
       ? "Confirm Google sign-in"
       : "Sign in with Google";
     $("signout").hidden = !state.authenticated && !state.csrf;
-    $("account-status").textContent = state.message;
+    const accountStatus = $("account-status");
+    accountStatus.dataset.signedIn = String(state.authenticated && state.message === "Signed in.");
+    accountStatus.textContent = state.message;
     renderPurchase();
   },
 });
@@ -200,7 +202,7 @@ function status(
   $("activity").dataset.tone = error ? "error" : busy ? "loading" : "ready";
   $("activity").hidden = announceOnly;
   $("critical-error").textContent = error ? text : "";
-  if (complete) $("completion-status").textContent = text;
+  if (complete || announceOnly) $("completion-status").textContent = text;
   $("cancel").hidden = !cancelable;
   $("retry").hidden = !retry;
   if (retry) $("retry").textContent = retryText;
@@ -275,6 +277,7 @@ function resetReaderContent() {
   deferredArticleFigures?.stopWatching?.();
   deferredArticleFigures = null;
   $("article-content").replaceChildren();
+  renderReaderSections();
   $("article-kind").textContent = "";
   $("article-limits").hidden = true;
   $("reader-vehicle").textContent = "";
@@ -282,6 +285,22 @@ function resetReaderContent() {
   $("print").disabled = true;
   $("print-status").hidden = true;
   document.body.dataset.printable = "false";
+}
+function readerSectionHeadings() {
+  const headings = $("article-content").querySelectorAll(":scope > h3.article-heading");
+  return Array.from(headings).filter((heading) => heading.textContent.trim());
+}
+function renderReaderSections(headings = []) {
+  const sections = $("reader-sections");
+  if (!sections) return; // The previous entry page may still be cached during deployment.
+  sections.replaceChildren();
+  sections.hidden = headings.length < 2;
+  if (sections.hidden) return;
+  const prompt = element("option", "Sections");
+  prompt.value = "";
+  sections.append(prompt);
+  for (const heading of headings)
+    sections.append(element("option", heading.textContent.trim()));
 }
 function clearUnavailableArticle() {
   resetReaderContent();
@@ -349,7 +368,7 @@ async function operation(work, retry = null) {
       status(!$("purchase-action").disabled &&
         $("purchase-action").textContent === "Buy for $20 USD"
           ? "This vehicle is available to purchase."
-          : $("purchase-message").textContent);
+          : $("purchase-message").textContent, { announceOnly: true });
     } else
       status(error.message || "AutoData is unavailable. Try again.", {
         error: true,
@@ -405,7 +424,7 @@ function clearOrderRoute(id, keepVehicle = false) {
   }
   history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}`);
 }
-function populate(name, items, desired = "", placeholder = `Choose ${name === "configuration" ? "engine / trim" : name}`) {
+function populate(name, items, desired = "", placeholder = "Select") {
   const select = $(name);
   const selected = desired || select.value;
   rows[name] = name === "year" ? [...items].sort((a, b) => b.year - a.year) : items;
@@ -423,7 +442,8 @@ function populate(name, items, desired = "", placeholder = `Choose ${name === "c
   }
   const nextValue = options.some(({ value, disabled }) => value === selected && !disabled) ? selected : "";
   if (select.value !== nextValue) select.value = nextValue;
-  select.disabled = !items.length;
+  select.disabled = options.every(option => option.disabled);
+  showPickerSelection(select);
 }
 function pickerChoice(name, item) {
   const disabled = name === "configuration" && configurationChoiceDisabled(item);
@@ -436,6 +456,14 @@ function pickerChoice(name, item) {
 }
 function configurationChoiceDisabled(item) {
   return item.configuration_unresolved === true || item.engine_variant_market_unverified === true;
+}
+// Keep the platform picker, with room for multi-line model and trim names.
+function showPickerSelection(select) {
+  const field = select.closest?.(".select-field");
+  if (!field) return;
+  const label = select.value && select.selectedOptions[0]?.text;
+  if (label) field.dataset.selection = label;
+  else delete field.dataset.selection;
 }
 function pickerOption({ value, label, disabled }) {
   const option = new Option(label, value);
@@ -586,6 +614,7 @@ async function refreshPicker(name, { followDiscovery = false, waitForDiscovery =
           rows[name] = [...rows[name], ...additional];
           select.append(...additional.map((item) => pickerOption(pickerChoice(name, item))));
         }
+        showPickerSelection(select);
         onChoices?.();
         if (name === "model") pickerStates.get("configuration")?.onModelChoices?.();
       },
@@ -849,6 +878,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
     result.items.length
       ? "Choose your vehicle to continue."
       : "No choices are available for this selection. Choose another vehicle.",
+    { announceOnly: result.items.length > 0 },
   );
   if (name === "model" && !desired && result.refresh_deferred) {
     // Let a new empty lookup start first when the customer can already choose a model.
@@ -969,7 +999,7 @@ function renderPurchase() {
       link.href = merchant[field];
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      $("policy-links").append(link, document.createTextNode(" · "));
+      $("policy-links").append(link);
     }
   $("tax-notice").textContent = configured ? merchant.tax_notice : "";
 }
@@ -989,15 +1019,15 @@ function pendingOrderMessage(state, canResume) {
   if (state === "unavailable") return "Checkout status is unavailable. Use Check payment status before starting another payment.";
   return "Payment confirmation is pending. Use Check payment status. Do not pay again.";
 }
-function vehicleIdentityLabel(reader = false) {
+function vehicleIdentityLabel() {
   const details = (vehicle?.engine || vehicle?.engine_variant || vehicle?.trim || vehicle?.body_style || vehicle?.drivetrain) &&
     configurationLabel(vehicle);
-  const model = [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(reader ? " " : " / ");
-  const name = reader ? model.replace(/\b(?:Gmc|Mdx|Awd|Fwd|Rwd|Bmw|Suv)\b/g, word => word.toUpperCase()) : model;
-  return [name, details].filter(Boolean).join(reader ? " · " : " / ") || vehicle?.orderLabel || vehicle?.publicLabel || "";
+  const model = [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(" ");
+  const name = model.replace(/\b(?:Gmc|Mdx|Awd|Fwd|Rwd|2wd|4wd|Bmw|Suv|Esv)\b/g, word => word.toUpperCase());
+  return [name, details].filter(Boolean).join(" · ") || vehicle?.orderLabel || vehicle?.publicLabel || "";
 }
 function showReaderVehicle() {
-  $("reader-vehicle").textContent = vehicleIdentityLabel(true);
+  $("reader-vehicle").textContent = vehicleIdentityLabel();
   $("reader-engine").textContent = vehicle.region;
 }
 function purchaseConfigured() {
@@ -1082,7 +1112,7 @@ async function selectVehicle(g, articleID = "", {
   const quoteRequest = !retainedQuote && quoteMode === "eager" && !directArticle && !savedQuery ? loadQuote() : null;
   if (guest) {
     show("welcome");
-    status("Sign in to check access to your selected vehicle.");
+    status("Sign in to check access to your selected vehicle.", { announceOnly: true });
     if (!retainedQuote && quoteMode !== "skip") await (quoteRequest ?? loadQuote());
     return;
   }
@@ -1372,14 +1402,14 @@ function showArticleIndexStatus(articleID = "", refreshFailed = false) {
   if (indexComplete) {
     const ready = indexCatalogEmpty ? "No articles are currently available for this vehicle." :
       !indexLoaded && searchItems ? "Article search ready." : "Article index ready.";
-    status(ready, { complete: true, announceOnly: indexCatalogEmpty });
+    status(ready, { complete: true, announceOnly: true });
   } else if (indexFailed) {
     let message = "Your article index could not be prepared.";
     if ((searchItems ?? articles).length)
       message = "You can open the articles below. Some articles could not be loaded.";
     else if (articles.length || (!indexLoaded && searchItems))
       message = "Some articles could not be loaded.";
-    status(message, { complete: false });
+    status(message, { complete: false, announceOnly: openDemo && articles.length > 0 });
   } else {
     status(refreshFailed
       ? "You can open the articles below. The index update couldn’t load."
@@ -1734,6 +1764,7 @@ function chooseArticleCategory(id) {
   if (articleCategory === id && (!needsCategoryIndex() || pendingIndexPage?.current())) return;
   articleCategory = id;
   articlePage = 0;
+  revealArticleResults();
   updateURL({ replace: true });
   renderArticles({ keepFocus: false });
   if (trimArticleSearch($("search").value) || openDemo) return;
@@ -1778,7 +1809,14 @@ function articleMatches(query) {
   }
   return prioritizeReadableTitle(filterArticles(visible, query), query);
 }
+function revealArticleResults() {
+  const catalog = $("catalog");
+  if (catalog.getBoundingClientRect?.().top < 0)
+    catalog.scrollIntoView({ block: "start", behavior: "instant" });
+}
+
 function moveArticlePage(direction) {
+  revealArticleResults();
   if (indexPage && !trimArticleSearch($("search").value)) {
     const offset = indexPage.offset + direction * articlePageSize;
     const selected = scope();
@@ -2491,6 +2529,7 @@ function renderArticle(article, g, redraw = false) {
     const loaded = publishingSameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
     deferredArticleFigures?.stopWatching?.();
     $("article-content").replaceChildren(fragment);
+    renderReaderSections(readerSectionHeadings());
     deferredArticleFigures = figures ? startArticleFigures(figures, g, loaded, { loadSecond: true }) : null;
     $("print-status").hidden = true;
     articleImageRefresh = null;
@@ -3218,7 +3257,7 @@ async function library(g, append = false, {
     title.focus({ preventScroll: true });
     title.scrollIntoView({ behavior: "instant", block: "start" });
   }
-  status("My vehicles ready.", { complete: true });
+  status("My vehicles ready.", { complete: true, announceOnly: true });
 }
 function focusLibraryItem(id, preferButton = false) {
   if (!id) return false;
@@ -3775,7 +3814,7 @@ async function restoreRoute(initialYears = null, {
         }
         if (!$("year").value) {
           stage("year");
-          status("Choose your vehicle to continue.");
+          status("Choose your vehicle to continue.", { announceOnly: true });
           return;
         }
         if (startupMake) {
@@ -3952,6 +3991,7 @@ async function restoreRoute(initialYears = null, {
           const message = "This saved vehicle choice is unavailable in the selected region.";
           if (configuration?.region !== "US") throw new Error(message);
           $("configuration").value = "";
+          showPickerSelection($("configuration"));
           status(`${message} Choose an available U.S. engine or trim.`, { error: true });
           return;
         }
@@ -3979,6 +4019,7 @@ for (const [index, name] of names.entries()) {
       void refreshPicker(name);
   });
   select.addEventListener("change", () => {
+    showPickerSelection(select);
     invalidate();
     vehicle = null;
     quote = null;
@@ -3995,7 +4036,14 @@ for (const [index, name] of names.entries()) {
     updateURL();
     if (!select.value) return;
     if (next) void retryPicker(next)();
-    else operation((g) => selectVehicle(g));
+    else {
+      const selection = operation((g) => selectVehicle(g));
+      const generation = viewGeneration;
+      void selection.then(() => {
+        if (generation.current() && document.activeElement === select && !$("purchase").hidden)
+          $("purchase").scrollIntoView({ block: "nearest", behavior: "instant" });
+      });
+    }
   });
 }
 $("signin").addEventListener("click", (event) => {
@@ -4167,6 +4215,15 @@ function showReturnedArticleIndex(indexLink = null) {
   stage("articles");
   showArticleIndexStatus();
 }
+$("reader-sections")?.addEventListener("change", () => {
+  const sections = $("reader-sections");
+  const heading = readerSectionHeadings()[sections.selectedIndex - 1];
+  sections.selectedIndex = 0;
+  if (!heading) return;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView({ behavior: "instant", block: "start" });
+});
 $("back").addEventListener("click", returnToArticleIndex);
 $("back-related").addEventListener("click", () => {
   const back = $("back-related");
