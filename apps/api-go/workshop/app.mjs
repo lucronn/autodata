@@ -145,7 +145,9 @@ const session = createSession({
       ? "Confirm Google sign-in"
       : "Sign in with Google";
     $("signout").hidden = !state.authenticated && !state.csrf;
-    $("account-status").textContent = state.authenticated && state.message === "Signed in." ? "" : state.message;
+    const accountStatus = $("account-status");
+    accountStatus.dataset.signedIn = String(state.authenticated && state.message === "Signed in.");
+    accountStatus.textContent = state.message;
     renderPurchase();
   },
 });
@@ -1021,7 +1023,7 @@ function vehicleIdentityLabel() {
   const details = (vehicle?.engine || vehicle?.engine_variant || vehicle?.trim || vehicle?.body_style || vehicle?.drivetrain) &&
     configurationLabel(vehicle);
   const model = [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(" ");
-  const name = model.replace(/\b(?:Gmc|Mdx|Awd|Fwd|Rwd|2wd|4wd|Bmw|Suv)\b/g, word => word.toUpperCase());
+  const name = model.replace(/\b(?:Gmc|Mdx|Awd|Fwd|Rwd|2wd|4wd|Bmw|Suv|Esv)\b/g, word => word.toUpperCase());
   return [name, details].filter(Boolean).join(" · ") || vehicle?.orderLabel || vehicle?.publicLabel || "";
 }
 function showReaderVehicle() {
