@@ -430,9 +430,9 @@ function populate(name, items, desired = "", placeholder = "Select") {
   rows[name] = name === "year" ? [...items].sort((a, b) => b.year - a.year) : items;
   const options = rows[name].map((item) => pickerChoice(name, item));
   const unchanged = select.options[0]?.text === placeholder &&
-    select.options.length === options.length + 1 && options.every(({ value, label, disabled }, index) => {
+    select.options.length === options.length + 1 && options.every(({ value, label, disabled, hidden }, index) => {
     const option = select.options[index + 1];
-    return option.value === value && option.text === label && option.disabled === disabled;
+    return option.value === value && option.text === label && option.disabled === disabled && option.hidden === hidden;
   });
   if (!unchanged) {
     select.replaceChildren(
@@ -450,6 +450,8 @@ function pickerChoice(name, item) {
   const label = selectorLabel(name, item);
   return {
     value: String(item.id ?? item.year),
+    // Keep placeholder nodes available for later updates while hiding them from the menu.
+    hidden: name === "configuration" && item.configuration_unresolved === true,
     label: disabled ? `${label} · Unavailable` : label,
     disabled,
   };
@@ -465,9 +467,10 @@ function showPickerSelection(select) {
   if (label) field.dataset.selection = label;
   else delete field.dataset.selection;
 }
-function pickerOption({ value, label, disabled }) {
+function pickerOption({ value, label, disabled, hidden }) {
   const option = new Option(label, value);
   option.disabled = disabled;
+  option.hidden = hidden;
   return option;
 }
 function selectorPath(name, selection = { year: $("year").value, make: $("make").value, model: $("model").value }) {
@@ -602,6 +605,7 @@ async function refreshPicker(name, { followDiscovery = false, waitForDiscovery =
             if (option) {
               if (option.text !== choice.label) option.text = choice.label;
               if (option.disabled !== choice.disabled) option.disabled = choice.disabled;
+              if (option.hidden !== choice.hidden) option.hidden = choice.hidden;
             }
             return current;
           });

@@ -2903,6 +2903,8 @@ test('the engine picker opens only once a selectable configuration arrives', () 
   assert.equal(select.disabled, false);
   assert.equal(select.options[1].disabled, true);
   assert.equal(select.options[2].disabled, false);
+  assert.equal(select.options[1].hidden, true);
+  assert.equal(select.options[2].hidden, false);
   assert.equal(select.options[2].text, '6.2 L');
 });
 
@@ -9474,6 +9476,57 @@ test('Buick Envision offers only eligible engines from the matching truck model 
   assert.match(option.label, /AWD/);
 });
 
+test('2016 Cruze VIN entries offer only the matching generation’s US service configurations', async () => {
+  const models = ['cruze', 'cruze-limited', 'cruze-gen-ii-vin-b', 'cruze-vin-p'].map(id => ({ id }));
+  for (const [model, target, label, expected] of [
+    ['cruze-gen-ii-vin-b', 'cruze', 'Cruze', ['1.4']],
+    ['cruze-vin-p', 'cruze-limited', 'Cruze Limited', ['1.4', '1.8']],
+  ]) {
+    const row = { year: 2016, make: 'Chevrolet', model: label, region: 'US', complete: true, engine: '1.4' };
+    const candidates = [
+      {}, { engine: '1.8' }, { engine: '2.0' }, { year: 2015 }, { region: 'CA' },
+      { model: target === 'cruze' ? 'Cruze Limited' : 'Cruze' }, { configuration_unresolved: true },
+      { engine_variant_market_unverified: true }, { complete: false },
+    ].map((change, index) => ({ ...row, ...change, id: target + '-' + index }));
+    const h = selectorOptionsHarness(path => ({
+      items: path === '/choices' ? [{ id: 'placeholder', configuration_unresolved: true }] : candidates,
+      complete: true,
+    }));
+    h.$('year').value = '2016';
+    h.$('make').value = 'chevrolet';
+    h.$('model').value = model;
+    h.context.rows.make = [{ id: 'chevrolet' }, { id: 'chevy-truck' }];
+    h.context.rows.model = models;
+    await h.load();
+    assert.deepEqual(h.requests, ['/choices',
+      '/v1/catalog/years/2016/makes/chevrolet/models/' + target + '/configurations?region=US&stored_only=1']);
+    const picker = h.$('configuration');
+    assert.equal(picker.disabled, false);
+    assert.deepEqual(Array.from(picker.options, option => option.text), expected.map(engine => engine + ' L · ' + label));
+    assert.deepEqual(Array.from(picker.options, option => option.value), expected.map((_, index) => target + '-' + index));
+    for (const choice of h.context.rows.configuration)
+      assert.deepEqual(choice.selector, { year: '2016', make: 'chevrolet', model: target });
+  }
+});
+
+test('Cruze service aliases stay scoped to the 2016 Chevrolet VIN entries', async () => {
+  for (const [year, make, model] of [
+    ['2015', 'chevrolet', 'cruze-vin-p'], ['2017', 'chevrolet', 'cruze-gen-ii-vin-b'],
+    ['2016', 'other', 'cruze-vin-p'], ['2016', 'chevrolet', 'cruze-vin-b'],
+  ]) {
+    const requests = [];
+    await loadModelVariants({ year, make, model }, {
+      makes: [], models: [{ id: 'cruze' }, { id: 'cruze-limited' }], signal: new AbortController().signal,
+      onChoices: () => assert.fail('unexpected alias'),
+      async request(path) {
+        requests.push(path);
+        return { items: [], complete: true };
+      },
+    });
+    assert.deepEqual(requests, []);
+  }
+});
+
 test('2022 Defender V8 trims replace unresolved options with the exact wheelbase and P525 configuration', async () => {
   const vehicles = [
     { wheelbase: '110', id: '998fb0f9-4ba8-5d44-8c44-164569bc4471' },
@@ -9732,7 +9785,7 @@ test('a picker refresh enables the same engine variant when its market is verifi
   assert.deepEqual(h.requests, ['/choices', '/choices?stored_only=1']);
 });
 
-test('an unverified base choice stays visible and cannot replace the selected exact engine', async () => {
+test('a placeholder stays hidden until verified and keeps the selected exact engine', async () => {
   const exact = { id: 'exact-engine', engine: '3.5', complete: true };
   const base = { id: 'base', complete: true };
   const unresolved = { ...base, configuration_unresolved: true };
@@ -9742,7 +9795,7 @@ test('an unverified base choice stays visible and cannot replace the selected ex
   await h.load(exact.id);
   const select = h.$('configuration');
   const option = select.options[1];
-  assert.equal(option.text, 'Base configuration · Unavailable');
+  assert.equal(option.hidden, true);
   assert.equal(option.disabled, true);
   assert.equal(select.value, exact.id);
 
@@ -9751,6 +9804,7 @@ test('an unverified base choice stays visible and cannot replace the selected ex
   assert.equal(select.options[1], option);
   assert.equal(option.text, 'Base configuration');
   assert.equal(option.disabled, false);
+  assert.equal(option.hidden, false);
 });
 
 test('an unavailable saved base choice stays unselected and offers an alternative', async () => {
