@@ -375,6 +375,57 @@ def test_mercury_truncated_instant_response_fails_without_retry_or_content():
     assert source not in json.dumps(caught.value.diagnostics)
 
 
+def test_mercury_transport_failures_keep_status_without_request_or_response_data():
+    import io
+    from http.client import IncompleteRead
+    from urllib.error import HTTPError, URLError
+    import pytest
+    from autodata_ingestion.mercury2 import MercuryTransportError
+
+    private = "PRIVATE_BODY"
+    for original, code, status in [
+        (HTTPError("https://example.test/" + private, 402, private, {}, io.BytesIO(private.encode())),
+         "MERCURY_HTTP_ERROR", 402),
+        (HTTPError(private, 429, private, {}, None), "MERCURY_HTTP_ERROR", 429),
+        (HTTPError(private, 403, private, {}, None), "MERCURY_HTTP_ERROR", 403),
+        (TimeoutError(private), "MERCURY_TIMEOUT", None),
+        (URLError(TimeoutError(private)), "MERCURY_TIMEOUT", None),
+        (URLError(private), "MERCURY_CONNECTION_ERROR", None),
+        (ConnectionResetError(private), "MERCURY_CONNECTION_ERROR", None),
+    ]:
+        calls = []
+
+        def unavailable(request, timeout):
+            calls.append(True)
+            raise original
+
+        client = Mercury2Client(api_key=private, base_url="https://example.test", transport=unavailable)
+        with pytest.raises(MercuryTransportError) as caught:
+            client.complete_json(private)
+        failure = caught.value
+        assert len(calls) == 1 and isinstance(failure, OSError)
+        assert failure.__context__ is None and failure.__cause__ is None
+        assert failure.code == code
+        assert failure.diagnostics.get("http_status") == status
+        assert failure.diagnostics["stage"] == "transport"
+        assert 0 <= failure.diagnostics["elapsed_ms"] <= 86400000
+        assert private not in str(failure) + json.dumps(vars(failure))
+
+    class PartialResponse(FakeResponse):
+        status = 200
+
+        def read(self, size=-1):
+            raise IncompleteRead(private.encode())
+
+    client = Mercury2Client(api_key=private, base_url="https://example.test",
+                            transport=lambda *args, **kwargs: PartialResponse({}))
+    with pytest.raises(MercuryTransportError) as caught:
+        client.complete_json(private)
+    assert caught.value.code == "MERCURY_CONNECTION_ERROR"
+    assert caught.value.diagnostics["http_status"] == 200
+    assert private not in json.dumps(vars(caught.value))
+
+
 def test_mercury_classifies_response_failures_without_content():
     import io
     import pytest

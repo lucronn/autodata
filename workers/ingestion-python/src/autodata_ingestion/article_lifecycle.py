@@ -25,7 +25,7 @@ from .positioned_figure import FIGURE_LABEL_LAYOUT
 from .procedure_rewrite import (rewrite_ordered_document, validate_article_rewrite,
                                 build_rewrite_prompt, editable_slots)
 from .source_connector_client import SourceConnectorError
-from .mercury2 import MercuryResponseError
+from .mercury2 import MercuryResponseError, MercuryTransportError
 
 
 @contextmanager
@@ -373,12 +373,14 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
             fail_source_job(repo,lease,code=code,retryable=error.retryable,retry_after_seconds=error.retry_after_seconds)
         except (TimeoutError,OSError) as error:
             # Timeout after dispatch cannot prove whether the upstream model ran.
-            status=getattr(error,"code",None)
+            failure = error if isinstance(error, MercuryTransportError) else None
+            status = failure.diagnostics.get("http_status") if failure is not None else getattr(error, "code", None)
             retryable=status not in (400,401,403,404)
             if lease.source_revision_id is None:
                 fail_source_job(repo,lease,code="SOURCE_TRANSPORT_FAILED",retryable=retryable)
             else:
-                store.record_rewrite_failure(repo,lease,code="MODEL_DELIVERY_AMBIGUOUS",ambiguous=True)
+                store.record_rewrite_failure(repo, lease, code="MODEL_DELIVERY_AMBIGUOUS",
+                                             ambiguous=True, failure=failure)
                 fail_source_job(repo,lease,code="MODEL_TRANSPORT_FAILED" if retryable else "MODEL_CONFIGURATION_INVALID",retryable=retryable)
         except (MercuryResponseError,store.RewriteStorageError) as error:
             code="REWRITE_RESPONSE_INVALID" if isinstance(error,MercuryResponseError) else error.code

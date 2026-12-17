@@ -11,8 +11,10 @@ import json
 import hashlib
 import os
 import re
+from http.client import HTTPException
 from time import monotonic
 from typing import Any, Callable, Mapping, Protocol
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .source_adapters import NormalizationCandidate, SourceResource
@@ -107,7 +109,7 @@ class JsonTransport(Protocol):
         ...
 
 
-_RESPONSE_STAGES = frozenset({"wire", "envelope_json", "envelope", "finish", "content_json", "content"})
+_RESPONSE_STAGES = frozenset({"transport", "wire", "envelope_json", "envelope", "finish", "content_json", "content"})
 _FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "function_call", "content_filter"})
 _RESPONSE_CODES = frozenset({
     "MERCURY_WIRE_LIMIT", "MERCURY_ENVELOPE_JSON_INVALID", "MERCURY_ENVELOPE_INVALID",
@@ -126,6 +128,23 @@ class MercuryResponseError(ValueError):
         self.diagnostics = _safe_response_diagnostics(diagnostics)
         message = "Mercury response exceeds 1 MiB" if code == "MERCURY_WIRE_LIMIT" else code
         super().__init__(message)
+
+
+class MercuryTransportError(OSError):
+    """Keep delivery uncertain while recording only bounded transport metadata."""
+
+    def __init__(self, error: OSError | HTTPException, diagnostics: Mapping[str, Any]):
+        reason = error.reason if isinstance(error, URLError) else error
+        values = {**diagnostics, "stage": "transport"}
+        if isinstance(error, HTTPError):
+            self.code = "MERCURY_HTTP_ERROR"
+            values["http_status"] = error.code
+        elif isinstance(reason, TimeoutError):
+            self.code = "MERCURY_TIMEOUT"
+        else:
+            self.code = "MERCURY_CONNECTION_ERROR"
+        self.diagnostics = _safe_response_diagnostics(values)
+        super().__init__(self.code)
 
 
 def _safe_response_diagnostics(values: Mapping[str, Any]) -> dict[str, str | int]:
@@ -243,16 +262,25 @@ class Mercury2Client:
             diagnostics["elapsed_ms"] = min(86400000, max(0, int((monotonic() - started) * 1000)))
             raise MercuryResponseError(code, diagnostics)
 
-        with self._transport(request, timeout=self._timeout_seconds) as response:
-            diagnostics["http_status"] = getattr(response, "status", None)
-            raw = response.read(1024 * 1024 + 1)
-            diagnostics["raw_bytes"] = len(raw)
-            if len(raw) > 1024 * 1024:
-                reject("MERCURY_WIRE_LIMIT", "wire")
-            payload, positions = _decode_response_json(raw)
-            if positions is not None:
-                diagnostics.update(positions)
-                reject("MERCURY_ENVELOPE_JSON_INVALID", "envelope_json")
+        failure = None
+        try:
+            with self._transport(request, timeout=self._timeout_seconds) as response:
+                diagnostics["http_status"] = getattr(response, "status", None)
+                raw = response.read(1024 * 1024 + 1)
+        except (OSError, HTTPException) as error:
+            diagnostics["elapsed_ms"] = min(86400000, max(0, int((monotonic() - started) * 1000)))
+            failure = MercuryTransportError(error, diagnostics)
+        if failure is not None:
+            # Raise outside the handler so the original URL, headers and body
+            # cannot travel with the diagnostic through exception chaining.
+            raise failure
+        diagnostics["raw_bytes"] = len(raw)
+        if len(raw) > 1024 * 1024:
+            reject("MERCURY_WIRE_LIMIT", "wire")
+        payload, positions = _decode_response_json(raw)
+        if positions is not None:
+            diagnostics.update(positions)
+            reject("MERCURY_ENVELOPE_JSON_INVALID", "envelope_json")
         if isinstance(payload, dict) and ("choices" in payload or payload.get("object") in ("chat.completion", "chat.completion.chunk")):
             choices = payload.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
