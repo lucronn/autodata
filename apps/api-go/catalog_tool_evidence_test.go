@@ -69,3 +69,30 @@ func TestSocketEditSkipsAmbiguousOrChangedText(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewedWheelHubToolNeedsTheMatchingVehicleStepAndDiagram(t *testing.T) {
+	terrain := CatalogConfiguration{Year: 2015, Region: "US", Make: "Gmc", Model: "Terrain"}
+	const instruction = "Clean the surface around the wheel studs with the special tool (1)."
+	const other = "Clean the rotor with the special tool (1)."
+	for _, tc := range []struct {
+		config       CatalogConfiguration
+		step, status string
+		want         bool
+	}{
+		{terrain, instruction, "available", true},
+		{terrain, other, "available", false},
+		{terrain, instruction, "unavailable", false},
+		{CatalogConfiguration{Year: 2014, Region: "US", Make: "GMC", Model: "Terrain"}, instruction, "available", false},
+		{CatalogConfiguration{Year: 2015, Region: "CA", Make: "GMC", Model: "Terrain"}, instruction, "available", false},
+	} {
+		doc := &CatalogDocument{Blocks: []CatalogDocumentBlock{
+			{Type: "image", Status: tc.status, Alt: "Tools for Brake Rotor"},
+			{Type: "ordered_list", Items: []any{tc.step, other}},
+		}}
+		labelWheelHubTool(tc.config, doc)
+		got := doc.Blocks[1].Items
+		if strings.Contains(got[0].(string), "J-42450-A") != tc.want || got[1] != other {
+			t.Fatalf("wrong tool placement for %+v", tc)
+		}
+	}
+}

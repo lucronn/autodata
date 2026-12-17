@@ -14,6 +14,7 @@ import {
 const {
   articlePresentation,
   articleSearchParams,
+  displayArticleTitle,
   configurationLabel,
   loadModelVariants,
   DEFAULT_COLLECTION_POLL_INTERVAL_MS,
@@ -1569,7 +1570,7 @@ function renderArticleLinks(items) {
     const kind = typeof item.kind === "string"
       ? item.kind.trim().replace(/[_-]+/g, " ").replace(/\s+/g, " ")
       : "";
-    const title = item.title || "Untitled article";
+    const title = displayArticleTitle(item.title) || "Untitled article";
     const category = articleCategories.find(({ id }) => id === item.category);
     const label = item.service_schedule || category?.label || (kind ? kind[0].toUpperCase() + kind.slice(1) : "Article");
     if (link.children[0].textContent !== title) link.children[0].textContent = title;
@@ -2265,11 +2266,11 @@ function articleLinkText(value, tag, g) {
   if (position < text.length) wrapper.append(measuredText("span", text.slice(position)));
   return wrapper;
 }
-const safetyLabel = /^(warning|danger|caution|important)$/i;
+const safetyLabel = /^(warning|danger|caution|important|notice)$/i;
 const procedureHeading = /^(?:steps for (?:removal|installation)|(?:removal|installation) procedure|procedure for (?:removal|installation)|(?:removal|installation|disconnection|reconnection)|(?:separating|reattaching) the battery cables)$/i;
 
 function articleParagraph(block, g) {
-  const notice = /^(warning|danger|caution|important|note|hint):\s*/i.exec(block.text);
+  const notice = /^(warning|danger|caution|important|notice|note|hint):\s*/i.exec(block.text);
   if (!notice || block.type === "link") return articleLinkText(block, "p", g);
   const paragraph = element("p", undefined, "notice");
   if (safetyLabel.test(notice[1])) paragraph.dataset.safety = "";
@@ -2330,19 +2331,26 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
     } else if (type === "callout") {
       const aside = element("aside", undefined, "article-callout");
       if (safetyLabel.test(block.label)) aside.dataset.safety = "";
-      const scheduleDetail = ["Notes", "Warranty", "Qualifier"].includes(block.label);
+      const scheduleDetail = ["Notes", "Maintenance note", "Warranty", "Warranty requirement", "Qualifier"].includes(block.label);
       if (scheduleDetail) aside.className += " schedule-detail";
+      if (block.label === "Warranty requirement") aside.className += " warranty-requirement";
       const content = element("div");
       // A supplier schedule can carry its footnote line breaks as literal markup.
       const lines = block.label === "Footnote" && typeof block.text === "string"
-        ? block.text.split(/<br\s*\/?>/i)
+        ? block.text.split(/<br\s*\/?>|\r?\n/i)
         : [block.text ?? ""];
-      const labelText = articleLinkText({ ...block, text: lines[0] }, "span", g);
-      for (const line of lines.slice(1)) labelText.append(element("br"), element("span", line));
-      content.append(labelText);
+      for (const [index, text] of lines.entries()) {
+        if (index) content.append(element("br"));
+        content.append(articleLinkText({ ...block, text }, "span", g));
+      }
       for (const ref of block.images || []) addReference(content, ref);
       const label = block.label ?? "Note";
-      aside.append(element("strong", scheduleDetail ? label + " " : label), content);
+      if (label === "Maintenance note" || label === "Warranty requirement") aside.setAttribute("aria-label", label);
+      else {
+        const caption = label === "Qualifier" ? "Condition" : label;
+        aside.append(element("strong", scheduleDetail ? caption + " " : caption));
+      }
+      aside.append(content);
       parent.append(aside);
     } else if (type === "image")
       addReference(parent, block);
@@ -2571,14 +2579,15 @@ function renderArticle(article, g, redraw = false) {
     }
   }
   currentArticle = article;
-  $("article-title").textContent = article.title || "Article";
+  const title = displayArticleTitle(article.title) || "Article";
+  $("article-title").textContent = title;
   $("article-kind").textContent = article.service_schedule || "";
   showReaderVehicle();
   const readable = readableArticle(article);
   $("article-limits").hidden = !readable || (article.complete !== false && !article.source_body_preview);
   $("print").disabled = !readable;
   document.body.dataset.printable = String(readable);
-  document.title = `${article.title || "Article"} | AutoData`;
+  document.title = `${title} | AutoData`;
 }
 function showArticleReadStatus(id, article, timedOut = false) {
   if (!readableArticle(article)) {

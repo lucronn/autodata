@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext as runVM } from 'node:vm';
 import { NavigationGeneration, awaitingArticleRewrite, processingArticle, readableArticle, readyReprojectedSource } from './workshop/article-read.mjs';
 import { pollOrder, purchaseConfiguration, quoteConfigurationLabel, readOrder, resumableCheckoutURL, sameScope, uuid, validQuote, validScope, validLibrary } from './workshop/commerce.mjs';
-import { articlePresentation, articleSearchParams, CatalogRequestError, configurationLabel, DEFAULT_COLLECTION_POLL_INTERVAL_MS, delay, filterArticles, legacyArticleBlocks, localImageURL, prioritizeReadableTitle, readCollection, requestArticleJSON, requestInitialYears, requestJSON, requestStoredSelector, selectedIndexSessionPreference, selectorLabel, startSavedSelectorReads, trimArticleSearch, vehicleSelectorPath } from './workshop/catalog.mjs';
+import { articlePresentation, articleSearchParams, displayArticleTitle, CatalogRequestError, configurationLabel, DEFAULT_COLLECTION_POLL_INTERVAL_MS, delay, filterArticles, legacyArticleBlocks, localImageURL, prioritizeReadableTitle, readCollection, requestArticleJSON, requestInitialYears, requestJSON, requestStoredSelector, selectedIndexSessionPreference, selectorLabel, startSavedSelectorReads, trimArticleSearch, vehicleSelectorPath } from './workshop/catalog.mjs';
 import { loadModelVariants, matchesRetainedReaderSession, retainedReaderBodyComplete } from './workshop/catalog.mjs';
 import { LOAD_STAGES, loadingProgress } from './workshop/progress.mjs';
 
@@ -23,6 +23,7 @@ function runInNewContext(code, context) {
   context.retainedReaderBodyComplete ??= retainedReaderBodyComplete;
   context.demoPath ??= path => path;
   context.articleSearchParams ??= articleSearchParams;
+  context.displayArticleTitle ??= displayArticleTitle;
   context.trimArticleSearch ??= trimArticleSearch;
   context.requestInitialYears ??= params => requestInitialYears(params, context.requestJSON);
   context.requestStoredSelector ??= requestStoredSelector;
@@ -6029,9 +6030,14 @@ test('the index and search distinguish authored service schedules with a shared 
     const [type, ready] = metadata.children;
     return [title.textContent, type.textContent, ready.hidden, ready.textContent];
   }), [
-    [common.title, 'Normal Service', false, 'Ready to read'],
-    [common.title, 'Severe Service', false, 'Ready to read'],
+    ['105,000 miles or 168,000 kilometers', 'Normal Service', false, 'Ready to read'],
+    ['105,000 miles or 168,000 kilometers', 'Severe Service', false, 'Ready to read'],
   ]);
+  for (const query of ['105,000', '105000', '168,000 kilometers', '105,000 miles or 168,000 kilometers'])
+    assert.deepEqual(filterArticles([normal, severe], query), [normal, severe]);
+  assert.deepEqual(articleSearchParams('105,000 miles'), { q: '105000 miles' });
+  assert.deepEqual(articleSearchParams('DTC P1,005'), { q: 'DTC P1,005' });
+  assert.equal(displayArticleTitle('12 Volt Battery'), '12 Volt Battery');
   assert.deepEqual(filterArticles([normal, severe], 'severe service'), [severe]);
 });
 
@@ -7559,6 +7565,72 @@ test('procedure summaries, section labels and required actions are concise witho
   }
 });
 
+test('procedure layout tables become numbered tasks with substeps and one figure per image placement', () => {
+  const layout = (...rows) => ({ type: 'table', rows });
+  const diagram = { asset_id: 'cover', status: 'available', alt: 'Clip positions' };
+  const nested = { text: '', blocks: [
+    layout(['', '1.', 'Release the two clips (A).'], [{ colspan: 2 }, 'NOTE: Keep both clips.']),
+    layout(['', '2.', 'Set the cover aside.']),
+  ] };
+  const blocks = [
+    layout(['NOTE: Work on a level surface.']),
+    layout(['4.', 'Lower Cover - Remove (CLICK HERE)']),
+    layout([{ text: '', images: [diagram, { ...diagram }] }, nested]),
+    layout(['5.', 'All Removed Parts - Install']),
+    layout([{ text: '', images: [diagram, { ...diagram, caption: 'Back' }] }, '']),
+    layout(['Torque', '15 Nm']),
+  ];
+  const article = mediaArticle(blocks, [{ id: 'cover', url: mediaURL('cover') }]);
+  const original = JSON.stringify(article);
+  const content = articleMediaHarness().render(article);
+  assert.deepEqual(mediaTags(content), ['p', 'ol', 'ol', 'div']);
+  assert.deepEqual(mediaDescendants(content, 'ol').map(list => list.getAttribute('start')), ['4', '1', '2', '5']);
+  assert.deepEqual(mediaIDs(content), ['cover', 'cover', 'cover']);
+  assert.match(content.textContent, /Remove the lower cover\./);
+  assert.match(content.textContent, /Keep both clips\./);
+  assert.match(content.textContent, /Reinstall all removed parts\./);
+  assert.doesNotMatch(content.textContent, /CLICK HERE/);
+  assert.deepEqual(mediaDescendants(content, 'td').map(cell => cell.textContent), ['Torque', '15 Nm']);
+  assert.equal(JSON.stringify(article), original);
+});
+
+test('inline notes and bullet tables stay with their step, including separate safety instructions', () => {
+  const block = { type: 'ordered_list', items: [
+    { text: 'Unclip the connector. NOTE:', blocks: [
+      { type: 'table', rows: [['•', 'Support the wiring.'], ['•', 'Check the clip.']] },
+    ] },
+    'Reconnect the lead. NOTICE: Check polarity.',
+  ] };
+  const content = articleMediaHarness().render(mediaArticle([block]));
+  const [step, reconnect] = content.children[0].children;
+  assert.deepEqual(mediaTags(step), ['p', 'p', 'ul']);
+  assert.equal(mediaDescendants(step, 'li').length, 2);
+  assert.equal(reconnect.children[0].textContent, 'Reconnect the lead.');
+  assert.equal(reconnect.children[1].textContent, 'NOTICE: Check polarity.');
+  assert.equal(reconnect.children[1].dataset.safety, '');
+});
+
+test('bulletin labels and publication marks are removed only from plain text, keeping restricted fitment tables', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const grid = { type: 'table', rows: [
+    ['Brand:', 'Model:', 'Model Year:', 'VIN:', 'Engine:', 'Transmission:'],
+    ['from', 'to', 'from', 'to'],
+    ['All', 'All', { text: '2008 - 2012', colspan: 2 }, 'All', 'All', 'All', 'All'],
+  ] };
+  const age = { ...paragraph('Page 1 of 1'), images: [{ asset_id: 'page' }] };
+  const blocks = [paragraph('Document ID: 710'), paragraph('Topic:'), paragraph('Hose inspection'),
+    grid, paragraph('Condition/Concern'), paragraph('Inspect after overheating.'), paragraph('Page 1 of 1'), age];
+  const show = () => articlePresentation({ document: { blocks } }).documentBlocks;
+  const shown = show();
+  assert.deepEqual(shown.map(block => block.text), ['Hose inspection', 'Model years 2008–2012.',
+    'Symptoms', 'Inspect after overheating.', 'Page 1 of 1']);
+  assert.equal(shown[2].type, 'heading');
+  assert.equal(shown.at(-1), age);
+  grid.rows[2][3] = 'A0001';
+  assert.equal(show()[1], grid);
+  assert.deepEqual(articlePresentation({ document: { blocks: [blocks[0]] } }).documentBlocks, [blocks[0]]);
+});
+
 test('reader keeps exact tool sizes and ranges together without changing instructions or referral links', () => {
   const linked = 'Use a 10 mm socket. See Seal removal. Tighten to 27 N⋅m (20 lb ft).';
   const text = 'Check 5 ± 0.5 mm at −12 °C. Wait 15 seconds.';
@@ -7606,13 +7678,49 @@ test('service schedules keep intervals, qualifiers, warranty and linked procedur
   const before = JSON.stringify(article);
   const shown = articlePresentation(article).documentBlocks;
   assert.deepEqual(shown.map(block => block.text), [
-    'At 60000 miles inspect belt and check bolt (3).', 'Inspect', 'Belt',
+    'At 60,000 miles inspect belt and check bolt (3).', 'Inspect', 'Belt',
     'Check tension, inspect fasteners every 12 months.', 'With A/C only', 'E', 'Belt removal',
   ]);
   assert.equal(shown.at(-1).target_article_id, routeArticle);
   assert.equal(JSON.stringify(article), before);
   const ordinary = articlePresentation({ ...article, service_schedule: undefined });
   assert.equal(ordinary.documentBlocks[2].text, 'Belt (42)');
+});
+
+test('service schedules expand only the warranty codes defined by the accompanying legend', () => {
+  const warranty = text => ({ type: 'callout', label: 'Warranty', text });
+  const footnote = text => ({ type: 'callout', label: 'Footnote', text });
+  const service = '(S) = Service Warranty Requirement';
+  const emissions = '(E) = Emission WarrantyRequirement';
+  const combined = '(B) Both Service and Emissions Warranty Requirements.';
+  const legend = footnote(service + '<br/>' + emissions + '\n' + combined);
+  const schedule = blocks => mediaArticle(blocks, [], { service_schedule: 'Normal Service' });
+  const show = blocks => articlePresentation(schedule(blocks)).documentBlocks.map(block => block.text);
+  assert.deepEqual(show([{ type: 'paragraph', text: 'At 11250 miles or 18000 kilometers, check every 3,750 miles.' }]),
+    ['At 11,250 miles or 18,000 kilometers, check every 3,750 miles.']);
+  const blocks = [warranty('S'), warranty('E'), warranty('B'), legend];
+  const before = JSON.stringify(blocks);
+  assert.deepEqual(show(blocks), ['Service warranty requirement', 'Emissions warranty requirement',
+    'Service and emissions warranty requirement']);
+  assert.equal(JSON.stringify(blocks), before);
+  assert.deepEqual(show([warranty('E'), footnote(service)]), ['E', service]);
+  const conflict = footnote(service + '<br>(S) = Emissions warranty requirement');
+  assert.deepEqual(show([warranty('S'), conflict]), ['S', conflict.text]);
+  const additional = footnote(emissions + '<br>Keep all service records.');
+  assert.deepEqual(show([warranty('E'), additional]), ['Emissions warranty requirement', additional.text]);
+  assert.deepEqual(show([{ ...warranty('E'), images: [{ asset_id: 'detail' }] }, legend]), ['E', legend.text]);
+  assert.deepEqual(show([legend]), [legend.text]);
+  const rendered = articleMediaHarness().render(schedule([
+    { type: 'heading', level: 2, text: 'Inspect (12)' },
+    { type: 'heading', level: 3, text: 'Belt (34)' },
+    { type: 'callout', label: 'Notes', text: 'Check the belt.' },
+    { type: 'callout', label: 'Qualifier', text: 'With A/C only' },
+    warranty('S'), legend,
+  ]));
+  assert.deepEqual(mediaDescendants(rendered, 'aside').map(row => row.textContent),
+    ['Check the belt.', 'Condition With A/C only', 'Service warranty requirement']);
+  const ordinary = articleMediaHarness().render(mediaArticle([{ type: 'callout', label: 'Notes', text: 'Keep dry.' }]));
+  assert.equal(ordinary.textContent, 'Notes Keep dry.');
 });
 
 test('single-step lists continue past diagrams and respect a new section or explicit start', () => {
@@ -9533,6 +9641,82 @@ test('Buick Envision offers only eligible engines from the matching truck model 
   assert.equal(option.disabled, false);
   assert.match(option.label, /2\.0 L/);
   assert.match(option.label, /AWD/);
+});
+
+test('reviewed US trims offer each confirmed body or drive with its own service configuration', async () => {
+  const cases = [
+    ['1995', 'toyota', 'camry-le', 'toyota', ['camry-coupe-2-door', 'camry-sedan-4-door', 'camry-wagon'], ['2.2', '3.0']],
+    ['2007', 'honda', 'odyssey-ex-l', 'honda-truck', ['odyssey'], ['3.5']],
+    ['2004', 'hyundai', 'elantra-gt', 'hyundai', ['elantra'], ['2.0']],
+    ['2015', 'mazda', 'cx-5-touring', 'mazda-truck', ['cx-5-awd', 'cx-5-fwd'], ['2.5']],
+  ];
+  for (const [year, make, model, serviceMake, serviceModels, engines] of cases) {
+    const base = '/v1/catalog/years/' + year + '/makes/' + serviceMake + '/models';
+    const suffix = '?region=US&stored_only=1';
+    const configurations = new Map();
+    const expected = [];
+    const serviceRows = [...serviceModels, 'other-model'].map(id => ({ id }));
+    const serviceNames = {
+      'camry-coupe-2-door': 'Camry Coupe 2-Door', 'camry-sedan-4-door': 'Camry Sedan 4-Door',
+      'camry-wagon': 'Camry Wagon', 'cx-5-awd': 'CX-5 AWD', 'cx-5-fwd': 'CX-5 FWD',
+      odyssey: 'Odyssey', elantra: 'Elantra',
+    };
+    for (const target of serviceModels) {
+      const valid = engines.map(engine => {
+        const id = '00000000-0000-4000-8000-' + String(expected.length + 1).padStart(12, '0');
+        expected.push({ id, target, label: engine + ' L · ' + serviceNames[target] });
+        return { id, year: Number(year), region: 'US', make: serviceMake, model: serviceNames[target], engine, complete: true };
+      });
+      const invalid = [
+        { year: Number(year) + 1 }, { make: 'other' }, { region: 'CA' }, { model: 'Other' },
+        { engine: make === 'mazda' ? '2.0' : '4.0' }, { trim: 'Other' }, { drivetrain: '4WD' },
+        { body_style: 'Convertible' }, { engine_variant: 'DIESEL' }, { configuration_unresolved: true },
+        { market_unverified: true }, { engine_variant_market_unverified: true }, { complete: false },
+      ].map((change, index) => ({
+        ...valid[0], id: '00000000-0000-4000-8001-' + String(index).padStart(12, '0'), ...change,
+      }));
+      configurations.set(base + '/' + target + '/configurations' + suffix, [...invalid, ...valid]);
+    }
+    const h = selectorOptionsHarness(path => {
+      if (path === '/choices' && make === 'toyota') return { items: [], complete: false, hydrating: false };
+      if (path === '/choices') return { items: [{ id: 'unresolved', configuration_unresolved: true }], complete: true };
+      if (path === base + suffix) return { items: serviceRows, complete: true };
+      return { items: configurations.get(path) ?? [], complete: true };
+    });
+    h.$('year').value = year;
+    h.$('make').value = make;
+    h.$('model').value = model;
+    h.context.rows.make = [{ id: make }, { id: make + '-truck' }];
+    h.context.rows.model = [{ id: model }, ...serviceRows];
+    await h.load();
+    assert.deepEqual(h.requests, ['/choices', ...(make === serviceMake ? [] : [base + suffix]), ...configurations.keys()]);
+    const picker = h.$('configuration');
+    assert.equal(picker.disabled, false);
+    assert.equal(picker.value, '');
+    assert.deepEqual(Array.from(picker.options, option => option.text), expected.map(row => row.label));
+    assert.deepEqual(Array.from(picker.options, option => option.value), expected.map(row => row.id));
+    for (const [i, choice] of h.context.rows.configuration.entries())
+      assert.deepEqual(choice.selector, { year, make: serviceMake, model: expected[i].target });
+  }
+});
+
+test('reviewed service choices are scoped to an exact year, make and trim', async () => {
+  for (const [year, make, model] of [
+    ['1996', 'toyota', 'camry-le'], ['1995', 'other', 'camry-le'], ['1995', 'toyota', 'camry-se'],
+    ['2008', 'honda', 'odyssey-ex-l'], ['2015', 'mazda', 'cx-5-sport'], ['2004', 'hyundai', 'elantra-gls'],
+  ]) {
+    const requested = [];
+    const models = ['camry-wagon', 'odyssey', 'cx-5-awd', 'elantra'].map(id => ({ id }));
+    await loadModelVariants({ year, make, model }, {
+      makes: [{ id: make + '-truck' }], models, signal: new AbortController().signal,
+      onChoices: () => assert.fail('unexpected service choice'),
+      async request(path) {
+        requested.push(path);
+        return { items: models, complete: true };
+      },
+    });
+    assert.equal(requested.some(path => path.includes('/configurations?')), false);
+  }
 });
 
 test('2016 Cruze VIN entries offer only the matching generation’s US service configurations', async () => {

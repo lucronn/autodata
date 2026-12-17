@@ -136,3 +136,28 @@ func (e socketEdit) replace(text string) string {
 	}
 	return before + tool + after
 }
+
+// GM's 2015 US Terrain service manual, Tires and Wheels, Removal Procedure
+// figure 1 and Special Tools chart (2.4 L and 3.6 L), identifies J-42450-A.
+// Bind the reviewed tool to the illustration and stud-face cleaning step.
+// The adjacent rotor face and stud threads are separate operations.
+var studFaceCleaning = regexp.MustCompile(`(?i)^(?:using the (?:appropriate )?special tool \(1\), clean (?:the surface )?around the wheel studs|clean (?:the surface )?around the wheel studs with the (?:appropriate )?special tool \(1\))\.$`)
+
+func labelWheelHubTool(vehicle CatalogConfiguration, document *CatalogDocument) {
+	if document == nil || vehicle.Year != 2015 || vehicle.Region != "US" ||
+		!strings.EqualFold(vehicle.Make, "GMC") || !strings.EqualFold(vehicle.Model, "Terrain") {
+		return
+	}
+	for i, block := range document.Blocks {
+		if i == 0 || block.Type != "ordered_list" || len(block.Items) == 0 {
+			continue
+		}
+		figure := document.Blocks[i-1]
+		if figure.Type != "image" || !strings.EqualFold(figure.Alt, "Tools for Brake Rotor") || figure.Status != "available" {
+			continue
+		}
+		if text, ok := block.Items[0].(string); ok && studFaceCleaning.MatchString(text) {
+			block.Items[0] = "Use the J-42450-A wheel hub resurfacing kit (1) to clean the mounting surface around each wheel stud."
+		}
+	}
+}

@@ -20,6 +20,21 @@ export function selectorLabel(name, item) {
   return item.name;
 }
 
+const mileageTitle = /^(\d+) miles?(?: or (\d+) kilometers?)?$/i;
+const distanceNumber = new Intl.NumberFormat('en-US');
+
+export function displayArticleTitle(title) {
+  if (!mileageTitle.test(title)) return title;
+  return title.toLowerCase().replace(/\d+/g, number => distanceNumber.format(number));
+}
+
+function distanceQuery(query) {
+  // A comma in a code or sentence is meaningful. Strip grouping only
+  // from whole thousands typed alone or before a distance unit.
+  return query.replace(/(^|\s)(\d{1,3}(?:,\d{3})+)(?=\s+(?:mi|miles?|km|kilometers?)\b|$)/gi,
+    match => match.replaceAll(',', ''));
+}
+
 const articleSearchWhitespace = /\p{White_Space}+/u;
 
 export function trimArticleSearch(value) {
@@ -30,7 +45,7 @@ export function articleSearchParams(value) {
   const query = trimArticleSearch(value);
   return [...query].length > 120 || query.split(articleSearchWhitespace).length > 8
     ? { title: query }
-    : { q: query };
+    : { q: distanceQuery(query) };
 }
 
 function articleTitleMatch(title) {
@@ -41,7 +56,7 @@ function articleTitleMatch(title) {
 }
 
 export function prioritizeReadableTitle(items, query) {
-  const matches = articleTitleMatch(query);
+  const matches = articleTitleMatch(distanceQuery(query));
   const titles = [];
   const others = [];
   for (const item of items) {
@@ -219,6 +234,175 @@ function legacyIntroductionBlocks(body, steps) {
   return blocks;
 }
 
+// Some manuals use uncaptioned tables to lay out one task, then put
+// its illustration and substeps in the two cells of the following table.
+function layoutRows(block) {
+  if (block?.type !== 'table' || block.columns?.length || block.label || block.caption ||
+      block.images?.length || !Array.isArray(block.rows) || !block.rows.length || !block.rows.every(Array.isArray)) return null;
+  return block.rows;
+}
+
+function listRow(row) {
+  const cells = row.length === 3 && row[0] === '' ? row.slice(1) : row;
+  if (cells.length !== 2 || typeof cells[0] !== 'string' || typeof cells[1] !== 'string' || !cells[1]) return null;
+  if (cells[0] === '•') return { type: 'unordered_list', items: [cells[1]] };
+  const number = /^([1-9]\d{0,3})\.$/.exec(cells[0]);
+  if (number) return { type: 'ordered_list', start: Number(number[1]), items: [cells[1]] };
+  return null;
+}
+
+function layoutCell(cell, field) {
+  return cell && typeof cell === 'object' && !cell.text && Array.isArray(cell[field]) &&
+    Object.keys(cell).every(key => key === 'text' || key === field);
+}
+
+function detailRow(row) {
+  const list = listRow(row);
+  if (list) return [list];
+  // A short note can span the space reserved for a substep number.
+  const first = row[0];
+  const note = row.at(-1);
+  if (typeof note === 'string' && /^(?:note|notice|caution|warning|important):/i.test(note) &&
+      (row.length === 1 || (row.length === 2 && first?.colspan === 2 && !first.text &&
+       Object.keys(first).every(key => key === 'text' || key === 'colspan'))))
+    return [{ type: 'paragraph', text: note }];
+  if (row.length > 3 || !row.slice(0, -1).every(cell => cell === '') || !layoutCell(note, 'blocks')) return null;
+  return note.blocks.flatMap(procedureDetail);
+}
+
+function procedureDetail(block) {
+  const rows = layoutRows(block);
+  if (!rows) return [block];
+  const parts = rows.map(detailRow);
+  return parts.every(part => part?.length) ? parts.flat() : [block];
+}
+
+function stepTitle(block) {
+  const rows = layoutRows(block);
+  if (rows?.length !== 1 || rows[0].length !== 2) return null;
+  const list = listRow(rows[0]);
+  if (list?.type !== 'ordered_list') return null;
+  const match = /^([A-Za-z0-9 /-]+) - (Remove|Install|Lift|Disconnect|Connect|Refill|Check|Reset)(?: \((?!CLICK HERE\))([^)]+)\))?(?: \(CLICK HERE\))?$/i.exec(list.items[0]);
+  if (!match) return null;
+  const [, part, action, condition] = match;
+  const component = part.replace(/\b[A-Z][a-z]+\b/g, word => word.toLowerCase());
+  let text = action + ' the ' + component;
+  if (component === 'all removed parts' && action === 'Install') text = 'Reinstall all removed parts';
+  if (component === 'after install' && action === 'Check') text = 'Check after installation';
+  if (condition) text += ' (' + condition + ')';
+  return { ...list, items: [{ text: text + '.', blocks: [] }] };
+}
+
+function stepDetails(block) {
+  const rows = layoutRows(block);
+  if (rows?.length !== 1 || rows[0].length !== 2) return null;
+  const [picture, detail] = rows[0];
+  if (picture !== '' && !layoutCell(picture, 'images')) return null;
+  if (detail !== '' && !layoutCell(detail, 'blocks')) return null;
+  // The paired thumbnail and full view are identical references in a single
+  // image slot. Keep distinct captions, layout labels and later placements.
+  const images = picture.images || [];
+  const figures = images.filter((image, index) => !index || image?.status !== 'available' ||
+    JSON.stringify(image) !== JSON.stringify(images[index - 1]));
+  const steps = (detail.blocks || []).flatMap(procedureDetail);
+  return [...figures.map(image => ({ ...image, type: 'image' })), ...steps];
+}
+
+function separateStepNote(item) {
+  const text = typeof item === 'string' ? item : item?.text;
+  if (typeof text !== 'string' || item.article_links?.length || item.images?.length || item.asset_id || item.image_id) return item;
+  const inline = /[.!?]\s+((?:note|notice|warning|danger|caution|important):\s+\S[\s\S]*)$/i.exec(text);
+  if (inline) {
+    const value = typeof item === 'string' ? {} : item;
+    return { ...value, text: text.slice(0, inline.index + 1),
+      blocks: [{ type: 'paragraph', text: inline[1] }, ...(value.blocks || [])] };
+  }
+  if (!item.blocks?.length) return item;
+  const note = /\s+(note|notice|warning|caution|important):\s*$/i.exec(item.text);
+  if (!note) return item;
+  const rows = layoutRows(item.blocks[0]);
+  if (!rows) return item;
+  const bullets = rows.map(listRow);
+  if (!bullets.every(b => b?.type === 'unordered_list')) return item;
+  return { ...item, text: item.text.slice(0, note.index), blocks: [
+    { type: 'paragraph', text: note[1] + ':' },
+    { type: 'unordered_list', items: bullets.flatMap(list => list.items) },
+    ...item.blocks.slice(1),
+  ] };
+}
+
+// Convert the generic all-model applicability grid only when every other
+// qualifier is unrestricted. Brand, VIN, equipment and date exceptions keep
+// the full table, including its original spans.
+function modelYearRange(block) {
+  const rows = layoutRows(block);
+  if (rows?.length !== 3) return null;
+  const [labels, limits, values] = rows;
+  const plainText = cell => {
+    if (typeof cell === 'string') return cell;
+    return cell && Object.keys(cell).every(key => ['text', 'rowspan', 'colspan', 'table_header', 'header_scope'].includes(key))
+      ? cell.text : null;
+  };
+  if (labels.map(plainText).join('|') !== 'Brand:|Model:|Model Year:|VIN:|Engine:|Transmission:' ||
+      limits.map(plainText).join('|') !== 'from|to|from|to' || values.length !== 7 || values[2]?.colspan !== 2 ||
+      !values.every((value, index) => index === 2 || plainText(value) === 'All')) return null;
+  const years = /^(\d{4})\s*-\s*(\d{4})$/.exec(plainText(values[2]));
+  if (!years || years[2] < years[1]) return null;
+  return { type: 'paragraph', text: 'Model years ' + years[1] + '–' + years[2] + '.' };
+}
+
+const sectionNames = new Map([
+  ['issue/concern', 'Symptoms'], ['condition/concern', 'Symptoms'], ['condition', 'Condition'],
+  ['cause', 'Cause'], ['correction', 'Correction'], ['supersession note', 'Bulletin update'],
+  ['recommendation/instructions', 'Recommended steps'], ['recommended actions / guidance', 'Recommended steps'],
+  ['special tools', 'Special tools'], ['tools required', 'Tools required'],
+  ['dedicated service tools', 'Special tools'], ['required equipment', 'Required equipment'],
+  ['fastener tightening values', 'Fastener tightening values'],
+  ['warranty coverage', 'Warranty coverage'], ['component availability', 'Component availability'],
+  ['component ordering details', 'Component ordering details'], ['coverage details', 'Coverage details'],
+  ['good photo examples', 'Good photo examples'], ['poor photo examples', 'Poor photo examples'],
+]);
+
+function plainParagraph(block) {
+  return block?.type === 'paragraph' && typeof block.text === 'string' && !block.images?.length &&
+    !block.article_links?.length && !block.target_article_id && !block.asset_id && !block.image_id;
+}
+
+function guideParagraph(block) {
+  const text = block.text.trim();
+  const heading = sectionNames.get(text.toLowerCase());
+  if (heading) return { ...block, type: 'heading', text: heading };
+  // Preserve the related procedure and model scope when the provider's
+  // inline control has no working Workshop destination.
+  const reference = /^click here\s+(\d{4}\s*-\s*\d{4} MY [^;]+);\s+(.+?)\+?$/i.exec(text);
+  if (reference) return { ...block, type: 'callout', label: 'Related procedure',
+    text: reference[2] + ' (' + reference[1] + ')' };
+  return block;
+}
+
+function procedureLayout(blocks) {
+  const result = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    const step = stepTitle(block);
+    if (step) {
+      let detail;
+      while ((detail = stepDetails(blocks[i + 1]))?.length) {
+        step.items[0].blocks.push(...detail);
+        i++;
+      }
+      result.push(step);
+    } else if (block?.type === 'ordered_list' && Array.isArray(block.items)) {
+      result.push({ ...block, items: block.items.map(separateStepNote) });
+    } else if (layoutRows(block)?.length === 1 && block.rows[0].length === 1 && stepTitle(blocks[i + 1])) {
+      result.push(...procedureDetail(block));
+    } else if (plainParagraph(block)) {
+      result.push(guideParagraph(block));
+    } else result.push(modelYearRange(block) ?? block);
+  }
+  return result;
+}
+
 const taskHeading = /^(?:(?:steps|procedure) for (removal|installation|draining|filling|bleeding)|(removal|installation|draining|filling|bleeding) procedure)$/i;
 const requiredAction = new Map([
   ['installed', 'Install'], ['removed', 'Remove'], ['started', 'Start'], ['replaced', 'Replace'],
@@ -276,8 +460,19 @@ function generatedTaskSummary(block, text, blocks) {
 function readerBlocks(blocks, title) {
   if (!blocks.length) return blocks;
   const heading = normalizedArticleText(title).toLowerCase();
+  const publicationMark = block => plainParagraph(block) &&
+    /^(?:Document ID:\s*\d+|Page \d+ of \d+)$/i.test(block.text.trim());
+  const substantive = blocks.some(block => !publicationMark(block) &&
+    (!['paragraph', 'heading'].includes(block?.type) || normalizedArticleText(block.text).toLowerCase() !== heading));
   return blocks.filter((block, index) => {
-    if (index > 1 || !['paragraph', 'heading'].includes(block?.type) ||
+    if (substantive && publicationMark(block)) return false;
+    if (index < 4 && plainParagraph(block) && /^(?:heading|topic|re|subject):$/i.test(block.text.trim()) &&
+        plainParagraph(blocks[index + 1]) &&
+        (blocks[index + 2]?.type === 'table' ||
+         (plainParagraph(blocks[index + 2]) && blocks[index + 3]?.type === 'table'))) return false;
+    if (index === 0 && plainParagraph(block) && blocks[1]?.type === 'heading' &&
+        normalizedArticleText(blocks[1].text) === normalizedArticleText(block.text)) return false;
+    if (index > 1 || !['paragraph', 'heading'].includes(block?.type) || block.asset_id || block.image_id ||
         block.images?.length || block.article_links?.length || block.target_article_id) return true;
     const text = normalizedArticleText(block.text);
     if (index === 0 && (generatedTaskSummary(block, text, blocks) ||
@@ -305,7 +500,7 @@ function serviceScheduleBlocks(blocks) {
   }
   const lead = result[0];
   if (lead?.type === 'paragraph' && typeof lead.text === 'string' && !lead.article_links?.length) {
-    let text = lead.text;
+    let text = lead.text.replace(/\b(?<![.,])\d{4,7} miles?(?: or \d{4,7} kilometers?)?\b/gi, displayArticleTitle);
     for (const [label, length] of headings) {
       const start = text.toLowerCase().indexOf(label);
       if (start >= 0 && (start === 0 || /\s/.test(text[start - 1])))
@@ -328,9 +523,51 @@ function serviceScheduleBlocks(blocks) {
       const text = [block.text.trim(), term.text.trim(), tail.text.trim()].join(' ').replace(/ ([,.;:!?])/g, '$1');
       result[i + 2] = { ...block, text };
       i++;
+    } else if (block?.type === 'callout' && block.label === 'Notes') {
+      joined.push({ ...block, label: 'Maintenance note' });
     } else joined.push(block);
   }
-  return joined;
+
+  // Resolve codes from this schedule only. Keep any additional footnote text,
+  // unrecognized definitions and conflicting codes visible in the reader.
+  const footnotes = joined.filter(block => block?.type === 'callout' && block.label === 'Footnote');
+  const legend = footnotes.length === 1 && plain(footnotes[0]) ? footnotes[0] : null;
+  if (!legend) return joined;
+  const definitions = new Map();
+  const names = new Map([
+    ['service', 'Service warranty requirement'],
+    ['emission', 'Emissions warranty requirement'],
+    ['service and emission', 'Service and emissions warranty requirement'],
+  ]);
+  let canOmitLegend = true;
+  for (const row of legend.text.split(/<br\s*\/?>|\r?\n/i)) {
+    if (!row.trim()) continue;
+    const key = /^\(([A-Z])\)\s*=?\s*(.*)$/.exec(row.trim());
+    if (!key) {
+      canOmitLegend = false;
+      continue;
+    }
+    const [, code, meaning] = key;
+    const match = /^(?:Both )?(Service(?: and Emissions?)?|Emissions?) Warranty\s*Requirements?\.?$/i.exec(meaning);
+    const name = match && names.get(match[1].toLowerCase().replace(/s$/, ''));
+    if (!name || definitions.has(code) && definitions.get(code) !== name) {
+      canOmitLegend = false;
+      definitions.set(code, null);
+    } else definitions.set(code, name);
+  }
+
+  let expanded = false;
+  const resolved = joined.map(block => {
+    if (block?.type !== 'callout' || block.label !== 'Warranty') return block;
+    const name = plain(block) && definitions.get(block.text.trim());
+    if (!name) {
+      canOmitLegend = false;
+      return block;
+    }
+    expanded = true;
+    return { ...block, label: 'Warranty requirement', text: name };
+  });
+  return canOmitLegend && expanded ? resolved.filter(block => block !== legend) : resolved;
 }
 
 export function articlePresentation(article) {
@@ -339,7 +576,8 @@ export function articlePresentation(article) {
   const visible = readerBlocks(document, article.title);
   const procedure = !article.service_schedule && (article.content_origin === 'canonical' ||
     document[0]?.block_id?.startsWith('full-prose:introduction:'));
-  const documentBlocks = procedure ? visible.map(procedureBlock) : visible;
+  const layout = article.service_schedule ? visible : procedureLayout(visible);
+  const documentBlocks = procedure ? layout.map(procedureBlock) : layout;
   // A partly empty legacy sequence must not silently discard its missing text.
   const usable = steps.length > 0 && steps.every(step =>
     step.action?.trim() || step.heading?.trim() || step.instructions?.some(text => typeof text === 'string' && text.trim()));
@@ -967,6 +1205,17 @@ function cruzeVinVariant({ year, make, model }) {
   return null;
 }
 
+// US trim names and service manuals can be indexed under different models.
+// Keep each verified body or drive selectable and resolve its live ID independently.
+const trimServices = new Map([
+  ['1995/toyota/camry-le', {
+    make: 'toyota', models: ['Camry Coupe 2-Door', 'Camry Sedan 4-Door', 'Camry Wagon'], engines: ['2.2', '3.0'],
+  }],
+  ['2004/hyundai/elantra-gt', { make: 'hyundai', models: ['Elantra'], engines: ['2.0'] }],
+  ['2007/honda/odyssey-ex-l', { make: 'honda-truck', models: ['Odyssey'], engines: ['3.5'] }],
+  ['2015/mazda/cx-5-touring', { make: 'mazda-truck', models: ['CX-5 AWD', 'CX-5 FWD'], engines: ['2.5'] }],
+]);
+
 function selectorSlug(value) {
   return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }
@@ -978,8 +1227,13 @@ export async function loadModelVariants(selection, {
   if (storedOnly && /-(?:awd|fwd|rwd|2wd|4wd|4x2|4x4)$/.test(model)) return;
   const defender = defenderV8Variant(selection);
   const cruze = cruzeVinVariant(selection);
+  const trim = trimServices.get(year + '/' + make + '/' + model);
   const serviceModel = defender?.model ?? cruze?.model;
-  const related = serviceModel ? [] : alternateMakes(make).filter(id => makes.some(item => item.id === id));
+  const serviceModels = trim?.models ?? (serviceModel ? [serviceModel] : null);
+  const serviceMake = trim?.make ?? make;
+  const engines = trim?.engines ?? cruze?.engines;
+  const related = (serviceModels ? [serviceMake] : alternateMakes(make))
+    .filter(id => id !== make && makes.some(item => item.id === id));
   const lookups = new Map();
   const choices = new Set();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
@@ -1011,7 +1265,8 @@ export async function loadModelVariants(selection, {
     if (deadline.aborted) return;
     let matched = false;
     for (const item of items) {
-      const matches = serviceModel ? item.id === serviceModel : modelVariant(model, item.id);
+      const serviceLabel = serviceModels?.find(label => selectorSlug(label) === item.id);
+      const matches = serviceModels ? makeId === serviceMake && serviceLabel : modelVariant(model, item.id);
       if (!matches || (makeId === make && item.id === model)) continue;
       matched = true;
       const key = makeId + '/' + item.id;
@@ -1024,8 +1279,12 @@ export async function loadModelVariants(selection, {
               selectorSlug(row.make) !== makeId || selectorSlug(row.model) !== item.id ||
               !row.complete || row.configuration_unresolved || row.engine_variant_market_unverified ||
               !(row.engine || row.engine_variant || row.trim || row.drivetrain)) continue;
-          if (cruze && !cruze.engines.includes(String(row.engine).replace(/\s*L$/i, ''))) continue;
+          if (engines && !engines.includes(String(row.engine).replace(/\s*L$/i, ''))) continue;
+          // These trim mappings cover the engine-only service entries. More
+          // specific configurations require independent fitment evidence.
+          if (trim && (row.market_unverified || row.engine_variant || row.trim || row.drivetrain || row.body_style)) continue;
           const choice = { ...row, selector: target };
+          if (trim) choice.model = serviceLabel;
           if (defender) {
             if (!/^5\.0(?:\s*L)?$/i.test(row.engine) || (row.engine_variant && row.engine_variant !== 'V8')) continue;
             choice.variantLabel = configurationLabel({ ...row, engine_variant: 'V8', trim: defender.trim || row.trim });
