@@ -10,6 +10,10 @@ export function selectorLabel(name, item) {
   if (name === 'year') return String(item.year);
   if (name === 'model' && item.id === 'cruze-gen-ii-vin-b') return 'Cruze (Gen II – VIN B)';
   if (name === 'model' && item.id === 'cruze-vin-p') return 'Cruze (VIN P)';
+  if (name === 'model' && typeof item.name === 'string') {
+    return item.name.replace(/^cr[- ]v\b/i, 'CR-V').replace(/^cx[- ]5\b/i, 'CX-5')
+      .replace(/\b(?:awd|fwd|rwd|2wd|4wd)$/i, word => word.toUpperCase());
+  }
   if (name === 'configuration') {
     const label = item.variantLabel ?? configurationLabel(item);
     if (!item.selector) return label;
@@ -1209,11 +1213,23 @@ function cruzeVinVariant({ year, make, model }) {
 // Keep each verified body or drive selectable and resolve its live ID independently.
 const trimServices = new Map([
   ['1995/toyota/camry-le', {
-    make: 'toyota', models: ['Camry Coupe 2-Door', 'Camry Sedan 4-Door', 'Camry Wagon'], engines: ['2.2', '3.0'],
+    make: 'toyota', models: {
+      'Camry Coupe 2-Door': ['2.2', '3.0'], 'Camry Sedan 4-Door': ['2.2', '3.0'], 'Camry Wagon': ['2.2', '3.0'],
+    },
   }],
-  ['2004/hyundai/elantra-gt', { make: 'hyundai', models: ['Elantra'], engines: ['2.0'] }],
-  ['2007/honda/odyssey-ex-l', { make: 'honda-truck', models: ['Odyssey'], engines: ['3.5'] }],
-  ['2015/mazda/cx-5-touring', { make: 'mazda-truck', models: ['CX-5 AWD', 'CX-5 FWD'], engines: ['2.5'] }],
+  ['2004/hyundai/elantra-gt', { make: 'hyundai', models: { Elantra: ['2.0'] } }],
+  ['2007/honda/odyssey-ex-l', { make: 'honda-truck', models: { Odyssey: ['3.5'] } }],
+  ['2010/honda/cr-v-ex-l', { make: 'honda-truck', models: { 'CR-V 2WD': ['2.4'], 'CR-V 4WD': ['2.4'] } }],
+  ['2011/toyota/prius-base', { make: 'toyota', models: { Prius: ['1.8'] } }],
+  ['2015/mazda/cx-5-touring', { make: 'mazda-truck', models: { 'CX-5 AWD': ['2.5'], 'CX-5 FWD': ['2.5'] } }],
+  // For the 2018 US Grand Cherokee, the 5.7 L is certified with 4WD only.
+  ['2018/jeep/grand-cherokee-wk', {
+    make: 'jeep-truck', models: {
+      'Grand Cherokee 2WD': ['3.0', '3.6'],
+      'Grand Cherokee 4WD': ['3.0', '3.6', '5.7', '6.2', '6.4'],
+    },
+  }],
+  ['2018/subaru/outback-2-5i-limited', { make: 'subaru', models: { Outback: ['2.5'] } }],
 ]);
 
 function selectorSlug(value) {
@@ -1229,9 +1245,8 @@ export async function loadModelVariants(selection, {
   const cruze = cruzeVinVariant(selection);
   const trim = trimServices.get(year + '/' + make + '/' + model);
   const serviceModel = defender?.model ?? cruze?.model;
-  const serviceModels = trim?.models ?? (serviceModel ? [serviceModel] : null);
+  const serviceModels = trim ? Object.keys(trim.models) : serviceModel ? [serviceModel] : null;
   const serviceMake = trim?.make ?? make;
-  const engines = trim?.engines ?? cruze?.engines;
   const related = (serviceModels ? [serviceMake] : alternateMakes(make))
     .filter(id => id !== make && makes.some(item => item.id === id));
   const lookups = new Map();
@@ -1272,6 +1287,7 @@ export async function loadModelVariants(selection, {
       const key = makeId + '/' + item.id;
       if (lookups.has(key) || lookups.size >= 6) continue;
       const target = { year, make: makeId, model: item.id };
+      const engines = trim?.models[serviceLabel] ?? cruze?.engines;
       const lookup = read('configuration', target, configurations => {
         const added = [];
         for (const row of configurations) {

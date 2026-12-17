@@ -429,7 +429,7 @@ function populate(name, items, desired = "", placeholder = "Select") {
   const select = $(name);
   const selected = desired || select.value;
   rows[name] = name === "year" ? [...items].sort((a, b) => b.year - a.year) : items;
-  const options = rows[name].map((item) => pickerChoice(name, item));
+  const options = rows[name].map((item) => pickerChoice(name, item, selected));
   const unchanged = select.options[0]?.text === placeholder &&
     select.options.length === options.length + 1 && options.every(({ value, label, disabled, hidden }, index) => {
     const option = select.options[index + 1];
@@ -446,13 +446,18 @@ function populate(name, items, desired = "", placeholder = "Select") {
   select.disabled = options.every(option => option.disabled);
   showPickerSelection(select);
 }
-function pickerChoice(name, item) {
-  const disabled = name === "configuration" && configurationChoiceDisabled(item);
+function pickerChoice(name, item, selected = "") {
+  // Some direct and alternate catalog paths include a 4WD-only engine under
+  // 2WD. Exclude it from new selections while preserving existing saved IDs.
+  const wrongDrive = name === "configuration" && item.id !== selected &&
+    item.year === 2018 && item.region === "US" && /^Jeep(?: Truck)?$/i.test(item.make) &&
+    /^Grand Cherokee 2WD$/i.test(item.model) && /^5\.7(?:\s*L)?$/i.test(item.engine);
+  const disabled = name === "configuration" && (wrongDrive || configurationChoiceDisabled(item));
   const label = selectorLabel(name, item);
   return {
     value: String(item.id ?? item.year),
     // Keep placeholder nodes available for later updates while hiding them from the menu.
-    hidden: name === "configuration" && item.configuration_unresolved === true,
+    hidden: name === "configuration" && (wrongDrive || item.configuration_unresolved === true),
     label: disabled ? `${label} · Unavailable` : label,
     disabled,
   };
@@ -1027,7 +1032,8 @@ function pendingOrderMessage(state, canResume) {
 function vehicleIdentityLabel() {
   const details = (vehicle?.engine || vehicle?.engine_variant || vehicle?.trim || vehicle?.body_style || vehicle?.drivetrain) &&
     configurationLabel(vehicle);
-  const model = [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(" ");
+  const displayModel = selectorLabel("model", { name: vehicle?.model });
+  const model = [vehicle?.year, vehicle?.make, displayModel].filter(Boolean).join(" ");
   const name = model.replace(/\b(?:Gmc|Mdx|Awd|Fwd|Rwd|2wd|4wd|Bmw|Suv|Esv)\b/g, word => word.toUpperCase());
   return [name, details].filter(Boolean).join(" · ") || vehicle?.orderLabel || vehicle?.publicLabel || "";
 }
