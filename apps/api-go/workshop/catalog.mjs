@@ -8,10 +8,12 @@ export function configurationLabel(item) {
 
 export function selectorLabel(name, item) {
   if (name === 'year') return String(item.year);
+  if (name === 'make' && item.id === 'bmw') return 'BMW';
   if (name === 'model' && item.id === 'cruze-gen-ii-vin-b') return 'Cruze (Gen II – VIN B)';
   if (name === 'model' && item.id === 'cruze-vin-p') return 'Cruze (VIN P)';
   if (name === 'model' && typeof item.name === 'string') {
     return item.name.replace(/^cr[- ]v\b/i, 'CR-V').replace(/^cx[- ]5\b/i, 'CX-5')
+      .replace(/\bxdrive\b/i, 'xDrive').replace(/^(430i (?:xDrive )?(?:Coupe|Convertible)) (G2[23])$/, '$1 ($2)')
       .replace(/\b(?:awd|fwd|rwd|2wd|4wd)$/i, word => word.toUpperCase());
   }
   if (name === 'configuration') {
@@ -1230,6 +1232,11 @@ const trimServices = new Map([
     },
   }],
   ['2018/subaru/outback-2-5i-limited', { make: 'subaru', models: { Outback: ['2.5'] } }],
+  // US 2021 430i Base covers two rear-drive bodies. Only the coupe offered xDrive.
+  ['2021/bmw/430i-base', {
+    make: 'bmw', models: { '430i Coupe (G22)': ['2.0'], '430i Convertible (G23)': ['2.0'] },
+  }],
+  ['2021/bmw/430i-xdrive-base', { make: 'bmw', models: { '430i xDrive Coupe (G22)': ['2.0'] } }],
 ]);
 
 function selectorSlug(value) {

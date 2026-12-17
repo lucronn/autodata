@@ -675,7 +675,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
       picker.discoveryInstance = response.discovery_instance;
     return response;
   }
-  const variantPrompt = "Check the model and drivetrain, then choose an engine or trim.";
+  const variantPrompt = "Choose the option that matches your engine, body style and drivetrain.";
   const variants = [];
   let variantLookup;
   let directItems;

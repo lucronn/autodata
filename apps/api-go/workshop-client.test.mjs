@@ -71,6 +71,7 @@ test('selectable makes and models show just their names regardless of regional e
   assert.equal(selectorLabel('model', { name: 'Avanza', market_unverified: true }), 'Avanza');
   assert.equal(selectorLabel('model', { name: '4Runner' }), '4Runner');
   assert.equal(selectorLabel('make', { name: 'Toyota', market_unverified: true }), 'Toyota');
+  assert.equal(selectorLabel('make', { id: 'bmw', name: 'Bmw' }), 'BMW');
   assert.equal(selectorLabel('year', { year: 2024 }), '2024');
   assert.equal(selectorLabel('configuration', { engine: '2.0' }), '2.0 L');
 });
@@ -9702,6 +9703,44 @@ test('reviewed US trims offer each confirmed body or drive with its own service 
     assert.deepEqual(Array.from(picker.options, option => option.value), expected.map(row => row.id));
     for (const [i, choice] of h.context.rows.configuration.entries())
       assert.deepEqual(choice.selector, { year, make: serviceMake, model: expected[i].target });
+  }
+});
+
+test('2021 BMW 430i Base requires a body choice and keeps xDrive on its own coupe', async () => {
+  const models = new Map([
+    ['430i-coupe-g22', '430i Coupe G22'],
+    ['430i-convertible-g23', '430i Convertible G23'],
+    ['430i-xdrive-coupe-g22', '430i Xdrive Coupe G22'],
+    ['430i-xdrive-convertible-g23', '430i Xdrive Convertible G23'],
+    ['430i-gran-coupe-f36', '430i Gran Coupe F36'],
+  ]);
+  for (const [model, expected] of [
+    ['430i-base', ['430i-coupe-g22', '430i-convertible-g23']],
+    ['430i-xdrive-base', ['430i-xdrive-coupe-g22']],
+  ]) {
+    const h = selectorOptionsHarness(path => {
+      if (path === '/choices') return { items: [{ id: 'base', configuration_unresolved: true }], complete: true };
+      const target = path.split('/').at(-2);
+      const row = { year: 2021, make: 'Bmw', model: models.get(target), region: 'US', complete: true, engine: '2.0' };
+      return { items: [{ ...row, id: target + '-other', engine: '3.0' }, { ...row, id: target + '-2.0' }], complete: true };
+    });
+    h.$('year').value = '2021';
+    h.$('make').value = 'bmw';
+    h.$('model').value = model;
+    h.context.rows.make = [{ id: 'bmw' }];
+    h.context.rows.model = [...models.keys()].map(id => ({ id }));
+    await h.load();
+    const picker = h.$('configuration');
+    assert.equal(picker.disabled, false);
+    assert.equal(picker.value, '');
+    assert.deepEqual(Array.from(picker.options, item => item.value), expected.map(id => id + '-2.0'));
+    assert.deepEqual(Array.from(picker.options, item => item.text), model === '430i-base'
+      ? ['2.0 L · 430i Coupe (G22)', '2.0 L · 430i Convertible (G23)']
+      : ['2.0 L · 430i xDrive Coupe (G22)']);
+    for (const [i, row] of h.context.rows.configuration.entries()) {
+      assert.deepEqual(row.selector, { year: '2021', make: 'bmw', model: expected[i] });
+      assert.equal(row.model, selectorLabel('model', { name: models.get(expected[i]) }));
+    }
   }
 });
 
