@@ -9649,6 +9649,9 @@ test('reviewed US trims offer each confirmed body or drive with its own service 
     ['2007', 'honda', 'odyssey-ex-l', 'honda-truck', ['odyssey'], ['3.5']],
     ['2004', 'hyundai', 'elantra-gt', 'hyundai', ['elantra'], ['2.0']],
     ['2015', 'mazda', 'cx-5-touring', 'mazda-truck', ['cx-5-awd', 'cx-5-fwd'], ['2.5']],
+    ['2010', 'honda', 'cr-v-ex-l', 'honda-truck', ['cr-v-2wd', 'cr-v-4wd'], ['2.4']],
+    ['2011', 'toyota', 'prius-base', 'toyota', ['prius'], ['1.8']],
+    ['2018', 'subaru', 'outback-2-5i-limited', 'subaru', ['outback'], ['2.5']],
   ];
   for (const [year, make, model, serviceMake, serviceModels, engines] of cases) {
     const base = '/v1/catalog/years/' + year + '/makes/' + serviceMake + '/models';
@@ -9659,8 +9662,10 @@ test('reviewed US trims offer each confirmed body or drive with its own service 
     const serviceNames = {
       'camry-coupe-2-door': 'Camry Coupe 2-Door', 'camry-sedan-4-door': 'Camry Sedan 4-Door',
       'camry-wagon': 'Camry Wagon', 'cx-5-awd': 'CX-5 AWD', 'cx-5-fwd': 'CX-5 FWD',
-      odyssey: 'Odyssey', elantra: 'Elantra',
+      odyssey: 'Odyssey', elantra: 'Elantra', prius: 'Prius', outback: 'Outback',
+      'cr-v-2wd': 'CR-V 2WD', 'cr-v-4wd': 'CR-V 4WD',
     };
+    const otherEngine = { mazda: '2.0', subaru: '3.6' };
     for (const target of serviceModels) {
       const valid = engines.map(engine => {
         const id = '00000000-0000-4000-8000-' + String(expected.length + 1).padStart(12, '0');
@@ -9669,7 +9674,7 @@ test('reviewed US trims offer each confirmed body or drive with its own service 
       });
       const invalid = [
         { year: Number(year) + 1 }, { make: 'other' }, { region: 'CA' }, { model: 'Other' },
-        { engine: make === 'mazda' ? '2.0' : '4.0' }, { trim: 'Other' }, { drivetrain: '4WD' },
+        { engine: otherEngine[make] ?? '4.0' }, { trim: 'Other' }, { drivetrain: '4WD' },
         { body_style: 'Convertible' }, { engine_variant: 'DIESEL' }, { configuration_unresolved: true },
         { market_unverified: true }, { engine_variant_market_unverified: true }, { complete: false },
       ].map((change, index) => ({
@@ -9700,13 +9705,61 @@ test('reviewed US trims offer each confirmed body or drive with its own service 
   }
 });
 
+test('2018 Grand Cherokee WK keeps each US engine on the correct drive', async () => {
+  const selected = { year: '2018', make: 'jeep', model: 'grand-cherokee-wk' };
+  const engineChoices = [];
+  await loadModelVariants(selected, {
+    makes: [{ id: 'jeep-truck' }], models: [], signal: new AbortController().signal,
+    onChoices: choices => engineChoices.push(...choices),
+    async request(path) {
+      if (path.includes('/configurations?')) {
+        const drive = path.includes('-2wd/') ? '2wd' : '4wd';
+        const items = ['3.0', '3.6', '5.7', '6.2', '6.4'].map(engine => ({
+          id: drive + '/' + engine, region: 'US', year: 2018, make: 'Jeep Truck',
+          model: 'Grand Cherokee ' + drive, engine, complete: true,
+        }));
+        return { items, complete: false };
+      }
+      return { items: [{ id: 'grand-cherokee-2wd' }, { id: 'grand-cherokee-4wd' }], complete: true };
+    },
+  });
+  assert.deepEqual(engineChoices.map(choice => choice.id), [
+    '2wd/3.0', '2wd/3.6', '4wd/3.0', '4wd/3.6', '4wd/5.7', '4wd/6.2', '4wd/6.4',
+  ]);
+  for (const choice of engineChoices) {
+    const drive = choice.id.slice(0, 3);
+    assert.equal(choice.selector.model, 'grand-cherokee-' + drive);
+    assert.equal(choice.model, 'Grand Cherokee ' + drive.toUpperCase());
+  }
+});
+
+test('direct Grand Cherokee 2WD selection excludes the 2018 US 5.7 L while saved IDs still restore', () => {
+  const { pickerChoice } = selectorOptionsHarness().context;
+  const row = { year: 2018, id: 'existing', region: 'US', make: 'Jeep Truck', model: 'Grand Cherokee 2wd', engine: '5.7' };
+  assert.ok(pickerChoice('configuration', row).hidden);
+  assert.ok(pickerChoice('configuration', row).disabled);
+  assert.equal(pickerChoice('configuration', row, 'existing').disabled, false);
+  for (const change of [{ year: 2017 }, { region: 'CA' }, { engine: '3.6' }, { model: 'Grand Cherokee 4wd' }]) {
+    assert.equal(pickerChoice('configuration', { ...row, ...change }).disabled, false);
+  }
+});
+
+test('saved CR-V and CX-5 service rows retain their model and drive lettering', () => {
+  for (const [name, expected] of [['Cr V 2wd', 'CR-V 2WD'], ['Cr V 4wd', 'CR-V 4WD'], ['Cx 5 Awd', 'CX-5 AWD']]) {
+    assert.equal(selectorLabel('model', { name }), expected);
+    const h = articleMediaHarness({ vehicle: { year: 2010, model: name, region: 'US' } });
+    assert.equal(h.context.vehicleIdentityLabel(), '2010 ' + expected);
+  }
+});
+
 test('reviewed service choices are scoped to an exact year, make and trim', async () => {
   for (const [year, make, model] of [
     ['1996', 'toyota', 'camry-le'], ['1995', 'other', 'camry-le'], ['1995', 'toyota', 'camry-se'],
+    ['2010', 'honda', 'cr-v-lx'], ['2011', 'toyota', 'prius-v'], ['2018', 'subaru', 'outback-3-6r-limited'],
     ['2008', 'honda', 'odyssey-ex-l'], ['2015', 'mazda', 'cx-5-sport'], ['2004', 'hyundai', 'elantra-gls'],
   ]) {
     const requested = [];
-    const models = ['camry-wagon', 'odyssey', 'cx-5-awd', 'elantra'].map(id => ({ id }));
+    const models = ['camry-wagon', 'odyssey', 'cx-5-awd', 'elantra', 'cr-v-4wd', 'prius', 'outback'].map(id => ({ id }));
     await loadModelVariants({ year, make, model }, {
       makes: [{ id: make + '-truck' }], models, signal: new AbortController().signal,
       onChoices: () => assert.fail('unexpected service choice'),
