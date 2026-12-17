@@ -2031,8 +2031,8 @@ def record_rewrite_failure(repo,lease,*,code,ambiguous=False,failure=None):
             ("ambiguous" if ambiguous else "failed",code,lease.job_id,lease.token))
         attempt=cur.fetchone()
         if failure is not None and attempt is not None:
-            from .mercury2 import MercuryResponseError, _safe_response_diagnostics
-            if isinstance(failure,MercuryResponseError):
+            from .mercury2 import MercuryResponseError, MercuryTransportError, _safe_response_diagnostics
+            if isinstance(failure, (MercuryResponseError, MercuryTransportError)):
                 diagnostics=_safe_response_diagnostics(failure.diagnostics)
             elif isinstance(failure,RewriteStorageError):
                 diagnostics={"stage":failure.diagnostics["stage"]}

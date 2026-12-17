@@ -2052,6 +2052,11 @@ def test_timeout_after_dispatch_keeps_unknown_delivery_consumed(runtime):
     assert attempt["status"] == "ambiguous" and attempt["dispatched_at"] is not None
     assert attempt["response"] is None and attempt["error_code"] == "MODEL_DELIVERY_AMBIGUOUS"
     assert job["retry_count"] == 1 and job["error_code"] == "MODEL_TRANSPORT_FAILED"
+    diagnostic = job["checkpoint"]["rewrite_failure"]
+    assert diagnostic["code"] == "MERCURY_TIMEOUT"
+    assert diagnostic["diagnostics"]["stage"] == "transport"
+    assert diagnostic["attempt_id"] == str(attempt["rewrite_attempt_id"])
+    assert "SECRET_PROMPT_LICENSED_SOURCE_BODY" not in str(diagnostic)
 
 
 @pytest.mark.parametrize("change", [None, {"state":"dispatched"}, {"dispatches_consumed":1}, {"lease_token":-1}, {"max_additional_dispatches":2}])
