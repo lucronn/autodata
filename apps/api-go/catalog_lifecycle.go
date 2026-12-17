@@ -370,9 +370,10 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 	article.canonicalConfigurationID = row.ConfigurationID
 	var links catalogArticleLinkProjection
 	var tools map[string]*socketBlock
-	if paid && row.Takedown == "active" && scope.identity != nil &&
+	scopedReader := paid && row.Takedown == "active" && scope.identity != nil &&
 		scope.configuration.ID == v && row.ConfigurationID != nil && *row.ConfigurationID == v &&
-		row.CanonicalArticleID == scope.identity.CanonicalArticleID {
+		row.CanonicalArticleID == scope.identity.CanonicalArticleID
+	if scopedReader {
 		if row.SourceRevisionID != nil && row.Availability == "available" && vagueSocket.Match(row.Document) {
 			tools = s.catalogSocketEdits(ctx, v, *row.SourceRevisionID)
 		}
@@ -388,6 +389,9 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 		article.Document = projectCatalogReaderDocument(row.Document, links, tools)
 	} else {
 		article.Document = projectStoredCatalogDocument(document, row.Document, links)
+	}
+	if scopedReader && row.Availability == "available" {
+		labelWheelHubTool(scope.configuration, article.Document)
 	}
 	article = catalogArticleLifecycle(article)
 	view := CatalogArticleView{Article: article, Withdrawn: row.Takedown != "active", CanSchedule: row.JobID == nil && row.Takedown == "active"}

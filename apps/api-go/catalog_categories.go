@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -89,6 +91,38 @@ func catalogArticleCategory(article *CatalogArticle) string {
 	return "general"
 }
 
+var serviceMileageTitle = regexp.MustCompile(`(?i)^([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+) miles?(?: or [0-9,]+ kilometers?)?$`)
+
+// Suppliers order 101250 before 11250. Sort just the mileage slots before
+// pagination, preserving other procedures and ties such as normal/severe.
+func orderServiceIntervals(items []CatalogArticle) {
+	type interval struct {
+		miles   int
+		article CatalogArticle
+	}
+	var slots []int
+	var intervals []interval
+	for i, item := range items {
+		if item.Category != "maintenance" {
+			continue
+		}
+		match := serviceMileageTitle.FindStringSubmatch(item.Title)
+		if match == nil {
+			continue
+		}
+		miles, err := strconv.Atoi(strings.ReplaceAll(match[1], ",", ""))
+		if err != nil {
+			continue
+		}
+		slots = append(slots, i)
+		intervals = append(intervals, interval{miles, item})
+	}
+	slices.SortStableFunc(intervals, func(a, b interval) int { return cmp.Compare(a.miles, b.miles) })
+	for i, slot := range slots {
+		items[slot] = intervals[i].article
+	}
+}
+
 // Count the entire authorized search result before narrowing it to one category
 // and page. Legacy demo lists also contain entries that cannot be opened.
 func categorizeCatalogArticles(items []CatalogArticle, selected string, openDemo bool) ([]CatalogArticle, []CatalogArticleCategory) {
@@ -105,6 +139,7 @@ func categorizeCatalogArticles(items []CatalogArticle, selected string, openDemo
 			return item.Category != selected || openDemo && item.Availability != "available"
 		})
 	}
+	orderServiceIntervals(items)
 	categories := make([]CatalogArticleCategory, 0, len(counts))
 	for _, category := range catalogArticleCategories {
 		if count := counts[category.id]; count > 0 {

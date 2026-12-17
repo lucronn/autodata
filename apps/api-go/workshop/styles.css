@@ -889,6 +889,13 @@ select:enabled:hover, .search-label input:hover {
 .article-heading + .article-heading {
   margin-top: 0.7em;
 }
+@media screen {
+  /* A short final section may not reach the top of the viewport on jump. */
+  .article-content > h3.article-heading:focus {
+    color: var(--blue);
+    border-top-color: var(--blue);
+  }
+}
 .article-content :is(h5, h6, [role="heading"]).article-heading {
   font-size: 1em;
 }
@@ -913,6 +920,23 @@ select:enabled:hover, .search-label input:hover {
 }
 .article-content li > p:has(+ :is(ul, ol)) {
   margin-bottom: 0.5em;
+}
+.article-content li > figure:has(+ ol) {
+  margin-block: 0.9em;
+}
+.article-content li > ol {
+  border-inline-start: 2px solid var(--rule);
+  padding-inline-start: 1.7em;
+}
+.article-content li > ol:has(+ ol) {
+  margin-bottom: 0;
+  padding-bottom: 0.5em;
+}
+.article-content li > ol > li:last-child {
+  margin-bottom: 0;
+}
+.article-content li > p {
+  text-wrap: pretty;
 }
 .procedure-step {
   position: relative;
@@ -1180,7 +1204,8 @@ select:enabled:hover, .search-label input:hover {
   margin-bottom: 3px;
   white-space: normal;
 }
-.article-content :is(p, aside)[data-safety] {
+.article-content :is(p, aside)[data-safety],
+.article-content p.notice[data-safety]:has(> strong:only-child) + ul {
   background: #fff4e4;
   border-color: #bd5507;
 }
@@ -1196,20 +1221,45 @@ select:enabled:hover, .search-label input:hover {
 .article-content p.notice > strong:only-child {
   margin: 0;
 }
+.article-content p.notice:has(> strong:only-child):has(+ ul) {
+  width: auto;
+  margin-bottom: 0;
+  padding-top: 10px;
+  border-radius: 0 9px 0 0;
+}
+.article-content p.notice:has(> strong:only-child) + ul {
+  background: var(--selection);
+  border-inline-start: 4px solid var(--blue);
+  border-radius: 0 0 9px 0;
+  padding: 0 12px 12px 1.95em;
+  list-style: disc;
+}
+.article-content p.notice:has(> strong:only-child) + ul > li:last-child {
+  margin-bottom: 0;
+}
 .article-callout.schedule-detail {
   background: none;
   padding: 0;
   border: 0;
   margin-block: 6px;
 }
-.schedule-detail strong,
-.schedule-detail div {
+.article-content > h4.article-heading:has(+ .schedule-detail) {
+  margin-bottom: 0.3em;
+}
+.schedule-detail > strong,
+.schedule-detail > div {
   display: inline;
 }
-.schedule-detail strong {
+.schedule-detail > div {
+  white-space: pre-line;
+}
+.schedule-detail > strong {
+  margin-right: 0.25em;
+}
+.schedule-detail > strong,
+.schedule-detail.warranty-requirement {
   color: var(--quiet);
   font-size: 0.9em;
-  margin-right: 8px;
 }
 .schedule-detail + h4 {
   border-top: 1px solid var(--rule);
@@ -1619,6 +1669,9 @@ footer a {
   .reader-nav {
     gap: 0 5px;
     font-size: 13px;
+  }
+  .article-content > ol > li > p:not(:empty) ~ figure {
+    margin-inline-start: calc(-1 * var(--step-gutter));
   }
 }
 @media (max-height: 740px) and (max-width: 620px) {

@@ -136,3 +136,18 @@ func TestOpenDemoCatalogCategoriesOnlyCountReadableArticles(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceIntervalsSortBeforeIndexPaging(t *testing.T) {
+	items := make([]CatalogArticle, 101)
+	for i := range items {
+		items[i] = CatalogArticle{Title: "Inspect belt", Component: "Maintenance"}
+	}
+	items[0] = CatalogArticle{ID: "normal", Title: "120000 Miles or 192000 Kilometers", ServiceSchedule: "Normal Service"}
+	items[2] = CatalogArticle{ID: "severe", Title: items[0].Title, ServiceSchedule: "Severe Service"}
+	items[100] = CatalogArticle{ID: "early", Title: "7,500 miles or 12,000 kilometers", Component: "Maintenance"}
+	ordered, _ := categorizeCatalogArticles(items, "maintenance", false)
+	first, page := (catalogIndexPageRequest{}).selectPage(ordered)
+	if page.Total != 101 || first[0].ID != "early" || first[1].Title != "Inspect belt" || first[2].ID != "normal" || ordered[100].ID != "severe" {
+		t.Fatal("misordered service intervals across category pages")
+	}
+}
