@@ -230,6 +230,7 @@ export function createSession({
         configureLogin(settings);
       }
       if (confirmedMode || validSession(data)) {
+        state.admin = data.workshop_admin === true;
         state.authenticated = true;
         state.csrf = data.csrf_token;
         state.ready = false;
@@ -329,6 +330,7 @@ export function createSession({
           if (current !== epoch) return;
           if (!validSession(data) || (exchangeCSRF && data.csrf_token !== exchangeCSRF))
             throw new Error("Invalid session");
+          state.admin = data.workshop_admin === true;
           state.authenticated = true;
           state.csrf = data.csrf_token;
           state.confirm = false;

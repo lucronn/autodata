@@ -73,6 +73,14 @@ func (s *customerAuthService) currentSession(w http.ResponseWriter, r *http.Requ
 		"expires_at":    session.ExpiresAt.UTC().Format(time.RFC3339),
 		"csrf_token":    customerCSRF(token),
 	}
+	if s.admin != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), dependencyTimeout)
+		access, err := s.admin.access(ctx, session.AccountID)
+		cancel()
+		if err == nil && access.Admin {
+			result["workshop_admin"] = true
+		}
+	}
 	if catalogReadPreferenceRequested(r, workshopSessionModePreference) {
 		result["mode"] = s.config.Mode
 		if catalogReadPreferenceRequested(r, workshopSessionLibraryPreference) {

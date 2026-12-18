@@ -1,0 +1,153 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+type adminSiteFixture struct {
+	invite []byte
+	owner  string
+	site   workshopSite
+}
+
+func (f *adminSiteFixture) access(ctx context.Context, actor string) (workshopAdminAccess, error) {
+	return workshopAdminAccess{Admin: actor == f.owner, Setup: f.owner == "" && f.invite != nil}, nil
+}
+func (f *adminSiteFixture) claim(ctx context.Context, actor string, hash []byte) (bool, error) {
+	if f.owner != "" || !bytes.Equal(hash, f.invite) {
+		return false, nil
+	}
+	f.owner = actor
+	f.invite = nil
+	return true, nil
+}
+func (f *adminSiteFixture) revisions(ctx context.Context, limit int) ([]workshopSite, error) {
+	return []workshopSite{f.site}, nil
+}
+func (f *adminSiteFixture) publish(ctx context.Context, actor string, site workshopSite) (bool, error) {
+	if f.owner != actor || f.site.Version != site.Version {
+		return false, nil
+	}
+	site.Version++
+	f.site = site
+	return true, nil
+}
+
+func TestWorkshopAdminAccessAndPublishing(t *testing.T) {
+	const base = "https://cars.example"
+	code, hash, err := newCustomerSessionToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &adminSiteFixture{invite: hash}
+	now := time.Now()
+	authStore := &customerSessionFixture{session: customerSession{AccountID: "customer", UID: "test-user", ProjectID: "project", AuthTime: now.Unix(), ExpiresAt: now.Add(time.Hour)}}
+	service := &customerAuthService{
+		config: customerAuthConfig{Mode: "firebase", ProjectID: "project", Origin: base},
+		store:  authStore, verifier: &customerVerifierFixture{}, admin: fixture,
+	}
+	server := NewServer(staticReadiness{})
+	server.customerAuth = service
+	handler := server.Handler()
+	token, _, err := newCustomerSessionToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := customerSessionCookie(token, now.Add(time.Hour), now)
+	csrf := customerCSRF(token)
+	request := func(section, body, origin, header string, login bool, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		method := "GET"
+		if body != "" {
+			method = "POST"
+		}
+		r := httptest.NewRequest(method, base+adminBase+"/api/"+section, strings.NewReader(body))
+		if login {
+			r.AddCookie(cookie)
+		}
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-CSRF-Token", header)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("%s %s got %d, want %d", method, section, w.Code, want)
+		}
+		return w
+	}
+	for _, section := range []string{"access", "site", "vehicles", "articles", "jobs", "overview", "reviews"} {
+		request(section, "", "", "", false, 401)
+		if section != "access" {
+			request(section, "", "", "", true, 403)
+		}
+	}
+	for _, action := range []string{"index", "prepare", "site", "reviews"} {
+		request(action, "{}", base, csrf, true, 403)
+	}
+	claim := `{"code":"` + code + `"}`
+	request("claim", claim, base, "", true, 403)
+	request("claim", claim, "https://other.example", csrf, true, 403)
+	request("claim", `{"code":"`+strings.Repeat("z", 43)+`"}`, base, csrf, true, 409)
+	request("claim", claim, base, csrf, true, 200)
+	if fixture.owner != "customer" || fixture.invite != nil {
+		t.Fatal("wrong owner or invitation still active")
+	}
+	request("site", "", "", "", true, 200)
+	request("site", `{"version":0,"heading":"A","description":"B","extra":true}`, base, csrf, true, 400)
+	request("site", `{"version":0,"heading":"A","description":"B"}{}`, base, csrf, true, 400)
+	request("site", `{"version":0,"heading":" ","description":"B"}`, base, csrf, true, 400)
+	update := `{"version":0,"heading":"A & B","description":"<b>intro</b>","notice":"<script>alert(1)</script>"}`
+	request("site", update, base, "invalid", true, 403)
+	request("site", update, base, csrf, true, 200)
+	request("site", update, base, csrf, true, 409)
+	public := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", base+"/workshop", nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	w := public()
+	for _, part := range []string{"A &amp; B", "&lt;b&gt;intro&lt;/b&gt;", "&lt;script&gt;alert(1)&lt;/script&gt;"} {
+		if !strings.Contains(w.Body.String(), part) {
+			t.Fatalf("public entry missing %s", part)
+		}
+	}
+	if strings.Contains(w.Body.String(), "<script>alert(1)") {
+		t.Fatal("notice was interpreted as HTML")
+	}
+	request("site", `{"version":1,"heading":"New heading","description":"Description","notice":""}`, base, csrf, true, 200)
+	next := public()
+	if next.Header().Get("ETag") == w.Header().Get("ETag") || strings.Contains(next.Body.String(), "site-notice") {
+		t.Fatal("previous version was retained")
+	}
+	authStore.session.ProjectID = "different"
+	request("site", "", "", "", true, 403)
+	authStore.session.ProjectID = "project"
+	authStore.session.AccountID = "other"
+	request("claim", claim, base, csrf, true, 403)
+	request("site", "", "", "", true, 403)
+	authStore.revoked = true
+	request("access", "", "", "", true, 401)
+}
+
+func TestWorkshopAdminShellHasNoImplicitPrivileges(t *testing.T) {
+	h := NewServer(staticReadiness{}).Handler()
+	for _, path := range []string{"", "/", "/admin.css", "/admin.mjs", "/api/overview"} {
+		r := httptest.NewRequest("GET", adminBase+path, nil)
+		r.Header.Set("X-Autodata-Roles", "platform_admin")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		want := 200
+		if path == "/api/overview" {
+			want = 401
+		}
+		if w.Code != want || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("admin %q returned %d", path, w.Code)
+		}
+	}
+}

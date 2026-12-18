@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Workshop Admin · AutoData</title>
+    <link rel="preload" href="/workshop/fonts/InstrumentSans.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/workshop/admin/admin.css">
+    <script type="module" src="/workshop/admin/admin.mjs"></script>
+  </head>
+  <body>
+    <main id="gate">
+      <section>
+        <a class="brand" href="/workshop">AutoData</a>
+        <h1>Workshop admin</h1>
+        <p id="auth-status" role="status">Checking your session…</p>
+        <noscript>Enable JavaScript to sign in.</noscript>
+        <form id="claim" hidden>
+          <label>One-time setup code
+            <input name="code" type="password" autocomplete="off" required spellcheck="false" maxlength="64">
+          </label>
+          <button class="primary">Activate administrator access</button>
+        </form>
+        <button id="login" class="primary" hidden>Sign in with Google</button>
+        <button id="retry" hidden>Try again</button>
+        <button id="switch" hidden>Sign out</button>
+        <a class="return" href="/workshop">← Back to Workshop</a>
+      </section>
+    </main>
+    <div id="console" hidden>
+      <aside id="sidebar">
+        <div class="mast">
+          <a class="brand" href="#overview">AutoData</a>
+          <span>Workshop admin</span>
+          <button id="menu" aria-controls="navigation" aria-expanded="false">Menu</button>
+        </div>
+        <nav id="navigation" aria-label="Administration">
+          <a href="#overview">Overview</a>
+          <a href="#vehicles">Vehicles</a>
+          <a href="#articles">Articles</a>
+          <a href="#sources">Sources</a>
+          <a href="#jobs">Jobs</a>
+          <a href="#site">Site settings</a>
+          <div class="bottom">
+            <a href="/workshop" target="_blank" rel="noopener">Open Workshop ↗</a>
+            <button id="logout">Sign out</button>
+          </div>
+        </nav>
+      </aside>
+      <main id="workspace">
+        <header>
+          <h1 id="heading" tabindex="-1">Overview</h1>
+          <span id="asof"></span>
+          <button id="refresh">Refresh</button>
+        </header>
+        <p id="message" hidden role="status"></p>
+        <div id="content"></div>
+      </main>
+    </div>
+    <dialog id="confirm" aria-labelledby="prompt">
+      <form>
+        <h2 id="prompt"></h2>
+        <p id="explanation"></p>
+        <label id="reason-label">Reason for decision
+          <textarea name="reason" rows="3" maxlength="500"></textarea>
+        </label>
+        <p id="action-error" role="alert" hidden></p>
+        <div class="actions">
+          <button type="button" id="cancel" autofocus>Cancel</button>
+          <button class="primary" id="continue">Confirm</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

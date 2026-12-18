@@ -96,7 +96,7 @@ def test_empty_bootstrap_and_untracked_application_rejection(fresh_database, emp
     assert len(versions(repo)) == len(MIGRATION_NAMES)
     for table in ('vehicles', 'canonical_article_revisions', 'customer_accounts', 'auth_sessions',
                   'workshop_orders', 'workshop_checkout_requests', 'canonical_article_link_bindings',
-                  'workshop_tool_evidence'):
+                  'workshop_tool_evidence', 'workshop_owner', 'workshop_site_revisions'):
         untracked = fresh_database(through=0)
         with untracked.connect() as conn:
             if empty_ledger:
@@ -453,6 +453,7 @@ def test_retained_article_link_bindings_upgrade_from_populated_052(fresh_databas
         "055_banktwo_authored_article_referrals.sql",
         "056_vehicle_electric_engine_variant.sql",
         "057_workshop_tool_evidence.sql",
+        "058_workshop_admin.sql",
     ]
     assert applied(run_driver(repo)) == pending
     ledger = versions(repo)

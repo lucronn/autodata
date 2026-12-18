@@ -138,6 +138,8 @@ const session = createSession({
   onChange(state) {
     if (!state.authenticated || state.csrf !== articleIndexHistorySession?.csrf)
       articleIndexHistorySession = null;
+    const adminLink = $("admin-link");
+    if (adminLink) adminLink.hidden = !state.authenticated || !state.admin;
     $("signin").hidden = state.authenticated;
     $("signin").disabled = !state.ready && !state.popupPending;
     $("signin").textContent = state.popupPending
