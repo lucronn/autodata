@@ -57,6 +57,16 @@
         <div id="content"></div>
       </main>
     </div>
+    <dialog id="comparison" aria-labelledby="compare-title" aria-describedby="compare-context">
+      <div class="compare-header">
+        <div>
+          <h2 id="compare-title"></h2>
+          <span class="sub" id="compare-context"></span>
+        </div>
+        <button id="close-compare" type="button" autofocus>Close</button>
+      </div>
+      <div id="copies" aria-live="polite"></div>
+    </dialog>
     <dialog id="confirm" aria-labelledby="prompt">
       <form>
         <h2 id="prompt"></h2>

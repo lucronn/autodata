@@ -79,9 +79,9 @@ func TestWorkshopAdminJobDispositions(t *testing.T) {
 	rows, err := pool.Query(context.Background(), `
         WITH labels(id,label) AS (VALUES (1,'Vehicle')),
         vehicles(vehicle_id,model_year,make,model) AS (VALUES (1,2021,'BMW','430i')),
-        canonical_articles(canonical_article_id,current_job_id,request_generation,membership_status,takedown_status,vehicle_configuration_id,title) AS (
-            VALUES (1,2,3,'active','active',1,'Brakes'), (2,3,0,'retired','active',1,'Oil'),
-                   (3,4,0,'active','active',1,'Tires'), (4,7,0,'active','active',1,'Battery')
+        canonical_articles(canonical_article_id,current_job_id,request_generation,membership_status,takedown_status,vehicle_configuration_id,title,current_source_revision_id) AS (
+            VALUES (1,2,3,'active','active',1,'Brakes',1), (2,3,0,'retired','active',1,'Oil',2),
+                   (3,4,0,'active','active',1,'Tires',3), (4,7,0,'active','active',1,'Battery',4)
         ), catalog_article_provider_scopes(catalog_provider_scope_id,current_job_id,generation,vehicle_configuration_id) AS (
             VALUES (1,5,0,1), (2,6,1,1)
         ), source_fetch_jobs AS (

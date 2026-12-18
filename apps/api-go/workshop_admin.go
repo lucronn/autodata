@@ -20,6 +20,7 @@ func (s *Server) mountWorkshopAdmin(mux *http.ServeMux) {
 		{"/{$}", "index.html", "text/html"},
 		{"/admin.css", "admin.css", "text/css"},
 		{"/admin.mjs", "admin.mjs", "text/javascript"},
+		{"/changes.mjs", "changes.mjs", "text/javascript"},
 	} {
 		mux.HandleFunc("GET "+adminBase+asset.path, func(w http.ResponseWriter, r *http.Request) {
 			body, err := dashboardFiles.ReadFile("workshop-admin/" + asset.name)
@@ -140,6 +141,10 @@ func (s *Server) workshopAdminHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch section {
+	case "compare":
+		s.workshopAdminCompare(w, r.WithContext(ctx))
+	case "figure":
+		s.workshopAdminFigure(w, r.WithContext(ctx))
 	case "reviews":
 		s.workshopAdminReviews(w, r.WithContext(ctx), actor, "", "", "")
 	case "site":

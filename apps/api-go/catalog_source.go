@@ -433,6 +433,12 @@ func catalogPinnedSourceURL(vehicleID, articleID string, revision *string) strin
 
 // Ordered source uses only assets localized in the selected revision.
 func renderCatalogOrderedSource(document *CatalogDocument, images []CatalogImage) string {
+	return renderCatalogBlocks(document, images, false)
+}
+
+// The comparison places both copies in the same document. Omit source anchor
+// IDs there and keep the block kind for headings and safety notices.
+func renderCatalogBlocks(document *CatalogDocument, images []CatalogImage, comparison bool) string {
 	var output strings.Builder
 	assets := map[string]CatalogImage{}
 	for _, image := range images {
@@ -554,7 +560,11 @@ func renderCatalogOrderedSource(document *CatalogDocument, images []CatalogImage
 	}
 
 	writeBlock = func(block CatalogDocumentBlock, placed map[figurePlacement]bool) {
-		output.WriteString("<section id=\"" + stdhtml.EscapeString(block.BlockID) + "\">")
+		if comparison {
+			output.WriteString(`<section data-kind="` + stdhtml.EscapeString(block.Type) + `">`)
+		} else {
+			output.WriteString(`<section id="` + stdhtml.EscapeString(block.BlockID) + `">`)
+		}
 		text := stdhtml.EscapeString(block.Text)
 		label := block.Label
 		if label == "" {

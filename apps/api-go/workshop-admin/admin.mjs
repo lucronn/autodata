@@ -1,3 +1,4 @@
+import { highlightChanges } from "/workshop/admin/changes.mjs";
 import { createSession } from "/workshop/auth.mjs";
 
 const $ = id => document.getElementById(id);
@@ -106,6 +107,7 @@ async function api(section, { params, body, signal } = {}) {
 
 function lock() {
   authorized = false;
+  closeComparison();
   read?.abort();
   $("console").hidden = true;
   $("gate").hidden = false;
@@ -173,6 +175,147 @@ $("claim").onsubmit = async event => {
     event.submitter.disabled = false;
   }
 };
+
+const comparison = $("comparison");
+let comparisonRead;
+
+function closeComparison() {
+  comparisonRead?.abort();
+  comparisonRead = null;
+  comparison.close();
+  $("copies").replaceChildren();
+  $("compare-title").textContent = "";
+  $("compare-context").textContent = "";
+}
+$("close-compare").onclick = closeComparison;
+comparison.oncancel = event => {
+  event.preventDefault();
+  closeComparison();
+};
+
+async function openComparison(article) {
+  comparisonRead?.abort();
+  comparisonRead = new AbortController();
+  const { signal } = comparisonRead;
+  const copies = $("copies");
+  $("compare-title").textContent = article.title || "Article";
+  $("compare-context").textContent = article.vehicle;
+  copies.replaceChildren(el("p", "empty", "Loading saved article…"));
+  copies.setAttribute("aria-busy", "true");
+  if (!comparison.open) comparison.showModal();
+  try {
+    const data = await api("compare", { params: { article: article.id }, signal });
+    if (signal.aborted) return;
+    $("compare-title").textContent = data.title || "Untitled article";
+    $("compare-context").textContent = [data.vehicle, providers[data.provider]].filter(Boolean).join(" · ");
+    renderComparison(data);
+  } catch (error) {
+    if (signal.aborted) return;
+    const retry = button("Try again", () => openComparison(article));
+    copies.replaceChildren(el("div", "empty", el("p", "", error.message), retry));
+  } finally {
+    if (!signal.aborted) copies.removeAttribute("aria-busy");
+  }
+}
+
+function articlePane(title, timestamp, html, side) {
+  const body = el("article", "copy-body");
+  body.tabIndex = 0;
+  body.setAttribute("aria-label", title);
+  // Only the server's escaped block renderer supplies this markup. The
+  // provider's original HTML and external media URLs never enter this view.
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  for (const image of template.content.querySelectorAll("img")) {
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.onerror = () => image.replaceWith(el("span", "small", "Image unavailable"));
+  }
+  for (const grid of template.content.querySelectorAll("table")) {
+    const wrapper = el("div", "copy-scroll");
+    grid.replaceWith(wrapper);
+    wrapper.append(grid);
+  }
+  for (const heading of template.content.querySelectorAll('[data-kind="heading"] > p')) {
+    heading.setAttribute("role", "heading");
+    heading.setAttribute("aria-level", "4");
+  }
+  body.append(template.content);
+  const header = el("div", "copy-heading", el("h3", "", title), sub(date(timestamp)));
+  const panel = el("section", "copy " + side, header, body);
+  return { panel, body };
+}
+
+function renderComparison(data) {
+  const copies = $("copies");
+  const source = articlePane("Original", data.captured_at, data.original, "original");
+  if (!data.workshop) {
+    const status = data.state === "failed" ? "Rewrite failed"
+      : data.state === "needs_review" ? "Needs review" : "No published rewrite yet";
+    const notice = el("div", "copy-notice", strong(status), sub(jobReasons[data.error]));
+    copies.replaceChildren(notice, source.panel);
+    return;
+  }
+
+  const result = articlePane("Workshop", data.published_at, data.workshop, "workshop-copy");
+  const pages = el("div", "copy-pair", source.panel, result.panel);
+  const sync = el("input");
+  sync.type = "checkbox";
+  sync.checked = true;
+  const changes = el("input");
+  changes.type = "checkbox";
+  let marked = false;
+  const highlight = el("label", "", changes, "Highlight changes");
+  changes.onchange = () => {
+    if (!marked) {
+      marked = highlightChanges(source.body, result.body);
+      if (!marked) {
+        highlight.replaceChildren("Too long to highlight");
+        return;
+      }
+    }
+    pages.classList.toggle("show-changes", changes.checked);
+  };
+
+  const originalTab = button("Original", () => selectSide(false));
+  const workshopTab = button("Workshop", () => selectSide(true));
+  const tabs = el("div", "copy-tabs", originalTab, workshopTab);
+  const settings = el("div", "copy-controls", tabs, highlight, el("label", "sync", sync, "Sync scrolling"));
+  copies.replaceChildren(settings, pages);
+
+  // Preserve the reading position when switching versions on a small screen.
+  function progress(body) {
+    return body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight);
+  }
+  function selectSide(workshop) {
+    if (originalTab.getAttribute("aria-pressed") === String(!workshop)) return;
+    const from = workshop ? source.body : result.body;
+    const to = workshop ? result.body : source.body;
+    const position = progress(from);
+    originalTab.setAttribute("aria-pressed", String(!workshop));
+    workshopTab.setAttribute("aria-pressed", String(workshop));
+    pages.classList.toggle("show-workshop", workshop);
+    if (to.clientHeight) to.scrollTop = position * (to.scrollHeight - to.clientHeight);
+  }
+  selectSide(false);
+  let last = source.body;
+  const synced = new WeakMap();
+  function follow(from, to) {
+    if (!sync.checked || !from.clientHeight || !to.clientHeight) return;
+    to.scrollTop = progress(from) * (to.scrollHeight - to.clientHeight);
+    synced.set(to, to.scrollTop);
+  }
+  for (const [from, to] of [[source.body, result.body], [result.body, source.body]]) {
+    from.onscroll = () => {
+      const expected = synced.get(from);
+      synced.delete(from);
+      if (expected === from.scrollTop) return;
+      last = from;
+      follow(from, to);
+    };
+  }
+  sync.onchange = () => follow(last, last === source.body ? result.body : source.body);
+}
 
 function confirmAction(title, explanation, label, section, body) {
   pending = { section, body };
@@ -271,7 +414,9 @@ function jobsTable(items, recent = false) {
     const name = job.title || human(job.kind);
     const scope = job.vehicle_id ? link(job.vehicle, "vehicles", { vehicle: job.vehicle_id }, "sub") : sub(job.vehicle);
     return [
-      el("div", "", strong(name), scope, !recent ? sub([human(job.kind), human(job.phase)].filter(Boolean).join(" · ")) : null),
+      el("div", "", strong(name), scope,
+        !recent ? sub([human(job.kind), human(job.phase)].filter(Boolean).join(" · ")) : null,
+        job.article_id ? button("View article", () => openComparison({ ...job, id: job.article_id }), "job-article") : null),
       link(providers[job.provider], "jobs", { provider: job.provider }),
       jobStatus(job), date(job.updated_at),
     ];
@@ -326,8 +471,11 @@ function articlesTable(items) {
       "Prepare this article?", a.title + " · " + a.vehicle + ". This starts a source request and may use paid provider capacity.",
       "Prepare article", "prepare", { vehicle_id: a.vehicle_id, article_id: a.id },
     )) : a.has_job && a.vehicle_id ? link("Vehicle jobs", "jobs", { ...scope, provider: a.provider }) : "—";
+    const saved = a.status === "published" || a.status === "captured";
+    const inspect = saved ? button(a.status === "published" ? "Compare" : "View original", () => openComparison(a)) : null;
     return [el("div", "", strong(a.title || "Untitled article"), vehicle),
-      providers[a.provider], tag(a.status), date(a.updated_at), action];
+      providers[a.provider], tag(a.status), date(a.updated_at),
+      el("div", "stack", inspect, saved && action === "—" ? null : action)];
   }));
 }
 
@@ -454,6 +602,7 @@ function sitePage(data) {
 
 async function loadPage(message = "") {
   if (!authorized) return;
+  closeComparison();
   read?.abort();
   read = new AbortController();
   const { signal } = read;
