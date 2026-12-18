@@ -26,7 +26,7 @@ func (s *Server) workshopAdminData(ctx context.Context, section string, q url.Va
 		statuses = []string{"indexed", "captured", "published"}
 	case "jobs":
 		query = adminJobsSQL
-		statuses = []string{"attention", "active", "completed", "dead_letter", "needs_review", "failed"}
+		statuses = []string{"attention", "active", "completed", "dead_letter", "needs_review", "failed", "history"}
 	default:
 		return nil, ErrCatalogNotFound
 	}
@@ -103,17 +103,45 @@ const adminArticleCountsSQL = `
     WHERE membership_status='active' AND takedown_status='active'
     GROUP BY vehicle_configuration_id, provider_slug`
 
-const adminAttentionSQL = `status IN ('dead_letter','needs_review','failed')`
+const adminAttentionSQL = `disposition='current' AND status IN ('dead_letter','needs_review','failed')`
 
+// An article can reuse an older terminal transformation. Its current_job_id
+// is authoritative even if its generation changed. Catalog jobs must still
+// own their exact generation. Keep the raw status available for history.
 const adminJobRowsSQL = `
     SELECT j.source_fetch_job_id AS id, j.job_kind AS kind, j.provider_slug AS provider,
            j.status, j.phase, coalesce(j.error_code,'') AS error,
-           CASE WHEN j.checkpoint #>> '{rewrite_failure,code}' IN
-                    ('MERCURY_HTTP_ERROR','MERCURY_TIMEOUT','MERCURY_CONNECTION_ERROR')
-                THEN concat_ws(' ', j.checkpoint #>> '{rewrite_failure,code}',
-                    CASE WHEN j.checkpoint #>> '{rewrite_failure,diagnostics,http_status}' ~ '^[1-5][0-9]{2}$'
-                         THEN 'HTTP ' || (j.checkpoint #>> '{rewrite_failure,diagnostics,http_status}') END)
-                ELSE '' END AS detail,
+           CASE
+             WHEN j.job_kind='legacy_batch' THEN 'history'
+             WHEN j.job_kind='article' AND (
+                 a.current_job_id IS DISTINCT FROM j.source_fetch_job_id
+                 OR a.membership_status<>'active' OR a.takedown_status<>'active'
+             ) THEN 'history'
+             WHEN j.job_kind='catalog_index' AND (
+                 sc.current_job_id IS DISTINCT FROM j.source_fetch_job_id
+                 OR sc.generation IS DISTINCT FROM j.request_generation
+             ) THEN 'history'
+             WHEN j.job_kind='article' AND j.status='failed' AND j.retryable
+                 AND j.error_code='MODEL_NOT_CONFIGURED'
+                 AND j.checkpoint @> '{"awaiting_model_configuration":true}'::jsonb THEN 'waiting_model'
+             WHEN j.status='failed' AND j.retryable AND j.retry_count<j.max_attempts
+                 AND j.next_attempt_at IS NOT NULL THEN 'retry_scheduled'
+             ELSE 'current'
+           END AS disposition,
+           CASE
+             WHEN j.status NOT IN ('dead_letter','needs_review','failed') THEN ''
+             WHEN j.checkpoint #>> '{rewrite_failure,code}'='MERCURY_HTTP_ERROR' THEN
+                 concat_ws(' ', 'MERCURY_HTTP_ERROR',
+                     CASE WHEN j.checkpoint #>> '{rewrite_failure,diagnostics,http_status}' ~ '^[1-5][0-9]{2}$'
+                          THEN 'HTTP ' || (j.checkpoint #>> '{rewrite_failure,diagnostics,http_status}') END)
+             WHEN j.checkpoint #>> '{rewrite_failure,code}' IN (
+                 'MERCURY_TIMEOUT','MERCURY_CONNECTION_ERROR','MERCURY_OUTPUT_TRUNCATED',
+                 'MERCURY_WIRE_LIMIT','MERCURY_ENVELOPE_JSON_INVALID','MERCURY_ENVELOPE_INVALID',
+                 'MERCURY_CONTENT_INVALID','MERCURY_CONTENT_JSON_INVALID','MERCURY_CONTENT_NOT_OBJECT',
+                 'REWRITE_STORAGE_PROJECTION_INVALID','REWRITE_STORAGE_BINDING_INVALID','REWRITE_RESPONSE_LIMIT'
+             ) THEN j.checkpoint #>> '{rewrite_failure,code}'
+             ELSE ''
+           END AS detail,
            coalesce(a.vehicle_configuration_id::text, sc.vehicle_configuration_id::text, '') AS vehicle_id,
            coalesce(l.label, concat_ws(' ', v.model_year, v.make, v.model)) AS vehicle,
            coalesce(a.title,'') AS title, j.updated_at
@@ -126,7 +154,10 @@ const adminJobRowsSQL = `
 const adminOverviewSQL = `
 WITH labels AS (` + adminLabelsSQL + `),
 counts AS (` + adminArticleCountsSQL + `),
-sources AS (
+jobs AS (` + adminJobRowsSQL + `),
+attention AS (
+    SELECT * FROM jobs WHERE ` + adminAttentionSQL + `
+), sources AS (
     SELECT p.provider, coalesce(c.vehicles,0) AS vehicles, coalesce(c.articles,0) AS articles,
            coalesce(c.captured,0) AS captured, coalesce(c.published,0) AS published,
            coalesce(j.failed,0) AS failed, greatest(j.updated_at,c.updated_at,s.updated_at) AS updated_at
@@ -137,22 +168,25 @@ sources AS (
         FROM counts c LEFT JOIN labels l USING (id) GROUP BY provider
     ) c USING (provider)
     LEFT JOIN (
-        SELECT provider_slug AS provider, count(*) FILTER (WHERE ` + adminAttentionSQL + `) AS failed,
+        SELECT provider, count(*) FILTER (WHERE ` + adminAttentionSQL + `) AS failed,
                max(updated_at) AS updated_at
-        FROM source_fetch_jobs GROUP BY provider_slug
+        FROM jobs GROUP BY provider
     ) j USING (provider)
     LEFT JOIN (
         SELECT provider_slug AS provider, max(updated_at) AS updated_at
         FROM catalog_article_provider_scopes GROUP BY provider_slug
     ) s USING (provider)
-), recent AS (` + adminJobRowsSQL + `
-    ORDER BY j.updated_at DESC, j.source_fetch_job_id LIMIT 6
+), recent AS (
+    SELECT * FROM jobs ORDER BY updated_at DESC, id LIMIT 6
 )
 SELECT json_build_object(
     'vehicles', (SELECT count(*) FROM labels),
     'indexed', (SELECT count(DISTINCT id) FROM counts JOIN labels USING (id)),
     'articles', sum(articles), 'captured', sum(captured), 'published', sum(published),
-    'attention', (SELECT count(*) FROM source_fetch_jobs WHERE ` + adminAttentionSQL + `),
+    'attention', (SELECT count(*) FROM attention),
+    'model_failures', (SELECT count(*) FROM attention WHERE error='MODEL_TRANSPORT_FAILED'),
+    'payment_required', (SELECT count(*) FROM attention
+                         WHERE error='MODEL_TRANSPORT_FAILED' AND detail='MERCURY_HTTP_ERROR HTTP 402'),
     'sources', json_agg(sources ORDER BY provider),
     'recent', (SELECT coalesce(json_agg(recent), '[]') FROM recent)
 ) FROM sources`
@@ -242,7 +276,9 @@ matches AS (
     WHERE concat_ws(' ',vehicle,title,error,detail,kind,phase) ILIKE ALL ($1::text[])
       AND ($2='' OR provider=$2) AND ($3='' OR vehicle_id=$3)
       AND ($4='' OR status=$4 OR ($4='attention' AND ` + adminAttentionSQL + `)
-          OR ($4='active' AND status IN ('pending','queued','processing')))
+          OR ($4='history' AND disposition='history')
+          OR ($4='active' AND (disposition IN ('waiting_model','retry_scheduled')
+              OR (disposition='current' AND status IN ('pending','queued','processing')))))
 ), page AS (
     SELECT * FROM matches ORDER BY updated_at DESC, id LIMIT 25 OFFSET $5
 )
