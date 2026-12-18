@@ -9,9 +9,12 @@ const providers = { bankone: "Bank One", banktwo: "Bank Two" };
 const filters = {
   vehicles: { indexed: "With articles", empty: "Without articles", captured: "With source copies", failed: "Source issues" },
   articles: { indexed: "Title only", captured: "Source only", published: "Published" },
-  jobs: { attention: "Needs attention", active: "In progress", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped" },
+  jobs: { attention: "Needs attention", active: "In progress", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped", history: "History" },
 };
-const statuses = { ...filters.articles, ...filters.jobs, complete: "Complete", processing: "Processing" };
+const statuses = {
+  ...filters.articles, ...filters.jobs, complete: "Complete", processing: "Processing",
+  waiting_model: "Waiting for rewrite", retry_scheduled: "Retry scheduled",
+};
 const number = n => Number(n).toLocaleString("en-US");
 const human = s => s ? s.slice(0, 1).toUpperCase() + s.slice(1).toLowerCase().replaceAll("_", " ") : "";
 const date = value => value ? new Date(value).toLocaleString(undefined, {
@@ -222,15 +225,55 @@ function sourceTable(data, full) {
   return table(headings, rows);
 }
 
+const jobReasons = {
+  MODEL_TRANSPORT_FAILED: "Workshop received no usable reply from the rewrite service.",
+  MODEL_CONFIGURATION_INVALID: "Check the rewrite service credentials and model settings.",
+  REWRITE_UNCHANGED: "The draft repeated the source wording.",
+  REWRITE_PROSE_TOO_SIMILAR: "The draft copied too much source text.",
+  REWRITE_TECHNICAL_MUTATION: "The draft changed technical details.",
+  REWRITE_SPEC_SCOPE_MUTATION: "The draft changed which steps a specification applies to.",
+  SOURCE_ONLY_REPROJECTION: "The source was saved for review without a rewritten draft.",
+  INVALID_ARTICLE_BODY: "Workshop could not extract a usable article from the source.",
+  INVALID_UPSTREAM_RESPONSE: "The source returned an invalid response.",
+  UPSTREAM_UNAVAILABLE: "The source request could not be completed.",
+  ASSET_STORAGE_UNAVAILABLE: "Workshop could not save the source files.",
+  UNRESOLVED_CONFIGURATION: "The source could not be matched to an exact vehicle configuration.",
+  PROSE_CANARY_CAPTURE_STOP: "A test capture was stopped.",
+};
+
+function jobStatus(job) {
+  if (job.disposition === "waiting_model") return tag("waiting_model");
+  const archived = job.disposition === "history";
+  const status = archived || job.disposition === "retry_scheduled" ? job.disposition : job.status;
+  const detail = job.detail || "";
+  const reason = detail === "MERCURY_HTTP_ERROR HTTP 402"
+    ? "Inception requires payment or additional quota (HTTP 402)."
+    : [jobReasons[job.error] || human(job.error), detail.replace("MERCURY_HTTP_ERROR ", "")].filter(Boolean).join(" · ");
+  return el("div", "job-status", tag(status), sub(archived ? [human(job.status), reason].filter(Boolean).join(" · ") : reason));
+}
+
+function rewriteAlert(data) {
+  const billing = el("a", "", "Check Inception billing ↗");
+  billing.href = "https://platform.inceptionlabs.ai/dashboard/billing";
+  billing.target = "_blank";
+  billing.rel = "noopener noreferrer";
+  return el("aside", "rewrite-alert",
+    el("div", "", strong("Mercury rewrite requests failed"),
+      el("p", "", number(data.payment_required) + " of " + number(data.model_failures) +
+        " unresolved model requests returned HTTP 402. Check the account’s billing status and remaining quota.")),
+    el("div", "stack",
+      link("View affected jobs", "jobs", { status: "attention", q: "MODEL_TRANSPORT_FAILED" }), billing),
+  );
+}
+
 function jobsTable(items, recent = false) {
   return table(["Job", "Source", "Status", "Updated"], items.map(job => {
     const name = job.title || human(job.kind);
     const scope = job.vehicle_id ? link(job.vehicle, "vehicles", { vehicle: job.vehicle_id }, "sub") : sub(job.vehicle);
-    const detail = [human(job.error), job.detail?.replace("MERCURY_HTTP_ERROR ", "")].filter(Boolean).join(" · ");
     return [
       el("div", "", strong(name), scope, !recent ? sub([human(job.kind), human(job.phase)].filter(Boolean).join(" · ")) : null),
       link(providers[job.provider], "jobs", { provider: job.provider }),
-      el("div", "", tag(job.status), sub(detail)), date(job.updated_at),
+      jobStatus(job), date(job.updated_at),
     ];
   }), recent ? "No jobs yet." : "No jobs match these filters.");
 }
@@ -248,6 +291,7 @@ function overview(data) {
       metric("Published", data.published, "View articles →", "articles", { status: "published" }),
       metric("Jobs to review", data.attention, "Check queue →", "jobs", { status: "attention" }, data.attention ? "warn" : ""),
     ),
+    ...(data.payment_required > 0 ? [rewriteAlert(data)] : []),
     card("Source coverage", link("Manage sources →", "sources"), sourceTable(data, false)),
     card("Recent jobs", link("All jobs →", "jobs"), jobsTable(data.recent, true)),
   ];
