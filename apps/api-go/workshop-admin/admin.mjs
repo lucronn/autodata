@@ -1,0 +1,480 @@
+import { createSession } from "/workshop/auth.mjs";
+
+const $ = id => document.getElementById(id);
+const labels = {
+  overview: "Overview", vehicles: "Vehicles", articles: "Articles",
+  sources: "Sources", jobs: "Jobs", site: "Site settings",
+};
+const providers = { bankone: "Bank One", banktwo: "Bank Two" };
+const filters = {
+  vehicles: { indexed: "With articles", empty: "Without articles", captured: "With source copies", failed: "Source issues" },
+  articles: { indexed: "Title only", captured: "Source only", published: "Published" },
+  jobs: { attention: "Needs attention", active: "In progress", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped" },
+};
+const statuses = { ...filters.articles, ...filters.jobs, complete: "Complete", processing: "Processing" };
+const number = n => Number(n).toLocaleString("en-US");
+const human = s => s ? s.slice(0, 1).toUpperCase() + s.slice(1).toLowerCase().replaceAll("_", " ") : "";
+const date = value => value ? new Date(value).toLocaleString(undefined, {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
+}) : "—";
+
+function el(tag, className, ...children) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  element.append(...children.filter(child => child != null));
+  return element;
+}
+const strong = text => el("strong", "", text);
+const sub = text => text ? el("span", "sub", text) : null;
+function button(label, click, style) {
+  const b = el("button", style, label);
+  b.type = "button";
+  b.onclick = click;
+  return b;
+}
+function path(section, params = {}) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) search.set(key, value);
+  }
+  return "#" + section + (search.size ? "?" + search : "");
+}
+function link(text, section, params, style) {
+  const a = el("a", style, text);
+  a.href = path(section, params);
+  return a;
+}
+function tag(status) {
+  const tone = ["dead_letter", "failed", "needs_review", "rejected", "partial"].includes(status) ? "warning"
+    : ["published", "completed", "complete", "approved"].includes(status) ? "success" : "neutral";
+  return el("span", "tag " + tone, statuses[status] || human(status));
+}
+function card(title, action, body) {
+  return el("section", "panel", el("div", "panel-title", el("h2", "", title), action), body);
+}
+function table(headings, rows, empty = "No matches. Try a different search or filter.") {
+  if (!rows.length) return el("p", "empty", empty);
+  return el("table", "",
+    el("thead", "", el("tr", "", ...headings.map(h => el("th", "", h)))),
+    el("tbody", "", ...rows.map(cells => el("tr", "", ...cells.map((cell, index) => {
+      const td = el("td", "", cell);
+      td.dataset.label = headings[index];
+      return td;
+    })))),
+  );
+}
+
+let authorized = false;
+let read;
+let pending;
+let submitting = false;
+const session = createSession({
+  onChange(state) {
+    $("login").hidden = state.authenticated || !state.available || Boolean(state.csrf);
+    $("login").disabled = !state.ready;
+    $("login").textContent = state.confirm ? "Confirm Google sign-in" : "Sign in with Google";
+    $("switch").hidden = !state.authenticated && !state.csrf;
+    $("retry").hidden = state.authenticated || state.ready || state.popupPending;
+    $("auth-status").textContent = state.authenticated ? "Checking administrator access…"
+      : state.message || "Use the Google account you chose for Workshop administration.";
+  },
+});
+
+async function api(section, { params, body, signal } = {}) {
+  const query = new URLSearchParams(params);
+  const headers = { Accept: "application/json" };
+  if (body) {
+    headers["Content-Type"] = "application/json";
+    headers["X-CSRF-Token"] = session.state.csrf;
+  }
+  const timeout = AbortSignal.timeout(14000);
+  const response = await fetch("/workshop/admin/api/" + section + (query.size ? "?" + query : ""), {
+    method: body ? "POST" : "GET", cache: "no-store", redirect: "error",
+    credentials: "same-origin", headers, body: body ? JSON.stringify(body) : undefined,
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) lock();
+    throw new Error(data.message || data.error?.message || "Workshop could not complete this request.");
+  }
+  return data;
+}
+
+function lock() {
+  authorized = false;
+  read?.abort();
+  $("console").hidden = true;
+  $("gate").hidden = false;
+  $("claim").hidden = true;
+  $("claim").reset();
+  $("confirm").close();
+  $("explanation").textContent = "";
+  $("confirm").querySelector("form").reset();
+  pending = null;
+  $("content").replaceChildren();
+  $("message").hidden = true;
+  $("auth-status").textContent = "Your session changed. Check your access again.";
+  $("retry").hidden = false;
+}
+async function checkAccess() {
+  if (!session.state.authenticated) return;
+  const csrf = session.state.csrf;
+  try {
+    const access = await api("access");
+    if (session.state.csrf !== csrf) return;
+    $("claim").hidden = !access.setup;
+    if (!access.admin) {
+      $("auth-status").textContent = access.setup
+        ? "Enter the private setup code to make this Google account the Workshop administrator."
+        : "This Google account does not have administrator access.";
+      return;
+    }
+    authorized = true;
+    $("gate").hidden = true;
+    $("console").hidden = false;
+    loadPage();
+  } catch (error) {
+    $("auth-status").textContent = error.message;
+    $("retry").hidden = false;
+  }
+}
+async function start() {
+  lock();
+  $("retry").hidden = true;
+  $("auth-status").textContent = "Checking your session…";
+  await session.bootstrap();
+  await checkAccess();
+}
+$("login").onclick = async () => {
+  await session.signIn();
+  await checkAccess();
+};
+$("logout").onclick = $("switch").onclick = async () => {
+  lock();
+  await session.logout();
+};
+$("retry").onclick = start;
+$("claim").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.target;
+  const code = form.elements.code.value.trim();
+  form.reset();
+  event.submitter.disabled = true;
+  try {
+    await api("claim", { body: { code } });
+    await checkAccess();
+  } catch (error) {
+    $("auth-status").textContent = error.message;
+  } finally {
+    event.submitter.disabled = false;
+  }
+};
+
+function confirmAction(title, explanation, label, section, body) {
+  pending = { section, body };
+  $("prompt").textContent = title;
+  $("explanation").textContent = explanation;
+  $("continue").textContent = label;
+  $("reason-label").hidden = section !== "reviews";
+  const reason = $("confirm").querySelector("textarea");
+  reason.value = "";
+  reason.required = section === "reviews";
+  $("action-error").hidden = true;
+  $("confirm").showModal();
+}
+$("cancel").onclick = () => $("confirm").close();
+$("confirm").oncancel = event => { if (submitting) event.preventDefault(); };
+$("confirm").querySelector("form").onsubmit = async event => {
+  event.preventDefault();
+  if (submitting || !authorized) return;
+  const { section, body } = pending;
+  if (section === "reviews") body.reason = event.target.elements.reason.value.trim();
+  submitting = $("continue").disabled = $("cancel").disabled = true;
+  try {
+    const result = await api(section, { body });
+    $("confirm").close();
+    loadPage(result.message);
+  } catch (error) {
+    $("action-error").hidden = false;
+    $("action-error").textContent = error.message;
+  } finally {
+    submitting = $("continue").disabled = $("cancel").disabled = false;
+  }
+};
+
+function sourceTable(data, full) {
+  const rows = data.sources.map(s => {
+    const provider = { provider: s.provider };
+    const name = link(providers[s.provider], "articles", provider);
+    const issues = link(number(s.failed), "jobs", { ...provider, status: "attention" }, s.failed ? "issue" : "");
+    const values = [
+      el("div", "", name, full ? sub("Updated " + date(s.updated_at)) : null),
+      link(number(s.vehicles), "vehicles", { ...provider, status: "indexed" }),
+      link(number(s.articles), "articles", provider), number(s.captured),
+      link(number(s.published), "articles", { ...provider, status: "published" }), issues,
+    ];
+    if (full) values.push(link("Inspect jobs", "jobs", provider, "action"));
+    return values;
+  });
+  const headings = ["Source", "Vehicles", "Titles", "Source copies", "Published", "Job issues"];
+  if (full) headings.push("");
+  return table(headings, rows);
+}
+
+function jobsTable(items, recent = false) {
+  return table(["Job", "Source", "Status", "Updated"], items.map(job => {
+    const name = job.title || human(job.kind);
+    const scope = job.vehicle_id ? link(job.vehicle, "vehicles", { vehicle: job.vehicle_id }, "sub") : sub(job.vehicle);
+    const detail = [human(job.error), job.detail?.replace("MERCURY_HTTP_ERROR ", "")].filter(Boolean).join(" · ");
+    return [
+      el("div", "", strong(name), scope, !recent ? sub([human(job.kind), human(job.phase)].filter(Boolean).join(" · ")) : null),
+      link(providers[job.provider], "jobs", { provider: job.provider }),
+      el("div", "", tag(job.status), sub(detail)), date(job.updated_at),
+    ];
+  }), recent ? "No jobs yet." : "No jobs match these filters.");
+}
+
+function overview(data) {
+  function metric(label, count, note, section, params, style) {
+    const item = link(label, section, params, style);
+    item.append(strong(number(count)), sub(note));
+    return item;
+  }
+  return [
+    el("section", "metrics",
+      metric("US vehicles", data.vehicles, number(data.indexed) + " with titles", "vehicles"),
+      metric("Article titles", data.articles, number(data.captured) + " source copies", "articles"),
+      metric("Published", data.published, "View articles →", "articles", { status: "published" }),
+      metric("Jobs to review", data.attention, "Check queue →", "jobs", { status: "attention" }, data.attention ? "warn" : ""),
+    ),
+    card("Source coverage", link("Manage sources →", "sources"), sourceTable(data, false)),
+    card("Recent jobs", link("All jobs →", "jobs"), jobsTable(data.recent, true)),
+  ];
+}
+
+function vehiclesTable(items) {
+  return table(["Vehicle", "Sources", "Titles", "Source copies", "Published", "Actions"], items.map(v => {
+    const scope = { vehicle: v.id };
+    const sources = v.sources.map(s => {
+      const state = s.status === "complete" && !s.articles ? "No match" : s.error ? human(s.error) : human(s.status);
+      return el("div", s.error ? "issue" : "", providers[s.provider] + " · " + state);
+    });
+    const actions = el("div", "stack", link("Jobs", "jobs", scope));
+    if (v.can_index) actions.prepend(button("Start index", () => confirmAction(
+      "Index this vehicle?", v.label + ". Workshop will request missing lists of article titles from the configured sources.",
+      "Start index", "index", { vehicle_id: v.id },
+    )));
+    return [
+      el("div", "", strong(v.label), !v.eligible ? sub("Configuration needs review") : null),
+      sources.length ? el("div", "small", ...sources) : "No index yet",
+      v.indexed ? link(number(v.indexed), "articles", scope) : "0",
+      number(v.captured), number(v.published), actions,
+    ];
+  }));
+}
+
+function articlesTable(items) {
+  return table(["Article", "Source", "Stage", "Updated", "Actions"], items.map(a => {
+    const scope = { vehicle: a.vehicle_id };
+    const vehicle = a.vehicle_id ? link(a.vehicle, "vehicles", scope, "sub") : sub(a.vehicle);
+    const action = a.can_prepare ? button("Prepare", () => confirmAction(
+      "Prepare this article?", a.title + " · " + a.vehicle + ". This starts a source request and may use paid provider capacity.",
+      "Prepare article", "prepare", { vehicle_id: a.vehicle_id, article_id: a.id },
+    )) : a.has_job && a.vehicle_id ? link("Vehicle jobs", "jobs", { ...scope, provider: a.provider }) : "—";
+    return [el("div", "", strong(a.title || "Untitled article"), vehicle),
+      providers[a.provider], tag(a.status), date(a.updated_at), action];
+  }));
+}
+
+function select(name, label, options, value) {
+  const field = el("select");
+  field.name = name;
+  field.setAttribute("aria-label", label);
+  if (label) field.add(new Option(label, ""));
+  for (const [key, text] of Object.entries(options)) field.add(new Option(text, key));
+  field.value = value || "";
+  return field;
+}
+
+function list(section, params, data) {
+  const search = el("input");
+  search.type = "search";
+  search.name = "q";
+  search.maxLength = 160;
+  search.placeholder = { vehicles: "Year, make, model or trim", articles: "Article title or vehicle", jobs: "Job, vehicle or error" }[section];
+  search.setAttribute("aria-label", search.placeholder);
+  search.value = params.q || "";
+  const source = select("provider", "All sources", providers, params.provider);
+  const status = select("status", "All statuses", filters[section], params.status);
+  const form = el("form", "filters", search, source, status, el("button", "primary", "Search"));
+  form.onsubmit = event => {
+    event.preventDefault();
+    location.hash = path(section, { vehicle: params.vehicle, ...Object.fromEntries(new FormData(form)) });
+  };
+  source.onchange = status.onchange = () => form.requestSubmit();
+  const offset = Number(params.offset || 0);
+  const page = change => path(section, { ...params, offset: Math.max(0, offset + change) });
+  const previous = button("Previous", () => location.hash = page(-25));
+  const next = button("Next", () => location.hash = page(25));
+  previous.disabled = offset === 0;
+  next.disabled = offset + data.items.length >= data.total;
+  const count = data.items.length ? number(offset + 1) + "–" + number(offset + data.items.length) + " of " + number(data.total) : "0 shown";
+  const context = params.vehicle ? data.items[0]?.vehicle || data.items[0]?.label || "Selected vehicle" : "";
+  const header = el("div", "summary", el("span", "", [context, count].filter(Boolean).join(" · ")),
+    Object.keys(params).length ? link("Clear filters", section) : null);
+  const render = { vehicles: vehiclesTable, articles: articlesTable, jobs: jobsTable }[section];
+  return [form, el("section", "panel", header, render(data.items),
+    data.total > 25 || offset ? el("div", "pagination", previous, next) : null)];
+}
+
+function sourcesPage(data, reviews, status = "pending") {
+  const tabs = el("div", "tabs");
+  for (const key of ["pending", "approved", "rejected"]) {
+    const tab = link(human(key), "sources", { status: key });
+    if (key === status) tab.setAttribute("aria-current", "page");
+    tabs.append(tab);
+  }
+  const rows = reviews.items.map(item => {
+    const decision = action => button(human(action), () => confirmAction(
+      human(action) + " this " + item.kind + "?",
+      item.kind === "quarantine"
+        ? action === "approve" ? "Approval lifts this quarantine and may make the linked content available." : "Rejection keeps this source in quarantine."
+        : "This records your final decision on the source conflict.",
+      human(action), "reviews", { decision: action, id: item.id },
+    ));
+    return [
+      el("div", "", strong(human(item.reason_code)), sub(human(item.kind)), sub(item.article_id || item.id)),
+      el("div", "", item.snapshots + " snapshots · " + item.evidence + " evidence records",
+        item.similarity != null ? sub(Math.round(100 * item.similarity) + "% similarity") : null),
+      date(item.updated_at),
+      item.status === "pending" ? el("div", "stack", decision("approve"), decision("reject")) : tag(item.status),
+    ];
+  });
+  const body = table(["Review", "Evidence", "Updated", "Decision"], rows, "No " + status + " source reviews.");
+  return [
+    card("Provider coverage", null, sourceTable(data, true)),
+    card("Source reviews", tabs, el("div", "", body, reviews.has_more ? el("p", "empty", "Showing the oldest 50 reviews.") : null)),
+  ];
+}
+
+function sitePage(data) {
+  const [live, ...previous] = data.versions;
+  const draft = {};
+  const form = el("form", "editor");
+  const preview = el("div", "preview");
+  const submit = el("button", "primary", "Publish changes");
+  function update() {
+    preview.replaceChildren(
+      ...(draft.notice.value.trim() ? [el("aside", "", draft.notice.value)] : []),
+      el("h3", "", draft.heading.value), el("p", "", draft.description.value),
+    );
+    submit.disabled = Object.entries(draft).every(([name, field]) => field.value.trim() === live[name]);
+  }
+  for (const [name, label, limit] of [
+    ["heading", "Page heading", 80], ["description", "Introduction", 200], ["notice", "Site notice (optional)", 240],
+  ]) {
+    const input = el(name === "heading" ? "input" : "textarea");
+    if (name !== "heading") input.rows = 3;
+    input.value = live[name];
+    input.maxLength = limit;
+    input.required = name !== "notice";
+    input.oninput = update;
+    draft[name] = input;
+    form.append(el("label", "", label, input));
+  }
+  function populate(revision) {
+    for (const [name, input] of Object.entries(draft)) input.value = revision[name];
+    update();
+    draft.heading.focus();
+  }
+  form.append(sub("Clear the notice and publish to remove it from Workshop."),
+    el("div", "actions", button("Reset", () => populate(live)), submit));
+  form.onsubmit = event => {
+    event.preventDefault();
+    const body = { version: live.version };
+    for (const [name, field] of Object.entries(draft)) body[name] = field.value.trim().replace(/[\r\n]+/g, " ");
+    confirmAction("Publish these changes?", "Visitors will see the updated text when they next load Workshop.", "Publish", "site", body);
+  };
+  update();
+  const checkout = data.simulation ? "Simulated checkout" : data.test_checkout ? "Test checkout" : "";
+  const history = data.versions.map(v => [
+    el("div", "", strong(v.heading), sub(v.description)), v.notice || "—", date(v.published_at),
+    v === live ? tag("published") : button("Load as draft", () => populate(v)),
+  ]);
+  return [
+    card("Workshop homepage", sub(checkout), el("div", "settings", form, el("div", "", el("h2", "", "Preview"), preview))),
+    previous.length ? card("Recent versions", null, table(["Page", "Notice", "Published", ""], history)) : null,
+  ].filter(Boolean);
+}
+
+async function loadPage(message = "") {
+  if (!authorized) return;
+  read?.abort();
+  read = new AbortController();
+  const { signal } = read;
+  const [requested, search] = location.hash.slice(1).split("?");
+  const section = Object.hasOwn(labels, requested) ? requested : "overview";
+  const params = Object.fromEntries(new URLSearchParams(search));
+  const content = $("content");
+  if (!submitting) $("confirm").close();
+  $("sidebar").classList.remove("expanded");
+  $("menu").setAttribute("aria-expanded", "false");
+  for (const item of document.querySelectorAll("#navigation > a")) {
+    if (item.hash === "#" + section) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  }
+  document.title = labels[section] + " · Workshop Admin";
+  $("heading").textContent = labels[section];
+  $("heading").focus({ preventScroll: true });
+  $("message").hidden = !message;
+  $("message").textContent = message;
+  $("refresh").disabled = true;
+  $("asof").textContent = "Loading…";
+  content.setAttribute("aria-busy", "true");
+  content.replaceChildren();
+  window.scrollTo(0, 0);
+  try {
+    let nodes;
+    if (section === "sources") {
+      const [data, reviews] = await Promise.all([
+        api("overview", { signal }), api("reviews", { signal, params }),
+      ]);
+      nodes = sourcesPage(data, reviews, params.status);
+    } else {
+      const data = await api(section, { signal, params });
+      if (section === "site") nodes = sitePage(data);
+      else if (section === "overview") nodes = overview(data);
+      else nodes = list(section, params, data);
+    }
+    if (signal.aborted) return;
+    content.replaceChildren(...nodes);
+    $("asof").textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  } catch (error) {
+    if (signal.aborted) return;
+    $("asof").textContent = "";
+    content.replaceChildren(el("div", "empty panel", el("p", "", error.message),
+      button("Try again", () => loadPage()), search ? link("Clear filters", section) : null));
+  } finally {
+    if (!signal.aborted) {
+      content.removeAttribute("aria-busy");
+      $("refresh").disabled = false;
+    }
+  }
+}
+
+$("menu").onclick = () => {
+  const expanded = $("sidebar").classList.toggle("expanded");
+  $("menu").setAttribute("aria-expanded", String(expanded));
+};
+$("navigation").addEventListener("click", event => {
+  if (event.target.closest("a,button")) {
+    $("sidebar").classList.remove("expanded");
+    $("menu").setAttribute("aria-expanded", "false");
+  }
+});
+$("refresh").onclick = () => loadPage();
+addEventListener("hashchange", () => loadPage());
+addEventListener("pagehide", lock);
+addEventListener("pageshow", event => { if (event.persisted) start(); });
+start();

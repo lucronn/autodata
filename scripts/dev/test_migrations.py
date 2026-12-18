@@ -85,6 +85,7 @@ class MigrationPlanTests(unittest.TestCase):
                 "055_banktwo_authored_article_referrals.sql",
                 "056_vehicle_electric_engine_variant.sql",
                 "057_workshop_tool_evidence.sql",
+                "058_workshop_admin.sql",
             ],
         )
 
@@ -300,6 +301,7 @@ class SharedDriverTests(unittest.TestCase):
         self.assertIn("AUTODATA_APPLIED 055_banktwo_authored_article_referrals.sql", result.stdout)
         self.assertIn("AUTODATA_APPLIED 056_vehicle_electric_engine_variant.sql", result.stdout)
         self.assertIn("AUTODATA_APPLIED 057_workshop_tool_evidence.sql", result.stdout)
+        self.assertIn("AUTODATA_APPLIED 058_workshop_admin.sql", result.stdout)
         self.assertIn("'workshop_tool_evidence'", result.stdout)
 
     def test_manifest_rejects_holes_unsafe_names_symlinks_and_wrong_stems(self):

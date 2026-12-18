@@ -26,6 +26,7 @@ const workshopInitialMakesMaxBytes = 24 << 10
 var workshopAssetsHandler = buildWorkshopAssetsHandler()
 
 type workshopEntryOptions struct {
+	site            workshopSite
 	publicSelectors bool
 	openDemo        bool
 	publicDemo      bool
@@ -288,6 +289,11 @@ func buildWorkshopAssetsHandler() func(http.ResponseWriter, *http.Request, works
 					data = fmt.Appendf(data, `<script id="workshop-initial-makes" type="application/json">%s</script>`, entry.initialMakes)
 				}
 				document = bytes.Replace(document, []byte(workshopInitialYearsMarker), data, 1)
+			}
+			if entry.site.Version > 0 {
+				document = entry.site.render(document)
+			}
+			if len(entry.initialYears) != 0 || entry.site.Version > 0 {
 				tag = fmt.Sprintf(`W/"%x"`, sha256.Sum256(document))
 			}
 			w.Header().Set("ETag", tag)

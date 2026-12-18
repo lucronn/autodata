@@ -46,6 +46,7 @@ type customerSessionStore interface {
 	CheckSchema(context.Context) error
 }
 type customerAuthService struct {
+	admin    workshopAdminStore
 	config   customerAuthConfig
 	store    customerSessionStore
 	verifier CustomerIdentityVerifier

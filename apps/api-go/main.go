@@ -20,7 +20,7 @@ import (
 // dashboardFiles embeds the Workshop, API explorer, and small landing page so
 // local users can access the complete catalog experience from one origin.
 //
-//go:embed dashboard/* workshop/* openapi.json openapi.yaml swagger.html swagger-ui/*
+//go:embed dashboard/* workshop-admin/* workshop/* openapi.json openapi.yaml swagger.html swagger-ui/*
 var dashboardFiles embed.FS
 
 const dependencyTimeout = 250 * time.Millisecond
@@ -158,6 +158,7 @@ func (s *Server) Handler() http.Handler {
 	}
 	authService.mountRoutes(mux, s.selectedIndexAuth() != nil, s.firstWorkshopLibrary, s.workshopArticleIndex)
 	s.mountCommerceRoutes(mux)
+	s.mountWorkshopAdmin(mux)
 	mux.HandleFunc("GET /{$}", func(response http.ResponseWriter, request *http.Request) {
 		http.Redirect(response, request, workshopEntryPath, http.StatusFound)
 	})
@@ -239,6 +240,10 @@ func (s *Server) Handler() http.Handler {
 		}
 		if publicSelectors {
 			entry.initialYears, entry.initialMakes = s.workshopInitialSelectors(r)
+		}
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(r.URL.Path == workshopEntryPath || r.URL.Path == workshopEntryPath+"/") {
+			entry.site = s.publicWorkshopSite(r.Context())
 		}
 		workshopAssetsHandler(w, r, entry)
 	}
@@ -697,6 +702,7 @@ func main() {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			application.catalogIndexChanges = listenCatalogIndexChanges(ctx, durable.pool.Config().ConnConfig)
+			application.customerAuth.admin = &postgresWorkshopAdmin{pool: durable.pool}
 		}
 	}
 	if endpoint := strings.TrimSpace(os.Getenv("AUTODATA_INGESTION_URL")); endpoint != "" {
