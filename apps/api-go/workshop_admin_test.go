@@ -80,7 +80,7 @@ func TestWorkshopAdminAccessAndPublishing(t *testing.T) {
 		}
 		return w
 	}
-	for _, section := range []string{"access", "site", "vehicles", "articles", "jobs", "overview", "reviews"} {
+	for _, section := range []string{"access", "site", "vehicles", "articles", "jobs", "overview", "reviews", "compare", "figure"} {
 		request(section, "", "", "", false, 401)
 		if section != "access" {
 			request(section, "", "", "", true, 403)
@@ -97,6 +97,10 @@ func TestWorkshopAdminAccessAndPublishing(t *testing.T) {
 	if fixture.owner != "customer" || fixture.invite != nil {
 		t.Fatal("wrong owner or invitation still active")
 	}
+	request("compare", "", "", "", true, 400)
+	request("compare?article=invalid", "", "", "", true, 400)
+	request("compare?article=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee&revision=other", "", "", "", true, 400)
+	request("figure", "", "", "", true, 400)
 	request("site", "", "", "", true, 200)
 	request("site", `{"version":0,"heading":"A","description":"B","extra":true}`, base, csrf, true, 400)
 	request("site", `{"version":0,"heading":"A","description":"B"}{}`, base, csrf, true, 400)
@@ -137,7 +141,7 @@ func TestWorkshopAdminAccessAndPublishing(t *testing.T) {
 
 func TestWorkshopAdminShellHasNoImplicitPrivileges(t *testing.T) {
 	h := NewServer(staticReadiness{}).Handler()
-	for _, path := range []string{"", "/", "/admin.css", "/admin.mjs", "/api/overview"} {
+	for _, path := range []string{"", "/", "/admin.css", "/admin.mjs", "/changes.mjs", "/api/overview"} {
 		r := httptest.NewRequest("GET", adminBase+path, nil)
 		r.Header.Set("X-Autodata-Roles", "platform_admin")
 		w := httptest.NewRecorder()
@@ -148,6 +152,28 @@ func TestWorkshopAdminShellHasNoImplicitPrivileges(t *testing.T) {
 		}
 		if w.Code != want || w.Header().Get("Cache-Control") != "private, no-store" {
 			t.Fatalf("admin %q returned %d", path, w.Code)
+		}
+	}
+}
+
+func TestWorkshopAdminComparisonEscapesArticleContent(t *testing.T) {
+	// A source and rewrite can have identical block IDs. They share one page.
+	doc := &CatalogDocument{Blocks: []CatalogDocumentBlock{
+		{Type: "heading", BlockID: "private", Text: "<script>bad()</script>"},
+		{Type: "ordered_list", Items: []any{map[string]any{"text": "Use a 17 mm socket.", "source_locator": "private"}}},
+		{Type: "table", Rows: [][]any{{"Torque", "24 N·m"}}},
+		{Type: "image", ImageID: "a", Alt: `<img src=x onerror=bad()>`},
+	}}
+	image := CatalogImage{ImageID: "a", URL: adminFigureURL("article", "source", 0), StorageKey: "private"}
+	rendered := renderCatalogBlocks(doc, []CatalogImage{image}, true)
+	for _, want := range []string{`data-kind="heading"`, "&lt;script&gt;", "<li>Use a 17 mm socket.</li>", "<td>24 N·m</td>", `src="/workshop/admin/api/figure?`, "&lt;img"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	for _, bad := range []string{"private", "<script", "<img src=x", ` id="`} {
+		if strings.Contains(rendered, bad) {
+			t.Errorf("unexpected content %q", bad)
 		}
 	}
 }

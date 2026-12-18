@@ -144,6 +144,10 @@ const adminJobRowsSQL = `
            END AS detail,
            coalesce(a.vehicle_configuration_id::text, sc.vehicle_configuration_id::text, '') AS vehicle_id,
            coalesce(l.label, concat_ws(' ', v.model_year, v.make, v.model)) AS vehicle,
+           CASE WHEN j.job_kind='article' AND a.current_job_id=j.source_fetch_job_id
+                     AND a.current_source_revision_id IS NOT NULL
+                     AND a.membership_status='active' AND a.takedown_status='active'
+                THEN a.canonical_article_id END AS article_id,
            coalesce(a.title,'') AS title, j.updated_at
     FROM source_fetch_jobs j
     JOIN vehicles v ON v.vehicle_id=j.canonical_vehicle_id
