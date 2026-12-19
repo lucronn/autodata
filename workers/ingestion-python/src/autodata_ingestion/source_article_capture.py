@@ -57,6 +57,7 @@ from .article_lifecycle_types import (
 )
 from .banktwo_authored_article_links import preserve_guid_index
 from .banktwo_service_schedule import banktwo_service_schedule
+from .figure_references import bankone_figure_labels
 from .source_adapters import adapt_bound_article, adapt_bound_pdf_embed
 from .source_connector_client import SourceConnectorError
 from .article_document import (
@@ -1696,6 +1697,10 @@ def capture_source_article(
         ],
         "partial" if projection_partial else "readable",
         datetime.now(timezone.utc),
+        figure_labels=(
+            bankone_figure_labels(body_payload.payload, provenance)
+            if provider == "bankone" and body_payload.media_type == "text/html" else {}
+        ),
         service_schedule=(
             banktwo_service_schedule(body_payload.payload)
             if provider == "banktwo" and context.descriptor.get("category") == "Service Intervals"

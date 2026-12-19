@@ -12817,6 +12817,44 @@ test('source and canonical viewers retain nested list and table cell content', (
   }
 });
 
+test('figure links use verified captions and avoid ambiguous numbers, measurements and other links', () => {
+  const h = articleMediaHarness({ NodeFilter: { SHOW_TEXT: 4 } });
+  const images = [
+    { id: 'left', caption: 'Fig. 2a' }, { id: 'right' }, { id: 'clip' }, { id: 'page' },
+  ].map(img => ({ ...img, url: mediaURL(img.id) }));
+  const content = h.content(mediaArticle([
+    { type: 'image', asset_id: 'left', alt: 'Cover' },
+    { type: 'image', asset_id: 'right', caption: 'Fig. 3' },
+    { type: 'image', asset_id: 'clip', caption: 'Figure 3. Clips' },
+    { type: 'image', asset_id: 'page', alt: 'Figure from page 4' },
+  ], images));
+  const figures = mediaDescendants(content, 'figure');
+  for (const figure of figures)
+    figure.querySelector = tag => mediaDescendants(figure, tag)[0];
+  const links = [];
+  const text = (data, excluded = false) => ({
+    data, parentElement: { closest: () => excluded },
+    replaceWith(...parts) {
+      for (const part of parts) if (typeof part !== 'string') links.push(part);
+    },
+  });
+  const nodes = [
+    text('Compare Figure\u00a02A to Fig. 2a. See Fig. 3 and Fig. 4.'),
+    text('Fig. 2a.3, Fig. 2a–3 and Fig. 2a-3 use 12 mm bolts.'),
+    text('Fig. 2a', true),
+  ];
+  h.context.document.createTreeWalker = () => ({
+    nextNode() { this.currentNode = nodes.shift(); return this.currentNode; },
+  });
+  h.context.linkFigureReferences(content, h.g);
+  assert.deepEqual(links.map(link => link.textContent), ['Figure\u00a02A', 'Fig. 2a']);
+  assert.ok(links.every(link => link.href === '#' + figures[0].id));
+  assert.equal(mediaDescendants(figures[0], 'figcaption')[0].textContent, 'Fig. 2a');
+  links[1].dispatch('click', { pointerType: 'mouse', preventDefault() {} });
+  assert.equal(figures[0].focusCalls, 1);
+  assert.equal(figures[0].lastScroll.block, 'start');
+});
+
 test('source and published viewers place each occurrence of a shared retained PDF figure', () => {
   const diagrams = [{ id: 'shared', url: mediaURL('shared-pdf') }];
   const blocks = [

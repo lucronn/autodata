@@ -1001,6 +1001,92 @@ select:enabled:hover, .search-label input:hover {
     }
   }
 }
+.figure-reference {
+  font-weight: 650;
+  white-space: nowrap;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+.figure-reference:is(:hover, :focus-visible) {
+  background: var(--selection);
+  color: var(--blue);
+}
+.figure-preview {
+  position: fixed;
+  z-index: 30;
+  width: min(440px, 100vw - 24px);
+  padding: 0;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 12px 40px #10254130, 0 2px 8px #10254114;
+}
+.figure-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--ink);
+  color: white;
+  padding: 10px 16px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.figure-preview-header span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.figure-preview-body {
+  padding: 8px;
+  text-align: center;
+  color: var(--quiet);
+}
+.figure-preview canvas {
+  display: block;
+  max-width: 100%;
+  max-height: var(--figure-height);
+  margin-inline: auto;
+  object-fit: contain;
+}
+.figure-preview .positioned-figure canvas {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+}
+dialog.figure-preview {
+  --figure-height: min(72vh, 100dvh - 160px);
+  width: min(720px, 100vw - 24px);
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+}
+dialog.figure-preview::backdrop {
+  background: rgb(9 23 46 / 64%);
+}
+html:has(dialog.figure-preview[open]) {
+  overflow: hidden;
+}
+dialog.figure-preview .figure-preview-header {
+  padding: 4px 4px 4px 16px;
+}
+.figure-preview-header button {
+  color: white;
+  min-width: 44px;
+  font-size: 28px;
+  font-weight: 400;
+  line-height: 1;
+}
+.figure-preview-jump {
+  width: 100%;
+  padding: 12px;
+  border-top: 1px solid var(--rule);
+}
 .article-content figure {
   margin: 1.2em 0 1.55em;
 }
@@ -1021,7 +1107,7 @@ select:enabled:hover, .search-label input:hover {
   inline-size: min(100%, 20rem);
   block-size: 8rem;
 }
-.article-content .positioned-figure {
+:is(.article-content, .figure-preview) .positioned-figure {
   position: relative;
   container-type: inline-size;
   inline-size: min(100%, var(--figure-width), calc(var(--figure-height) * var(--figure-ratio)));
@@ -1033,11 +1119,11 @@ select:enabled:hover, .search-label input:hover {
   max-height: none;
   object-fit: fill;
 }
-.article-content .figure-label {
+:is(.article-content, .figure-preview) .figure-label {
   display: block;
   white-space: pre;
 }
-.article-content .positioned-figure .figure-label {
+:is(.article-content, .figure-preview) .positioned-figure .figure-label {
   position: absolute;
   margin-block-start: 1em;
   color: black;
@@ -1052,6 +1138,10 @@ select:enabled:hover, .search-label input:hover {
   margin-top: 6px;
 }
 @media screen {
+  .article-content figure[tabindex]:focus {
+    outline: 3px solid var(--blue);
+    outline-offset: 3px;
+  }
   .article-content figure[data-asset-id] {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 6.5rem;
@@ -1704,7 +1794,7 @@ footer a {
     flex-basis: 100%;
     text-align: left;
   }
-  .reader-nav:has(#back-related:not([hidden])) + p + .document :is(.article-heading, #article-title, a, button) {
+  .reader-nav:has(#back-related:not([hidden])) + p + .document :is(.article-heading, #article-title, a, button, figure[tabindex]) {
     scroll-margin-top: 115px;
   }
   .document {
@@ -1818,6 +1908,7 @@ footer a {
   .welcome,
   .catalog,
   .reader-nav,
+  .figure-preview,
   #print-status,
   footer,
   .skip-link {
@@ -1833,6 +1924,10 @@ footer a {
   }
   .document h2 {
     font-size: 26pt;
+  }
+  .figure-reference {
+    color: inherit;
+    text-decoration: none;
   }
   .article-content {
     --figure-height: 500px;

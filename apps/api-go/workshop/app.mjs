@@ -274,7 +274,9 @@ function clearLibrary() {
   $("library-more").removeAttribute("aria-disabled");
   $("library-message").textContent = "";
 }
+let activeFigurePreview = null;
 function resetReaderContent() {
+  activeFigurePreview?.close();
   currentArticle = null;
   renderedRevision = "";
   articleImageRefresh = null;
@@ -1880,7 +1882,8 @@ function illustrationLabel(text) {
 }
 
 function addImage(parent, image, reference, g, figures = null, useAltCaption = false) {
-  const { caption, figure_layout: layout } = reference || {};
+  const { figure_layout: layout } = reference || {};
+  const caption = reference?.caption || image?.caption;
   const alt = illustrationLabel(reference?.alt);
   const figure = element("figure");
   if (reference?.[workshopRole] === "diagram") figure.dataset.layout = "diagram";
@@ -2040,6 +2043,7 @@ function watchFigureLoads(figures, g, secondFigure = null) {
     const clear = () => clearTimeout(timer);
     const watch = {
       visible: false,
+      previewing: false,
       clear,
       arm() {
         clear();
@@ -2048,7 +2052,7 @@ function watchFigureLoads(figures, g, secondFigure = null) {
           assignedAt = Date.now();
           checkedExpiry = false;
         }
-        if (!watch.visible || !g.current() || !img.isConnected || img.complete) return;
+        if ((!watch.visible && !watch.previewing) || !g.current() || !img.isConnected || img.complete) return;
         if (!checkedExpiry && !img.dataset.replacement && "figurePending" in img.dataset &&
             Date.now() - assignedAt >= protectedFigureLifetime &&
             !openDemo && session.state.mode === "firebase" && session.state.authenticated &&
@@ -2216,6 +2220,218 @@ function articleReferenceLink(text, target, g) {
       openArticle(target, null, { referenceTitle: typeof text === "string" ? text : "" });
   });
   return link;
+}
+
+// A figure number is meaningful only within its article. Never infer it
+// from a page number, a component callout or the position of an image.
+const figureMention = /\bfig(?:ure)?(?:\.\s*|\s+)#?\s*(\d{1,5}[a-z]?|[a-z]{2}\d{2}[a-z]{3}\d{9})\b(?!\.\d|\s*[-–—/]\s*\d|[-/][a-z])/gi;
+
+function figureLabel(text = "", standalone = false) {
+  const line = text.trim();
+  const [match, other] = line.matchAll(figureMention);
+  if (match?.index !== 0 || other) return "";
+  if (standalone && !/^(?:[.:]|$)/.test(line.slice(match[0].length))) return "";
+  return match[1].toUpperCase();
+}
+
+function figureTargets(content) {
+  const targets = new Map();
+  const figures = content.querySelectorAll("figure");
+  for (const [index, figure] of figures.entries()) {
+    const img = figure.querySelector("img");
+    const caption = figure.querySelector("figcaption");
+    const labels = new Set([figureLabel(caption?.textContent), figureLabel(img?.alt)].filter(Boolean));
+    // PDF captions can be separate paragraphs immediately before their page.
+    const previous = figure.previousElementSibling;
+    if (!labels.size && /^Figure from page \d+$/i.test(img?.alt) && previous?.matches("p")) {
+      const label = figureLabel(previous.textContent, true);
+      if (label) labels.add(label);
+    }
+    for (const label of labels) {
+      if (!img || labels.size > 1 || targets.has(label)) {
+        targets.set(label, null);
+        continue;
+      }
+      targets.set(label, { figure, img, caption, index, links: [] });
+    }
+  }
+  return targets;
+}
+
+function jumpToFigure(figure) {
+  activeFigurePreview?.close();
+  figure.focus({ preventScroll: true });
+  figure.scrollIntoView({ block: "start", behavior: "instant" });
+}
+
+function linkFigureReferences(content, g) {
+  if (!document.createTreeWalker) return;
+  const targets = figureTargets(content);
+  if (!targets.size) return;
+
+  // Replace long supplier codes consistently in links and captions. Never
+  // renumber an article that also uses printed figure numbers.
+  const numbered = [...targets.keys()].some(key => /^\d/.test(key)) ||
+    /\bfig(?:ure)?\.?\s*#?\s*\d/i.test(content.textContent);
+  let number = 0;
+  for (const target of targets.values()) {
+    if (!target) continue;
+    const { figure, caption, img, index, links } = target;
+    figure.id = "workshop-figure-" + (index + 1);
+    figure.tabIndex = -1;
+    if (!numbered) {
+      target.shortLabel = "Fig. " + (++number);
+      if (caption && figureLabel(caption.textContent))
+        caption.textContent = caption.textContent.replace(figureMention, target.shortLabel);
+      if (figureLabel(img.alt)) img.alt = img.alt.replace(figureMention, target.shortLabel);
+    }
+    img.addEventListener("figureunavailable", () => {
+      for (const link of links) link.replaceWith(link.textContent);
+    }, { once: true });
+  }
+
+  const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (/fig/i.test(node.data) && !node.parentElement.closest(
+      "figure, a, button, .service-value, .article-heading, h1, h2, h3, h4, h5, h6",
+    )) nodes.push(node);
+  }
+  for (const node of nodes) {
+    const parts = [];
+    let start = 0;
+    for (const match of node.data.matchAll(figureMention)) {
+      const target = targets.get(match[1].toUpperCase());
+      if (!target) continue;
+      const link = element("a", target.shortLabel || match[0], "figure-reference");
+      link.href = "#" + target.figure.id;
+      target.links.push(link);
+      bindFigurePreview(link, target, g);
+      parts.push(node.data.slice(start, match.index), link);
+      start = match.index + match[0].length;
+    }
+    if (parts.length) node.replaceWith(...parts, node.data.slice(start));
+  }
+}
+
+function bindFigurePreview(link, target, g) {
+  const preview = () => {
+    if (activeFigurePreview?.link !== link) showFigurePreview(link, target, g, false);
+  };
+  link.addEventListener("pointerenter", event => {
+    if (event.pointerType === "mouse") preview();
+  });
+  link.addEventListener("focus", () => {
+    if (link.matches(":focus-visible")) preview();
+  });
+  link.addEventListener("click", event => {
+    if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (!g.current()) return;
+    const touch = event.pointerType ? event.pointerType === "touch" :
+      event.detail > 0 && matchMedia("(hover: none)").matches;
+    if (touch) showFigurePreview(link, target, g, true);
+    else jumpToFigure(target.figure);
+  });
+}
+
+// Draw the image already authorized for the reader. Replaying its signed URL
+// could make another network request after that URL has expired.
+function previewDrawing(img) {
+  const canvas = element("canvas");
+  const scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", img.alt);
+  const placement = img.closest(".positioned-figure");
+  if (!placement) return canvas;
+  const drawing = placement.cloneNode(false);
+  drawing.append(canvas);
+  for (const label of placement.querySelectorAll(".figure-label")) drawing.append(label.cloneNode(true));
+  return drawing;
+}
+
+function showFigurePreview(link, { figure, img, caption }, g, modal) {
+  if (!g.current() || !img.isConnected) return;
+  activeFigurePreview?.close();
+  const box = element(modal ? "dialog" : "div", undefined, "figure-preview");
+  const header = element("div", undefined, "figure-preview-header");
+  const title = caption?.textContent || link.textContent;
+  header.append(element("span", title));
+  const body = element("div", pendingSourceImageText, "figure-preview-body");
+  box.append(header, body);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const watch = figureWatches.get(img);
+  const close = () => {
+    if (signal.aborted) return;
+    controller.abort();
+    if (box.open) box.close();
+    box.remove();
+    activeFigurePreview = null;
+    if (watch?.previewing) {
+      watch.previewing = false;
+      watch.arm();
+    }
+  };
+  activeFigurePreview = { link, close };
+  g.signal.addEventListener("abort", close, { signal });
+  for (const event of ["pagehide", "beforeprint"]) window.addEventListener(event, close, { signal });
+  document.addEventListener("visibilitychange", close, { signal });
+  document.body.append(box);
+  if (modal) {
+    const dismiss = element("button", "×");
+    dismiss.type = "button";
+    dismiss.setAttribute("aria-label", "Close preview");
+    dismiss.addEventListener("click", close);
+    header.append(dismiss);
+    const jump = element("button", "View in article", "figure-preview-jump");
+    jump.type = "button";
+    jump.addEventListener("click", () => jumpToFigure(figure));
+    box.append(jump);
+    box.setAttribute("aria-label", title);
+    box.addEventListener("click", event => {
+      if (event.target === box) close();
+    });
+    box.addEventListener("close", close, { signal });
+    box.showModal();
+  } else {
+    box.setAttribute("aria-hidden", "true");
+    const rect = link.getBoundingClientRect();
+    const below = innerHeight - rect.bottom >= rect.top;
+    const space = below ? innerHeight - rect.bottom : rect.top;
+    box.style.setProperty("--figure-height", Math.min(430, Math.max(60, space - 100)) + "px");
+    box.style[below ? "top" : "bottom"] = (below ? rect.bottom : innerHeight - rect.top) + 8 + "px";
+    const left = rect.left + (rect.width - box.offsetWidth) / 2;
+    box.style.left = Math.max(12, Math.min(left, innerWidth - box.offsetWidth - 12)) + "px";
+    let timer;
+    const stay = () => clearTimeout(timer);
+    signal.addEventListener("abort", stay);
+    for (const node of [link, box]) {
+      node.addEventListener("pointerenter", stay, { signal });
+      node.addEventListener("pointerleave", () => { timer = setTimeout(close, 140); }, { signal });
+    }
+    link.addEventListener("blur", close, { signal });
+    window.addEventListener("resize", close, { signal });
+    window.addEventListener("scroll", close, { signal, capture: true });
+    window.addEventListener("keydown", event => {
+      if (event.key === "Escape") close();
+    }, { signal });
+  }
+  const draw = () => body.replaceChildren(previewDrawing(img));
+  if (img.complete && img.naturalWidth) draw();
+  else {
+    img.addEventListener("load", draw, { once: true, signal });
+    img.addEventListener("figureunavailable", () => { body.textContent = unavailableImageText; }, { signal });
+    img.loading = "eager";
+    if (watch) {
+      watch.previewing = true;
+      watch.arm();
+    }
+  }
 }
 
 function readerText(value) {
@@ -2586,7 +2802,9 @@ function renderArticle(article, g, redraw = false) {
       currentArticle?.content_origin === "source" && article.content_origin === "canonical";
     const loaded = publishingSameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
     deferredArticleFigures?.stopWatching?.();
+    activeFigurePreview?.close();
     $("article-content").replaceChildren(fragment);
+    linkFigureReferences($("article-content"), g);
     renderReaderSections(readerSectionHeadings());
     deferredArticleFigures = figures ? startArticleFigures(figures, g, loaded, { loadSecond: true }) : null;
     $("print-status").hidden = true;
@@ -4444,6 +4662,7 @@ async function recheckReader(g) {
   const releaseLayout = () => { delete reader.dataset.rechecking; };
   signal.addEventListener("abort", releaseLayout, { once: true });
   // Preserve the reading position while rechecking access.
+  activeFigurePreview?.close();
   reader.dataset.rechecking = "";
   reader.hidden = true;
   document.body.dataset.printable = "false";

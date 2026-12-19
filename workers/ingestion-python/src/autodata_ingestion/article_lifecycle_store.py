@@ -418,6 +418,26 @@ def _store_captured_source(cur, lease, captured):
     return revision_id
 
 
+def persist_figure_labels(cur, body_snapshot, labels):
+    """Keep confirmed figure bindings on the body artifact across partial refreshes."""
+    from .figure_references import valid_figure_labels
+
+    if not valid_figure_labels(labels):
+        raise ValueError("invalid Workshop figure labels")
+    if not labels:
+        return
+    cur.execute("""
+        UPDATE source_artifacts
+        SET metadata=jsonb_set(metadata, '{workshop_figure_labels}',
+            COALESCE(metadata->'workshop_figure_labels', '{}'::jsonb) || %s)
+        WHERE source_snapshot_id=%s AND media_type IN ('text/html', 'application/hal+json')
+          AND extraction_status<>'quarantined'
+          AND jsonb_typeof(metadata)='object'
+          AND (NOT metadata ? 'workshop_figure_labels' OR jsonb_typeof(metadata->'workshop_figure_labels')='object')
+          AND NOT COALESCE(metadata->'workshop_figure_labels', '{}'::jsonb) @> %s
+    """, (Jsonb(labels), body_snapshot, Jsonb(labels)))
+
+
 def persist_banktwo_service_schedule(cur, body_snapshot, label):
     """Project the label on the immutable source object's artifact."""
     from .banktwo_service_schedule import SCHEDULES
@@ -441,6 +461,8 @@ def _persist_article_capture(cur, canonical_article_id, job_id, generation, capt
             cur, resource, raster_dimensions=captured.raster_dimensions.get(resource["object_key"]),
         )
     body_snapshot = snapshots[str(captured.body_source_snapshot_id)]
+    if context.key.provider == "bankone" and captured.figure_labels:
+        persist_figure_labels(cur, body_snapshot, captured.figure_labels)
     if context.key.provider == "banktwo" and captured.service_schedule is not None:
         persist_banktwo_service_schedule(cur, body_snapshot, captured.service_schedule)
     revision_id = uuid4()
