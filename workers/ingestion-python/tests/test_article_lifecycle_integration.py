@@ -1506,22 +1506,65 @@ def test_automatic_rejected_rewrite_leaves_source_readable(runtime, mode, source
     assert runtime.counters() == {"source": 1, "asset": 0, "model": 1, "schedule": 1}
 
 
+def _fixture_wording_overlaps(original, draft):
+    # These single-instruction fixtures each contain at least three ordinary
+    # words and no repeated trigrams. Count their shared phrases independently.
+    import re
+    from autodata_ingestion.procedure_rewrite_full import _TOKENS
+
+    def phrases(text):
+        words = re.findall(r"\w+", _TOKENS.sub(" ", text).casefold())
+        triples = set(zip(words, words[1:], words[2:]))
+        assert len(triples) == len(words) - 2 > 0
+        return triples
+
+    source, candidate = phrases(original), phrases(draft)
+    return 10 * len(source & candidate) > min(len(source), len(candidate))
+
+
+def _held_candidate_body(runtime, job, state):
+    assert state["processing_state"] == "needs_review"
+    assert state["processing_error_code"] == "REWRITE_WORDING_BELOW_90"
+    assert state["canonical_revision_id"] is None and state["content_origin"] == "source"
+    with runtime.repo.connect() as conn:
+        candidate = conn.execute("""
+            SELECT r.status, r.canonical_body, r.published_at, r.canonical_article_revision_id,
+                   j.checkpoint->'workshop_quality' AS quality
+            FROM source_fetch_jobs j
+            JOIN canonical_article_revisions r ON r.transformation_key=j.transformation_key
+            WHERE j.source_fetch_job_id=%s AND j.status='needs_review' AND NOT j.retryable
+              AND r.source_revision_id=j.source_revision_id
+              AND r.canonical_article_revision_id::text=j.checkpoint->>'candidate_revision_id'
+        """, (job,)).fetchone()
+    assert candidate["status"] == "validated" and candidate["published_at"] is None
+    quality = candidate["quality"]
+    assert quality["revision_id"] == str(candidate["canonical_article_revision_id"])
+    assert 0 <= 10 * quality["new_phrases"] < 9 * quality["phrases"]
+    return candidate["canonical_body"]
+
+
 @pytest.mark.parametrize("provider", ["bankone", "banktwo"])
-@pytest.mark.parametrize("draft,error_code", [
+@pytest.mark.parametrize("original,draft,error_code", [
     pytest.param(
+        "Apply silicone grease to the caliper pins.",
+        "Lubricate caliper pins with silicone grease.", None, id="distinct",
+    ),
+    pytest.param(
+        "Apply silicone grease to the caliper slide pins.",
         "Lubricate the caliper slide pins with silicone grease.", None, id="faithful",
     ),
     pytest.param(
+        "Apply silicone grease to the caliper slide pins.",
         "Lubricate the caliper slide pins with copper grease.", "REWRITE_LUBRICATION_MUTATION", id="material",
     ),
     pytest.param(
+        "Apply silicone grease to the caliper slide pins.",
         "Lubricate the brake pad friction surfaces with silicone grease.", "REWRITE_LUBRICATION_MUTATION", id="recipient",
     ),
 ])
-def test_automatic_lubrication_assignment(runtime, provider, draft, error_code):
+def test_automatic_lubrication_assignment(runtime, provider, original, draft, error_code):
     import json
 
-    original = "Apply silicone grease to the caliper slide pins."
     warning = "Never put lubricant on the brake pad friction surfaces."
     introduction = "This procedure describes caliper servicing."
     ensure = automatic_runtime(runtime, provider, introduction=introduction)
@@ -1546,7 +1589,12 @@ def test_automatic_lubrication_assignment(runtime, provider, draft, error_code):
             "SELECT status, error_code FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s", (job,),
         ).fetchone()
         events = conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"]
-    if error_code is None:
+    if error_code is None and _fixture_wording_overlaps(original, draft):
+        assert _held_candidate_body(runtime, job, state).splitlines() == [introduction, draft, warning]
+        assert state["body"].splitlines() == [original, warning]
+        assert attempt == {"status": "succeeded", "error_code": None}
+        assert events == 0
+    elif error_code is None:
         assert state["content_origin"] == "canonical"
         assert state["body"].splitlines() == [introduction, draft, warning]
         assert attempt == {"status": "succeeded", "error_code": None}
@@ -1850,7 +1898,12 @@ def test_automatic_qualifier_controls_publication(runtime, provider, preserved, 
             "SELECT status, error_code FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s", (job,),
         ).fetchone()
         events = conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"]
-    if preserved:
+    if preserved and _fixture_wording_overlaps(original, valid):
+        assert valid in _held_candidate_body(runtime, job, state)
+        assert original in state["body"] and invalid not in state["body"]
+        assert attempt == {"status": "succeeded", "error_code": None}
+        assert events == 0
+    elif preserved:
         assert state["content_origin"] == "canonical"
         assert valid in state["body"]
         assert attempt == {"status": "succeeded", "error_code": None}
@@ -2650,26 +2703,52 @@ def server_zero_slot_runtime(runtime, provider='bankone'):
     return job
 
 
-@pytest.mark.parametrize('provider', ['bankone', 'banktwo'])
-@pytest.mark.parametrize('missing_model', [False, True])
-def test_server_zero_slot_publishes_without_model_or_attempt(runtime, provider, missing_model):
-    from autodata_ingestion.article_lifecycle import run_article_worker_once
+def assert_zero_slot_held_for_review(runtime, job):
     from autodata_ingestion import procedure_rewrite_auto as auto
+
+    state = runtime.read_current()
+    assert state["processing_state"] == "needs_review"
+    assert state["processing_error_code"] == "REWRITE_WORDING_UNSCORABLE"
+    assert state["content_origin"] == "source" and state["availability"] == "available"
+    assert state["canonical_revision_id"] is None
+    with runtime.repo.connect() as conn:
+        saved = conn.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (job,)).fetchone()
+        row, = conn.execute("SELECT * FROM canonical_article_revisions").fetchall()
+        source = conn.execute(
+            "SELECT source_document FROM canonical_article_source_revisions WHERE source_revision_id=%s",
+            (state["source_revision_id"],),
+        ).fetchone()
+        assert conn.execute("SELECT count(*) AS n FROM canonical_article_rewrite_attempts").fetchone()["n"] == 0
+        assert conn.execute("SELECT count(*) AS n FROM canonical_article_reviews").fetchone()["n"] == 0
+        assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 0
+
+    assert saved["status"] == "needs_review" and saved["error_code"] == "REWRITE_WORDING_UNSCORABLE"
+    assert not saved["retryable"] and saved["next_attempt_at"] is None and saved["lease_owner"] is None
+    assert row["source_revision_id"] == saved["source_revision_id"] == state["source_revision_id"]
+    assert state["document"] == source["source_document"]
+    assert row["status"] == "validated" and row["published_at"] is None
+    checkpoint = saved["checkpoint"]
+    quality = checkpoint["workshop_quality"]
+    assert quality["revision_id"] == checkpoint["candidate_revision_id"] == str(row["canonical_article_revision_id"])
+    assert quality["phrases"] == quality["new_phrases"] == 0
+    assert checkpoint["validation_hash"] == row["validation_hash"]
+    expected, metadata = auto.build_source_preserving_candidate(row["normalized_source_document"])
+    assert row["canonical_document"] == expected and row["model_metadata"] == metadata
+    assert row["validation_report"]["transformation_method"] == auto.SOURCE_PRESERVING_METHOD
+    assert row["validation_report"]["model_calls"] == 0 and row["validation_report"]["complete_rewrite"] is False
+    assert runtime.counters() == {"source": 1, "asset": 0, "model": 0, "schedule": 1}
+    return saved
+
+
+@pytest.mark.parametrize("provider", ["bankone", "banktwo"])
+@pytest.mark.parametrize("missing_model", [False, True])
+def test_server_zero_slot_holds_for_review_without_model_or_attempt(runtime, provider, missing_model):
+    from autodata_ingestion.article_lifecycle import run_article_worker_once
+
     job = server_zero_slot_runtime(runtime, provider)
     assert run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry,
         object_store=runtime.objects, model_client=None if missing_model else NoModelCalls(), job_id=job)
-    state = runtime.read_current()
-    assert state['processing_state']=='completed' and state['review_status']=='UNREVIEWED'
-    with runtime.repo.connect() as conn:
-        row = conn.execute('SELECT * FROM canonical_article_revisions WHERE canonical_article_revision_id=%s', (state['canonical_revision_id'],)).fetchone()
-        assert conn.execute('SELECT count(*) AS n FROM canonical_article_rewrite_attempts').fetchone()['n']==0
-        assert conn.execute('SELECT count(*) AS n FROM canonical_article_reviews').fetchone()['n']==0
-        assert conn.execute('SELECT count(*) AS n FROM publication_events').fetchone()['n']==1
-    expected, metadata = auto.build_source_preserving_candidate(row['normalized_source_document'])
-    assert row['canonical_document']==expected and row['model_metadata']==metadata
-    assert row['validation_report']['transformation_method']==auto.SOURCE_PRESERVING_METHOD
-    assert row['validation_report']['model_calls']==0 and row['validation_report']['complete_rewrite'] is False
-    assert runtime.counters()=={'source':1,'asset':0,'model':0,'schedule':1}
+    assert_zero_slot_held_for_review(runtime, job)
     assert not run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry,
         object_store=runtime.objects, model_client=NoModelCalls(), job_id=job)
 
@@ -2722,21 +2801,25 @@ def test_image_only_article_finishes_with_readable_source(runtime, provider):
 
 
 
-@pytest.mark.parametrize('point', ['after_source_preserving_candidate_commit', 'inside_publication'])
+@pytest.mark.parametrize("point", ["after_source_preserving_candidate_commit", "before_publication"])
 def test_server_zero_slot_cap_one_crash_resume_exactly_once(runtime, point):
     job = server_zero_slot_runtime(runtime)
-    runtime.pause(point);runtime.start_workers(1);runtime.await_barrier()
-    runtime.kill_worker();runtime.expire_lease(job);runtime.barrier=None
-    runtime.start_workers(2);revision=runtime.await_publication();runtime.stop_workers()
+    runtime.pause(point)
+    runtime.start_workers(1)
+    runtime.await_barrier()
     with runtime.repo.connect() as conn:
-        saved=conn.execute('SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s',(job,)).fetchone()
-        assert saved['status']=='completed' and saved['max_attempts']==saved['retry_count']==1
-        assert saved['lease_token']==2
-        assert conn.execute('SELECT count(*) AS n FROM canonical_article_rewrite_attempts').fetchone()['n']==0
-        assert conn.execute('SELECT count(*) AS n FROM canonical_article_revisions').fetchone()['n']==1
-        assert conn.execute('SELECT count(*) AS n FROM publication_events').fetchone()['n']==1
-    assert runtime.read_current()['canonical_revision_id']==revision
-    assert runtime.counters()=={'source':1,'asset':0,'model':0,'schedule':1}
+        candidate, = conn.execute("SELECT canonical_article_revision_id, status FROM canonical_article_revisions").fetchall()
+    assert candidate["status"] == ("validated" if point == "before_publication" else "building")
+    runtime.kill_worker()
+    runtime.expire_lease(job)
+    runtime.barrier = None
+    runtime.start_workers(2)
+    runtime.await_phase("needs_review")
+    runtime.stop_workers()
+    saved = assert_zero_slot_held_for_review(runtime, job)
+    assert saved["checkpoint"]["candidate_revision_id"] == str(candidate["canonical_article_revision_id"])
+    assert saved["max_attempts"] == saved["retry_count"] == 1
+    assert saved["lease_token"] == 2
 
 
 @pytest.mark.parametrize('mutation', ['metadata', 'extra_metadata', 'candidate', 'source_hash', 'source', 'attempt'])
@@ -2770,7 +2853,12 @@ def test_server_zero_slot_publication_rejects_tampering(runtime, mutation):
             conn.execute('UPDATE canonical_article_revisions SET normalized_source_document=%s,normalized_source_hash=%s WHERE canonical_article_revision_id=%s',(Jsonb(changed),digest_json(changed),candidate['canonical_article_revision_id']))
         else:
             conn.execute("INSERT INTO canonical_article_rewrite_attempts(rewrite_attempt_id,source_fetch_job_id,lease_token,attempt_number,provider,model,profile_version,prompt_hash,input_hash,status) VALUES (%s,%s,%s,1,'fixture','fixture',%s,%s,%s,'prepared')",(uuid4(),job,lease.token,'full-prose-auto-v1','0'*64,candidate['normalized_source_hash']))
-    with pytest.raises(ValueError):store.publish_article_revision(runtime.repo,lease,candidate['canonical_article_revision_id'])
+    # A quality hold is also a ValueError. Tampered evidence must fail its
+    # binding check before a valid zero-slot draft could reach that hold.
+    error = ("SOURCE_PRESERVING_BINDING_INVALID" if mutation in ("metadata", "extra_metadata", "candidate")
+             else "source preserving saved evidence binding mismatch")
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        store.publish_article_revision(runtime.repo, lease, candidate["canonical_article_revision_id"])
     assert runtime.read_current()['content_origin']=='source'
     with runtime.repo.connect() as conn:assert conn.execute('SELECT count(*) AS n FROM publication_events').fetchone()['n']==0
     assert runtime.model.calls==0

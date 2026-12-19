@@ -1,0 +1,96 @@
+"""Originality checks run after the independent technical validators."""
+from copy import deepcopy
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+import pytest
+
+from autodata_ingestion import procedure_rewrite_auto as auto
+from autodata_ingestion import workshop_quality as quality
+from autodata_ingestion.article_lifecycle_types import SOURCE_BOUND_REWRITE_PROFILE
+from test_procedure_rewrite_full import document
+
+
+def pair(shared=1, unformatted=1, total=10):
+    source = document(*(["Inspect the housing."] * total))
+    for block in source["blocks"][total - unformatted:]:
+        block.update(type="break")
+        del block["text"]
+    draft = deepcopy(source)
+    for block in draft["blocks"][shared:]:
+        if block["type"] == "paragraph":
+            block["text"] = "Check the housing."
+    return source, draft
+
+
+def test_thresholds_are_independent_and_inclusive():
+    source, draft = pair(shared=1, unformatted=0)
+    revision = uuid4()
+    report = quality.require_workshop_revision(source, draft, revision)
+    assert report["new_phrases"] == 9 and report["phrases"] == 10
+    assert report["formatted"] == 10 and report["revision_id"] == str(revision)
+    assert not report["below_minimum"]
+    boundary = quality.require_workshop_revision(*pair(shared=0, unformatted=1), revision)
+    assert boundary["formatted"] == 9 and boundary["blocks"] == 10
+    for shared, unformatted, code in [(1, 1, quality.WORDING_LOW), (0, 2, quality.LAYOUT_LOW)]:
+        with pytest.raises(quality.QualityHold, match=code) as caught:
+            quality.require_workshop_revision(*pair(shared, unformatted), revision)
+        assert caught.value.report["below_minimum"]
+        assert "housing" not in json.dumps(caught.value.report)
+
+
+def test_intro_padding_case_punctuation_and_moved_text_do_not_earn_credit():
+    source = document("Inspect the housing.", "Remove the cover.")
+    draft = document("REMOVE the cover, carefully.", "Inspect THE housing!")
+    draft["blocks"].insert(0, {"block_id": "full-prose:introduction:fixture", "type": "paragraph",
+                               "text": "New summary words " * 100})
+    report = quality.assess_workshop_revision(source, draft, uuid4())
+    assert report["new_phrases"] == 0 and report["phrases"] == 2
+    assert report["layout"] == ["summary", "reading", "reading"]
+    assert report["blocks"] == 2
+
+
+def test_short_commands_and_repeated_source_phrases_use_counts():
+    source = document("Inspect housing.", "Inspect housing.", "Inspect housing.")
+    draft = document("Inspect housing.", "Check housing.", "Check housing.")
+    report = quality.assess_workshop_revision(source, draft, uuid4())
+    assert (report["new_phrases"], report["phrases"]) == (2, 3)
+
+
+def test_nested_editable_text_counts_but_protected_warning_and_literals_do_not():
+    source = document("Never lift the vehicle by the axle.", "Grid")
+    source["blocks"][1].update(type="table", rows=[[
+        {"text": "", "blocks": [{"type": "ordered_list", "block_id": "nested",
+                                 "source_order": 1, "evidence_ids": ["nested-fixture"],
+                                 "items": ["Remove the 2 clips holding the cable."]}]}
+    ]])
+    draft = deepcopy(source)
+    draft["blocks"][1]["rows"][0][0]["blocks"][0]["items"][0] = "Take off the 2 clips that hold the cable."
+    report = quality.require_workshop_revision(source, draft, uuid4())
+    assert report["new_phrases"] == report["phrases"] == 3
+    assert report["layout"] == ["reading", "grid"]
+    assert draft["blocks"][0] == source["blocks"][0]
+
+
+def test_unmeasurable_words_and_unmatched_blocks_cannot_be_published():
+    source = document("Service data")
+    source["blocks"][0]["type"] = "heading"
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_UNSCORABLE) as caught:
+        quality.require_workshop_revision(source, source, uuid4())
+    assert caught.value.report["phrases"] == 0
+    with pytest.raises(ValueError, match="REWRITE_PROTECTED_MUTATION"):
+        quality.require_workshop_revision(source, document(), uuid4())
+
+
+@pytest.mark.parametrize("profile", [auto.PROFILE, SOURCE_BOUND_REWRITE_PROFILE])
+def test_new_prose_guidance_preserves_saved_prompt_identity(profile):
+    source = document("Inspect the housing.")
+    base = auto._base_auto_prompt(source, context={}, profile_version=profile, include_unique_tokens=True)
+    previous = auto._with_workshop_style(base)
+    current = auto.build_auto_prompt(source, context={}, profile_version=profile, include_unique_tokens=True)
+    assert "90%" in current and current != previous
+    for text in (base, previous, current):
+        assert auto._auto_prompt_version(
+            source, context={}, prompt_hash=sha256(text.encode()).hexdigest(), profile_version=profile,
+        ) == json.loads(base)["prompt_version"]

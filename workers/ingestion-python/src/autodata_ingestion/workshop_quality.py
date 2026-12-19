@@ -1,0 +1,112 @@
+"""Score editable wording and compile the Workshop reader's block layout.
+
+The normalized source and the validated draft stay immutable. Published
+layouts are bound to a specific revision, separate from the model's reply.
+"""
+from collections import Counter
+import json
+import unicodedata
+
+from . import procedure_rewrite_auto as auto
+from . import procedure_rewrite_full as full
+
+MIN_PERCENT = 90
+WORDING_LOW = "REWRITE_WORDING_BELOW_90"
+LAYOUT_LOW = "REWRITE_LAYOUT_BELOW_90"
+WORDING_UNSCORABLE = "REWRITE_WORDING_UNSCORABLE"
+
+
+class QualityHold(ValueError):
+    def __init__(self, code, report):
+        super().__init__(code)
+        self.report = report
+
+
+def _words(text):
+    return auto._ordinary_prose_words(unicodedata.normalize("NFKC", text))
+
+
+def _phrases(words, size):
+    return (tuple(words[i:i + size]) for i in range(len(words) - size + 1))
+
+
+def _wording(source, restored):
+    # Derive protected safety and label paths from the source alone. A model
+    # cannot opt out of comparison by declaring its own retentions.
+    slots = json.loads(auto._encode_automatic_prompt(source, context={}))["slots"]
+    originals, drafts = Counter(), Counter()
+    total = 0
+    for slot in slots:
+        if slot["required_action"] == "retain":
+            continue
+        original = _words(slot["text"])
+        if not original:
+            continue
+        draft = _words(full._get(restored, slot["path"]))
+        if not draft:
+            raise ValueError("REWRITE_SLOT_MISMATCH")
+        # Short commands use the longest available phrase. Never cross a
+        # step boundary or give extra credit for padding a single passage.
+        size = min(3, len(original), len(draft))
+        originals.update(_phrases(original, size))
+        drafts.update(_phrases(draft, size))
+        total += min(len(original), len(draft)) - size + 1
+    # Pool matches to catch text moved between steps. Repeated phrases
+    # can match at most as many times as they occur on both sides.
+    copied = (originals & drafts).total()
+    return max(0, total - copied), total
+
+
+def _layout(block):
+    # Only credit visible content with a dedicated Workshop treatment.
+    kind = block["type"]
+    if kind == "image":
+        return "diagram" if block.get("status") == "available" else ""
+    if kind == "table":
+        return "grid" if any(block.get("rows", [])) else ""
+    if kind in ("ordered_list", "unordered_list"):
+        if not block.get("items"):
+            return ""
+        return "sequence" if kind == "ordered_list" else "checklist"
+    if not block.get("text", "").strip():
+        return ""
+    return {
+        "heading": "section", "paragraph": "reading", "callout": "notice",
+        "link": "reference", "step": "instruction",
+    }.get(kind, "")
+
+
+def assess_workshop_revision(source, candidate, revision_id):
+    blocks = candidate["blocks"]
+    original = source["blocks"]
+    # Full-prose profiles prepend a server-owned summary. Legacy technical
+    # profiles keep the same offsets. Neither score counts the summary.
+    intro = len(blocks) == len(original) + 1 and blocks[0]["block_id"].startswith("full-prose:introduction:")
+    body = blocks[1:] if intro else blocks
+    if len(original) != len(body) or any(
+        left["block_id"] != right["block_id"] or left["type"] != right["type"]
+        for left, right in zip(original, body)
+    ):
+        raise ValueError("REWRITE_PROTECTED_MUTATION")
+    changed, phrases = _wording(source, {"blocks": body})
+    roles = [_layout(block) for block in body]
+    formatted = sum(bool(role) for role in roles)
+    return {
+        "version": 1, "revision_id": str(revision_id), "minimum": MIN_PERCENT,
+        "new_phrases": changed, "phrases": phrases,
+        "formatted": formatted, "blocks": len(body),
+        "below_minimum": changed * 100 < MIN_PERCENT * phrases or formatted * 100 < MIN_PERCENT * len(body),
+        "layout": (["summary"] if intro else []) + roles,
+    }
+
+
+def require_workshop_revision(source, candidate, revision_id):
+    report = assess_workshop_revision(source, candidate, revision_id)
+    # A diagram or protected reference cannot establish wording originality.
+    if not report["phrases"]:
+        raise QualityHold(WORDING_UNSCORABLE, report)
+    if report["new_phrases"] * 100 < MIN_PERCENT * report["phrases"]:
+        raise QualityHold(WORDING_LOW, report)
+    if not report["blocks"] or report["formatted"] * 100 < MIN_PERCENT * report["blocks"]:
+        raise QualityHold(LAYOUT_LOW, report)
+    return report

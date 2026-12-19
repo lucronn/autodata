@@ -13,6 +13,7 @@ import {
 
 const {
   articlePresentation,
+  workshopRole,
   articleSearchParams,
   displayArticleTitle,
   configurationLabel,
@@ -1882,6 +1883,7 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
   const { caption, figure_layout: layout } = reference || {};
   const alt = illustrationLabel(reference?.alt);
   const figure = element("figure");
+  if (reference?.[workshopRole] === "diagram") figure.dataset.layout = "diagram";
   const url = localImageURL(image?.url, location.origin, { authMode: session.state.mode }),
     id = assetID(image);
   const available = Boolean(url && id);
@@ -2320,6 +2322,10 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
   for (const block of blocks || []) {
     if (!block || typeof block !== "object") continue;
     const type = block.type;
+    const append = (node, role = block[workshopRole]) => {
+      if (block[workshopRole]) node.dataset.layout = role;
+      parent.append(node);
+    };
     if (type !== "ordered_list" && type !== "image") nextStep = 1;
     if (type === "heading" || type === "paragraph" || type === "link") {
       if (type === "heading" ||
@@ -2332,8 +2338,11 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
           heading.setAttribute("role", "heading");
           heading.setAttribute("aria-level", String(level));
         }
-        parent.append(heading);
-      } else parent.append(articleParagraph(block, g));
+        append(heading, "section");
+      } else {
+        const paragraph = articleParagraph(block, g);
+        append(paragraph, paragraph.className === "notice" ? "notice" : block[workshopRole]);
+      }
       for (const ref of block.images || [])
         addReference(parent, ref, false);
     } else if (type === "callout") {
@@ -2359,7 +2368,7 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
         aside.append(element("strong", scheduleDetail ? caption + " " : caption));
       }
       aside.append(content);
-      parent.append(aside);
+      append(aside, "notice");
     } else if (type === "image")
       addReference(parent, block);
     else if (type === "step") {
@@ -2371,7 +2380,7 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
       for (const text of block.instructions || [])
         section.append(articleParagraph({ text }, g));
       for (const ref of block.images || []) addReference(section, ref);
-      parent.append(section);
+      append(section);
     } else if (type === "ordered_list" || type === "unordered_list") {
       const ordered = type === "ordered_list";
       const list = element(ordered ? "ol" : "ul");
@@ -2386,7 +2395,7 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
         renderInline(li, item, "p");
         list.append(li);
       }
-      parent.append(list);
+      append(list);
       for (const ref of block.images || []) addReference(parent, ref);
     } else if (type === "table") {
       const table = element("table", undefined, "article-table");
@@ -2442,8 +2451,13 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
       }
       table.append(body);
       const wrap = element("div", undefined, "table-scroll");
+      if (block[workshopRole]) {
+        wrap.tabIndex = 0;
+        wrap.setAttribute("role", "region");
+        wrap.setAttribute("aria-label", block.label || block.caption || "Article table");
+      }
       wrap.append(table);
-      parent.append(wrap);
+      append(wrap);
       for (const ref of block.images || []) {
         if (cellImageIDs.has(assetID(find(ref)))) continue;
         if (missingSourceImage(ref) &&

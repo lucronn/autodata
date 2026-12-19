@@ -177,3 +177,27 @@ func TestWorkshopAdminComparisonEscapesArticleContent(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkshopRevisionLayoutAndPrivateScores(t *testing.T) {
+	doc := &CatalogDocument{Blocks: []CatalogDocumentBlock{
+		{Type: "paragraph"}, {Type: "ordered_list"},
+	}}
+	for _, roles := range [][]string{{"reading"}, {"instruction", "sequence"}, {"reading", "private"}} {
+		doc.applyWorkshopLayout(roles)
+		if doc.WorkshopLayout != nil {
+			t.Fatal("unbound layout applied")
+		}
+	}
+	raw := []byte(`{"version":1,"minimum":90,"revision_id":"private","new_phrases":9,"phrases":10,"formatted":1,"blocks":1,"layout":["summary","sequence"]}`)
+	score := readWorkshopQuality(raw, doc)
+	if score == nil || score.NewPhrases != 9 || len(doc.WorkshopLayout) != 2 || doc.WorkshopLayout[1] != "sequence" {
+		t.Fatal("missing published report")
+	}
+	if held := readWorkshopQuality(raw, nil); held == nil || held.Layout != nil {
+		t.Fatal("a held draft must expose only measurements")
+	}
+	supplied := []byte(`{"workshop_layout":["reading"],"blocks":[{"type":"paragraph","text":"Example."}]}`)
+	if source := projectCatalogDocument(supplied, catalogArticleLinkProjection{}); source == nil || source.WorkshopLayout != nil {
+		t.Fatal("a supplier document supplied its own Workshop layout")
+	}
+}

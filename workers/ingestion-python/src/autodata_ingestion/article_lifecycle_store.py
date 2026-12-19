@@ -2011,12 +2011,18 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
         require_required_procedure_actions(source, document, rewritten_paths=rewritten_paths)
         require_component_installation_modality(source, document, rewritten_paths=rewritten_paths)
         require_authored_procedure_scope(source, document, rewritten_paths=rewritten_paths)
+    from .workshop_quality import require_workshop_revision
+
+    quality = require_workshop_revision(row["normalized_source_document"], row["canonical_document"], revision_id)
     cur.execute("UPDATE canonical_article_revisions SET status='published',published_at=clock_timestamp() WHERE canonical_article_revision_id=%s",(revision_id,))
     if hooks is not None:hooks("inside_publication")
     cur.execute("""UPDATE canonical_articles SET current_source_revision_id=%s,
         current_canonical_revision_id=%s,updated_at=clock_timestamp() WHERE canonical_article_id=%s""",
         (job["source_revision_id"], revision_id, lease.canonical_article_id))
-    cur.execute("UPDATE source_fetch_jobs SET status='completed',phase='completed',retryable=false,error_code=NULL,next_attempt_at=NULL,lease_owner=NULL,lease_expires_at=NULL,heartbeat_at=NULL,updated_at=clock_timestamp() WHERE source_fetch_job_id=%s",(lease.job_id,))
+    cur.execute("""UPDATE source_fetch_jobs SET status='completed',phase='completed',retryable=false,
+        checkpoint=checkpoint||%s,error_code=NULL,next_attempt_at=NULL,lease_owner=NULL,
+        lease_expires_at=NULL,heartbeat_at=NULL,updated_at=clock_timestamp() WHERE source_fetch_job_id=%s""",
+        (Jsonb({"workshop_quality": quality}), lease.job_id))
     cur.execute("""INSERT INTO publication_events(publication_event_id,event_type,event_version,canonical_article_id,canonical_article_revision_id,correlation_id,idempotency_key,payload,producer)
         VALUES (%s,'catalog.article.published',1,%s,%s,%s,%s,%s,'ingestion-worker') ON CONFLICT(idempotency_key) DO NOTHING""",
         (uuid4(),lease.canonical_article_id,revision_id,job["correlation_id"],"catalog.article.published:"+job["transformation_key"],Jsonb({"source_revision_id":str(job["source_revision_id"]),"review_status":"APPROVED" if job["rewrite_profile_version"] == "full-prose-review-v1" else "UNREVIEWED"})))

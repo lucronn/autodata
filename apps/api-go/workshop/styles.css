@@ -1267,6 +1267,111 @@ select:enabled:hover, .search-label input:hover {
   margin-top: 16px;
 }
 
+/* Workshop reading layout. Keep headings, lists and figures as direct
+   children so section navigation, list numbering and print stay native. */
+@media screen {
+  .article-content > [data-layout=summary] {
+    max-width: 52ch;
+    font-size: 1.16em;
+    font-weight: 500;
+    line-height: 1.5;
+    text-wrap: pretty;
+  }
+  .article-content > [data-layout=section] {
+    display: flex;
+    align-items: center;
+    gap: .65em;
+    color: var(--blue);
+  }
+  .article-content > h3.article-heading[data-layout=section]:not(:first-child) {
+    border: 0;
+    padding-block-start: 0;
+  }
+  .article-content > [data-layout=section]::after {
+    content: "";
+    flex: 1 0 1em;
+    border-block-start: 2px solid var(--rule);
+  }
+  .article-content > [data-layout=reading] {
+    max-width: 56ch;
+    font-size: 1.04em;
+    line-height: 1.72;
+    text-wrap: pretty;
+    margin-bottom: .8em;
+  }
+  .article-content > [data-layout=reference] {
+    background: var(--subtle);
+    border-inline-start: 3px solid var(--blue);
+    padding-inline: 1em;
+    line-height: 1.5;
+    font-weight: 600;
+  }
+  .article-content > [data-layout=reference] > a,
+  .article-content > [data-layout=reference]:not(:has(a)) {
+    display: block;
+    padding-block: .65em;
+  }
+  .article-content > [data-layout=instruction],
+  .article-content > [data-layout=sequence] > li {
+    padding-block-end: .85em;
+    border-block-end: 1px solid var(--rule);
+    margin-block-end: 1em;
+  }
+  .article-content > [data-layout=instruction] > :last-child {
+    margin-bottom: 0;
+  }
+  .article-content > [data-layout=instruction] .step-number,
+  .article-content > ol[data-layout=sequence]:not(:has(> li[value])) > li::before {
+    color: white;
+    background: var(--blue);
+    border-radius: .35em;
+  }
+  .article-content > [data-layout=checklist] {
+    list-style: square;
+    padding-inline-start: 1.8em;
+    padding-inline-end: .85em;
+    background: var(--subtle);
+  }
+  .article-content > [data-layout=checklist] > li {
+    margin: 0;
+    padding-block: .55em;
+  }
+  .article-content > [data-layout=checklist] > li + li {
+    border-block-start: 1px solid var(--rule);
+  }
+  .article-content > [data-layout=notice]:not(.schedule-detail):not(:has(> strong:only-child)) {
+    border: 0;
+    border-block-start: 3px solid var(--blue);
+    border-radius: 0;
+  }
+  .article-content > [data-layout=notice][data-safety]:not(.schedule-detail):not(:has(> strong:only-child)) {
+    border-color: #bd5507;
+  }
+  .article-content > figure[data-layout=diagram][data-asset-id] {
+    border-radius: 0;
+    background: var(--ink);
+  }
+  .article-content > [data-layout=diagram][data-asset-id] :is(figcaption, .figure-size) {
+    color: white;
+  }
+  .article-content > [data-layout=diagram] .figure-size:focus-visible {
+    outline: 2px solid white;
+    outline-offset: -4px;
+  }
+  .article-content > [data-layout=grid] > table > thead > tr > th {
+    background: var(--ink);
+    color: white;
+    overflow-wrap: break-word;
+  }
+  .article-content > [data-layout=grid] > table > thead > tr > th > span a {
+    color: inherit;
+  }
+  .article-content > [data-layout=grid] > table > tbody > tr > :first-child {
+    font-weight: 600;
+    background: var(--selection);
+  }
+}
+
 footer {
   border-top: 1px solid var(--rule);
   display: flex;

@@ -2571,6 +2571,12 @@ components:
         normalization_version:
           enum:
           - ordered-article-v1
+        workshop_layout:
+          type: array
+          description: Workshop presentation roles in top-level block order. An empty role preserves the default layout.
+          items:
+            type: string
+            enum: ['', summary, section, reading, instruction, notice, sequence, checklist, reference, grid, diagram]
         blocks:
           type: array
           minItems: 1

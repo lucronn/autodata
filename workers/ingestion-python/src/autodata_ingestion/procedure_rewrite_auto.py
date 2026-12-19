@@ -2195,7 +2195,7 @@ def _base_auto_prompt(document, *, context, profile_version, include_unique_toke
     )
 
 
-def _with_workshop_style(prompt):
+def _with_workshop_style(prompt, *, originality=False):
     """Apply editorial guidance only when it fits alongside all source constraints."""
     payload = json.loads(prompt)
     if not payload["slots"]:
@@ -2211,8 +2211,18 @@ def _with_workshop_style(prompt):
         "Keep the source's tool wording and fastener name when a size is missing. Never guess a socket "
         "size, torque or other specification. Copy required_text and retained passages exactly.",
     ])
+    if originality:
+        payload["rules"].append(
+            "Rewrite editable prose from the facts. At least 90% of consecutive three-word phrases "
+            "must differ from the source across the article. Shorter instructions use the whole phrase. "
+            "Rebuild the sentence structure while keeping the order of actions. Extra introductions, "
+            "padding, punctuation and capitalization do not count. Preserve all safety wording, part names, "
+            "technical literals and required text even when that limits rephrasing. Workshop formats the layout."
+        )
     styled = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return styled if len(styled.encode("utf-8")) <= _MAX_PROMPT_BYTES else prompt
+    if len(styled.encode("utf-8")) <= _MAX_PROMPT_BYTES:
+        return styled
+    return _with_workshop_style(prompt) if originality else prompt
 
 
 def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
@@ -2220,7 +2230,7 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
         document, context=context, profile_version=profile_version, include_unique_tokens=include_unique_tokens,
     )
     # Historical callers reproduce saved attempts without the current drafting guidance.
-    return _with_workshop_style(prompt) if include_unique_tokens else prompt
+    return _with_workshop_style(prompt, originality=True) if include_unique_tokens else prompt
 
 
 def _build_source_bound_prompt(
@@ -2549,9 +2559,10 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
         return None
     base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     current_version = json.loads(base)["prompt_version"]
-    # Both editorial variants use the same source-bound validation grammar.
+    # Historical editorial variants share the source-bound validation grammar.
     if prompt_hash in (
         sha256(base.encode()).hexdigest(),
+        sha256(_with_workshop_style(base, originality=True).encode()).hexdigest(),
         sha256(_with_workshop_style(base).encode()).hexdigest(),
     ):
         return current_version
