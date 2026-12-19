@@ -2239,13 +2239,16 @@ function figureTargets(content) {
   const figures = content.querySelectorAll("figure");
   for (const [index, figure] of figures.entries()) {
     const img = figure.querySelector("img");
-    const caption = figure.querySelector("figcaption");
+    let caption = figure.querySelector("figcaption");
     const labels = new Set([figureLabel(caption?.textContent), figureLabel(img?.alt)].filter(Boolean));
     // PDF captions can be separate paragraphs immediately before their page.
     const previous = figure.previousElementSibling;
     if (!labels.size && /^Figure from page \d+$/i.test(img?.alt) && previous?.matches("p")) {
       const label = figureLabel(previous.textContent, true);
-      if (label) labels.add(label);
+      if (label) {
+        labels.add(label);
+        caption = previous;
+      }
     }
     for (const label of labels) {
       if (!img || labels.size > 1 || targets.has(label)) {
@@ -2281,7 +2284,7 @@ function linkFigureReferences(content, g) {
     figure.tabIndex = -1;
     if (!numbered) {
       target.shortLabel = "Fig. " + (++number);
-      if (caption && figureLabel(caption.textContent))
+      if (caption?.tagName === "FIGCAPTION" && figureLabel(caption.textContent))
         caption.textContent = caption.textContent.replace(figureMention, target.shortLabel);
       if (figureLabel(img.alt)) img.alt = img.alt.replace(figureMention, target.shortLabel);
     }
@@ -2359,7 +2362,7 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
   activeFigurePreview?.close();
   const box = element(modal ? "dialog" : "div", undefined, "figure-preview");
   const header = element("div", undefined, "figure-preview-header");
-  const title = caption?.textContent || link.textContent;
+  const title = figureLabel(caption?.textContent) ? caption.textContent : link.textContent;
   header.append(element("span", title));
   const body = element("div", pendingSourceImageText, "figure-preview-body");
   box.append(header, body);
