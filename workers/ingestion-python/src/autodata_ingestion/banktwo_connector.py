@@ -6,12 +6,12 @@ from hashlib import sha256
 from html import unescape
 from html.parser import HTMLParser
 from itertools import accumulate, pairwise
-import json
 import re
 import os
 from typing import Any, Mapping
 
 from .article_document import ConnectorArticleLink, ConnectorBankoneGraphic, ConnectorDocumentEmbed, list_number
+from .figure_references import bankone_graphic_locator
 from .source_connector_client import (
     DEFAULT_BANK_BASE_URLS,
     SourceConnectorClient,
@@ -1012,8 +1012,7 @@ class ArticleParser(HTMLParser):
             lazy_ref = None
             if tag == "mtr-image":
                 # Bankone's source connector hashes the graphic kind and ID in its asset locator.
-                locator_input = json.dumps({"kind": "graphic", "id": attrs["id"]}, separators=(",", ":"))
-                locator = "bankone:asset:" + sha256(locator_input.encode()).hexdigest()[:24]
+                locator = bankone_graphic_locator(attrs["id"])
                 image = ConnectorBankoneGraphic(locator, attrs.get("alt") or "")
                 src = ref = ""
                 self.bankone_html_flow = True

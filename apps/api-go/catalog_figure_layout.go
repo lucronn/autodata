@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -78,4 +80,58 @@ func parseCatalogFigureLayout(value any) *CatalogFigureLayout {
 		result.Labels = append(result.Labels, placement)
 	}
 	return result
+}
+
+// The current view already checks the body and its retained resources for
+// withdrawal. Only expand source images for bodies with verified labels.
+const workshopFigureLabelsSQL = `(
+	SELECT (
+		SELECT jsonb_agg(jsonb_build_object(
+			'image_id',image->'image_id','asset_id',image->'asset_id','id',image->'id',
+			'storage_key',asset.object_key,'caption',body.metadata->'workshop_figure_labels'->asset.content_sha256::text))
+		FROM jsonb_array_elements(sr.source_images) image
+		JOIN source_artifacts asset ON asset.content_sha256=(image->>'content_sha256')::bpchar
+			AND asset.object_key=image->>'storage_key' AND asset.extraction_status<>'quarantined'
+		JOIN source_snapshots snap ON snap.source_snapshot_id=asset.source_snapshot_id
+			AND snap.content_sha256=asset.content_sha256 AND snap.object_key=asset.object_key AND snap.takedown_status='active'
+		WHERE image->>'status' IN ('available','localized')
+			AND right(asset.object_key,64)=asset.content_sha256::text
+			AND body.metadata->'workshop_figure_labels' ? asset.content_sha256::text
+	)
+	FROM source_artifacts body
+	JOIN canonical_article_source_revisions sr ON sr.body_source_snapshot_id=body.source_snapshot_id
+	WHERE sr.source_revision_id=view_row.source_revision_id AND sr.canonical_article_id=a.canonical_article_id
+		AND body.source_snapshot_id=view_row.source_snapshot_id AND body.content_sha256=view_row.source_content_sha256
+		AND body.extraction_status<>'quarantined' AND jsonb_typeof(body.metadata->'workshop_figure_labels')='object'
+)`
+
+var workshopFigureLabel = regexp.MustCompile(`^([0-9]{1,5}[A-Za-z]?|[A-Z]{2}[0-9]{2}[A-Z]{3}[0-9]{9})$`)
+
+func applyWorkshopFigureLabels(images []CatalogImage, raw []byte) {
+	var bindings []CatalogImage
+	if len(raw) == 0 || json.Unmarshal(raw, &bindings) != nil {
+		return
+	}
+	labels := make(map[paidCatalogAssetKey]string)
+	counts := make(map[string]int)
+	for _, binding := range bindings {
+		key := paidCatalogAssetKey{paidCatalogImageAssetID(binding), binding.StorageKey}
+		if !paidCatalogAssetPattern.MatchString(key.assetID) || !localCatalogImageKeyPattern.MatchString(key.objectKey) ||
+			!workshopFigureLabel.MatchString(binding.Caption) {
+			continue
+		}
+		counts[strings.ToUpper(binding.Caption)]++
+		if _, duplicate := labels[key]; duplicate {
+			labels[key] = ""
+		} else {
+			labels[key] = binding.Caption
+		}
+	}
+	for i := range images {
+		image := &images[i]
+		label := labels[paidCatalogAssetKey{paidCatalogImageAssetID(*image), image.StorageKey}]
+		if image.Caption == "" && image.Status != "unavailable" && counts[strings.ToUpper(label)] == 1 {
+			image.Caption = "Fig. " + label
+		}
+	}
 }
