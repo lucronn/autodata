@@ -124,6 +124,7 @@ func (step CatalogStep) MarshalJSON() ([]byte, error) {
 }
 
 type CatalogDocument struct {
+	WorkshopLayout       []string               `json:"workshop_layout,omitempty"`
 	SchemaVersion        int                    `json:"schema_version"`
 	NormalizationVersion string                 `json:"normalization_version"`
 	Blocks               []CatalogDocumentBlock `json:"blocks"`

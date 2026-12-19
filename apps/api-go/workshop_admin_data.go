@@ -23,7 +23,7 @@ func (s *Server) workshopAdminData(ctx context.Context, section string, q url.Va
 		statuses = []string{"indexed", "empty", "failed", "captured"}
 	case "articles":
 		query = adminArticlesSQL
-		statuses = []string{"indexed", "captured", "published"}
+		statuses = []string{"indexed", "captured", "published", "below_target", "unscored"}
 	case "jobs":
 		query = adminJobsSQL
 		statuses = []string{"attention", "active", "completed", "dead_letter", "needs_review", "failed", "history"}
@@ -250,7 +250,13 @@ matches AS (
       AND ($3='' OR a.vehicle_configuration_id=nullif($3,'')::uuid)
       AND ($4='' OR ($4='published' AND a.current_canonical_revision_id IS NOT NULL)
           OR ($4='captured' AND a.current_source_revision_id IS NOT NULL AND a.current_canonical_revision_id IS NULL)
-          OR ($4='indexed' AND a.current_source_revision_id IS NULL))
+          OR ($4='indexed' AND a.current_source_revision_id IS NULL)
+          OR ($4 IN ('below_target','unscored') AND a.current_canonical_revision_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM source_fetch_jobs j WHERE j.source_fetch_job_id=a.current_job_id
+                AND j.canonical_article_id=a.canonical_article_id AND j.source_revision_id=a.current_source_revision_id
+                AND j.checkpoint #>> '{workshop_quality,revision_id}'=a.current_canonical_revision_id::text
+                AND (($4='below_target' AND j.checkpoint #>> '{workshop_quality,below_minimum}'='true')
+                  OR ($4='unscored' AND j.checkpoint #>> '{workshop_quality,phrases}'='0')))))
       AND (cardinality($1::text[])=0 OR
            concat_ws(' ', coalesce(l.label,concat_ws(' ',v.model_year,v.make,v.model)),a.title) ILIKE ALL ($1))
 ), page AS (

@@ -386,6 +386,27 @@ function guideParagraph(block) {
   return block;
 }
 
+// Mark copies before filtering and regrouping. A symbol follows object spreads
+// without becoming a source field in the table recognizers or serialized data.
+export const workshopRole = Symbol('Workshop layout');
+const blockRoles = new Map([
+  ['heading', 'section'], ['paragraph', 'reading'], ['link', 'reference'],
+  ['step', 'instruction'], ['ordered_list', 'sequence'], ['unordered_list', 'checklist'],
+  ['callout', 'notice'], ['image', 'diagram'], ['table', 'grid'],
+]);
+
+function workshopBlocks(document) {
+  const { blocks, workshop_layout: roles } = document ?? {};
+  if (!Array.isArray(blocks)) return [];
+  if (!Array.isArray(roles) || roles.length !== blocks.length) return blocks;
+  return blocks.map((block, index) => {
+    const role = roles[index];
+    if (role && (role === blockRoles.get(block?.type) || role === 'summary' && block?.type === 'paragraph'))
+      return { ...block, [workshopRole]: role };
+    return block;
+  });
+}
+
 function procedureLayout(blocks) {
   const result = [];
   for (let i = 0; i < blocks.length; i++) {
@@ -397,14 +418,22 @@ function procedureLayout(blocks) {
         step.items[0].blocks.push(...detail);
         i++;
       }
+      if (block[workshopRole]) step[workshopRole] = 'sequence';
       result.push(step);
     } else if (block?.type === 'ordered_list' && Array.isArray(block.items)) {
       result.push({ ...block, items: block.items.map(separateStepNote) });
     } else if (layoutRows(block)?.length === 1 && block.rows[0].length === 1 && stepTitle(blocks[i + 1])) {
-      result.push(...procedureDetail(block));
+      for (const part of procedureDetail(block)) {
+        const role = block[workshopRole] && blockRoles.get(part?.type);
+        result.push(role ? { ...part, [workshopRole]: role } : part);
+      }
     } else if (plainParagraph(block)) {
       result.push(guideParagraph(block));
-    } else result.push(modelYearRange(block) ?? block);
+    } else {
+      const years = modelYearRange(block);
+      if (years && block[workshopRole]) years[workshopRole] = 'reading';
+      result.push(years ?? block);
+    }
   }
   return result;
 }
@@ -578,7 +607,7 @@ function serviceScheduleBlocks(blocks) {
 
 export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
-  const document = Array.isArray(article.document?.blocks) ? article.document.blocks : [];
+  const document = workshopBlocks(article.document);
   const visible = readerBlocks(document, article.title);
   const procedure = !article.service_schedule && (article.content_origin === 'canonical' ||
     document[0]?.block_id?.startsWith('full-prose:introduction:'));

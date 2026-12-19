@@ -5,7 +5,7 @@ import { runInNewContext as runVM } from 'node:vm';
 import { NavigationGeneration, awaitingArticleRewrite, processingArticle, readableArticle, readyReprojectedSource } from './workshop/article-read.mjs';
 import { pollOrder, purchaseConfiguration, quoteConfigurationLabel, readOrder, resumableCheckoutURL, sameScope, uuid, validQuote, validScope, validLibrary } from './workshop/commerce.mjs';
 import { articlePresentation, articleSearchParams, displayArticleTitle, CatalogRequestError, configurationLabel, DEFAULT_COLLECTION_POLL_INTERVAL_MS, delay, filterArticles, legacyArticleBlocks, localImageURL, prioritizeReadableTitle, readCollection, requestArticleJSON, requestInitialYears, requestJSON, requestStoredSelector, selectedIndexSessionPreference, selectorLabel, startSavedSelectorReads, trimArticleSearch, vehicleSelectorPath } from './workshop/catalog.mjs';
-import { loadModelVariants, matchesRetainedReaderSession, retainedReaderBodyComplete } from './workshop/catalog.mjs';
+import { loadModelVariants, matchesRetainedReaderSession, retainedReaderBodyComplete, workshopRole } from './workshop/catalog.mjs';
 import { LOAD_STAGES, loadingProgress } from './workshop/progress.mjs';
 
 const paidPagePreferences = 'workshop-index-pages, workshop-index-live-pages';
@@ -7469,7 +7469,7 @@ function articleMediaHarness(overrides = {}) {
   const navigation = new NavigationGeneration(), searchNavigation = new NavigationGeneration(), g = navigation.next();
   const shows = [], statuses = [];
   const context = {
-    URL, URLSearchParams, AbortController, AbortSignal, Event, uuid, articlePresentation, configurationLabel, localImageURL,
+    URL, URLSearchParams, AbortController, AbortSignal, Event, uuid, articlePresentation, workshopRole, configurationLabel, localImageURL,
     awaitingArticleRewrite, processingArticle, readableArticle, readyReprojectedSource,
     session: { state: { mode: null } }, sessionRequest: null,
     document: { body, title: '', createElement: tag => new ArticleMediaNode(tag),
@@ -7508,6 +7508,57 @@ function articleMediaHarness(overrides = {}) {
     content(article) { const parent = new ArticleMediaNode('div'); body.append(parent); context.renderContent(parent, article, g); return parent; },
   };
 }
+
+test('Workshop layout follows the visible blocks through filtering and procedure conversions', () => {
+  const blocks = [
+    { type: 'heading', text: 'Pump service' },
+    { type: 'paragraph', text: 'Keep the connector dry during this repair.' },
+    { type: 'paragraph', text: 'Installation procedure' },
+    { type: 'paragraph', text: 'Work on a level surface.' },
+    { type: 'table', rows: [['4.', 'Front Cover - Install']] },
+    { type: 'table', rows: [[{ text: '', images: [{ asset_id: 'cover' }] }, '']] },
+    { type: 'paragraph', text: 'Warning: Switch off the ignition.' },
+    { type: 'heading', text: 'Inspection' },
+    { type: 'step', number: 5, text: 'Check the clearance.' },
+    { type: 'ordered_list', start: 6, items: ['Fit the cover.', { number: 9, text: 'Check the seal.' }] },
+    { type: 'unordered_list', items: ['Seal', 'Cover'] },
+    { type: 'callout', label: 'Caution', text: 'Keep the pump dry.' },
+    { type: 'image', asset_id: 'cover', caption: 'Bolt locations' },
+    { type: 'table', label: 'Fasteners', rows: [['Cover', '15 N·m']] },
+    { type: 'link', text: 'Pump removal' },
+    { type: 'paragraph', text: 'Unstyled text' },
+  ];
+  const roles = ['section', 'summary', 'reading', 'reading', 'grid', 'grid', 'reading', 'section', 'instruction',
+    'sequence', 'checklist', 'notice', 'diagram', 'grid', 'reference', ''];
+  const article = mediaArticle(blocks, [{ id: 'cover', url: mediaURL('cover') }], { content_origin: 'canonical' });
+  const legacy = articleMediaHarness().render(article);
+  article.document.workshop_layout = roles;
+  const original = structuredClone(article);
+  const reader = articleMediaHarness();
+  const content = reader.render(article);
+  assert.deepEqual(content.children.map(node => node.dataset.layout),
+    ['summary', 'section', 'reading', 'sequence', 'notice', 'section', 'instruction', 'sequence',
+      'checklist', 'notice', 'diagram', 'grid', 'reference', undefined]);
+  assert.deepEqual(content.children.map(node => node.textContent), legacy.children.map(node => node.textContent));
+  assert.equal(reader.nodes.get('reader-sections').hidden, false);
+  assert.equal(content.children[3].getAttribute('start'), '4');
+  assert.equal(content.children[4].dataset.safety, '');
+  assert.equal(content.children[7].children[1].getAttribute('value'), '9');
+  assert.equal(content.children[9].dataset.safety, '');
+  assert.equal(content.children[11].getAttribute('aria-label'), 'Fasteners');
+  assert.deepEqual(mediaIDs(content), ['cover', 'cover']);
+  assert.deepEqual(article, original);
+});
+
+test('Workshop layout ignores incomplete, incompatible and unrecognized roles', () => {
+  const article = mediaArticle([{ type: 'paragraph', text: 'Check the seal.' }, { type: 'heading', text: 'Refitting' }]);
+  for (const roles of [undefined, ['reading'], ['notice', '<script>'], ['section', 'reading'], 'reading']) {
+    article.document.workshop_layout = roles;
+    const content = articleMediaHarness().render(article);
+    assert.deepEqual(content.children.map(node => node.dataset.layout), [undefined, undefined]);
+    assert.equal(content.textContent, 'Check the seal.Refitting');
+  }
+});
 
 test('reader removes introductory duplicates without dropping technical content or illustrations', () => {
   const title = 'Cover inspection';

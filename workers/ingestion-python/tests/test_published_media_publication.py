@@ -25,8 +25,11 @@ class FixtureModel:
     def complete_json(self, prompt):
         self.calls += 1
         paraphrases = {
+            "Remove the cover.": "Take off the cover.",
+            "Inspect the cover.": "Check the cover.",
             "Remove the pump.": "Take off the pump.",
             "Install the replacement.": "Fit the replacement unit.",
+            "Install the cover.": "Fit the cover.",
         }
         return {
             "introduction": "This procedure describes pump removal and replacement.",
@@ -109,23 +112,50 @@ def _preview(runtime, original, tmp_path, capsys):
     return destination, manifest
 
 
-@pytest.mark.parametrize(("provider", "profile", "review_status", "source_preserving"), [
-    ("bankone", AUTO_PROFILE, "UNREVIEWED", False),
-    ("banktwo", article_content_review.PROFILE, "APPROVED", False),
-    ("banktwo", AUTO_PROFILE, "UNREVIEWED", True),
+def test_legacy_zero_slot_media_repair_is_held_without_replacing_the_publication(
+    runtime, monkeypatch, tmp_path, capsys,
+):
+    from autodata_ingestion import workshop_quality
+
+    allowlist = _allowlist(tmp_path)
+    body_fixture = (json.dumps({"blocks": [
+        {"type": "heading", "level": 2, "text": "Pump specifications"},
+        {"type": "image", "asset_resource_ref": "figure", "alt": "Pump alignment"},
+        {"type": "table", "columns": ["Component", "Torque"], "rows": [["Mounting bolts", "40 Nm"]]},
+    ]}).encode(), "application/json")
+    # Recreate a revision published before the quality gate. Its replacement
+    # must pass the current policy even when the only edit moves a figure.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
+        original, model = _seed(runtime, monkeypatch, "banktwo", AUTO_PROFILE, allowlist, body_fixture=body_fixture)
+    before = _rows(runtime.repo)
+    destination, manifest = _preview(runtime, original, tmp_path, capsys)
+    assert manifest["original_attempt_id"] is None
+    candidate = json.loads((destination / "candidate.json").read_text())
+    assert candidate["before"] == original["document"]
+    assert [block["type"] for block in candidate["after"]["blocks"]] == ["paragraph", "heading", "image", "table"]
+    with pytest.raises(workshop_quality.QualityHold, match="^REWRITE_WORDING_UNSCORABLE$") as held:
+        publish_retained_media_repair(
+            runtime.repo, expected=manifest, object_store=runtime.objects, reviewer_id="media-reviewer",
+            allowlist=allowlist, fixture_mode=True,
+            rationale="Compared archive placement with the exact published procedure and asset.",
+        )
+    assert held.value.report["phrases"] == 0
+    assert held.value.report["formatted"] == held.value.report["blocks"] == 3
+    assert model.calls == 0
+    assert _rows(runtime.repo) == before and runtime.read_current() == original
+
+
+@pytest.mark.parametrize(("provider", "profile", "review_status"), [
+    ("bankone", AUTO_PROFILE, "UNREVIEWED"),
+    ("banktwo", article_content_review.PROFILE, "APPROVED"),
+    ("banktwo", AUTO_PROFILE, "UNREVIEWED"),
 ])
 def test_publish_preserves_live_article_and_switches_layout_atomically(
-    runtime, monkeypatch, tmp_path, capsys, provider, profile, review_status, source_preserving,
+    runtime, monkeypatch, tmp_path, capsys, provider, profile, review_status,
 ):
     allowlist = _allowlist(tmp_path)
-    body_fixture = None
-    if source_preserving:
-        body_fixture = (json.dumps({"blocks": [
-            {"type": "heading", "level": 2, "text": "Pump specifications"},
-            {"type": "image", "asset_resource_ref": "figure", "alt": "Pump alignment"},
-            {"type": "table", "columns": ["Component", "Torque"], "rows": [["Mounting bolts", "40 Nm"]]},
-        ]}).encode(), "application/json")
-    original, model = _seed(runtime, monkeypatch, provider, profile, allowlist, body_fixture=body_fixture)
+    original, model = _seed(runtime, monkeypatch, provider, profile, allowlist)
     assert original["review_status"] == review_status
     before = _rows(runtime.repo)
     traffic = runtime.counters()
@@ -133,9 +163,8 @@ def test_publish_preserves_live_article_and_switches_layout_atomically(
     assert _rows(runtime.repo) == before
     candidate = json.loads((destination / "candidate.json").read_text())
     assert candidate["before"] == original["document"]
-    expected_types = ["paragraph", "heading", "image", "table"] if source_preserving else ["paragraph", "paragraph", "image", "paragraph"]
-    assert [block["type"] for block in candidate["after"]["blocks"]] == expected_types
-    assert (manifest["original_attempt_id"] is None) == source_preserving
+    assert [block["type"] for block in candidate["after"]["blocks"]] == ["paragraph", "paragraph", "image", "paragraph"]
+    assert manifest["original_attempt_id"] is not None
 
     def lose_transaction(point):
         assert point == "inside_publication"
@@ -177,7 +206,7 @@ def test_publish_preserves_live_article_and_switches_layout_atomically(
     repeat = publish_retained_media_repair(runtime.repo, **kwargs)
     assert repeat == {**published, "status": "already_published"}
     assert _rows(runtime.repo) == after
-    assert model.calls == (0 if source_preserving else 1)
+    assert model.calls == 1
     assert runtime.counters() == {**traffic, "schedule": traffic["schedule"] + 1}
 
     refresh_article_job(runtime.repo, runtime.article_id, actor="fixture", reason="same source bytes refresh")
@@ -186,7 +215,7 @@ def test_publish_preserves_live_article_and_switches_layout_atomically(
     assert refreshed["canonical_revision_id"] == state["canonical_revision_id"]
     assert refreshed["source_revision_id"] == state["source_revision_id"]
     assert refreshed["review_status"] == state["review_status"]
-    assert model.calls == (0 if source_preserving else 1)
+    assert model.calls == 1
     assert _rows(runtime.repo)["publication_events"] == after["publication_events"]
 
 
@@ -442,12 +471,14 @@ def test_publish_retained_table_spans_preserves_bound_rewrite_atomically(
     from publish_article_media_repair import main
 
     runtime.article_id = runtime.articles["bankone"]
+    # Keep one missing figure among ten blocks to exercise the 90% layout boundary.
     runtime.servers["bankone"].body(
-        b'<p>Remove the pump.</p>'
+        b'<h2>Removal</h2><p>Remove the cover.</p><p>Inspect the cover.</p><p>Remove the pump.</p>'
+        b'<h2>Fastener specifications</h2>'
         b'<table><thead><tr><th colspan="2">Mounting fasteners</th><th>Torque</th></tr></thead>'
         b'<tbody><tr><th rowspan="2">Cover</th><td>Upper</td><td>25 Nm</td></tr>'
         b'<tr><td>Lower</td><td>12 Nm</td></tr></tbody></table>'
-        b'<p>Install the replacement.</p>',
+        b'<h2>Installation</h2><p>Install the replacement.</p><p>Install the cover.</p>',
         assets=["missing-figure"],
     )
     capture_current = capture.capture_source_article
@@ -544,6 +575,10 @@ def test_publish_retained_table_spans_preserves_bound_rewrite_atomically(
     for field in ("body", "steps", "images", "review_status", "source_content_sha256"):
         assert updated[field] == original[field]
     after = _rows(runtime.repo)
+    job, = [item for item in after["source_fetch_jobs"] if item["source_fetch_job_id"] == updated["job_id"]]
+    quality = job["checkpoint"]["workshop_quality"]
+    assert quality["revision_id"] == published["canonical_revision_id"]
+    assert (quality["formatted"], quality["blocks"]) == (9, 10)
     for table in ("canonical_article_rewrite_attempts", "source_snapshots", "source_artifacts"):
         assert after[table] == before[table]
     for table in ("canonical_article_source_revisions", "canonical_article_source_observations",

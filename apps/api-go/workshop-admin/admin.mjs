@@ -9,7 +9,8 @@ const labels = {
 const providers = { bankone: "Bank One", banktwo: "Bank Two" };
 const filters = {
   vehicles: { indexed: "With articles", empty: "Without articles", captured: "With source copies", failed: "Source issues" },
-  articles: { indexed: "Title only", captured: "Source only", published: "Published" },
+  articles: { indexed: "Title only", captured: "Source only", published: "Published",
+    below_target: "Below 90%", unscored: "No editable wording" },
   jobs: { attention: "Needs attention", active: "In progress", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped", history: "History" },
 };
 const statuses = {
@@ -246,18 +247,43 @@ function articlePane(title, timestamp, html, side) {
   return { panel, body };
 }
 
+function qualitySummary(score) {
+  const { minimum, new_phrases, phrases, formatted, blocks } = score;
+  function measure(label, changed, total) {
+    // Never round a failing grade up to the minimum.
+    const percent = total ? Math.floor(changed * 1000 / total) / 10 : null;
+    const value = percent === null ? "N/A" : percent + "%";
+    const tone = percent === null || percent < minimum ? "issue" : "";
+    return el("strong", tone, label + " " + value);
+  }
+  const header = el("summary", "", measure("Wording", new_phrases, phrases),
+    measure("Layout", formatted, blocks), el("span", "", minimum + "% minimum"));
+  const wording = phrases
+    ? number(new_phrases) + " of " + number(phrases) + " editable phrases differ. We compare three words at a time and use shorter phrases for short instructions."
+    : "This article has no editable phrases to score.";
+  const format = number(formatted) + " of " + number(blocks) + " source blocks use a new Workshop layout.";
+  return el("details", "quality", header, el("p", "", wording + " Protected wording, technical values and the added introduction are excluded. " + format));
+}
+
 function renderComparison(data) {
   const copies = $("copies");
+  const metrics = data.quality ? [qualitySummary(data.quality)] : [];
   const source = articlePane("Original", data.captured_at, data.original, "original");
   if (!data.workshop) {
     const status = data.state === "failed" ? "Rewrite failed"
       : data.state === "needs_review" ? "Needs review" : "No published rewrite yet";
     const notice = el("div", "copy-notice", strong(status), sub(jobReasons[data.error]));
-    copies.replaceChildren(notice, source.panel);
+    copies.replaceChildren(...metrics, notice, source.panel);
     return;
   }
 
   const result = articlePane("Workshop", data.published_at, data.workshop, "workshop-copy");
+  const layout = data.quality?.layout;
+  if (layout?.length === result.body.children.length) {
+    for (const [index, role] of layout.entries()) {
+      if (role) result.body.children[index].dataset.layout = role;
+    }
+  }
   const pages = el("div", "copy-pair", source.panel, result.panel);
   const sync = el("input");
   sync.type = "checkbox";
@@ -281,7 +307,7 @@ function renderComparison(data) {
   const workshopTab = button("Workshop", () => selectSide(true));
   const tabs = el("div", "copy-tabs", originalTab, workshopTab);
   const settings = el("div", "copy-controls", tabs, highlight, el("label", "sync", sync, "Sync scrolling"));
-  copies.replaceChildren(settings, pages);
+  copies.replaceChildren(...metrics, settings, pages);
 
   // Preserve the reading position when switching versions on a small screen.
   function progress(body) {
@@ -372,6 +398,9 @@ const jobReasons = {
   MODEL_TRANSPORT_FAILED: "Workshop received no usable reply from the rewrite service.",
   MODEL_CONFIGURATION_INVALID: "Check the rewrite service credentials and model settings.",
   REWRITE_UNCHANGED: "The draft repeated the source wording.",
+  REWRITE_WORDING_BELOW_90: "Fewer than 90% of editable phrases changed.",
+  REWRITE_WORDING_UNSCORABLE: "No editable wording to score. Review the source.",
+  REWRITE_LAYOUT_BELOW_90: "Fewer than 90% of source blocks received a new layout.",
   REWRITE_PROSE_TOO_SIMILAR: "The draft copied too much source text.",
   REWRITE_TECHNICAL_MUTATION: "The draft changed technical details.",
   REWRITE_SPEC_SCOPE_MUTATION: "The draft changed which steps a specification applies to.",

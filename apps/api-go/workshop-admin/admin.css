@@ -261,6 +261,24 @@ body:has(#comparison[open]) { overflow: hidden; }
 #compare-context { margin-top: 4px; }
 #close-compare { flex: none; }
 #copies, .copy-pair, .copy-body { flex: 1; }
+.quality {
+  padding: 0 24px;
+  font-size: 14px;
+  color: var(--secondary);
+  border-bottom: 1px solid var(--border);
+  max-height: 28dvh;
+  overflow: auto;
+  flex-shrink: 0;
+}
+.quality summary { cursor: pointer; padding-block: 10px; }
+.quality strong { color: var(--ink); margin-right: 16px; font-variant-numeric: tabular-nums; }
+.quality .issue { color: var(--issue); }
+.quality p { max-width: 95ch; margin-bottom: 12px; }
+@media (max-width: 650px) {
+  .quality { padding: 0 12px; font-size: 13px; }
+  .quality strong { margin-right: 9px; }
+  .quality summary span { display: inline-block; }
+}
 .copy-controls { justify-content: flex-end; padding-block: 4px; gap: 20px; }
 .copy-controls label { display: flex; align-items: center; gap: 7px; min-height: 38px; cursor: pointer; }
 .copy-controls input { width: 17px; height: 17px; min-height: 0; margin: 0; accent-color: var(--blue); }
@@ -332,3 +350,67 @@ body:has(#comparison[open]) { overflow: hidden; }
   .copy-tabs { width: 100%; }
   .copy-controls { justify-content: center; }
 }
+
+
+/* Match the reader's Workshop layout without changing the original pane. */
+.workshop-copy .copy-body > [data-layout=summary] {
+  max-width: 62ch;
+  font-size: 1.16em;
+  font-weight: 500;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.workshop-copy [data-layout=section] > p {
+  padding-block-end: .4em;
+  border-block-end: 2px solid var(--border);
+  color: var(--blue);
+}
+.workshop-copy .copy-body > [data-layout=reading] {
+  max-width: 64ch;
+  font-size: 1.04em;
+  line-height: 1.72;
+  text-wrap: pretty;
+}
+.workshop-copy [data-layout=reading] + [data-layout=reading] { margin-top: .8em; }
+.workshop-copy [data-layout=reference] {
+  background: var(--wash);
+  border-inline-start: 3px solid var(--blue);
+  padding: .65em 1em;
+  font-weight: 600;
+}
+.workshop-copy :is([data-layout=instruction], [data-layout=sequence]) > ol > li {
+  padding-block-end: .85em;
+  border-block-end: 1px solid var(--border);
+}
+.workshop-copy [data-layout] > :is(ol, ul) > li::marker { color: var(--blue); }
+.workshop-copy [data-layout=checklist] > ul {
+  list-style: square;
+  padding-inline: 1.8em .85em;
+  background: var(--wash);
+}
+.workshop-copy [data-layout=checklist] > ul > li { margin: 0; padding-block: .55em; }
+.workshop-copy [data-layout=checklist] > ul > li + li { border-block-start: 1px solid var(--border); }
+.workshop-copy .copy-body > [data-layout=notice] {
+  border: 0;
+  border-block-start: 3px solid #bd5507;
+  background: #fff4e4;
+}
+.workshop-copy [data-layout=notice] > strong { color: #873c03; }
+.workshop-copy [data-layout=diagram] > figure { border: 1px solid var(--border); }
+.workshop-copy [data-layout=diagram] > figure > figcaption {
+  padding: 8px 14px;
+  background: var(--ink);
+  color: white;
+  text-align: left;
+  font-weight: 600;
+}
+.workshop-copy [data-layout=grid] > .copy-scroll > table { font-variant-numeric: tabular-nums; }
+.workshop-copy [data-layout=grid] > .copy-scroll > table > thead > tr > th {
+  background: var(--ink);
+  color: white;
+}
+.workshop-copy [data-layout=grid] > .copy-scroll > table > tbody > tr > :first-child {
+  font-weight: 600;
+  background: #eaf2ff;
+}
+.show-changes .workshop-copy [data-layout] mark { color: var(--ink); }

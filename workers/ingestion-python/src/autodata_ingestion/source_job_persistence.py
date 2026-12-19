@@ -1372,11 +1372,17 @@ def advance_source_job(repo, lease, *, phase, checkpoint):
         )
 
 
-def fail_source_job(repo, lease, *, code, retryable, retry_after_seconds=None):
+def fail_source_job(repo, lease, *, code, retryable, retry_after_seconds=None, quality=None):
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
         raise ValueError("redacted stable error code required")
     with repo.connect() as conn, _cursor(conn) as cur:
         row = lock_live_lease(cur, lease)
+        if quality is not None:
+            cur.execute("""UPDATE source_fetch_jobs SET status='needs_review',error_code=%s,retryable=false,
+                checkpoint=checkpoint||%s,next_attempt_at=NULL,lease_owner=NULL,lease_expires_at=NULL,
+                heartbeat_at=NULL,updated_at=statement_timestamp() WHERE source_fetch_job_id=%s""",
+                (code, Jsonb({"workshop_quality": quality}), lease.job_id))
+            return
         retry = retryable and "bankone_exact_recovery" not in row["checkpoint"] and row["retry_count"] < row["max_attempts"]
         delay = (
             max(

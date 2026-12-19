@@ -338,6 +338,11 @@ def test_retained_svg_recovery_visible_in_paid_reader(runtime, monkeypatch, tmp_
         )
     model = FixtureModel()
     with monkeypatch.context() as legacy:
+        from autodata_ingestion import workshop_quality
+
+        # Seed the pre-policy publication with its original, unavailable
+        # illustration. The repaired revision must pass both checks below.
+        legacy.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
         legacy.setattr(source_article_capture, "capture_source_article", retained_projection)
         runtime.ensure()
         _run(runtime, None)

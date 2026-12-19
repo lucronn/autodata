@@ -36,10 +36,16 @@ const adminComparisonSQL = `
            coalesce(a.vehicle_configuration_id::text,''), v.model_year, v.make, v.model, coalesce(v.region,''),
            sr.source_revision_id::text, sr.captured_at, sr.source_document, sr.source_images,
            coalesce(c.processing_state,''), coalesce(c.processing_error_code,''),
-           publication.published_at, CASE WHEN publication.published_at IS NOT NULL THEN c.document END
+           publication.published_at, CASE WHEN publication.published_at IS NOT NULL THEN c.document END,
+           CASE WHEN j.checkpoint #>> '{workshop_quality,revision_id}'=publication.canonical_article_revision_id::text
+                  OR (publication.published_at IS NULL AND j.status='needs_review'
+                      AND j.error_code IN ('REWRITE_WORDING_BELOW_90','REWRITE_LAYOUT_BELOW_90','REWRITE_WORDING_UNSCORABLE'))
+                THEN j.checkpoint->'workshop_quality' END
     ` + adminComparisonJoinSQL + `
     JOIN vehicles v ON v.vehicle_id=a.vehicle_id
     LEFT JOIN (` + adminLabelsSQL + `) l ON l.id=a.vehicle_configuration_id
+    LEFT JOIN source_fetch_jobs j ON j.source_fetch_job_id=a.current_job_id
+        AND j.canonical_article_id=a.canonical_article_id AND j.source_revision_id=sr.source_revision_id
     LEFT JOIN canonical_article_revisions publication
         ON publication.canonical_article_revision_id=c.canonical_revision_id
        AND publication.canonical_article_id=a.canonical_article_id
@@ -47,15 +53,16 @@ const adminComparisonSQL = `
        AND publication.status='published' AND c.content_origin='canonical'` + adminComparisonWhereSQL
 
 type adminComparison struct {
-	Title       string     `json:"title"`
-	Provider    string     `json:"provider"`
-	Vehicle     string     `json:"vehicle"`
-	CapturedAt  time.Time  `json:"captured_at"`
-	PublishedAt *time.Time `json:"published_at,omitempty"`
-	State       string     `json:"state,omitempty"`
-	Error       string     `json:"error,omitempty"`
-	Original    string     `json:"original"`
-	Workshop    string     `json:"workshop,omitempty"`
+	Quality     *workshopQuality `json:"quality,omitempty"`
+	Title       string           `json:"title"`
+	Provider    string           `json:"provider"`
+	Vehicle     string           `json:"vehicle"`
+	CapturedAt  time.Time        `json:"captured_at"`
+	PublishedAt *time.Time       `json:"published_at,omitempty"`
+	State       string           `json:"state,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	Original    string           `json:"original"`
+	Workshop    string           `json:"workshop,omitempty"`
 }
 
 func (s *Server) workshopAdminCompare(w http.ResponseWriter, r *http.Request) {
@@ -85,13 +92,13 @@ func (s *postgresCatalogStore) adminComparison(ctx context.Context, id string) (
 	var data adminComparison
 	var vehicle CatalogConfiguration
 	var source string
-	var original, published []byte
+	var original, published, quality []byte
 	var images []CatalogImage
 	err := s.pool.QueryRow(ctx, adminComparisonSQL, id).Scan(
 		&id, &data.Title, &data.Provider, &data.Vehicle,
 		&vehicle.ID, &vehicle.Year, &vehicle.Make, &vehicle.Model, &vehicle.Region,
 		&source, &data.CapturedAt, &original, &images,
-		&data.State, &data.Error, &data.PublishedAt, &published)
+		&data.State, &data.Error, &data.PublishedAt, &published, &quality)
 	if err != nil {
 		return adminComparison{}, err
 	}
@@ -116,7 +123,10 @@ func (s *postgresCatalogStore) adminComparison(ctx context.Context, id string) (
 			return adminComparison{}, ErrCatalogInvalid
 		}
 		labelWheelHubTool(vehicle, doc)
+		data.Quality = readWorkshopQuality(quality, doc)
 		data.Workshop = renderCatalogBlocks(doc, images, true)
+	} else {
+		data.Quality = readWorkshopQuality(quality, nil)
 	}
 	return data, nil
 }

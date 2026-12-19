@@ -571,6 +571,9 @@ def _publish(cur, article, captured, key, plan, approval, *, hooks):
     article_id = article["canonical_article_id"]
     generation = article["request_generation"] + 1
     job_id, revision_id = uuid4(), uuid4()
+    from .workshop_quality import require_workshop_revision
+
+    quality = require_workshop_revision(plan.normalized, plan.repair.document, revision_id)
     method = plan.repair.provenance["transformation_method"]
     if cur.execute("""
         SELECT 1 FROM canonical_article_source_revisions
@@ -587,7 +590,7 @@ def _publish(cur, article, captured, key, plan, approval, *, hooks):
         """, (job_id, article["provider_slug"], article["vehicle_id"], article["source_vehicle_ref"],
               article["source_article_ref"], method, article["provider_slug"], "published-media:" + key,
               article_id, generation, plan.previous["normalization_version"], plan.previous["rewrite_profile_version"],
-              Jsonb({"media_repair": approval}))).fetchone()
+              Jsonb({"media_repair": approval, "workshop_quality": quality}))).fetchone()
     source_id = _persist_article_capture(cur, article_id, job_id, generation, captured, verify_existing=True)
     if method == SVG_RECOVERY_METHOD:
         from .source_svg_recovery import check_svg_recovery_rights
