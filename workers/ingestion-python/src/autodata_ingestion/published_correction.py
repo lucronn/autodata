@@ -14,20 +14,23 @@ from .workshop_quality import WORDING_LOW, assess_workshop_revision, wording_cor
 _UNAVAILABLE = "PUBLISHED_CORRECTION_UNAVAILABLE"
 
 
-def _verify_failed_reply(prior, candidate, attempt, response, version):
-    """An invalid full draft leaves a building copy of its source. Reproduce the original error."""
-    source = candidate["normalized_source_document"]
+def _verify_failed_candidate(prior, candidate, attempt):
+    """A failed selection or rendering leaves a building copy of its source."""
     if (prior["phase"] != "validating" or prior["status"] != "dead_letter"
-            or prior["error_code"] not in ("REWRITE_SPEC_SCOPE_MUTATION", "REWRITE_QUALIFIER_MUTATION")
             or prior["checkpoint"].get("rewrite_error_code") != prior["error_code"]
             or attempt["error_code"] != prior["error_code"] or attempt["status"] != "failed"
-            or candidate["status"] != "building" or candidate["canonical_document"] != source
+            or candidate["status"] != "building" or candidate["canonical_document"] != candidate["normalized_source_document"]
             or candidate["validation_report"] != {}):
+        raise ValueError(_UNAVAILABLE)
+
+
+def _verify_failed_render(source, response, version, code):
+    if code not in ("REWRITE_SPEC_SCOPE_MUTATION", "REWRITE_QUALIFIER_MUTATION"):
         raise ValueError(_UNAVAILABLE)
     try:
         auto.render_auto(source, response, prompt_version=version, profile_version=PUBLISHED_REWRITE_PROFILE)
     except ValueError as error:
-        if str(error) == prior["error_code"]:
+        if str(error) == code:
             return
     raise ValueError(_UNAVAILABLE)
 
@@ -101,11 +104,28 @@ def _verified_reply(cur, prior, row, candidate, attempt):
     )
     if version is None:
         raise ValueError(_UNAVAILABLE)
-    response = resolve_rewrite_response(source, attempt["response"], PUBLISHED_REWRITE_PROFILE, context)
+    try:
+        response = resolve_rewrite_response(source, attempt["response"], PUBLISHED_REWRITE_PROFILE, context)
+    except ValueError as error:
+        if (not context.get("publication_scope") or prior["error_code"] != "REWRITE_UNCHANGED"
+                or str(error) != prior["error_code"]):
+            raise ValueError(_UNAVAILABLE) from None
+        _verify_failed_candidate(prior, candidate, attempt)
+        # Strict selection rejected the original placeholder and all its alternatives.
+        # Keep successful choices for planning only. The next reply must pass strict selection.
+        patch = context["publication_patch"]
+        draft, invalid = held_draft._select_patch(
+            source, attempt["response"], patch, published_labels=context["link_labels"],
+            publication_scope=True, localize=True,
+        )
+        if not invalid or not invalid.issubset(patch["targets"]):
+            raise ValueError(_UNAVAILABLE)
+        return draft
     if attempt["status"] == "succeeded" and attempt["error_code"] is None:
         _verify_held_candidate(cur, prior, candidate, row["link_labels"], response, version)
     else:
-        _verify_failed_reply(prior, candidate, attempt, response, version)
+        _verify_failed_candidate(prior, candidate, attempt)
+        _verify_failed_render(source, response, version, prior["error_code"])
     return response
 
 

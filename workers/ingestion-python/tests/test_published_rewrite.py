@@ -10,7 +10,7 @@ from uuid import uuid4
 from PIL import Image
 import pytest
 
-from autodata_ingestion import workshop_quality
+from autodata_ingestion import authored_procedure_scope, workshop_quality
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_REWRITE_PROFILE,
     digest_json,
@@ -244,6 +244,13 @@ def test_published_patch_rejects_an_unsolicited_introduction(runtime, patch_job)
     [attempt] = attempt_rows(runtime, job)
     assert attempt["status"] == "failed" and attempt["response"] == raw
     assert source_job(runtime, job)["error_code"] == "REWRITE_CORRECTION_RESPONSE_INVALID"
+    with pytest.raises(ValueError, match="^PUBLISHED_CORRECTION_UNAVAILABLE$"):
+        schedule_published_rewrite(
+            runtime.repo, runtime.article_id, correct=True, expected_job_id=job,
+            expected_source_revision_id=old["source_revision_id"],
+            expected_published_revision_id=old["canonical_revision_id"],
+            actor="fixture", reason="Check the rejected reply before proposing a correction.",
+        )
     assert _served(runtime) == old
     assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
 
@@ -354,6 +361,62 @@ def test_published_correction_combines_valid_steps_after_a_rejected_procedure_re
         _REPLACEMENT, _TORQUE, retained, _ACCEPTED,
     ]
     assert runtime.counters() == {"source": 0, "asset": 0, "model": 2, "schedule": 2}
+
+
+@pytest.mark.parametrize("restore_title", [False, True])
+def test_published_correction_reopens_only_the_failed_scoped_passage(runtime, monkeypatch, restore_title):
+    referral = "Panel Clip » Install — Panel Clip Guide"
+    omitted = "Fit the panel clip."
+    restored = "Install the panel clip as described in Panel Clip Guide."
+    # Reproduce a publication from before procedure titles were checked.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(authored_procedure_scope, "require_authored_procedure_scope", lambda *args, **kwargs: None)
+        arguments = _seed_publication(runtime, legacy, extra={referral: omitted, _INSPECTION: _ACCEPTED})
+    old = _served(runtime)
+    rejected = _schedule(runtime, arguments).job_id
+    raw = {"rewrites": [
+        {"slot": 1, "candidates": [_REPLACEMENT] * 3},
+        {"slot": 2, "candidates": [omitted] * 3},
+    ]}
+
+    def incomplete(prompt):
+        assert [passage["source"] for passage in prompt["passages"]] == [_SOURCE, referral]
+        return raw
+
+    assert run_job(runtime, rejected, _terra(runtime, respond=incomplete))
+    assert source_job(runtime, rejected)["error_code"] == "REWRITE_UNCHANGED"
+    [attempt] = attempt_rows(runtime, rejected)
+    assert attempt["status"] == "failed" and attempt["response"] == raw
+    assert _served(runtime) == old
+    arguments.update(expected_job_id=rejected, correct=True)
+    before = all_rows(runtime.repo)
+    assert schedule_published_rewrite(runtime.repo, runtime.article_id, **arguments) is None
+    assert all_rows(runtime.repo) == before
+    job = _schedule(runtime, arguments).job_id
+    patch = source_job(runtime, job)["checkpoint"]["source_bound_rewrite"]["publication_patch"]
+    rows = patch["draft"]["replacements"]
+    assert [row["text"] for row in rows] == [_REPLACEMENT, _TORQUE, referral, _ACCEPTED]
+    assert patch["targets"] == [rows[2]["path"]]
+
+    def correct(prompt):
+        assert [passage["source"] for passage in prompt["passages"]] == [referral]
+        assert prompt["draft_hash"] == digest_json(patch)
+        return {"rewrites": [{"slot": 1, "candidates": [restored if restore_title else omitted] * 3}]}
+
+    assert run_job(runtime, job, _terra(runtime, profile=PUBLISHED_CORRECTION_PROFILE, respond=correct))
+    assert attempt_rows(runtime, rejected) == [attempt]
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 2, "schedule": 2}
+    current = _served(runtime)
+    if not restore_title:
+        assert source_job(runtime, job)["error_code"] == "REWRITE_UNCHANGED"
+        assert current == old
+        return
+    assert current["canonical_revision_id"] != old["canonical_revision_id"]
+    assert current["images"] == old["images"] and current["source_revision_id"] == old["source_revision_id"]
+    assert (current["quality"]["new_phrases"], current["quality"]["phrases"]) == (9, 10)
+    _, _, reply = _saved_publication(runtime, old["source_revision_id"])
+    assert reply["introduction"] == old["document"]["blocks"][0]["text"]
+    assert [row["text"] for row in reply["replacements"]] == [_REPLACEMENT, _TORQUE, restored, _ACCEPTED]
 
 
 def test_published_correction_rechecks_rejected_attempt_before_dispatch(runtime, correction_arguments):
