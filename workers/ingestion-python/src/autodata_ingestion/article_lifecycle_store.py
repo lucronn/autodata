@@ -750,12 +750,12 @@ def _require_source_bound_rewrite_rights(cur, job, article):
         if marker_version == 2 and ("correction_method" in marker or "first_draft_observation_id" in marker):
             from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
             from .procedure_rewrite_sentence_correction import (
-                POOLED_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD,
+                POOLED_TERRA_SENTENCE_CORRECTION_METHODS, SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD,
             )
             method = marker.get("correction_method")
             if (method not in (*SENTENCE_CORRECTION_METHODS, ARCHIVED_FIRST_DRAFT_METHOD)
                 or (method in (STANDALONE_NOTE_CORRECTION_METHOD, ARCHIVED_FIRST_DRAFT_METHOD,
-                               POOLED_TERRA_SENTENCE_CORRECTION_METHOD) and "first_draft_observation_id" not in marker)):
+                               *POOLED_TERRA_SENTENCE_CORRECTION_METHODS) and "first_draft_observation_id" not in marker)):
                 raise ValueError("SOURCE_BOUND_REWRITE_BINDING_INVALID")
             try:
                 prior_id = UUID(marker["prior_job_id"])
@@ -871,7 +871,7 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
     from .procedure_rewrite_auto import _keeps_authored_note_labels
     from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
     from .procedure_rewrite_sentence_correction import (
-        MAX_SENTENCE_CORRECTION_CALLS, POOLED_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHOD,
+        MAX_SENTENCE_CORRECTION_CALLS, POOLED_TERRA_SENTENCE_CORRECTION_METHODS, SENTENCE_CORRECTION_METHOD,
         SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
         TERRA_SENTENCE_CORRECTION_METHODS, first_draft_sentence_correction_method,
     )
@@ -968,7 +968,7 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         observation_id = observation[0]
     else:
-        if method == POOLED_TERRA_SENTENCE_CORRECTION_METHOD and prior["error_code"] != WORDING_LOW:
+        if method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS and prior["error_code"] != WORDING_LOW:
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         attempt = source_bound_correction_prior_attempt(
             cur, prior, first_draft=first_draft, allow_wording_hold=method in TERRA_SENTENCE_CORRECTION_METHODS,

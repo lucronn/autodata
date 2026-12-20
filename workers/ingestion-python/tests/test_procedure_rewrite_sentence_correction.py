@@ -10,7 +10,7 @@ from autodata_ingestion import procedure_rewrite_auto as auto, procedure_rewrite
 from autodata_ingestion.article_lifecycle_types import digest_json
 from autodata_ingestion.procedure_rewrite_correction import correction_recovery_for_method, replay_retained_correction
 from autodata_ingestion.procedure_rewrite_sentence_correction import (
-    MAX_SENTENCE_CORRECTION_CALLS, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
+    MAX_SENTENCE_CORRECTION_CALLS, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
     SENTENCE_CORRECTION_METHOD, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
     SENTENCE_RECOVERY_METHOD, SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
     STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
@@ -120,8 +120,10 @@ def test_terra_repairs_only_overlapping_prose_and_replays_the_best_valid_choice(
     (TERRA_SENTENCE_CORRECTION_METHOD, False, 2),
     (POOLED_TERRA_SENTENCE_CORRECTION_METHOD, False, 1),
     (POOLED_TERRA_SENTENCE_CORRECTION_METHOD, True, 2),
+    (OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, False, 1),
+    (OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, True, 2),
 ])
-def test_terra_scores_matches_with_other_steps_and_replays_both_methods(method, defer, calls):
+def test_terra_scores_matches_with_other_steps_and_replays_pinned_methods(method, defer, calls):
     from autodata_ingestion.workshop_quality import wording_overlaps
 
     source = document("Remove the cover from the pump.", "Keep the cover off the pump.")
@@ -132,6 +134,14 @@ def test_terra_scores_matches_with_other_steps_and_replays_both_methods(method, 
     def complete(prompt):
         request = json.loads(prompt)
         assert request["method"] == method
+        if method == OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD:
+            assert request["wording_feedback"] == [{
+                "slots": [1], "draft": prior["replacements"][0]["text"],
+                "repeated_phrases": ["cover off the", "off the pump", "the cover off"],
+            }]
+            assert "Leave the pump uncovered." not in prompt
+        else:
+            assert "wording_feedback" not in request
         best = "Take the pump cover off."
         if defer and "passages" in request:
             best = "Take the cover off the pump."
@@ -148,6 +158,8 @@ def test_terra_scores_matches_with_other_steps_and_replays_both_methods(method, 
     rows = result.response["replacements"]
     assert rows[1] == prior["replacements"][1]
     changed, total, _ = wording_overlaps(source, rows)
+    if method == POOLED_TERRA_SENTENCE_CORRECTION_METHOD and defer:
+        assert digest_json(result.evidence) == "f6c365c91ab8d50fa79abd3f83d3023682d136deccc5953101f223a102daeff7"
     if method == TERRA_SENTENCE_CORRECTION_METHOD:
         # Pin both historical prompts, the draft and all archived exchange hashes.
         assert digest_json(result.evidence) == "6f11e767c417b7f26234b5f4b0a1bccc95c9262293946c1962438e10b95c7d87"
@@ -161,7 +173,8 @@ def test_terra_scores_matches_with_other_steps_and_replays_both_methods(method, 
     assert (source, prior) == saved
 
 
-def test_pooled_terra_rejects_better_scoring_changes_to_figures_actions_or_literals():
+@pytest.mark.parametrize("method", [POOLED_TERRA_SENTENCE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD])
+def test_pooled_terra_rejects_better_scoring_changes_to_figures_actions_or_literals(method):
     source = document("Inspect the seal shown in Figure 7.", "Tighten the bolts to 25 Nm.")
     prior = response("Check the seal shown in Figure 7.", "Tighten the bolts to 25 Nm.")
     prior["replacements"][1].update(action="retain", reason="Preserve the torque.")
@@ -175,12 +188,113 @@ def test_pooled_terra_rejects_better_scoring_changes_to_figures_actions_or_liter
 
     result = correct_sentence_draft(
         source, prior, complete_json=complete, model_call_budget=2, preserve_notes=True,
-        correction_method=POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
+        correction_method=method,
     )
     assert len(attempts) == 2 and result.error_code is None
     assert [row["text"] for row in result.response["replacements"]] == [
         "Check the seal shown in Figure 7.", "Tighten the bolts to 25 Nm.",
     ]
+
+
+def test_overlap_feedback_tracks_the_selected_draft_across_statement_groups():
+    source = document(
+        "Inspect the seal for cracks and damage. Remove the cover from the pump.",
+        "Keep the cover off the pump.", "Inspect the hose for wear.",
+    )
+    prior = response(
+        "Check the seal for cracks and damage. Take the cover off the pump.",
+        "Leave the pump uncovered.", "Check the hose for wear.",
+    )
+    partial = "Check for cracks and damage on the seal. Take the cover off the pump."
+    attempts = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        cover, hose = request["wording_feedback"]
+        if "passages" in request:
+            assert cover["slots"] == [1] and hose["slots"] == [2]
+            assert cover["draft"] == prior["replacements"][0]["text"]
+            assert "seal for cracks" in cover["repeated_phrases"]
+            choices = [partial, "Check the hose for wear."]
+        else:
+            assert cover["slots"] == [1, 2] and hose["slots"] == [3]
+            assert cover["draft"] == partial
+            assert "seal for cracks" not in cover["repeated_phrases"]
+            assert "off the pump" in cover["repeated_phrases"]
+            choices = ["Check for damage and cracks on the seal.", "Take the pump cover off.",
+                       "Check for wear on the hose."]
+        reply = {"rewrites": [{"slot": i, "candidates": [text] * 3} for i, text in enumerate(choices, 1)]}
+        attempts.append({"prompt_hash": sha256(prompt.encode()).hexdigest(), "response": reply,
+                         "response_hash": digest_json(reply)})
+        return reply
+
+    method = OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD
+    result = correct_sentence_draft(source, prior, complete_json=complete, model_call_budget=2, correction_method=method)
+    assert result.error_code is None and len(attempts) == 2
+    assert result.response["replacements"][1] == prior["replacements"][1]
+    assert replay_retained_correction(
+        source, prior, model_call_budget=2, evidence=result.evidence, attempts=attempts, method=method,
+    ) == result
+
+
+@pytest.mark.parametrize("method, changed", [
+    (POOLED_TERRA_SENTENCE_CORRECTION_METHOD, 16), (OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, 17),
+])
+def test_statement_round_can_reuse_a_passage_choice_after_a_neighbor_changes(method, changed):
+    from autodata_ingestion.workshop_quality import wording_overlaps
+
+    source = document(
+        "Inspect the pump cover for wear.", "Inspect the pump seal for cracks.",
+        "Inspect the base of the pump for leaks.", "Inspect the sensor on the pump for corrosion.",
+    )
+    cover = "Check for wear on the cover of the pump."
+    alternative = "Check for wear at the cover on the pump."
+    seal = "Check the pump seal for cracks."
+    prior = response(cover, seal, "Check for leaks at the pump base.", "Check for corrosion at the pump sensor.")
+
+    def complete(prompt):
+        if "passages" in json.loads(prompt):
+            choices = [alternative, seal]
+        else:
+            choices = [cover, "Check for cracks in the seal on the pump."]
+        return {"rewrites": [{"slot": i, "candidates": [text] * 3} for i, text in enumerate(choices, 1)]}
+
+    result = correct_sentence_draft(source, prior, complete_json=complete, model_call_budget=2, correction_method=method)
+    assert result.error_code is None and len(result.evidence["exchanges"]) == 2
+    rows = result.response["replacements"]
+    assert rows[0]["text"] == (alternative if method == OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD else cover)
+    assert wording_overlaps(source, rows)[:2] == (changed, 18)
+
+
+def test_oversized_feedback_drops_only_optional_hints_before_the_prompt_limit(monkeypatch):
+    from autodata_ingestion import procedure_rewrite_sentence_correction as correction
+
+    source = document("Inspect the seal shown in Figure 7.")
+    prior = response("Check the seal shown in Figure 7.")
+    prompts = []
+
+    def complete(prompt):
+        prompts.append(prompt)
+        return {"rewrites": [{"slot": 1, "candidates": ["Check the seal in Fig. 7."] * 3}]}
+
+    for _ in range(3):
+        result = correct_sentence_draft(
+            source, prior, complete_json=complete, model_call_budget=1,
+            correction_method=OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
+        )
+        assert result.error_code is None
+        monkeypatch.setattr(correction, "_MAX_PROMPT_BYTES", len(prompts[-1].encode()) - 1)
+    full_prompt, compact, minimal = map(json.loads, prompts)
+    assert "draft" in full_prompt["wording_feedback"][0]
+    assert "draft" not in compact["wording_feedback"][0] and compact["wording_feedback"][0]["repeated_phrases"]
+    assert "wording_feedback" not in minimal
+    assert full_prompt["passages"] == compact["passages"] == minimal["passages"]
+    assert minimal["passages"][0]["protected_literals"]
+    with pytest.raises(ValueError, match="REWRITE_CORRECTION_INPUT_LIMIT"):
+        correct_sentence_draft(
+            source, prior, complete_json=pytest.fail, model_call_budget=1,
+            correction_method=OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
+        )
 
 
 def test_terra_replaces_a_blank_only_with_verified_prose():
