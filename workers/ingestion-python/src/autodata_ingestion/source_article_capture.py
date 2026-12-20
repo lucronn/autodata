@@ -1101,6 +1101,9 @@ def capture_source_article(
     finally:
         parser_pool.shutdown(wait=False, cancel_futures=True)
     blocks = deepcopy(article["blocks"])
+    parts_labor = article.get("banktwo_parts_labor_reference") is True
+    if parts_labor and body_asset_refs:
+        raise SourceConnectorError("INVALID_ARTICLE_BODY")
     html_figure_captions = article.get("html_figure_captions") is True
     html_flow_figure_captions = article.get("html_flow_figure_captions") is True
     html_multiline_figure_captions = article.get("html_multiline_figure_captions") is True
@@ -1151,7 +1154,7 @@ def capture_source_article(
     new_structure = (
         structured_table_columns or structured_table_cell_order or step_layout or html_table_captions or html_flow_figure_captions
         or html_table_spans or html_media_table_headers or html_table_cell_headers or html_nested_tables or html_table_lists
-        or html_numeric_superscripts or image_only_headings
+        or html_numeric_superscripts or image_only_headings or parts_labor
         or html_bound_images or html_document_links or html_section_titles or bankone_html_flow or banktwo_list_notices
         or positioned_figure_labels or bankone_definition_headings or bankone_list_boundaries or banktwo_dotted_list_starts
         or article.get("embedded_pdf")
@@ -1650,7 +1653,7 @@ def capture_source_article(
                 local.get("reason") if local["status"] == "unavailable" else None
             )
     body_text, steps, images = project_document(
-        doc, include_cell_figure_captions=html_figure_captions, include_table_captions=html_table_captions,
+        doc, include_cell_figure_captions=html_figure_captions, include_table_captions=html_table_captions or parts_labor,
         include_flow_figure_captions=html_flow_figure_captions or pdf_reading_layout, preserve_table_list_scope=html_table_lists,
     )
     projection_partial = bool(failures or any(image.get("status") == "unavailable" for image in images))
@@ -1678,8 +1681,11 @@ def capture_source_article(
     reference_only = False
     if provider == "banktwo" and not projection_partial and not image_only:
         if len(resources) == 1:
-            index_paths = diagram_index_paths(body_payload, doc, context.descriptor)
-        reference_only = bool(index_paths)
+            if parts_labor:
+                reference_only = not images and all(block["type"] == "table" for block in doc["blocks"])
+            else:
+                index_paths = diagram_index_paths(body_payload, doc, context.descriptor)
+                reference_only = bool(index_paths)
         if images:
             from .banktwo_diagram_legend import is_diagram_legend, is_numbered_diagram
             reference_only = is_diagram_legend(body_payload, doc, context.descriptor) or is_numbered_diagram(
