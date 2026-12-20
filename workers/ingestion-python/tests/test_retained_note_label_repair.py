@@ -22,7 +22,8 @@ from autodata_ingestion.procedure_rewrite_sentence_correction import SENTENCE_CO
 from autodata_ingestion.retained_note_label_repair import (
     AUTHORED_PROCEDURE_CHECKPOINT, AUTHORED_PROCEDURE_PROFILE, _restore_authored_procedure_reply,
     CHECKPOINT, PROFILE, ROTATION_REMOVAL_CHECKPOINT, ROTATION_REMOVAL_METHOD, ROTATION_REMOVAL_PROFILE,
-    SPACED_ROTATION_CHECKPOINT, _restore_reply, repair_retained_authored_procedure, repair_retained_note_labels,
+    SPACED_ROTATION_CHECKPOINT, SPACED_ROTATION_FOLLOW_UP_PROFILE, SPACED_ROTATION_PROFILE,
+    _restore_reply, repair_retained_authored_procedure, repair_retained_note_labels,
     repair_retained_rotation_removal, repair_retained_spaced_rotation,
 )
 from autodata_ingestion.source_job_persistence import ProfileRefreshRequired, ensure_article_job, refresh_article_job, schedule_source_bound_rewrite
@@ -747,10 +748,7 @@ def test_retained_rotation_removal_replays_exact_v61_archive_and_publishes_one_v
         repair_retained_rotation_removal(runtime.repo, runtime.article_id, **pins)
 
 
-def test_spaced_rotation_republishes_a_held_reply_using_the_same_source_and_figure(runtime, monkeypatch):
-    original = "Rotate the sleeve counter clockwise and remove the plate."
-    ambiguous = "Turn the sleeve counter in a clockwise direction and take the plate off."
-    corrected = "Turn the sleeve counterclockwise, then take off the plate."
+def _held_rotation(runtime, monkeypatch, original, ambiguous, corrected):
     figure = seed_banktwo_figure(runtime, (
         f"<h2>Service procedure</h2><ol><li>{original}</li></ol>"
         "<img src='/fixture/figure' alt='Fixture component'><p>Note: Remove the cover.</p>"
@@ -794,6 +792,16 @@ def test_spaced_rotation_republishes_a_held_reply_using_the_same_source_and_figu
         conn.execute("UPDATE canonical_articles SET current_canonical_revision_id=NULL WHERE canonical_article_id=%s",
                      (runtime.article_id,))
     assert runtime.read_current()["content_origin"] == "source"
+    return SimpleNamespace(
+        figure=figure, path=path, arguments=arguments, state=state, expected=expected, prior=ambiguous_revision,
+    )
+
+
+def test_spaced_rotation_republishes_a_held_reply_using_the_same_source_and_figure(runtime, monkeypatch):
+    original = "Rotate the sleeve counter clockwise and remove the plate."
+    ambiguous = "Turn the sleeve counter in a clockwise direction and take the plate off."
+    corrected = "Turn the sleeve counterclockwise, then take off the plate."
+    held = _held_rotation(runtime, monkeypatch, original, ambiguous, corrected)
     before = _state(runtime)
     runtime.reset_counters()
 
@@ -803,18 +811,85 @@ def test_spaced_rotation_republishes_a_held_reply_using_the_same_source_and_figu
         raise RuntimeError("fixture interrupted direction repair")
 
     with pytest.raises(RuntimeError, match="fixture interrupted direction repair"):
-        repair_retained_spaced_rotation(runtime.repo, runtime.article_id, hooks=interrupt, **arguments)
+        repair_retained_spaced_rotation(runtime.repo, runtime.article_id, hooks=interrupt, **held.arguments)
     assert _state(runtime) == before
-    revision = repair_retained_spaced_rotation(runtime.repo, runtime.article_id, **arguments)
+    revision = repair_retained_spaced_rotation(runtime.repo, runtime.article_id, **held.arguments)
     assert runtime.read_current()["canonical_revision_id"] == revision
-    _, published, reply = state()
-    assert published["canonical_document"] == expected
-    assert published["canonical_images"] == ambiguous_revision["canonical_images"]
+    _, published, reply = held.state()
+    assert published["canonical_document"] == held.expected
+    assert published["canonical_images"] == held.prior["canonical_images"]
     [image] = published["canonical_images"]
-    assert runtime.objects.get_object(image["storage_key"], max_bytes=1024 * 1024) == figure
-    assert published["model_metadata"][SPACED_ROTATION_CHECKPOINT]["evidence"]["restored_paths"] == [path]
-    assert any(entry["path"] == path and entry["text"] == corrected for entry in reply["replacements"])
+    assert runtime.objects.get_object(image["storage_key"], max_bytes=1024 * 1024) == held.figure
+    assert published["model_metadata"][SPACED_ROTATION_CHECKPOINT]["evidence"]["restored_paths"] == [held.path]
+    assert any(entry["path"] == held.path and entry["text"] == corrected for entry in reply["replacements"])
     after = _state(runtime)
     assert after["canonical_article_rewrite_attempts"] == before["canonical_article_rewrite_attempts"]
     assert len(after["publication_events"]) == len(before["publication_events"]) + 1
     assert runtime.counters()["model"] == 0
+
+
+def test_spaced_rotation_follow_up_replays_only_the_published_instruction(runtime, monkeypatch):
+    original = "Rotate the accessory drive belt tensioner counter clockwise and remove the accessory drive belt."
+    ambiguous = (
+        "Turn the accessory drive belt tensioner counter in a clockwise direction and take the accessory drive belt off."
+    )
+    corrected = "Turn the accessory drive belt tensioner counterclockwise, then take off the accessory drive belt."
+    revised = "Turn the belt tensioner for the accessory drive counterclockwise. Then take off the belt."
+    held = _held_rotation(runtime, monkeypatch, original, ambiguous, corrected)
+    with historical_publication():
+        first = repair_retained_spaced_rotation(runtime.repo, runtime.article_id, **held.arguments)
+    article, prior, archived = held.state()
+    assert prior["canonical_article_revision_id"] == first
+    assert prior["rewrite_profile_version"] == SPACED_ROTATION_PROFILE
+    expected = deepcopy(prior["canonical_document"])
+    _set({"blocks": expected["blocks"][1:]}, held.path, revised)
+    follow_up = {
+        **held.arguments, "follow_up": True, "expected_job_id": article["current_job_id"],
+        "expected_published_revision_id": first, "expected_published_hash": prior["rewrite_result_hash"],
+        "expected_repaired_hash": digest_json(expected), "reason": "Clarify the tensioner and belt instruction.",
+    }
+    before = _state(runtime)
+    runtime.reset_counters()
+    wrong_hash = {**follow_up, "expected_repaired_hash": "0" * 64}
+    with pytest.raises(ValueError, match="^RETAINED_SPACED_ROTATION_REPAIR_STALE$"):
+        repair_retained_spaced_rotation(runtime.repo, runtime.article_id, **wrong_hash)
+    assert _state(runtime) == before
+
+    def interrupt(point):
+        assert point == "inside_publication"
+        assert runtime.read_current()["canonical_revision_id"] == first
+        raise RuntimeError("fixture interrupted wording repair")
+
+    with pytest.raises(RuntimeError, match="fixture interrupted wording repair"):
+        repair_retained_spaced_rotation(runtime.repo, runtime.article_id, **follow_up, hooks=interrupt)
+    assert _state(runtime) == before
+    revision = repair_retained_spaced_rotation(runtime.repo, runtime.article_id, **follow_up)
+    _, current, reply = held.state()
+    assert current["canonical_article_revision_id"] == revision != first
+    assert current["canonical_document"] == expected and current["canonical_images"] == prior["canonical_images"]
+    assert current["rewrite_profile_version"] == SPACED_ROTATION_FOLLOW_UP_PROFILE
+    assert current["source_revision_id"] == prior["source_revision_id"]
+    proof = current["model_metadata"][SPACED_ROTATION_CHECKPOINT]["evidence"]
+    assert proof["guard_version"] == auto._COMPONENT_ACTION_PROMPT_VERSION
+    assert proof["archived_guard_version"] == auto._SPACED_ROTATION_PROMPT_VERSION
+    assert proof["archived_publication_metadata_hash"] == digest_json(prior["model_metadata"])
+    assert proof["archived_final_reply_hash"] == digest_json(archived)
+    assert proof["repaired_reply_hash"] == digest_json(reply) and proof["restored_paths"] == [held.path]
+    assert any(row["path"] == held.path and row["text"] == revised for row in reply["replacements"])
+    after = _state(runtime)
+    assert after["canonical_article_rewrite_attempts"] == before["canonical_article_rewrite_attempts"]
+    assert len(after["publication_events"]) == len(before["publication_events"]) + 1
+    assert runtime.counters()["model"] == 0
+    with pytest.raises(ValueError, match="^RETAINED_SPACED_ROTATION_REPAIR_STALE$"):
+        repair_retained_spaced_rotation(runtime.repo, runtime.article_id, **follow_up)
+    with pytest.raises(ProfileRefreshRequired):
+        refresh_article_job(runtime.repo, runtime.article_id, actor="fixture", reason="Reject implicit operator profile.")
+
+
+def test_spaced_rotation_follow_up_refuses_a_different_prior_direction():
+    from autodata_ingestion.retained_note_label_repair import _reword_spaced_rotation
+
+    original = "Rotate the accessory drive belt tensioner counter clockwise and remove the accessory drive belt."
+    previous = auto.recast_spaced_rotation_removal(original)
+    with pytest.raises(ValueError, match="^RETAINED_SPACED_ROTATION_REPAIR_INVALID$"):
+        _reword_spaced_rotation(original, previous.replace("counterclockwise", "clockwise"))

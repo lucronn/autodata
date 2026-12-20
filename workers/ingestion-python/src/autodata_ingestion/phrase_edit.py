@@ -47,7 +47,7 @@ def edit_plan(cur, prior, draft, reply, *, labels=None):
 
 
 def _remaining_edits(source, draft, first, second, labels):
-    plan = held_draft._plan(source, labels)
+    plan = held_draft._plan(source, labels, draft=draft)
     if labels is None and quality.fixed_wording_below_minimum(source, plan["slots"], labels):
         raise ValueError("HELD_REWRITE_FIXED_WORDING")
     rows = draft["replacements"]
@@ -83,7 +83,7 @@ def _remaining_edits(source, draft, first, second, labels):
 
 def build_edit_prompt(source, patch, *, profile_version, labels=None):
     """Identify exact runs that still collide with this or another source step."""
-    plan = held_draft._plan(source, labels)
+    plan = held_draft._patch_plan(source, labels, patch)
     previous = held_draft._patch_rows(plan, patch)
     passages = held_draft._passages(plan, set(patch["targets"]))
     _, _, matches = quality.wording_overlaps(source, patch["draft"]["replacements"], retained_labels=labels)

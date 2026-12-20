@@ -109,9 +109,9 @@ def _verify_rejected_draft(prior, candidate, attempt):
     raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
 
 
-def _verify_direction_targets(source, response, patch):
+def _verify_direction_targets(source, response, patch, *, prompt_version=None):
     """Prove every rejected passage changed direction in all three saved alternatives."""
-    plan, options = _held_options(source, response)
+    plan, options = _held_options(source, response, prompt_version=prompt_version)
     draft = deepcopy(patch["draft"])
 
     def errors():
@@ -173,9 +173,14 @@ def _patch_binding(cur, prior, candidate, rounds):
         draft = resolve_rewrite_response(source, attempt["response"], profile, context)
         patch = edit_plan(cur, prior, draft, attempt["response"])
     else:
-        patch = patch_plan(source, attempt["response"])
-    if prior["error_code"] == "REWRITE_DIRECTION_MUTATION":
-        _verify_direction_targets(source, attempt["response"], patch)
+        version = _auto_prompt_version(
+            source, context={}, prompt_hash=attempt["prompt_hash"], profile_version=profile,
+        )
+        if version is None:
+            raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+        patch = patch_plan(source, attempt["response"], prompt_version=version)
+        if prior["error_code"] == "REWRITE_DIRECTION_MUTATION":
+            _verify_direction_targets(source, attempt["response"], patch, prompt_version=version)
     return {
         "prior_candidate_revision_id": str(revision),
         "prior_attempt_id": str(attempt["rewrite_attempt_id"]),

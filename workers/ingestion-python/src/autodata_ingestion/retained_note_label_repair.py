@@ -28,6 +28,7 @@ from .article_lifecycle_types import (
     RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE as SERVICE_WORDING_FOLLOW_UP_PROFILE,
     RETAINED_SERVICE_WORDING_REPAIR_PROFILE as SERVICE_WORDING_PROFILE,
     RETAINED_SHORT_ACTION_REPAIR_PROFILE as SHORT_ACTION_PROFILE,
+    RETAINED_SPACED_ROTATION_FOLLOW_UP_PROFILE as SPACED_ROTATION_FOLLOW_UP_PROFILE,
     RETAINED_SPACED_ROTATION_REPAIR_PROFILE as SPACED_ROTATION_PROFILE,
     RETAINED_TOOL_LABEL_REPAIR_PROFILE as TOOL_LABEL_PROFILE,
     SOURCE_BOUND_CORRECTION_PROFILE, ValidationResult,
@@ -39,11 +40,11 @@ from .authored_procedure_scope import (
 )
 from .bankone_first_draft_structure import validate_bankone_structure
 from .procedure_rewrite_auto import (
-    _FILTER_PREPARATION_PROMPT_VERSION,
+    _COMPONENT_ACTION_PROMPT_VERSION, _FILTER_PREPARATION_PROMPT_VERSION,
     _OPTIONAL_OBSERVATION_PROMPT_VERSION, _PROCEDURE_FIDELITY_PROMPT_VERSION, _ROTATION_REMOVAL_PROMPT_VERSION,
     _SHORT_ACTION_PROMPT_VERSION, _SPACED_ROTATION_PROMPT_VERSION, _auto_prompt_payload_v62, _procedure_condition,
     authored_note_prefix, failed_rewrite_passages, recast_authored_rotation_removal,
-    recast_oil_filter_preparation, recast_optional_observation,
+    recast_component_action, recast_oil_filter_preparation, recast_optional_observation,
     recast_short_procedure, recast_spaced_rotation_removal, render_auto, require_current_publication_checks, validate_auto,
 )
 from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
@@ -54,7 +55,9 @@ from .procedure_rewrite_sentence_correction import (
     SENTENCE_CORRECTION_METHOD, SENTENCE_INSTRUCTION_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
 )
 from .retained_bankone_order_reply import BANKONE_ORDER_METHOD
-from .retained_banktwo_notice_reply import BANKONE_DEFINITION_METHOD, BANKONE_LIST_BOUNDARY_METHOD, BANKTWO_NOTICE_METHOD
+from .retained_banktwo_notice_reply import (
+    BANKONE_DEFINITION_METHOD, BANKONE_LIST_BOUNDARY_METHOD, BANKTWO_LIST_START_METHOD, BANKTWO_NOTICE_METHOD,
+)
 from .retained_procedure_repair import _valid_audit
 from .service_procedure_scope import service_procedure_facts
 from .source_job_persistence import (
@@ -256,6 +259,16 @@ def _correct_spaced_rotation(original, published):
     return None
 
 
+def _reword_spaced_rotation(original, published):
+    previous = recast_spaced_rotation_removal(original)
+    if previous is None:
+        return None
+    if published != previous:
+        raise ValueError(_SPACED_ROTATION_INVALID)
+    wording = recast_component_action(original)
+    return wording if wording != published else None
+
+
 def _correct_short_procedure(original, published):
     wording = recast_short_procedure(original)
     return wording if wording != published else None
@@ -349,6 +362,19 @@ _SPACED_ROTATION = _Repair(
     partial(_restore_authored_procedure_reply, recast=_correct_spaced_rotation, invalid=_SPACED_ROTATION_INVALID),
     successor_guard=_SPACED_ROTATION_PROMPT_VERSION, prior_profiles=(ROTATION_REMOVAL_PROFILE,),
 )
+_SPACED_ROTATION_FOLLOW_UP = replace(
+    _SPACED_ROTATION,
+    profile=SPACED_ROTATION_FOLLOW_UP_PROFILE,
+    # List numbering may have been restored after the rotation was corrected.
+    # Its publication proof replays the underlying repair and the list remap.
+    prior_methods=(SPACED_ROTATION_METHOD, BANKTWO_LIST_START_METHOD),
+    prior_profiles=(SPACED_ROTATION_PROFILE,),
+    edit_reply=partial(_restore_authored_procedure_reply, recast=_reword_spaced_rotation, invalid=_SPACED_ROTATION_INVALID),
+    successor_guard=_COMPONENT_ACTION_PROMPT_VERSION,
+)
+_SPACED_ROTATION_REPAIRS = {
+    repair.profile: repair for repair in (_SPACED_ROTATION, _SPACED_ROTATION_FOLLOW_UP)
+}
 _OPTIONAL_OBSERVATION = _Repair(
     OPTIONAL_OBSERVATION_PROFILE, OPTIONAL_OBSERVATION_METHOD, OPTIONAL_OBSERVATION_CHECKPOINT, (BANKONE_ORDER_METHOD,),
     _OPTIONAL_OBSERVATION_INVALID, "RETAINED_OPTIONAL_OBSERVATION_REPAIR_STALE",
@@ -497,8 +523,8 @@ def _rebuild(cur, article, prior_job, source_id, descriptor_id, prior_revision_i
     bound_source = _source_evidence(cur, article, source_id, descriptor_id, lock=lock)
     # The layout publisher has its own capture proof, replayed under lock below.
     if lock and not direct_bankone_layout and (wording_repair or repair in (
-        _ROTATION_REMOVAL, _AUTHORED_PROCEDURE, _SPACED_ROTATION, _PROCEDURE_CONDITION, _SHORT_ACTIONS,
-        _FILTER_PREPARATION, _TOOL_LABEL,
+        _ROTATION_REMOVAL, _AUTHORED_PROCEDURE, _SPACED_ROTATION, _SPACED_ROTATION_FOLLOW_UP,
+        _PROCEDURE_CONDITION, _SHORT_ACTIONS, _FILTER_PREPARATION, _TOOL_LABEL,
     )):
         _require_source_bound_rewrite_rights(cur, prior_job, article)
     prior_profile = prior_job["rewrite_profile_version"]
@@ -526,7 +552,8 @@ def _rebuild(cur, article, prior_job, source_id, descriptor_id, prior_revision_i
             raise ValueError(repair.invalid)
         archive = {"archived_order_evidence_hash": digest_json(prior["model_metadata"])}
     elif wording_repair or repair in (
-        _AUTHORED_PROCEDURE, _SPACED_ROTATION, _PROCEDURE_CONDITION, _SHORT_ACTIONS, _FILTER_PREPARATION, _TOOL_LABEL,
+        _AUTHORED_PROCEDURE, _SPACED_ROTATION, _SPACED_ROTATION_FOLLOW_UP,
+        _PROCEDURE_CONDITION, _SHORT_ACTIONS, _FILTER_PREPARATION, _TOOL_LABEL,
     ):
         if cur.execute("""SELECT 1 FROM canonical_article_link_bindings WHERE canonical_article_revision_id=%s
             AND NOT %s
@@ -624,7 +651,10 @@ def resolve_retained_rotation_removal_repair(cur, job, article, candidate, *, pu
 
 
 def resolve_retained_spaced_rotation_repair(cur, job, article, candidate, *, publishing=False):
-    return _resolve_repair(cur, job, article, candidate, publishing=publishing, repair=_SPACED_ROTATION)
+    repair = _SPACED_ROTATION_REPAIRS.get(job["rewrite_profile_version"])
+    if repair is None:
+        raise ValueError(_SPACED_ROTATION_INVALID)
+    return _resolve_repair(cur, job, article, candidate, publishing=publishing, repair=repair)
 
 
 def resolve_retained_optional_observation_repair(cur, job, article, candidate, *, publishing=False):
@@ -757,13 +787,15 @@ def repair_retained_rotation_removal(
 def repair_retained_spaced_rotation(
     repo, article_id, *, expected_job_id, expected_source_revision_id, expected_descriptor_snapshot_id,
     expected_published_revision_id, expected_published_hash, expected_repaired_hash, actor, reason, hooks=None,
+    follow_up=False,
 ):
-    """Publish the corrected direction after the ambiguous revision is held."""
+    """Correct an ambiguous direction or reword the exact previously corrected instruction."""
+    repair = _SPACED_ROTATION_FOLLOW_UP if follow_up else _SPACED_ROTATION
     return _repair_retained_note(
         repo, article_id, expected_job_id=expected_job_id, expected_source_revision_id=expected_source_revision_id,
         expected_descriptor_snapshot_id=expected_descriptor_snapshot_id,
         expected_published_revision_id=expected_published_revision_id, expected_published_hash=expected_published_hash,
-        expected_repaired_hash=expected_repaired_hash, actor=actor, reason=reason, hooks=hooks, repair=_SPACED_ROTATION,
+        expected_repaired_hash=expected_repaired_hash, actor=actor, reason=reason, hooks=hooks, repair=repair,
     )
 
 
