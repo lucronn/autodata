@@ -386,7 +386,7 @@ def test_automatic_correction_resumes_saved_publication_when_model_budget_is_exh
                 candidates = [LIFT_GATE_SOURCE] * 3
             else:
                 assert request["statements"][0]["statement"] == LIFT_GATE_SOURCE
-                wording = "During the lift gate's normal travel, the cover keeps debris away from the drive gear."
+                wording = "Throughout normal lift gate travel, the cover shields the drive gear against debris."
                 candidates = [wording, LIFT_GATE_SOURCE, wording]
             return {"rewrites": [{"slot": 1, "candidates": candidates}]}
 
