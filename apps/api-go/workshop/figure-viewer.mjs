@@ -47,7 +47,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
   const dismiss = button(heading, "Close illustration", "×", close);
   dismiss.autofocus = true;
   const printInfo = create(surface, "div", "viewer-print");
-  create(printInfo, "strong", "", article);
+  const printArticle = create(printInfo, "strong", "", article);
   create(printInfo, "p", "", vehicle);
   const stage = create(surface, "div", "viewer-stage");
   const sheet = create(stage, "div", "viewer-sheet");
@@ -98,6 +98,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     const viewport = figure.querySelector(".figure-viewport");
     const img = viewport.querySelector("img");
     title.textContent = figure.querySelector("figcaption")?.textContent || img?.alt || "Illustration";
+    printArticle.hidden = title.textContent === article;
     counter.textContent = (index + 1) + " / " + figures.length;
     setDisabled(previous, index === 0);
     setDisabled(next, index === figures.length - 1);

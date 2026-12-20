@@ -224,6 +224,85 @@ def _banktwo_slots(document):
     return slots
 
 
+def _unique_table_cells(document, texts):
+    """Index a data cell only when its complete text identifies one plain slot."""
+    slots = {}
+    blocks = document["blocks"]
+    block_counts = Counter(block.get("block_id") for block in blocks)
+    for block in blocks:
+        if block["type"] != "table":
+            continue
+        block_id = block.get("block_id")
+        for row_index, row in enumerate(block["rows"]):
+            cells = row["cells"] if isinstance(row, dict) else row
+            for column, cell in enumerate(cells):
+                text = cell.get("text") if isinstance(cell, dict) else cell
+                if not isinstance(text, str) or text not in texts:
+                    continue
+                if (text in slots or not block_id or block_counts[block_id] != 1
+                        or isinstance(cell, dict) and any(cell.get(key) for key in (
+                            "table_header", "blocks", "images", "article_links",
+                        ))):
+                    slots[text] = None
+                else:
+                    slots[text] = (block_id, row_index, column)
+    return slots
+
+
+def _circuit_anchors(markup, span, text):
+    """Reject the entire cell if an anchor is nested, partial, or ambiguous."""
+    labels = [part.strip() for part in text.split(",")]
+    if (span.parent.tag != "tr" or span.parent.parent.tag not in {"table", "tbody"}
+            or len(set(labels)) != len(labels)):
+        return []
+    anchors = {}
+    for child in span.children:
+        label = markup.label(child)
+        # Check the authored boundary itself, since one circuit number may
+        # also be a prefix of a different number in this cell.
+        if (child.hidden or child.children or not label.isdecimal() or len(label) > 384
+                or child.start > span.start and markup.text[child.start - 1].isdigit()
+                or child.end < span.end and markup.text[child.end].isdigit()):
+            return []
+        # Some rows wrap an unlinked circuit number in a plain span.
+        if child.tag == "span" and not child.reference:
+            continue
+        if child.tag != "a" or not child.reference or child.reference in anchors:
+            return []
+        anchors[child.reference] = label
+    return [(label, _digest(path)) for path, label in anchors.items()]
+
+
+def _circuit_table_links(markup, targets, source_document, canonical_document):
+    spans = {}
+    for span in markup.elements:
+        if span.tag != "td" or span.hidden:
+            continue
+        text = markup.label(span)
+        if re.fullmatch(r"[0-9]+(?: *, *[0-9]+)+", text):
+            spans[text] = None if text in spans else span
+    if not spans:
+        return []
+
+    source = _unique_table_cells(source_document, spans)
+    reader = _unique_table_cells(canonical_document, spans)
+    links = []
+    for text, span in spans.items():
+        slot = source.get(text)
+        if span is None or not slot or reader.get(text) != slot:
+            continue
+        block, row, column = slot
+        cell_hash = _digest(text)
+        for label, authored in _circuit_anchors(markup, span, text):
+            if authored in targets:
+                links.append({
+                    "block_id": block, "table_row": row, "item_index": column, "cell_sha256": cell_hash,
+                    "label": label, "label_sha256": _digest(label), "authored_id_sha256": authored,
+                    "target_ref_sha256": targets[authored],
+                })
+    return links
+
+
 def banktwo_inline_article_links(html, connector_bindings, source_document, canonical_document):
     """Project only labels that occur at the same authored source and reader locations."""
     if not _valid_article_link_bindings(connector_bindings):
@@ -248,7 +327,7 @@ def banktwo_inline_article_links(html, connector_bindings, source_document, cano
                 hits.append((label, authored, targets[authored]))
         resolved_by_span.setdefault(key, []).append(tuple(hits))
 
-    links = []
+    links = _circuit_table_links(markup, targets, source_document, canonical_document)
     for (block, index), (tag, text, _) in source_slots.items():
         reader = reader_slots.get((block, index))
         if not reader or reader[0] != tag:
