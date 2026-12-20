@@ -211,6 +211,7 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
         WHERE published.id=10`
 	const v4 = "full-prose-auto-v4"
 	const v7 = "full-prose-auto-v7"
+	const v8 = "full-prose-auto-v8"
 	type scenario struct {
 		status                                   string
 		generation, source                       int
@@ -255,15 +256,17 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
 	} {
 		check(tc, 1, "bankone", false)
 		if tc.profile == v4 {
-			// Both staged profiles must match the same live publication and generation.
-			tc.profile = v7
-			check(tc, 1, "bankone", true)
+			// All staged profiles must match the same live publication and generation.
+			for _, profile := range []string{v7, v8} {
+				tc.profile = profile
+				check(tc, 1, "bankone", true)
+			}
 		}
 	}
-	for _, profile := range []string{v4, v7} {
+	for _, profile := range []string{v4, v7, v8} {
 		mismatch := scenario{"failed", 3, 20, profile, "{}", "{}", "history", false}
-		check(mismatch, 2, "bankone", profile == v7)
-		check(mismatch, 1, "banktwo", profile == v7)
+		check(mismatch, 2, "bankone", profile != v4)
+		check(mismatch, 1, "banktwo", profile != v4)
 	}
 
 	// A correction needs its own evidence. A held-draft profile cannot take
@@ -279,8 +282,10 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
 		`{"publication_patch":{}}`,
 		`{"publication_patch":{"targets":"/blocks/0/text"}}`,
 	} {
-		invalid.marker = marker
-		check(invalid, 1, "bankone", true)
+		for _, profile := range []string{v7, v8} {
+			invalid.profile, invalid.marker = profile, marker
+			check(invalid, 1, "bankone", true)
+		}
 	}
 	invalid.profile, invalid.marker = "full-prose-auto-v6", "{}"
 	check(invalid, 1, "bankone", true)
