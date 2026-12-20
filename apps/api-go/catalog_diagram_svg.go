@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"io"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,13 +28,38 @@ var (
 
 // Traces use exactly one eight-decimal representation of each nonzero
 // partial alpha byte. Opaque paths omit fill-opacity.
-var diagramTraceOpacities = func() map[string]bool {
-	levels := make(map[string]bool, 254)
+var diagramTraceOpacities = func() map[string]int {
+	levels := make(map[string]int, 254)
 	for alpha := 1; alpha < 255; alpha++ {
-		levels[strconv.FormatFloat(float64(alpha)/255, 'f', 8, 64)] = true
+		levels[strconv.FormatFloat(float64(alpha)/255, 'f', 8, 64)] = alpha
 	}
 	return levels
 }()
+
+var diagramTraceRGB = regexp.MustCompile(`^rgb\(([0-9]{1,3}\.[0-9]{8})%,([0-9]{1,3}\.[0-9]{8})%,([0-9]{1,3}\.[0-9]{8})%\)$`)
+
+// Translucent inks that lose precision in hex use the exact percentages of
+// their premultiplied color bytes. Match the trace exporter's rounding.
+func validTraceFill(fill string, alpha int) bool {
+	if strings.HasPrefix(fill, "#") {
+		return diagramColor.MatchString(fill)
+	}
+	channels := diagramTraceRGB.FindStringSubmatch(fill)
+	if alpha == 0 || channels == nil {
+		return false
+	}
+	for _, channel := range channels[1:] {
+		percent, err := strconv.ParseFloat(channel, 64)
+		if err != nil || percent > 100 {
+			return false
+		}
+		premultiplied := math.Round(percent * float64(alpha) / 100)
+		if strconv.FormatFloat(100*premultiplied/float64(alpha), 'f', 8, 64) != channel {
+			return false
+		}
+	}
+	return true
+}
 
 // Restrict derivatives to the static shape vocabulary emitted by the trace
 // and geometry exporters. The only references are uses of defined glyphs.
@@ -79,15 +105,17 @@ func validCatalogDiagram(body []byte, diagram catalogDiagram) bool {
 					return false
 				}
 			case diagram.Kind == "trace":
+				alpha := 0
 				if opacity, ok := attrs["fill-opacity"]; ok {
-					if !diagramTraceOpacities[opacity] {
+					alpha = diagramTraceOpacities[opacity]
+					if alpha == 0 {
 						return false
 					}
 					delete(attrs, "fill-opacity")
 				}
 				if name != "path" || depth != 1 || elements > diagramMaxTracePaths+1 || len(attrs) != 3 ||
-					attrs["fill-rule"] != "evenodd" || !strings.HasPrefix(attrs["fill"], "#") ||
-					!diagramColor.MatchString(attrs["fill"]) || !diagramPath.MatchString(attrs["d"]) {
+					attrs["fill-rule"] != "evenodd" || !validTraceFill(attrs["fill"], alpha) ||
+					!diagramPath.MatchString(attrs["d"]) {
 					return false
 				}
 				visible = true

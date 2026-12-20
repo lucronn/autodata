@@ -68,10 +68,20 @@ def _trace_matches(image, svg):
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, *image.size)
     context = cairo.Context(surface)
     context.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+    needs_rounding = False
     for path in fromstring(svg):
-        color = bytes.fromhex(path.attrib["fill"][1:])
+        fill = path.attrib["fill"]
         opacity = float(path.get("fill-opacity", "1"))
-        context.set_source_rgba(*(value / 255 for value in color), opacity)
+        if fill.startswith("rgb("):
+            channels = [float(value.removesuffix("%")) / 100 for value in fill[4:-1].split(",")]
+            needs_rounding = True
+        else:
+            color = bytes.fromhex(fill[1:])
+            channels = [value / 255 for value in color]
+            if not needs_rounding and opacity < 1:
+                alpha = round(opacity * 255)
+                needs_rounding = any(channel * alpha % 255 for channel in color)
+        context.set_source_rgba(*channels, opacity)
         for contour in path.attrib["d"].rstrip("Z").split("Z"):
             start, *segments = contour[1:].split("H")
             x, y = map(int, start.split())
@@ -86,12 +96,19 @@ def _trace_matches(image, svg):
             context.close_path()
         context.fill()
     surface.flush()
-    mode = "BGRa" if sys.byteorder == "little" else "aRGB"
-    rendered = Image.frombytes("RGBa", image.size, bytes(surface.get_data()), "raw", mode)
     # Compare straight RGBA, so even a one-channel change at low opacity
     # cannot disappear when the source is rounded to premultiplied bytes.
     expected = image.convert("RGBA")
     _clear_hidden_rgb(expected)
+    if needs_rounding:
+        # Pillow truncates fractional channels when converting RGBa to RGBA.
+        # Use the actual Cairo PNG output for inks that need rounding.
+        png = BytesIO()
+        surface.write_to_png(png)
+        with Image.open(png) as rendered:
+            return _same_pixels(rendered.convert("RGBA"), expected)
+    mode = "BGRa" if sys.byteorder == "little" else "aRGB"
+    rendered = Image.frombytes("RGBa", image.size, bytes(surface.get_data()), "raw", mode)
     return _same_pixels(rendered.convert("RGBA"), expected)
 
 
@@ -109,10 +126,12 @@ def _same_ink(image, proof):
         for source in (image, proof):
             yield Image.alpha_composite(paper, source).convert("RGB").split()
 
-    for paper in ("white", "black"):
-        if not _compare_channels(*channels(paper)):
-            return False
-    return True
+    if not _compare_channels(*channels("white")):
+        return False
+    # Opaque artwork has the same channels against either background.
+    if all(source.getchannel("A").getextrema()[0] == 255 for source in (image, proof)):
+        return True
+    return _compare_channels(*channels("black"))
 
 
 def _compare_channels(reference, rendered):
@@ -121,11 +140,20 @@ def _compare_channels(reference, rendered):
     for left, right in zip(reference, rendered, strict=True):
         if left == right:
             continue
-        if ImageStat.Stat(ImageChops.difference(left, right)).mean[0] > 6:
+        difference = ImageChops.difference(left, right)
+        mean = ImageStat.Stat(difference).mean[0]
+        if mean > 6:
             return False
+        # The local errors can only be smaller than the direct difference.
+        if mean <= 0.04 and difference.getextrema()[1] <= 160:
+            continue
         for first, second in ((left, right), (right, left)):
+            # A one-pixel dark wire always has bright neighbors. Checking
+            # only the maximum would accept even a completely erased wire.
             excess = ImageChops.subtract(first, second.filter(ImageFilter.MaxFilter(3)))
-            if excess.getextrema()[1] > 160 or ImageStat.Stat(excess).mean[0] > 0.04:
+            deficit = ImageChops.subtract(second.filter(ImageFilter.MinFilter(3)), first)
+            error = ImageChops.lighter(excess, deficit)
+            if error.getextrema()[1] > 160 or ImageStat.Stat(error).mean[0] > 0.04:
                 return False
     return True
 

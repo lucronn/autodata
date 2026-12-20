@@ -81,6 +81,36 @@ func TestCatalogDiagramTraceOpacity(t *testing.T) {
 	}
 }
 
+func TestCatalogDiagramTracePercentages(t *testing.T) {
+	d := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16}
+	accepts := func(fill, opacity string) bool {
+		attrs := `fill="` + fill + `"`
+		if opacity != "" {
+			attrs += ` fill-opacity="` + opacity + `"`
+		}
+		svg := strings.Replace(testTraceSVG, `fill="#112233"`, attrs, 1)
+		return validCatalogDiagram([]byte(svg), d)
+	}
+	const fill = "rgb(1.36986301%,49.31506849%,98.63013699%)"
+	const opacity = "0.28627451" // alpha 73, premultiplied channels 1, 36, 72.
+	if !accepts(fill, opacity) || !accepts("rgb(0.00000000%,33.33333333%,100.00000000%)", "0.01176471") {
+		t.Fatal("rejected a generated translucent trace color")
+	}
+	for _, other := range []string{"", "1.00000000", "0.50196078"} {
+		if accepts(fill, other) {
+			t.Errorf("accepted percentages with incompatible opacity %q", other)
+		}
+	}
+	for _, invalid := range []string{
+		"100.00000001%", "-1.36986301%", "01.36986301%", "1.3698630%", "1.369863010%",
+		"1.36986301", "1.36986302%", " 1.36986301%", "1.36986301% ", "1.36986301%,0.00000000%",
+	} {
+		if accepts(strings.Replace(fill, "1.36986301%", invalid, 1), opacity) {
+			t.Errorf("accepted invalid trace channel %q", invalid)
+		}
+	}
+}
+
 func TestCatalogDiagramRestrictsVectorVocabulary(t *testing.T) {
 	d := catalogDiagram{Version: 1, Kind: "geometry", Width: 24, Height: 16}
 	if !validCatalogDiagram([]byte(testGeometrySVG), d) {

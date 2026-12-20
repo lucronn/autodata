@@ -187,6 +187,21 @@ def _trace(image, background, *, max_spans):
     return paths
 
 
+def _translucent_fill(color):
+    rgb, alpha = color[:3], color[3]
+    premultiplied = [(channel * alpha + 127) // 255 for channel in rgb]
+    if any((value * 255 + alpha // 2) // alpha != channel
+           for channel, value in zip(rgb, premultiplied, strict=True)):
+        return None
+    # Cairo rounds solid ink to 16 bits, then takes the high byte on ARGB32.
+    # When hex would select a neighboring byte, specify the exact ratio of
+    # premultiplied ink to opacity. The complete trace is still pixel-checked.
+    cairo_bytes = [((channel * alpha * 257 + 127) // 255) >> 8 for channel in rgb]
+    if cairo_bytes == premultiplied:
+        return "#" + bytes(rgb).hex()
+    return "rgb(" + ",".join(f"{value * 100 / alpha:.8f}%" for value in premultiplied) + ")"
+
+
 def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> bytes | None:
     """Emit a deterministic, unscaled SVG or leave the original raster in use."""
     width, height = image.size
@@ -202,10 +217,14 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
     colors = _palette(rgba)
     if not colors or len(colors) < 2:
         return None
-    # Cairo stores premultiplied 8-bit channels. Keep a translucent pixel
-    # only when every channel survives that conversion without rounding.
-    if any(channel * color[3] % 255 for _, color in colors if 0 < color[3] < 255 for channel in color[:3]):
-        return None
+    # Reject lossy translucent colors before spending the contour budget.
+    translucent = {}
+    for _, color in colors:
+        if 0 < color[3] < 255:
+            fill = _translucent_fill(color)
+            if fill is None:
+                return None
+            translucent[bytes(color)] = fill
     count, dominant = max(colors)
     if count * 4 < width * height:
         return None
@@ -232,7 +251,8 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
         if not path:
             return None
         opacity = f' fill-opacity="{color[3] / 255:.8f}"' if color[3] < 255 else ""
-        parts.append(f'<path fill="#{color[:3].hex()}"{opacity} fill-rule="evenodd" d="{path}"/>')
+        fill = translucent[color] if color[3] < 255 else "#" + color[:3].hex()
+        parts.append(f'<path fill="{fill}"{opacity} fill-rule="evenodd" d="{path}"/>')
     parts.append("</svg>")
     svg = "".join(parts).encode("ascii")
     return svg if len(svg) <= _MAX_BYTES else None
