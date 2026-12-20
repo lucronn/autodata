@@ -27,6 +27,9 @@ class FixtureModel:
         paraphrases = {
             "Remove the cover.": "Take off the cover.",
             "Inspect the cover.": "Check the cover.",
+            "Inspect the pump.": "Check the pump.",
+            "Clean the flange.": "Wipe the flange clean.",
+            "Check the seal.": "Inspect the seal.",
             "Remove the pump.": "Take off the pump.",
             "Install the replacement.": "Fit the replacement unit.",
             "Install the cover.": "Fit the cover.",
@@ -471,20 +474,26 @@ def test_publish_retained_table_spans_preserves_bound_rewrite_atomically(
     from publish_article_media_repair import main
 
     runtime.article_id = runtime.articles["bankone"]
-    # Keep one missing figure among ten blocks to exercise the 90% layout boundary.
+    # Headings would select v5. Use eight instructions, the table and a
+    # missing figure to exercise the v2 replay at the 90% layout boundary.
     runtime.servers["bankone"].body(
-        b'<h2>Removal</h2><p>Remove the cover.</p><p>Inspect the cover.</p><p>Remove the pump.</p>'
-        b'<h2>Fastener specifications</h2>'
+        b'<p>Remove the cover.</p><p>Inspect the cover.</p><p>Inspect the pump.</p><p>Remove the pump.</p>'
+        b'<p>Clean the flange.</p>'
         b'<table><thead><tr><th colspan="2">Mounting fasteners</th><th>Torque</th></tr></thead>'
         b'<tbody><tr><th rowspan="2">Cover</th><td>Upper</td><td>25 Nm</td></tr>'
         b'<tr><td>Lower</td><td>12 Nm</td></tr></tbody></table>'
-        b'<h2>Installation</h2><p>Install the replacement.</p><p>Install the cover.</p>',
+        b'<p>Check the seal.</p><p>Install the replacement.</p><p>Install the cover.</p>',
         assets=["missing-figure"],
     )
     capture_current = capture.capture_source_article
 
     def historical_capture(*args, **kwargs):
-        return capture_current(*args, **{**kwargs, "keep_html_table_spans": False})
+        # The v2 source predates both span and cell header metadata.
+        captured = capture_current(*args, **{
+            **kwargs, "keep_html_table_spans": False, "keep_html_table_cell_headers": False,
+        })
+        assert captured.projection_version == "source-projection-v2"
+        return captured
 
     refresh_article_job(runtime.repo, runtime.article_id, actor="fixture",
                         reason="publish retained HTML with historical table layout", rewrite_profile_version=AUTO_PROFILE)
