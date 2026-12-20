@@ -8752,6 +8752,24 @@ test('diagram links include a standalone figure prefix and preserve protected ar
   assert.equal(opened.length, 1);
 });
 
+test('published diagram rows keep the full reference target alongside ordinary inline links', () => {
+  const reader = articleMediaHarness({
+    openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+  });
+  const label = 'Motor wiring diagram';
+  const article_links = [{ label, target_article_id: '55555555-5555-4555-8555-555555555555' }];
+  const article = mediaArticle([
+    { type: 'paragraph', text: 'Figure 16: ' + label, article_links },
+    { type: 'paragraph', text: 'Figure 17: ' + label, article_links },
+    { type: 'paragraph', text: 'See ' + label, article_links },
+  ], [], { id: routeArticle, content_origin: 'canonical' });
+  article.document.workshop_layout = ['summary', 'reading', 'reading'];
+  const content = reader.render(article);
+  assert.deepEqual(content.children.map(node => node.dataset.layout), ['reference', 'reference', 'reading']);
+  assert.deepEqual(mediaDescendants(content, 'a').map(link => link.textContent),
+    ['Figure 16: ' + label, 'Figure 17: ' + label, label]);
+});
+
 test('table and callout diagram captions keep the figure number with the linked description', () => {
   const target = '55555555-5555-4555-8555-555555555555';
   const h = articleMediaHarness({
