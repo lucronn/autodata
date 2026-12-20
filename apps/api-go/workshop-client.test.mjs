@@ -5471,10 +5471,13 @@ test('returning to an interrupted partial index reuses the rows and resumes the 
   assert.equal(h.statuses.at(-1).text, 'Article index ready.');
 });
 
-async function openedIndexHistory(responses, { next = false, onRestore, openDemo = false } = {}) {
+async function openedIndexHistory(responses, { next = false, onRestore, openDemo = false, query = '', category = '' } = {}) {
   const article = { id: 'first', title: 'First procedure' };
   const h = articleIndexHarness(responses ?? [indexResponse('completed', { complete: true, items: [article] })], { openDemo });
-  const indexURL = `https://cars.example/workshop?configuration=${scope.configuration_id}&region=${scope.region}`;
+  const params = new URLSearchParams({ configuration: scope.configuration_id, region: scope.region });
+  if (query) params.set('q', query);
+  if (category) params.set('category', category);
+  const indexURL = `https://cars.example/workshop?${params}`;
   h.context.location.href = indexURL;
   h.context.vehicle = { id: scope.configuration_id, region: scope.region };
   h.context.scope = () => ({ configuration_id: h.context.vehicle.id, region: h.context.vehicle.region });
@@ -5495,7 +5498,11 @@ async function openedIndexHistory(responses, { next = false, onRestore, openDemo
     return onRestore?.(h, { focusArticle, indexAnchor });
   };
   runInNewContext(appSection('function openArticle(', 'function recentMediaURLs('), h.context);
-  await h.load();
+  if (query) {
+    h.$('search').value = query;
+    h.context.articleCategory = category;
+    assert.equal(await h.context.loadSavedSearch(h.navigation.next(), query), true);
+  } else await h.load();
   if (next) await h.context.moveArticlePage(1);
   const link = h.$('articles').firstElementChild.firstElementChild.firstElementChild;
   link.events.click({ button: 0, preventDefault() {} });
@@ -5585,6 +5592,46 @@ test('Back reuses exact readiness from the first readable source or publication'
       h.link.events.click({ button: 0, preventDefault() {} });
       assert.deepEqual(reopened, { id: 'first', preferRetained: true });
     });
+  }
+});
+
+test('Back follows a newly readable search hit across pages with and without a category filter', async () => {
+  for (const category of ['', 'engine']) {
+    const items = Array.from({ length: 101 }, (_, i) => ({
+      id: i === 100 ? routeArticle : `engine-${i}`, title: `Oil pump ${i}`, category: 'engine', availability: 'pending',
+    }));
+    const categories = [{ id: 'engine', label: 'Engine', count: items.length }];
+    if (category) {
+      items.unshift(...Array.from({ length: 100 }, (_, i) => ({
+        id: `brakes-${i}`, title: `Brake pump ${i}`, category: 'brakes', availability: 'available',
+      })));
+      categories.push({ id: 'brakes', label: 'Brakes', count: 100 });
+    }
+    const h = await openedIndexHistory([{
+      ...indexResponse('completed', { complete: true, items }), categories,
+      configuration: { id: scope.configuration_id, region: scope.region },
+    }], { next: true, query: 'pump', category });
+    assert.equal(h.$('article-page-range').textContent, '101–101 of 101');
+    assert.equal(h.context.articleIndexLink(routeArticle), h.link);
+    const article = {
+      id: routeArticle, availability: 'available', content_origin: 'source', source_revision_id: routeOrder,
+      document: { blocks: [{ type: 'paragraph', text: 'Now available.' }] },
+    };
+    h.context.currentArticle = article;
+    h.context.rememberIndexArticleReadiness(
+      { status: 200, data: { configuration: h.context.vehicle, article } }, h.context.viewGeneration,
+    );
+    h.$('back').events.click();
+    await h.returnToIndex();
+    assert.equal(h.$('article-page-range').textContent, '1–100 of 101');
+    assert.equal(h.context.document.activeElement, h.link);
+    assert.equal(h.context.articleIndexLink(routeArticle), h.link);
+    assert.equal(h.link.scrollOptions.block, 'center');
+    assert.equal(h.link.dataset.retained, 'true');
+    assert.equal(h.$('search').value, 'pump');
+    assert.equal(h.context.articleCategory, category);
+    assert.equal(h.requests.length, 1);
+    assert.deepEqual(h.restores, []);
   }
 });
 
@@ -8191,6 +8238,97 @@ test('a linked diagram uses a unique, placed, authorized child drawing', () => {
     { images: [images[0]] }, { images: [{ ...images[1], status: 'unavailable' }] },
     { images: [{ ...images[1], url: 'https://example.invalid/private' }] },
   ]) assert.equal(preview(change), null);
+});
+
+function linkedPreviewHarness() {
+  const vehicle = { id: routeConfiguration, region: 'US' };
+  const image = { id: 'sheet', url: mediaURL('first'), content_sha256: 'a'.repeat(64) };
+  const article = mediaArticle([{ type: 'image', asset_id: image.id }], [image], {
+    id: routeArticle, availability: 'available',
+  });
+  const response = { status: 200, data: { configuration: { ...vehicle }, article } };
+  const reads = [], decodes = [];
+  const h = articleMediaHarness({
+    vehicle, openDemo: true,
+    requestArticleJSON: async path => { reads.push(path); return response; },
+    performance: { getEntriesByName: () => [] },
+  });
+  const create = h.context.document.createElement;
+  h.context.document.createElement = tag => {
+    const node = create(tag);
+    if (tag === 'img') node.decode = async () => {
+      decodes.push(node.src);
+      await h.decode?.();
+    };
+    return node;
+  };
+  h.context.previewDrawing = () => create('canvas');
+  let dialog;
+  async function open() {
+    dialog?.abort();
+    dialog = new AbortController();
+    const body = create('button');
+    h.context.createFigurePreview = () => ({ body, signal: dialog.signal });
+    await h.context.showLinkedFigurePreview({ textContent: 'Figure 1: Pump' }, routeArticle, '1',
+      h.g, true, () => {}, h.g.current);
+    return body;
+  }
+  return Object.assign(h, { open, close: () => dialog.abort(), reads, decodes, response, image, article });
+}
+
+test('reopening a diagram revalidates access and reuses only the same placed image and revision', async () => {
+  const h = linkedPreviewHarness();
+  const [first] = (await h.open()).children;
+  assert.equal(first.tagName, 'canvas');
+  h.image.url = mediaURL('second');
+  assert.equal((await h.open()).children[0], first);
+  assert.equal(h.reads.length, 2);
+  assert.equal(h.decodes.length, 1);
+  h.image.content_sha256 = 'b'.repeat(64);
+  assert.notEqual((await h.open()).children[0], first);
+  h.article.view_revision = 'view-2';
+  await h.open();
+  assert.equal(h.decodes.length, 3);
+  h.response.data.configuration.region = 'CA';
+  assert.match((await h.open()).textContent, /unavailable/);
+  h.response.data.configuration.region = 'US';
+  h.response.status = 403;
+  assert.match((await h.open()).textContent, /unavailable/);
+  assert.equal(h.decodes.length, 3);
+});
+
+test('linked diagram failures retry once with a fresh placement, a raster or the interrupted URL', async () => {
+  for (const status of [200, 404, 502, 403]) {
+    const h = linkedPreviewHarness();
+    h.context.performance.getEntriesByName = () => [{ responseStatus: status, contentType: 'image/svg+xml' }];
+    h.decode = () => {
+      if (h.decodes.length === 1) {
+        h.image.url = mediaURL('renewed');
+        throw new Error('fixture image unavailable');
+      }
+    };
+    const body = await h.open();
+    assert.equal(h.reads.length, status === 404 ? 2 : 1);
+    if (status === 403) {
+      assert.equal(h.decodes.length, 1);
+      assert.match(body.textContent, /unavailable/);
+    } else {
+      const retry = { 200: 'first?format=raster', 404: 'renewed', 502: 'first' }[status];
+      assert.deepEqual(h.decodes, ['first', retry].map(token => 'https://cars.example' + mediaURL(token)));
+      assert.equal(body.children[0].tagName, 'canvas');
+    }
+  }
+});
+
+test('closing a linked diagram cancels recovery and prevents caching its late image', async () => {
+  const h = linkedPreviewHarness();
+  h.context.performance.getEntriesByName = () => [{ responseStatus: 404 }];
+  h.decode = () => { h.close(); throw new Error('closed'); };
+  assert.equal((await h.open()).children.length, 0);
+  assert.equal(h.reads.length, 1);
+  h.decode = undefined;
+  assert.equal((await h.open()).children[0].tagName, 'canvas');
+  assert.equal(h.decodes.length, 2);
 });
 
 test('an authored link is inert after its vehicle or session changes', () => {

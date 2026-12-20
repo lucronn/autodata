@@ -1614,7 +1614,7 @@ function renderArticleLinks(items) {
   }
 }
 
-function renderArticles({ keepFocus = true } = {}) {
+function renderArticles({ keepFocus = true, focusLink = document.activeElement } = {}) {
   $("vehicle-caption").textContent = $("purchase-selection").textContent;
   const search = $("search");
   const query = trimArticleSearch(search.value);
@@ -1633,7 +1633,7 @@ function renderArticles({ keepFocus = true } = {}) {
   }
   const total = page?.total ?? items.length;
   const lastPage = Math.max(0, Math.ceil(total / articlePageSize) - 1);
-  const focusedID = keepFocus && !page ? document.activeElement?.parentElement?.dataset.articleId : "";
+  const focusedID = keepFocus && !page ? focusLink?.parentElement?.dataset.articleId : "";
   if (focusedID) {
     const focusedIndex = items.findIndex((item) => item.id === focusedID);
     if (focusedIndex >= 0) articlePage = Math.floor(focusedIndex / articlePageSize);
@@ -2013,6 +2013,15 @@ function useIssuedFigureURL(img) {
   return true;
 }
 
+function rasterRetryURL(url, transfer) {
+  // Some browsers report the server timing marker instead of the media type.
+  const vector = transfer?.contentType === "image/svg+xml" ||
+    transfer?.serverTiming?.some(metric => metric.name === "workshop-figure-svg");
+  if (!vector || (transfer.responseStatus != null && transfer.responseStatus !== 200)) return null;
+  const authorized = localImageURL(url, location.origin);
+  return authorized && authorized + "?format=raster";
+}
+
 function retryFailedFigure(g, img) {
   if (!img.isConnected || !img.src || img.dataset.rasterFallback) return false;
   const url = img.src;
@@ -2021,13 +2030,11 @@ function retryFailedFigure(g, img) {
   const transfer = timings.at(-1);
   // A fresh article URL would negotiate the same SVG. Request the authorized
   // raster once, even if the failed vector was already a renewed URL.
-  const vector = transfer?.contentType === "image/svg+xml" ||
-    transfer?.serverTiming?.some(metric => metric.name === "workshop-figure-svg");
-  if (vector && (transfer.responseStatus == null || transfer.responseStatus === 200) &&
-      localImageURL(url, location.origin)) {
+  const raster = rasterRetryURL(url, transfer);
+  if (raster) {
     img.dataset.rasterFallback = "1";
     img.dataset.replacement = "1";
-    img.src = url + "?format=raster";
+    img.src = raster;
     requestAnimationFrame(() => figureWatches.get(img)?.arm());
     return true;
   }
@@ -2559,42 +2566,88 @@ function linkedDiagram(article, number) {
   if (matches.length !== 1 || matches[0].ref.status === "unavailable") return null;
   const { ref, image } = matches[0];
   const url = localImageURL(image?.url, location.origin, { authMode: session.state.mode });
-  return url ? { url, layout: ref.figure_layout } : null;
+  return url ? { url, layout: ref.figure_layout, digest: image.content_sha256, revision: article.view_revision } : null;
 }
 
+async function readLinkedDiagram(target, number, signal) {
+  const headers = openDemo
+    ? { ...structuredArticleHeaders, Prefer: "workshop-demo-fitment" } : structuredArticleHeaders;
+  const response = await requestArticleJSON(articleRequestPath(target), { headers, signal, timeout: 5000 });
+  const { article, configuration } = response.data;
+  if (response.status !== 200 || article?.id !== target ||
+      configuration?.id !== vehicle?.id || configuration?.region !== vehicle?.region) return null;
+  return linkedDiagram(article, number);
+}
+
+async function decodeLinkedDiagram(drawing, target, number, signal, current) {
+  const loading = AbortSignal.any([signal, AbortSignal.timeout(figureLoadTimeout)]);
+  const img = element("img");
+  img.referrerPolicy = "no-referrer";
+  const cancel = () => img.removeAttribute("src");
+  loading.addEventListener("abort", cancel, { once: true });
+  try {
+    img.src = drawing.url;
+    try {
+      await img.decode();
+    } catch (error) {
+      if (loading.aborted || !current()) throw error;
+      const transfer = globalThis.performance?.getEntriesByName?.(drawing.url, "resource")?.at(-1);
+      if (transfer?.responseStatus === 404) {
+        // The revision or signed URL may have changed since the detail read.
+        drawing = await readLinkedDiagram(target, number, loading);
+        if (!drawing || loading.aborted || !current()) throw error;
+        img.src = drawing.url;
+      } else if (transfer?.responseStatus === 502) {
+        img.src = drawing.url;
+      } else {
+        const raster = rasterRetryURL(drawing.url, transfer);
+        if (!raster) throw error;
+        img.src = raster;
+      }
+      await img.decode();
+    }
+    loading.throwIfAborted();
+    return { drawing, canvas: previewDrawing(img) };
+  } finally {
+    loading.removeEventListener("abort", cancel);
+  }
+}
+
+// Keep at most one preview canvas per open reader. Every hover or tap still
+// rechecks the child article, vehicle, placement and current image access.
+const lastLinkedPreview = new WeakMap();
 async function showLinkedFigurePreview(link, target, number, g, modal, navigate, current) {
   const { body, signal } = createFigurePreview(link, link.textContent, g, modal, navigate);
   try {
-    // Skip incidental pointer passes and clicks that navigate right away.
     if (!modal) await delay(160, signal);
     if (signal.aborted || !current()) return;
-    const headers = openDemo
-      ? { ...structuredArticleHeaders, Prefer: "workshop-demo-fitment" } : structuredArticleHeaders;
-    const response = await requestArticleJSON(articleRequestPath(target), { headers, signal, timeout: 5000 });
+    let drawing = await readLinkedDiagram(target, number, signal);
     if (signal.aborted || !current()) return;
-    const { article, configuration } = response.data;
-    const drawing = response.status === 200 && article?.id === target &&
-      configuration?.id === vehicle.id && configuration.region === vehicle.region && linkedDiagram(article, number);
     if (!drawing) {
+      lastLinkedPreview.delete(g.signal);
       body.textContent = unavailableImageText;
       return;
     }
-    const img = element("img");
-    img.alt = link.textContent;
-    img.referrerPolicy = "no-referrer";
-    const cancel = () => img.removeAttribute("src");
-    signal.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, figureLoadTimeout);
-    try {
-      img.src = drawing.url;
-      await img.decode();
-      if (!signal.aborted && current()) body.replaceChildren(positionDrawing(previewDrawing(img), drawing.layout));
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", cancel);
+    const cached = lastLinkedPreview.get(g.signal);
+    let canvas;
+    if (cached?.target === target && cached.number === number &&
+        cached.revision === drawing.revision && cached.digest === drawing.digest) {
+      canvas = cached.canvas;
+    } else {
+      ({ drawing, canvas } = await decodeLinkedDiagram(drawing, target, number, signal, current));
+      if (signal.aborted || !current()) return;
+      const { revision, digest } = drawing;
+      if (revision && /^[a-f0-9]{64}$/.test(digest))
+        lastLinkedPreview.set(g.signal, { target, number, revision, digest, canvas });
     }
+    canvas.setAttribute("aria-label", link.textContent);
+    body.replaceChildren(positionDrawing(canvas, drawing.layout));
+    signal.addEventListener("abort", () => canvas.remove(), { once: true });
   } catch {
-    if (!signal.aborted && current()) body.textContent = unavailableImageText;
+    if (!signal.aborted && current()) {
+      lastLinkedPreview.delete(g.signal);
+      body.textContent = unavailableImageText;
+    }
   }
 }
 
@@ -4740,7 +4793,8 @@ function showReturnedArticleIndex(indexLink = null, focusArticle = "") {
   );
   if (needsIndex) return refreshIndex();
   show("catalog");
-  renderArticles();
+  // A newly readable search result can move onto a different page while the reader has focus.
+  renderArticles({ focusLink: indexLink });
   const link = indexLink && $("articles").contains(indexLink) ? indexLink : null;
   const target = link || $("catalog-title");
   target.focus({ preventScroll: true });
