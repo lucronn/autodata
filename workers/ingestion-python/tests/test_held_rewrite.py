@@ -4,10 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from uuid import uuid4
 
+from psycopg.types.json import Jsonb
 import pytest
 
+from autodata_ingestion import held_rewrite
 from autodata_ingestion.article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
+    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION, digest_json,
 )
 from autodata_ingestion.held_rewrite import schedule_held_rewrite
 from autodata_ingestion.openai_terra import OPENAI_MODEL
@@ -26,13 +28,19 @@ from test_source_revision_reprojection import all_rows
 
 _EXTRA_SOURCE = "Inspect the seal for cracks."
 _ACCEPTED = "Check for cracks in the seal."
+_REAR = {
+    "Inspect the rear seal of the pump for damage.": "Check for damage to the pump's rear seal.",
+    "Remove the rear cover from the housing.": "Take off the housing's rear cover.",
+}
+_WRONG_SIDE = {source: text.replace("rear", "rear left") for source, text in _REAR.items()}
 
 
 class Draft:
     _model = OPENAI_MODEL
 
-    def __init__(self, text):
+    def __init__(self, text, *, rear=_REAR):
         self.text = text
+        self.texts = {_SOURCE: text, _EXTRA_SOURCE: _ACCEPTED, **rear}
         self.prompts = []
 
     def complete_json(self, prompt):
@@ -41,17 +49,14 @@ class Draft:
         if "slots" in payload:
             slots = payload["slots"]
             reply = _reply({"slots": slots[:2]}, self.text)
-            if len(slots) == 3:
-                third = slots[2]
-                assert third["text"] == _EXTRA_SOURCE
+            for slot in slots[2:]:
                 reply["replacements"].append({
-                    "block_id": third["block_id"], "path": third["path"], "action": "rewrite",
-                    "text": _ACCEPTED, "reason": "",
+                    "block_id": slot["block_id"], "path": slot["path"], "action": "rewrite",
+                    "text": self.texts[slot["text"]], "reason": "",
                 })
             return reply
-        texts = {_SOURCE: self.text, _EXTRA_SOURCE: _ACCEPTED}
         proposals = [
-            {"slot": item["slot"], "candidates": [texts[item.get("source", item.get("statement"))]] * 3}
+            {"slot": item["slot"], "candidates": [self.texts[item.get("source", item.get("statement"))]] * 3}
             for item in payload.get("passages") or payload["statements"]
         ]
         reply = {"rewrites": proposals}
@@ -60,9 +65,9 @@ class Draft:
         return reply
 
 
-def _held(runtime, kind="first", *, extra_passage=False):
+def _held(runtime, kind="first", *, extra_passages=()):
     scope_fixture_article(runtime)
-    extra = f"<p>{_EXTRA_SOURCE}</p>" if extra_passage else ""
+    extra = "".join(f"<p>{text}</p>" for text in extra_passages)
     runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_TORQUE}</p>{extra}".encode())
     job_id = ensure_article_job(
         runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
@@ -240,7 +245,7 @@ def test_held_rewrite_rejects_mismatched_selection_and_quality(runtime):
 
 
 def _held_v5(runtime, *, kind="first", text=_PUBLISHED):
-    arguments = _held(runtime, kind, extra_passage=True)
+    arguments = _held(runtime, kind, extra_passages=(_EXTRA_SOURCE,))
     job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
     assert run_job(runtime, job.job_id, Draft(text))
     prior = source_job(runtime, job.job_id)
@@ -328,6 +333,73 @@ def test_held_patch_rechecks_plan_and_ancestor_evidence(runtime, point):
     assert runtime.read_current()["content_origin"] == "source"
     assert source_job(runtime, job_id)["error_code"] == "HELD_REWRITE_STALE"
     assert len(model.prompts) == int(point == "before_publication")
+
+
+def _direction_hold(runtime):
+    arguments = _held(runtime, extra_passages=(_EXTRA_SOURCE, *_REAR))
+    job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    assert run_job(runtime, job.job_id, Draft(_PUBLISHED, rear=_WRONG_SIDE))
+    prior = source_job(runtime, job.job_id)
+    assert prior["error_code"] == "REWRITE_DIRECTION_MUTATION"
+    return {**arguments, "expected_job_id": job.job_id}
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_held_patch_requires_correct_directions_in_every_rejected_passage(runtime, corrected):
+    arguments = _direction_hold(runtime)
+    before = all_rows(runtime.repo)
+    assert schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments) is None
+    assert all_rows(runtime.repo) == before
+    job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    patch = source_job(runtime, job.job_id)["checkpoint"]["source_bound_rewrite"]["patch"]
+    assert patch["targets"] == ["/blocks/0/text", "/blocks/3/text", "/blocks/4/text"]
+    assert [row["text"] for row in patch["draft"]["replacements"]] == [_PUBLISHED, _TORQUE, _ACCEPTED, *_REAR]
+    model = Draft(_REPLACEMENT, rear=_REAR if corrected else _WRONG_SIDE)
+    assert run_job(runtime, job.job_id, model)
+    [prompt] = model.prompts
+    assert [item["source"] for item in prompt["passages"]] == [_SOURCE, *_REAR]
+    assert runtime.counters()["source"] == 0
+    current = runtime.read_current()
+    if corrected:
+        assert current["content_origin"] == "canonical", runtime.diagnostics()
+        assert [block["text"] for block in current["document"]["blocks"]] == [
+            patch["draft"]["introduction"], _REPLACEMENT, _TORQUE, _ACCEPTED, *_REAR.values(),
+        ]
+    else:
+        assert current["content_origin"] == "source"
+        failed = source_job(runtime, job.job_id)
+        assert (failed["status"], failed["error_code"]) == ("dead_letter", "REWRITE_UNCHANGED")
+    assert not run_job(runtime, job.job_id, model)
+    assert len(model.prompts) == 1
+
+
+@pytest.mark.parametrize("change", ["different_error", "mixed_errors", "stale_hash", "missing_target"])
+def test_held_patch_refuses_unproven_direction_failures(runtime, monkeypatch, change):
+    arguments = _direction_hold(runtime)
+    [attempt] = attempt_rows(runtime, arguments["expected_job_id"])
+    response = attempt["response"]
+    if change == "missing_target":
+        original = held_rewrite.patch_plan
+
+        def incomplete_patch(source, raw):
+            patch = original(source, raw)
+            patch["targets"].pop()
+            return patch
+
+        monkeypatch.setattr(held_rewrite, "patch_plan", incomplete_patch)
+    else:
+        if change == "different_error":
+            response["rewrites"][-2]["candidates"] = [next(iter(_REAR))] * 3
+        if change == "mixed_errors":
+            response["rewrites"][-1]["candidates"][-1] = next(reversed(_REAR))
+        response_hash = "0" * 64 if change == "stale_hash" else digest_json(response)
+        with runtime.repo.connect() as conn:
+            conn.execute("""UPDATE canonical_article_rewrite_attempts SET response=%s, response_hash=%s
+                            WHERE rewrite_attempt_id=%s""", (Jsonb(response), response_hash, attempt["rewrite_attempt_id"]))
+    before = all_rows(runtime.repo)
+    with pytest.raises(ValueError, match="HELD_REWRITE_EVIDENCE_INVALID"):
+        schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    assert all_rows(runtime.repo) == before
 
 
 def test_held_patch_can_only_be_scheduled_once(runtime):

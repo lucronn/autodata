@@ -64,8 +64,11 @@ passed review. Add `--apply` to schedule one fresh draft, then run
 Repeating the selection returns the same job. The source stays readable until
 the new draft passes technical validation and both publication thresholds.
 
-If that draft (v5) still falls below 90% or a specific passage is rejected as
-`REWRITE_UNCHANGED`, preview the same selection with `--rewrite-held-from V5_JOB_ID`.
+Preview the same selection with `--rewrite-held-from V5_JOB_ID` if that draft
+(v5) still falls below 90% or fails with `REWRITE_UNCHANGED` or
+`REWRITE_DIRECTION_MUTATION`. For a direction error, replay must confirm
+that all three alternatives for each rejected passage changed a direction
+and that the patch targets every such passage.
 Apply and run the returned job as above. This final job (v6) sends only the
 affected passages to Terra, carries forward the checked introduction and
 accepted wording, and validates the whole article again. One source revision
