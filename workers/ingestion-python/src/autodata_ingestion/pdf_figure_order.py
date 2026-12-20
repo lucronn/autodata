@@ -315,6 +315,22 @@ AXIS_WIRING_KEY = "native-axis-wiring"
 PIN_LABEL_KEY = "native-wiring-pin-labels"
 GROUPED_WIRE_KEY = "native-wiring-grouped-conductors"
 GROUPED_PIN_KEY = "native-wiring-grouped-pin-labels"
+CONNECTOR_PATH_KEY = "native-wiring-connector-paths"
+CONNECTOR_PIN_KEY = "native-wiring-connector-pin-labels"
+
+
+def _connector_outline(commands, points, close_at):
+    """Recognize a single rectangular perimeter, including PDF close-and-stroke."""
+    if close_at is not None and close_at != len(commands):
+        return False
+    if commands == [b"m", b"l", b"l", b"l", b"l"] and points[0] == points[-1]:
+        points = points[:-1]
+    elif commands != [b"m", b"l", b"l", b"l"] or close_at is None:
+        return False
+    # Opposite corners must be diagonal. A crossed path can have exactly
+    # the same bounds and vertices as a rectangle.
+    (x, y), second, (u, v), fourth = points
+    return x != u and y != v and {second, fourth} == {(x, v), (u, y)}
 
 
 def _wiring_stroke(commands, points, box):
@@ -427,18 +443,23 @@ def _native_drawing(page, media, lines):
     commands = []
     kinds = []
     wire_groups = []
+    connector_paths = False
+    close_at = None
     solid_strokes = True
     curved = False
     curves = 0
 
     def visit(op, args, matrix, _text_matrix):
-        nonlocal curved, curves, solid_strokes
+        nonlocal curved, curves, solid_strokes, close_at, connector_paths
         # Limit the pair fallback to solid, visible gray or RGB strokes.
         if (op in {b"CS", b"SC", b"K"} or (op == b"d" and args[0])
                 or (op in {b"G", b"RG"} and min(map(float, args)) > 0.95)):
             solid_strokes = False
         if op in _AMBIGUOUS_OPERATORS or op in {b"Do", b"sh", b"scn", b"SCN"}:
             raise ValueError("unsupported native PDF artwork")
+        if op in {b"h", b"s"}:
+            # Keep close operators out of the legacy stroke classifiers.
+            close_at = len(commands) if close_at is None else -1
         if op in _PATH_BUILDERS and op != b"h":
             if not _upright_matrix(matrix) or len(points) > 4096:
                 raise ValueError("ambiguous native PDF path")
@@ -452,7 +473,11 @@ def _native_drawing(page, media, lines):
                 xs, ys = zip(*points)
                 paths.append((min(xs), min(ys), max(xs), max(ys)))
                 curves += int(curved)
-                kinds.append(_wiring_stroke(commands, points, paths[-1]) if op == b"S" else None)
+                kind = _wiring_stroke(commands, points, paths[-1]) if op == b"S" else None
+                if kind is None and op in {b"S", b"s"} and _connector_outline(commands, points, close_at):
+                    kind = "housing"
+                    connector_paths = True
+                kinds.append(kind)
                 if (op == b"S" and 4 <= len(commands) <= 64 and len(wire_groups) < 16
                         and commands == [b"m", b"l"] * (len(commands) // 2)):
                     wires = [(min(x, u), min(y, v), max(x, u), max(y, v))
@@ -460,6 +485,7 @@ def _native_drawing(page, media, lines):
                     wire_groups.append((len(paths) - 1, wires))
             commands.clear()
             points.clear()
+            close_at = None
             curved = False
 
     page.extract_text(visitor_operand_before=visit)
@@ -489,9 +515,11 @@ def _native_drawing(page, media, lines):
             kinds[index:index + 1] = ["wire"] * len(wires)
     if not solid_strokes or not _wired_housings(paths, kinds):
         return {}
+    if labels and not _pin_labels_match(paths, kinds, labels, height):
+        return {}
+    if connector_paths:
+        return {CONNECTOR_PIN_KEY if labels else CONNECTOR_PATH_KEY: crop}
     if labels:
-        if not _pin_labels_match(paths, kinds, labels, height):
-            return {}
         return {GROUPED_PIN_KEY if wire_groups else PIN_LABEL_KEY: crop}
     if wire_groups:
         return {GROUPED_WIRE_KEY: crop}
@@ -815,7 +843,7 @@ def _distinct_pin_labels(overlays):
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
-    keep_wrapped_captions=True, keep_grouped_wires=True,
+    keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True,
 ):
     """Map measured diagrams to paragraph gaps, including rows of adjacent pictures."""
     if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
@@ -830,10 +858,13 @@ def measured_figure_slots(
         figures = _drawn_figures(page, layout, keys, lines, marked if keep_figure_marks else None)
         if not figures:
             return {}
-        grouped = native and (GROUPED_WIRE_KEY in figures or GROUPED_PIN_KEY in figures)
-        if grouped and not (keep_pdf_wiring and keep_axis_wiring and keep_grouped_wires):
+        connector_paths = native and (CONNECTOR_PATH_KEY in figures or CONNECTOR_PIN_KEY in figures)
+        if connector_paths and not keep_connector_paths:
             return {}
-        pins = native and (PIN_LABEL_KEY in figures or GROUPED_PIN_KEY in figures)
+        grouped = native and (GROUPED_WIRE_KEY in figures or GROUPED_PIN_KEY in figures)
+        if (grouped or connector_paths) and not (keep_pdf_wiring and keep_axis_wiring and keep_grouped_wires):
+            return {}
+        pins = native and (PIN_LABEL_KEY in figures or GROUPED_PIN_KEY in figures or CONNECTOR_PIN_KEY in figures)
         if pins and not (keep_pdf_wiring and keep_axis_wiring and keep_pin_labels):
             return {}
         if native and (NATIVE_WIRING_KEY in figures or AXIS_WIRING_KEY in figures):

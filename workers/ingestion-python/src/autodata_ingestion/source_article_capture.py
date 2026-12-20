@@ -41,6 +41,7 @@ from .article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT,
     PDF_PIN_LABEL_LAYOUT,
     PDF_GROUPED_WIRE_LAYOUT,
+    PDF_CONNECTOR_PATH_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT,
     PDF_MARKED_LABEL_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT,
@@ -529,6 +530,8 @@ def _native_drawing_layout(document):
     """Pin only the newest drawing pass actually needed by this PDF."""
     if not document.get("native_pdf_drawings"):
         return None
+    if document.get("native_connector_paths"):
+        return PDF_CONNECTOR_PATH_LAYOUT
     if document.get("native_grouped_wires"):
         return PDF_GROUPED_WIRE_LAYOUT
     if document.get("native_pin_labels"):
@@ -827,6 +830,9 @@ def capture_source_article(
                         keep_grouped_wires=(
                             payload.content_sha256 not in context.legacy_published_pdf_grouped_wire_roots
                         ),
+                        keep_connector_paths=(
+                            payload.content_sha256 not in context.legacy_published_pdf_connector_path_roots
+                        ),
                         keep_figure_marks=payload.content_sha256 not in context.legacy_published_pdf_mark_roots,
                         keep_marked_labels=(
                             payload.content_sha256 not in context.legacy_published_pdf_marked_label_roots
@@ -967,6 +973,7 @@ def capture_source_article(
             keep_axis_wiring=body_digest not in context.legacy_published_pdf_axis_wiring_roots,
             keep_pin_labels=body_digest not in context.legacy_published_pdf_pin_label_roots,
             keep_grouped_wires=body_digest not in context.legacy_published_pdf_grouped_wire_roots,
+            keep_connector_paths=body_digest not in context.legacy_published_pdf_connector_path_roots,
             keep_figure_marks=body_digest not in context.legacy_published_pdf_mark_roots,
             keep_marked_labels=body_digest not in context.legacy_published_pdf_marked_label_roots,
             keep_caption_pairs=body_digest not in context.legacy_published_pdf_caption_pair_roots,

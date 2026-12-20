@@ -16,7 +16,7 @@ from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
-    PDF_PIN_LABEL_LAYOUT,
+    PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT,
     PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
@@ -233,12 +233,13 @@ def test_native_drawing_above_caption_keeps_the_exact_reference_and_renders_a_ve
     assert trace and (trace.kind, trace.width, trace.height) == ("trace", 864, 522)
 
 
-def _pump_wiring(pdf, case="connected", *, emit_wire=None):
+def _pump_wiring(pdf, case="connected", *, emit_wire=None, emit_housing=None):
     emit_wire = emit_wire or pdf.line
+    emit_housing = emit_housing or pdf.rect
     pdf.drawString(72, 710, "Check the pump harness routing in Figure 7.")
     pdf.setLineWidth(2)
-    pdf.rect(108, 490, 96, 150)
-    pdf.rect(408, 495 if case == "offset" else 490, 96, 150)
+    emit_housing(108, 490, 96, 150)
+    emit_housing(408, 495 if case == "offset" else 490, 96, 150)
     rows = [(610, "red"), (565, "blue"), (520, "black")]
     if case == "single":
         rows = rows[:1]
@@ -364,12 +365,13 @@ def test_ambiguous_wiring_keeps_the_caption_as_text(monkeypatch, case):
     ]
 
 
-def _stacked_wiring(pdf, case="connected", *, emit_wire=None):
+def _stacked_wiring(pdf, case="connected", *, emit_wire=None, emit_housing=None):
     emit_wire = emit_wire or pdf.line
+    emit_housing = emit_housing or pdf.rect
     pdf.drawString(72, 710, "Check the pump supply wiring in Figure 8.")
     pdf.setLineWidth(2)
-    pdf.rect(231, 244, 150, 96)
-    pdf.rect(235 if case == "offset" else 231, 544, 150, 96)
+    emit_housing(231, 244, 150, 96)
+    emit_housing(235 if case == "offset" else 231, 544, 150, 96)
     for index, (x, color) in enumerate(((261, "red"), (306, "blue"), (351, "black")), 1):
         if case == "labelled":
             pdf.drawCentredString(x, 278, f"A{index}")
@@ -622,6 +624,81 @@ def test_published_labelled_harness_replays_without_grouped_strokes(capture_fixt
     assert len(prior.source_images) == 1 and len(current.source_images) == 2
     assert "A1" in prior.source_body and "A1" not in current.source_body
     assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+
+
+def _path_harness(pdf, draw, outline="closed", case="labelled"):
+    def housing(x, y, width, height):
+        right, top = x + width, y + height
+        corners = [(right, y), (right, top), (x, top)]
+        if outline == "clockwise":
+            corners.reverse()
+        if outline == "crossed":
+            corners[0], corners[1] = corners[1], corners[0]
+        if outline == "slanted":
+            corners[1] = (right - 3, top)
+        commands = [f"{x} {y} m"]
+        for index, (u, v) in enumerate(corners):
+            op = "m" if outline == "disconnected" and index == 1 else "l"
+            commands.append(f"{u} {v} {op}")
+        commands.append({
+            "open": "S", "stroke-close": "s", "explicit": f"{x} {y} l S",
+        }.get(outline, "h S"))
+        pdf.addLiteral(" ".join(commands))
+
+    draw(pdf, case, emit_housing=housing)
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("draw", [_pump_wiring, _stacked_wiring])
+@pytest.mark.parametrize("outline", ["closed", "clockwise", "stroke-close", "explicit"])
+def test_connector_outline_keeps_wiring_and_caption(draw, outline):
+    for case in ("connected", "labelled"):
+        result = _read(_create_pdf(lambda pdf: _path_harness(pdf, draw, outline, case)))
+        expected = _read(_create_pdf(lambda pdf: draw(pdf, case)))
+        assert result["native_connector_paths"]
+        assert [block["kind"] for block in result["blocks"]] == ["text", "image", "text"]
+        if outline == "explicit":
+            # A final line back to the start can paint a different corner join.
+            assert result["blocks"][1]["caption"] == expected["blocks"][1]["caption"]
+        else:
+            assert result["blocks"] == expected["blocks"]
+
+
+@requires_layout
+@pytest.mark.parametrize("outline", ["open", "crossed", "slanted", "disconnected"])
+def test_ambiguous_connector_paths_preserve_pin_text(monkeypatch, outline):
+    def reject(*_):
+        pytest.fail("ambiguous housing reached the renderer")
+
+    monkeypatch.setattr("autodata_ingestion.pdf_figure_order._render_labelled_crop", reject)
+    result = _read(_create_pdf(lambda pdf: _path_harness(pdf, _pump_wiring, outline)))
+    assert [block["text"] for block in result["blocks"][1:-2]] == ["A1", "B1", "A2", "B2", "A3", "B3"]
+    assert result["blocks"][-2]["text"] == "Figure 7: Pump harness wiring"
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_published_grouped_wiring_replays_without_connector_paths(capture_fixture, container):
+    def draw(pdf):
+        _wire_stroke(pdf, _pump_wiring)
+        pdf.showPage()
+        _path_harness(pdf, _stacked_wiring)
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_connector_path_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for capture, layout in [(prior, PDF_GROUPED_WIRE_LAYOUT), (current, PDF_CONNECTOR_PATH_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_native_drawing_layout"] == layout
+    assert prior.source_document["blocks"][:3] == current.source_document["blocks"][:3]
+    assert len(prior.source_images) == 1 and len(current.source_images) == 2
+    assert "A1" in prior.source_body and "A1" not in current.source_body
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
 
 
 @requires_layout
