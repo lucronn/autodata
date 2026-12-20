@@ -18,7 +18,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT,
     PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
-    PDF_SINGLE_CAPTION_LAYOUT,
+    PDF_DASH_CAPTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
@@ -61,10 +61,10 @@ def _picture(pdf, image, x=182, y=505):
     pdf.restoreState()
 
 
-def _captioned(pdf):
+def _captioned(pdf, caption="Figure 4: Seal position"):
     pdf.drawString(72, 710, "Inspect the seal.")
     _picture(pdf, _image(7))
-    pdf.drawCentredString(282, 486, "Figure 4: Seal position")
+    pdf.drawCentredString(282, 486, caption)
     pdf.drawString(72, 424, "Install the replacement.")
 
 
@@ -81,10 +81,10 @@ def _connector(pdf, *, table=False):
                 pdf.circle(201 + col * 68, 530 + row * 70, 17)
 
 
-def _native_captioned(pdf):
+def _native_captioned(pdf, caption="Figure 4: Seal position"):
     pdf.drawString(72, 710, "Inspect the seal.")
     _connector(pdf)
-    pdf.drawCentredString(305, 472, "Figure 4: Seal position")
+    pdf.drawCentredString(305, 472, caption)
     pdf.drawString(72, 410, "Install the replacement.")
 
 
@@ -114,24 +114,27 @@ def _provide_pdf(capture_fixture, container, data):
 @requires_layout
 @pytest.mark.parametrize("container", ["direct", "linked", "wrapped"])
 @pytest.mark.parametrize("artwork", [_captioned, pytest.param(_native_captioned, marks=requires_rendering)])
-def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capture_fixture, container, artwork):
+@pytest.mark.parametrize("caption", ["Figure 4: Seal position", "Fig. 4a – Seal position"])
+def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capture_fixture, container, artwork, caption):
     from autodata_ingestion.procedure_rewrite_auto import render_auto, validate_auto
 
-    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(artwork))
+    data = _create_pdf(lambda pdf: artwork(pdf, caption))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
     captured = capture_source_article(context, **options)
     digest = sha256(root).hexdigest()
     parent, = [entry for entry in captured.resource_manifest if entry.get("sha256") == digest]
     assert parent["pdf_reading_layout"] == PDF_READING_LAYOUT
+    assert parent.get("pdf_caption_pair_layout") == (PDF_DASH_CAPTION_LAYOUT if "–" in caption else None)
     if artwork is _native_captioned:
         assert parent["pdf_native_drawing_layout"] == PDF_NATIVE_DRAWING_LAYOUT
         assert sum(r["role"] == "embedded_asset" for r in captured.resource_manifest) == 1
         assert capture_source_article(context, **options).source_fingerprint == captured.source_fingerprint
     assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
-    assert captured.source_body.count("Figure 4: Seal position") == 1
+    assert captured.source_body.count(caption) == 1
     original = captured.source_document
     blocks = original["blocks"]
     assert [b["type"] for b in blocks] == ["paragraph", "image", "paragraph"]
-    assert blocks[1]["caption"] == "Figure 4: Seal position"
+    assert blocks[1]["caption"] == caption
     assert "_pdf_consumed" not in repr(original)
     normalized = normalize_procedure_article({
         "title": "Seal inspection", "normalized_document": original, "steps": captured.source_steps,
@@ -149,7 +152,7 @@ def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capt
     rewritten = render_auto(original, response)
     assert validate_auto(original, rewritten, response=response).passed
     assert [b.get("text") or b["caption"] for b in rewritten["blocks"][1:]] == [
-        "Check the seal.", "Figure 4: Seal position", "Fit the replacement unit.",
+        "Check the seal.", caption, "Fit the replacement unit.",
     ]
     assert rewritten["blocks"][2]["storage_key"] == blocks[1]["storage_key"]
 
@@ -234,7 +237,7 @@ def test_native_drawing_above_caption_keeps_the_exact_reference_and_renders_a_ve
     assert trace and (trace.kind, trace.width, trace.height) == ("trace", 864, 522)
 
 
-def _pump_wiring(pdf, case="connected", *, emit_wire=None, emit_housing=None):
+def _pump_wiring(pdf, case="connected", *, emit_wire=None, emit_housing=None, caption="Figure 7: Pump harness wiring"):
     emit_wire = emit_wire or pdf.line
     emit_housing = emit_housing or pdf.rect
     pdf.drawString(72, 710, "Check the pump harness routing in Figure 7.")
@@ -273,7 +276,7 @@ def _pump_wiring(pdf, case="connected", *, emit_wire=None, emit_housing=None):
     pdf.setStrokeColor("black")
     if case == "extra-art":
         pdf.line(72, 458, 540, 458)
-    pdf.drawCentredString(306, 472, "Figure 7: Pump harness wiring")
+    pdf.drawCentredString(306, 472, caption)
     pdf.drawString(72, 410, "Connect both plugs.")
 
 
@@ -366,7 +369,7 @@ def test_ambiguous_wiring_keeps_the_caption_as_text(monkeypatch, case):
     ]
 
 
-def _stacked_wiring(pdf, case="connected", *, emit_wire=None, emit_housing=None):
+def _stacked_wiring(pdf, case="connected", *, emit_wire=None, emit_housing=None, caption="Figure 8: Pump supply wiring"):
     emit_wire = emit_wire or pdf.line
     emit_housing = emit_housing or pdf.rect
     pdf.drawString(72, 710, "Check the pump supply wiring in Figure 8.")
@@ -401,8 +404,99 @@ def _stacked_wiring(pdf, case="connected", *, emit_wire=None, emit_housing=None)
                 continue
         emit_wire(x, 557, x, 335 if case == "gap" and x == 306 else 327)
     pdf.setStrokeColor("black")
-    pdf.drawCentredString(306, 226, "Figure 8: Pump supply wiring")
+    pdf.drawCentredString(306, 226, caption)
     pdf.drawString(72, 164, "Connect both plugs.")
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("draw, number", [(_pump_wiring, 7), (_stacked_wiring, 8)])
+@pytest.mark.parametrize("dash", ["-", "–", "—"])
+def test_dash_caption_keeps_native_wiring_and_all_six_pin_labels(draw, number, dash):
+    caption = f"Figure {number} {dash} Pump harness wiring"
+    result = _read(_create_pdf(lambda pdf: draw(pdf, "labelled", caption=caption)))
+    expected = _read(_create_pdf(lambda pdf: draw(pdf, "labelled")))
+    first, image, last = result["blocks"]
+    assert result["pdf_dash_captions"] and result["native_pin_labels"]
+    assert first == expected["blocks"][0] and last == expected["blocks"][2]
+    assert image["caption"] == caption and image["url"] == expected["blocks"][1]["url"]
+
+
+@requires_layout
+@pytest.mark.parametrize("caption", [
+    "Figure 7 – 9", "Fig. 7 - 3.5 Nm", "Figure 7.2 – Seal", "Figure 7-9", "Figure 7-Pump",
+    "Figure 7 – Disconnect the pump", "Figure 7 – Warning: hot surface", "Figure 7 – Torque bolts to 12 Nm",
+    "Figure 7 – Pump. Remove the cover", "Figure 7 – See Figure 8", "Figure 7 – Pump and Figure 8",
+])
+def test_dash_caption_preserves_ranges_measurements_and_instructions(caption):
+    raster = _read(_create_pdf(lambda pdf: _captioned(pdf, caption)))
+    assert not raster["blocks"][1].get("caption") and raster["blocks"][2]["text"] == caption
+    wiring = _read(_create_pdf(lambda pdf: _pump_wiring(pdf, "labelled", caption=caption)))
+    assert [block["text"] for block in wiring["blocks"][1:-2]] == ["A1", "B1", "A2", "B2", "A3", "B3"]
+    assert wiring["blocks"][-2]["text"] == caption
+
+
+@requires_layout
+def test_dash_caption_above_raster_stays_with_the_figure():
+    def draw(pdf):
+        pdf.drawString(72, 710, "Inspect the seal.")
+        pdf.drawCentredString(282, 666, "Fig. 4A — Seal position")
+        _picture(pdf, _image(7))
+        pdf.drawString(72, 424, "Install the replacement.")
+
+    first, figure, last = _read(_create_pdf(draw))["blocks"]
+    assert first["text"] == "Inspect the seal." and last["text"] == "Install the replacement."
+    assert figure["caption"] == "Fig. 4A — Seal position"
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["off-center", "distant", "duplicate", "continuation", "overwide"])
+def test_dash_caption_requires_one_isolated_centered_label_near_the_picture(case):
+    def draw(pdf):
+        pdf.drawString(72, 710, "Inspect the seal.")
+        _picture(pdf, _image(7))
+        caption = "Figure 4 – Seal position"
+        if case == "overwide":
+            caption += " beneath the water pump housing"
+        pdf.drawCentredString(302 if case == "off-center" else 282, 450 if case == "distant" else 486, caption)
+        if case == "duplicate":
+            pdf.drawCentredString(282, 666, caption)
+        if case == "continuation":
+            pdf.drawCentredString(282, 472, "near the pump housing")
+        pdf.drawString(72, 410, "Install the replacement.")
+
+    result = _read(_create_pdf(draw))
+    assert not result.get("pdf_dash_captions")
+    assert any(b.get("text", "").startswith("Figure 4 – Seal position") for b in result["blocks"])
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_published_v4_captions_replay_without_dash_labels(capture_fixture, container):
+    def draw(pdf):
+        _wrapped_captions(pdf, 1)
+        pdf.showPage()
+        _pump_wiring(pdf, "labelled", caption="Figure 7 — Pump harness wiring")
+        pdf.showPage()
+        _captioned(pdf, "Figure 4 - Seal position")
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_dash_caption_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for capture, layout in [(prior, PDF_SINGLE_CAPTION_LAYOUT), (current, PDF_DASH_CAPTION_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_caption_pair_layout"] == layout
+    assert prior.source_document["blocks"][:3] == current.source_document["blocks"][:3]
+    assert len(prior.source_images) == 2 and len(current.source_images) == 3
+    assert "A1" in prior.source_body and "A1" not in current.source_body
+    assert prior.source_document["blocks"][-2]["text"] == "Figure 4 - Seal position"
+    assert current.source_document["blocks"][4]["caption"] == "Figure 7 — Pump harness wiring"
+    assert current.source_document["blocks"][-2]["caption"] == "Figure 4 - Seal position"
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
 
 
 @requires_layout
