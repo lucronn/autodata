@@ -477,8 +477,8 @@ def test_held_patch_refuses_unproven_direction_failures(runtime, monkeypatch, ch
     if change == "missing_target":
         original = held_rewrite.patch_plan
 
-        def incomplete_patch(source, raw):
-            patch = original(source, raw)
+        def incomplete_patch(source, raw, *, prompt_version):
+            patch = original(source, raw, prompt_version=prompt_version)
             patch["targets"].pop()
             return patch
 
