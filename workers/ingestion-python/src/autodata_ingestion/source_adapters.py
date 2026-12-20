@@ -2242,11 +2242,16 @@ def adapt_bound_article(
         value = json.loads(resource.payload)
         if not isinstance(value, dict):
             raise ValueError("invalid article document")
+        parts_labor = False
         if media == "application/hal+json":
             embedded = value.get("_embedded")
             data = embedded.get("data") if isinstance(embedded, dict) else None
             article = data.get("article") if isinstance(data, dict) else None
-            if not isinstance(article, dict):
+            parts_labor = isinstance(data, dict) and "partsAndLabor" in data
+            if parts_labor:
+                if set(data) != {"partsAndLabor"}:
+                    raise ValueError("ambiguous parts and labor document")
+            elif not isinstance(article, dict):
                 if not _bound_banktwo_legacy_hal(value, embedded, data, resource, context):
                     raise ValueError("invalid article document")
             elif "content" in article and not isinstance(article["content"], str):
@@ -2309,6 +2314,13 @@ def adapt_bound_article(
             ):
                 if field in layer and str(layer[field]) != str(expected[field]):
                     raise ValueError("wrong applicability")
+        if parts_labor:
+            from .banktwo_parts_labor import parts_labor_tables
+
+            return {
+                "blocks": parts_labor_tables(resource, context, identity_layers[0]),
+                "banktwo_parts_labor_reference": True,
+            }
         if needs_blocks:
             if article.get("steps"):
                 blocks = [
