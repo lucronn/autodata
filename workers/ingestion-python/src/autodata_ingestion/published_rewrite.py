@@ -5,7 +5,7 @@ from uuid import UUID
 
 from .article_lifecycle_types import (
     NORMALIZATION_VERSION, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_PASSAGE_FORMAT,
-    PUBLISHED_REWRITE_PROFILE, digest_json, transformation_key,
+    PUBLISHED_REWRITE_PROFILE, SCOPED_PUBLISHED_FORMATS, digest_json, transformation_key,
 )
 from .retained_inline_article_links import INLINE_LINKS_FIELD, inline_article_link_labels
 from .source_job_persistence import (
@@ -138,12 +138,12 @@ def _binding(article, row, generation, *, draft_format=None):
         "prior_links_hash": digest_json([row["links"], row["inline"]]),
         "link_labels": row["link_labels"],
     }
-    if draft_format in ("published-passages-v1", PUBLISHED_PASSAGE_FORMAT):
+    if draft_format == "published-passages-v1" or draft_format in SCOPED_PUBLISHED_FORMATS:
         from .held_draft import publication_patch_plan
 
         patch = publication_patch_plan(
             row["normalized_source_document"], row["canonical_document"], row["link_labels"],
-            publication_scope=draft_format == PUBLISHED_PASSAGE_FORMAT,
+            publication_scope=draft_format in SCOPED_PUBLISHED_FORMATS,
         )
         if patch is not None:
             marker["draft_format"] = draft_format
@@ -159,7 +159,7 @@ def _matches_replacement(article, row, job):
     )
 
 
-def _correction_binding(cur, article, row, generation):
+def _correction_binding(cur, article, row, generation, *, draft_format=PUBLISHED_PASSAGE_FORMAT):
     """Verify the prior reservation against the still-served publication."""
     from .published_correction import correction_evidence
 
@@ -172,16 +172,20 @@ def _correction_binding(cur, article, row, generation):
         raise ValueError("PUBLISHED_REWRITE_STALE")
     return {
         **_binding(article, row, generation),
-        "draft_format": PUBLISHED_PASSAGE_FORMAT,
+        "draft_format": draft_format,
         "correction_job_id": str(prior["source_fetch_job_id"]),
-        **correction_evidence(cur, prior, row),
+        **correction_evidence(cur, prior, row, pooled=draft_format == PUBLISHED_PASSAGE_FORMAT),
     }
 
 
 def _matches_binding(cur, article, row, job):
     if job["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE:
         marker = job["checkpoint"].get("source_bound_rewrite")
-        return marker == _correction_binding(cur, article, row, job["request_generation"] - 1)
+        if not isinstance(marker, dict) or marker.get("draft_format") not in SCOPED_PUBLISHED_FORMATS:
+            return False
+        return marker == _correction_binding(
+            cur, article, row, job["request_generation"] - 1, draft_format=marker["draft_format"],
+        )
     return _matches_replacement(article, row, job)
 
 

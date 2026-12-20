@@ -19,7 +19,9 @@ from autodata_ingestion.source_job_persistence import (
 from autodata_ingestion.workshop_quality import WORDING_LOW
 from lifecycle_support import fresh_database, runtime, seed_snapshot
 from test_first_draft_recovery_worker import scope_fixture_article
-from test_published_rewrite import _PUBLISHED, _REPLACEMENT, _SOURCE, _TORQUE, _reply
+from test_published_rewrite import (
+    _PUBLISHED, _REPLACEMENT, _SOURCE, _TORQUE, _assert_passage_prompt, _reply, _set_queued_format,
+)
 from test_source_bound_correction_worker import attempt_rows
 from test_source_bound_rewrite_worker import run_job
 from test_source_bound_sentence_worker import WorkerStopped, schedule, source_job, stop_after_candidate
@@ -254,8 +256,12 @@ def _held_v5(runtime, *, kind="first", text=_PUBLISHED):
     return {**arguments, "expected_job_id": job.job_id}
 
 
-@pytest.mark.parametrize("kind,text", [("wording", _PUBLISHED), ("technical", _SOURCE)])
-def test_held_patch_reuses_proven_rows_and_resumes_only_by_exact_id(runtime, kind, text):
+@pytest.mark.parametrize("kind,text,draft_format", [
+    ("wording", _PUBLISHED, "held-passages-v2"),
+    ("wording", _PUBLISHED, "held-passages-v3"),
+    ("technical", _SOURCE, "held-passages-v3"),
+])
+def test_held_patch_reuses_proven_rows_and_resumes_only_by_exact_id(runtime, kind, text, draft_format):
     arguments = _held_v5(runtime, kind=kind, text=text)
     prior_id = arguments["expected_job_id"]
     [attempt] = attempt_rows(runtime, prior_id)
@@ -273,7 +279,10 @@ def test_held_patch_reuses_proven_rows_and_resumes_only_by_exact_id(runtime, kin
     job = source_job(runtime, job_id)
     assert job["rewrite_profile_version"] == HELD_PATCH_PROFILE and job["max_attempts"] == 1
     marker = job["checkpoint"]["source_bound_rewrite"]
-    assert marker["draft_format"] == "held-passages-v2"
+    assert marker["draft_format"] == "held-passages-v3"
+    if draft_format == "held-passages-v2":
+        _set_queued_format(runtime, job_id, draft_format)
+        assert apply(None).job_id == job_id
     assert marker["prior_attempt_id"] == str(attempt["rewrite_attempt_id"])
     assert marker["prior_response_hash"] == attempt["response_hash"]
     assert marker["prior_candidate_revision_id"] == str(attempt["canonical_article_revision_id"])
@@ -295,6 +304,7 @@ def test_held_patch_reuses_proven_rows_and_resumes_only_by_exact_id(runtime, kin
     [passage] = prompt["passages"]
     assert (passage["source"], passage["slot"]) == (_SOURCE, 1)
     [saved] = attempt_rows(runtime, job_id)
+    _assert_passage_prompt(runtime, job_id, saved, draft_format)
     assert saved["response"] == {"rewrites": [{"slot": 1, "candidates": [_REPLACEMENT] * 3}]}
     current = runtime.read_current()
     assert current["content_origin"] == "canonical", runtime.diagnostics()
@@ -308,6 +318,19 @@ def test_held_patch_reuses_proven_rows_and_resumes_only_by_exact_id(runtime, kin
     for table in ("source_fetch_jobs", "canonical_article_revisions", "canonical_article_rewrite_attempts"):
         assert len(after[table]) == len(before[table]) + 1
         assert all(row in after[table] for row in before[table])
+
+
+def test_held_patch_rejects_future_formats_before_dispatch(runtime):
+    arguments = _held_v5(runtime)
+    job_id = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True).job_id
+    _set_queued_format(runtime, job_id, "held-passages-v4")
+    with pytest.raises(ValueError, match="HELD_REWRITE_STALE"):
+        schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    model = Draft(_REPLACEMENT)
+    assert run_job(runtime, job_id, model)
+    assert source_job(runtime, job_id)["error_code"] == "HELD_PATCH_INVALID"
+    assert not attempt_rows(runtime, job_id) and not model.prompts
+    assert runtime.read_current()["content_origin"] == "source"
 
 
 @pytest.mark.parametrize("point", ["before_dispatch", "before_publication"])
