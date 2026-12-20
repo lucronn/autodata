@@ -1,0 +1,398 @@
+"""Replace an old Workshop publication only after its retained-source draft passes."""
+
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+import json
+from uuid import uuid4
+
+from PIL import Image
+import pytest
+
+from autodata_ingestion import workshop_quality
+from autodata_ingestion.article_lifecycle_types import (
+    AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, PUBLISHED_REWRITE_PROFILE,
+)
+from autodata_ingestion.published_rewrite import schedule_published_rewrite
+from autodata_ingestion.source_job_persistence import claim_source_job, ensure_article_job, refresh_article_job
+from lifecycle_support import fresh_database, runtime, seed_snapshot
+from test_first_draft_recovery_worker import scope_fixture_article
+from test_source_bound_rewrite_worker import run_job
+from test_source_revision_reprojection import all_rows
+
+
+_SOURCE = "Remove the cover from the pump."
+_PUBLISHED = "Take off the cover from the pump."
+_REPLACEMENT = "Take the pump cover off."
+_TORQUE = "Tighten the bolts to 18 N·m."
+
+
+def _reply(prompt, text, torque=_TORQUE):
+    instruction, spec = prompt["slots"]
+    assert (instruction["text"], spec["text"]) == (_SOURCE, _TORQUE)
+    assert spec["required_action"] == "retain"
+    return {
+        "introduction": "This procedure describes pump cover removal.",
+        "replacements": [
+            {"block_id": instruction["block_id"], "path": instruction["path"], "text": text,
+             "action": "rewrite", "reason": ""},
+            {"block_id": spec["block_id"], "path": spec["path"], "text": torque,
+             "action": "retain", "reason": "Preserve the exact torque specification."},
+        ],
+    }
+
+
+class HistoricalDraft:
+    _model = "mercury-3"
+
+    def complete_json(self, prompt):
+        return _reply(json.loads(prompt), _PUBLISHED)
+
+
+def _terra(runtime, outcome="success"):
+    def transport(request, timeout):
+        payload = json.loads(request.data)
+        assert payload["model"] == "gpt-6.1-terra"
+        prompt = json.loads(payload["messages"][-1]["content"])
+        assert prompt["profile_version"] == PUBLISHED_REWRITE_PROFILE
+        runtime.model.calls += 1
+        if outcome == "timeout":
+            raise TimeoutError("fixture")
+        text = "The cover must be removed from the pump." if outcome == "overlap" else _REPLACEMENT
+        torque = _TORQUE.replace("18", "28") if outcome == "mutation" else _TORQUE
+        reply = _reply(prompt, text, torque)
+        choice = {"finish_reason": "stop", "message": {"content": json.dumps(reply)}}
+        return BytesIO(json.dumps({"choices": [choice]}).encode())
+
+    return runtime.terra_client(transport=transport)
+
+
+def _served(runtime):
+    # The reader binds presentation roles to the exact completed job and revision.
+    with runtime.repo.connect() as conn:
+        return conn.execute("""
+            SELECT v.canonical_revision_id, v.source_revision_id, v.content_origin, v.body,
+                   v.document, v.images, j.checkpoint->'workshop_quality' AS quality
+            FROM catalog_article_current v
+            JOIN source_fetch_jobs j ON j.source_fetch_job_id=v.job_id
+                AND j.canonical_article_id=v.canonical_article_id AND j.source_revision_id=v.source_revision_id
+                AND j.status='completed'
+                AND j.checkpoint #>> '{workshop_quality,revision_id}'=v.canonical_revision_id::text
+            WHERE v.canonical_article_id=%s
+        """, (runtime.article_id,)).fetchone()
+
+
+@pytest.fixture
+def published(runtime, monkeypatch):
+    scope_fixture_article(runtime)
+    connector = runtime.servers["bankone"]
+    html = f'<p>{_SOURCE}</p><img data-resource-ref="cover" alt="Pump cover"><p>{_TORQUE}</p>'
+    connector.body(html.encode(), "text/html", assets=["cover"])
+    with Image.new("RGB", (64, 32), "blue") as image, BytesIO() as output:
+        image.save(output, format="PNG")
+        connector.body(output.getvalue(), "image/png", ref="cover", kind="asset")
+    first = ensure_article_job(
+        runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
+        rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE,
+    )
+    # Earlier publications received their real score retroactively.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
+        assert run_job(runtime, first.job_id, HistoricalDraft(), registry=runtime.registry)
+    original = _served(runtime)
+    assert original and original["content_origin"] == "canonical", runtime.diagnostics()
+    assert _PUBLISHED in original["body"] and original["images"][0]["status"] == "available"
+    score = original["quality"]
+    assert score["below_minimum"] and (score["new_phrases"], score["phrases"]) == (1, 4)
+    assert score["layout"] == ["summary", "reading", "diagram", "reading"]
+    runtime.reset_counters()
+    return {
+        "expected_job_id": first.job_id, "expected_source_revision_id": original["source_revision_id"],
+        "expected_published_revision_id": original["canonical_revision_id"],
+        "actor": "fixture", "reason": "Rewrite editable prose below the Workshop wording minimum.",
+    }
+
+
+def _schedule(runtime, arguments):
+    return schedule_published_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+
+
+def test_published_rewrite_swaps_only_after_validation(runtime, published):
+    old = _served(runtime)
+    before = all_rows(runtime.repo)
+    assert schedule_published_rewrite(runtime.repo, runtime.article_id, **published) is None
+    assert all_rows(runtime.repo) == before
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        scheduled = list(pool.map(lambda _: _schedule(runtime, published), range(2)))
+    assert sum(result.created for result in scheduled) == 1
+    job = scheduled[0].job_id
+    assert scheduled[1].job_id == job
+    assert claim_source_job(runtime.repo, worker_id=uuid4()) is None
+    assert _served(runtime) == old
+    observed = []
+
+    def check_reader(point):
+        if point in ("after_model_result_commit", "inside_publication"):
+            observed.append(point)
+            assert _served(runtime) == old
+
+    assert run_job(runtime, job, _terra(runtime), hooks=check_reader)
+    assert observed == ["after_model_result_commit", "inside_publication"], runtime.diagnostics()
+    current = _served(runtime)
+    assert current["canonical_revision_id"] != old["canonical_revision_id"]
+    assert current["source_revision_id"] == old["source_revision_id"]
+    assert current["images"] == old["images"] and current["quality"]["layout"] == old["quality"]["layout"]
+    assert not current["quality"]["below_minimum"] and current["quality"]["new_phrases"] == 3
+    assert _REPLACEMENT in current["body"] and _TORQUE in current["body"]
+    after = all_rows(runtime.repo)
+    for table in ("source_snapshots", "source_artifacts", "canonical_article_source_revisions",
+                  "canonical_article_source_observations"):
+        assert after[table] == before[table]
+    for table in ("canonical_article_revisions", "publication_events", "canonical_article_rewrite_attempts"):
+        assert len(after[table]) == len(before[table]) + 1
+        assert all(row in after[table] for row in before[table])
+    [attempt] = [row for row in after["canonical_article_rewrite_attempts"] if row["source_fetch_job_id"] == job]
+    assert (attempt["provider"], attempt["model"], attempt["status"]) == ("openai", "gpt-6.1-terra", "succeeded")
+    assert attempt["canonical_article_revision_id"] == current["canonical_revision_id"]
+    joined = _schedule(runtime, published)
+    assert not joined.created and joined.job_id == job
+    assert not run_job(runtime, job, _terra(runtime))
+    assert all_rows(runtime.repo) == after
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "overlap", "mutation"])
+def test_rejected_replacement_preserves_publication(runtime, published, outcome):
+    old = _served(runtime)
+    job = _schedule(runtime, published).job_id
+    assert run_job(runtime, job, _terra(runtime, outcome))
+    assert _served(runtime) == old
+    with runtime.repo.connect() as conn:
+        failed = conn.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (job,)).fetchone()
+        assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 1
+    assert failed["status"] in ("dead_letter", "needs_review") and not failed["retryable"]
+    if outcome == "overlap":
+        assert failed["error_code"] == workshop_quality.WORDING_LOW
+        assert failed["checkpoint"]["workshop_quality"]["below_minimum"]
+    elif outcome == "timeout":
+        assert failed["error_code"] == "MODEL_TRANSPORT_FAILED"
+    else:
+        assert failed["error_code"] == "REWRITE_RETENTION_INVALID"
+    joined = _schedule(runtime, published)
+    assert not joined.created and joined.job_id == job
+    assert not run_job(runtime, job, _terra(runtime))
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
+
+
+def test_published_rewrite_rejects_stale_selection(runtime, published):
+    before = all_rows(runtime.repo)
+    for field in ("expected_source_revision_id", "expected_published_revision_id", "expected_job_id"):
+        with pytest.raises(ValueError, match="^PUBLISHED_REWRITE_"):
+            _schedule(runtime, {**published, field: uuid4()})
+    assert all_rows(runtime.repo) == before
+
+
+@pytest.mark.parametrize("point", ["before_dispatch", "before_publication"])
+def test_published_rewrite_rechecks_descriptor_scope(runtime, published, point):
+    old = _served(runtime)
+    job = _schedule(runtime, published).job_id
+    changed = seed_snapshot(runtime.repo, b"replacement catalog descriptor")
+
+    def refresh_descriptor(stage):
+        if stage == point:
+            with runtime.repo.connect() as conn:
+                conn.execute("UPDATE canonical_articles SET descriptor_source_snapshot_id=%s "
+                             "WHERE canonical_article_id=%s", (changed, runtime.article_id))
+
+    refresh_descriptor("before_dispatch")
+    assert run_job(runtime, job, _terra(runtime), hooks=refresh_descriptor)
+    assert _served(runtime) == old
+    with runtime.repo.connect() as conn:
+        row = conn.execute("SELECT status, error_code FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                           (job,)).fetchone()
+    assert row == {"status": "dead_letter", "error_code": "PUBLISHED_REWRITE_SOURCE_UNAVAILABLE"}
+    assert runtime.model.calls == int(point == "before_publication")
+
+
+@pytest.mark.parametrize("interruption", ["before_dispatch", "after_model_result_commit"])
+def test_published_rewrite_resumes_exact_job_once(runtime, published, interruption):
+    old = _served(runtime)
+    job = _schedule(runtime, published).job_id
+    model = _terra(runtime)
+    if interruption == "before_dispatch":
+        lease = claim_source_job(runtime.repo, worker_id=uuid4(), job_id=job)
+        assert lease.job_id == job
+    else:
+        def interrupt(point):
+            if point == interruption:
+                raise RuntimeError("fixture stopped after saving the draft")
+
+        with pytest.raises(RuntimeError, match="fixture stopped"):
+            run_job(runtime, job, model, hooks=interrupt)
+    assert _served(runtime) == old
+    runtime.expire_lease(job)
+    assert claim_source_job(runtime.repo, worker_id=uuid4()) is None
+    assert run_job(runtime, job, model), runtime.diagnostics()
+    assert _REPLACEMENT in _served(runtime)["body"]
+    assert not run_job(runtime, job, model)
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
+
+
+def test_published_rewrite_cli_preview_and_apply(runtime, published, tmp_path, capsys):
+    from automatic_article_refresh import main
+
+    selection = tmp_path / "selection.json"
+    selection.write_text(json.dumps([{
+        "canonical_article_id": str(runtime.article_id),
+        "expected_source_revision_id": str(published["expected_source_revision_id"]),
+    }]))
+    args = [
+        "--selection", str(selection), "--actor", published["actor"], "--reason", published["reason"],
+        "--replace-published-from", str(published["expected_job_id"]),
+        "--expected-published-revision-id", str(published["expected_published_revision_id"]),
+    ]
+    before = all_rows(runtime.repo)
+    assert main(args, repo=runtime.repo) == 0
+    assert json.loads(capsys.readouterr().out)["items"][0]["action"] == "would_replace"
+    assert all_rows(runtime.repo) == before
+    assert main([*args, "--apply"], repo=runtime.repo) == 0
+    [result] = json.loads(capsys.readouterr().out)["items"]
+    assert result["action"] == "scheduled"
+    assert main([*args, "--apply"], repo=runtime.repo) == 0
+    [joined] = json.loads(capsys.readouterr().out)["items"]
+    assert joined["action"] == "joined_existing" and joined["job_id"] == result["job_id"]
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 1}
+
+
+def test_published_rewrite_waits_for_credentials_without_delivery(runtime, published):
+    old = _served(runtime)
+    job = _schedule(runtime, published).job_id
+    assert run_job(runtime, job, None)
+    with pytest.raises(ValueError, match="PUBLISHED_REWRITE_BUSY"):
+        refresh_article_job(runtime.repo, runtime.article_id, actor="fixture", reason="Overlapping refresh")
+    assert _served(runtime) == old
+    assert not run_job(runtime, job, None)
+    assert claim_source_job(runtime.repo, worker_id=uuid4()) is None
+    assert runtime.model.calls == 0
+    assert run_job(runtime, job, _terra(runtime))
+    assert _REPLACEMENT in _served(runtime)["body"]
+    assert runtime.model.calls == 1
+
+
+def test_published_rewrite_rejects_legacy_model_before_dispatch(runtime, published):
+    old = _served(runtime)
+    job = _schedule(runtime, published).job_id
+    assert run_job(runtime, job, HistoricalDraft())
+    with runtime.repo.connect() as conn:
+        row = conn.execute("SELECT status, error_code FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                           (job,)).fetchone()
+        assert row == {"status": "dead_letter", "error_code": "PUBLISHED_REWRITE_MODEL_INVALID"}
+        assert not conn.execute("SELECT 1 FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s",
+                                (job,)).fetchone()
+    assert _served(runtime) == old
+
+
+@pytest.mark.parametrize("change_label", [False, True])
+def test_published_rewrite_preserves_retained_inline_links(runtime, published, change_label):
+    from hashlib import sha256
+
+    prior = _served(runtime)
+    [instruction] = [block for block in prior["document"]["blocks"] if block.get("text") == _PUBLISHED]
+    with runtime.repo.connect() as conn:
+        original = conn.execute("""
+            INSERT INTO canonical_article_inline_link_bindings (
+                canonical_article_id, source_revision_id, canonical_article_revision_id, body_sha256,
+                block_id, item_index, label, label_sha256, authored_id_sha256, target_ref_sha256
+            )
+            SELECT s.canonical_article_id, s.source_revision_id, %s, snap.content_sha256,
+                   %s, -1, 'cover', %s, %s, %s
+            FROM canonical_article_source_revisions s
+            JOIN source_snapshots snap ON snap.source_snapshot_id=s.body_source_snapshot_id
+            WHERE s.canonical_article_id=%s AND s.source_revision_id=%s
+            RETURNING *
+        """, (prior["canonical_revision_id"], instruction["block_id"], sha256(b"cover").hexdigest(),
+              sha256(b"fixture-cover").hexdigest(), sha256(b"fixture-target").hexdigest(),
+              runtime.article_id, prior["source_revision_id"])).fetchone()
+
+    prompts = []
+
+    def transport(request, timeout):
+        payload = json.loads(request.data)
+        assert payload["model"] == "gpt-6.1-terra"
+        prompt = json.loads(payload["messages"][-1]["content"])
+        prompts.append(prompt)
+        text = _REPLACEMENT.replace("cover", "Cover") if change_label else _REPLACEMENT
+        reply = _reply(prompt, text)
+        choice = {"finish_reason": "stop", "message": {"content": json.dumps(reply)}}
+        return BytesIO(json.dumps({"choices": [choice]}).encode())
+
+    job = _schedule(runtime, published).job_id
+    assert run_job(runtime, job, runtime.terra_client(transport=transport))
+    [prompt] = prompts
+    slot = prompt["slots"][0]
+    assert slot["block_id"] == original["block_id"]
+    assert prompt["authored_link_labels_by_path"] == {slot["path"]: ["cover"]}
+    assert original["target_ref_sha256"] not in json.dumps(prompt)
+    assert original["authored_id_sha256"] not in json.dumps(prompt)
+    current = _served(runtime)
+    with runtime.repo.connect() as conn:
+        rows = conn.execute("SELECT * FROM canonical_article_inline_link_bindings WHERE canonical_article_id=%s",
+                            (runtime.article_id,)).fetchall()
+        if change_label:
+            assert conn.execute("SELECT error_code FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                                (job,)).fetchone()["error_code"] == "REWRITE_INLINE_ARTICLE_LINK_MUTATION"
+            assert current == prior and rows == [original]
+            assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 1
+            return
+    assert current["canonical_revision_id"] != prior["canonical_revision_id"]
+    assert _REPLACEMENT in current["body"]
+    [updated] = [b for b in current["document"]["blocks"] if b.get("block_id") == original["block_id"]]
+    assert updated["text"] == _REPLACEMENT
+    assert len(rows) == 2 and original in rows
+    assert {**original, "canonical_article_revision_id": current["canonical_revision_id"]} in rows
+
+
+def test_published_rewrite_copies_standalone_document_link(runtime, monkeypatch):
+    from hashlib import sha256
+    from autodata_ingestion.source_article_capture import _walk
+
+    scope_fixture_article(runtime)
+    html = (f"<p>{_SOURCE}</p><ul><li><mtr-doc-link document-id='fixture-details'>Pump Service</mtr-doc-link>"
+            f"</li></ul><p>{_TORQUE}</p>").encode()
+    runtime.servers["bankone"].body(html, "text/html")
+    first = ensure_article_job(
+        runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
+        rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE,
+    )
+    with monkeypatch.context() as legacy:
+        legacy.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
+        assert run_job(runtime, first.job_id, HistoricalDraft(), registry=runtime.registry)
+    prior = _served(runtime)
+    assert prior and prior["quality"]["below_minimum"], runtime.diagnostics()
+    [link] = [node for node in _walk(prior["document"]) if node.get("type") == "link"]
+    assert link["text"] == "Pump Service"
+    with runtime.repo.connect() as conn:
+        original = conn.execute("""
+            INSERT INTO canonical_article_link_bindings (
+                canonical_article_id, source_revision_id, canonical_article_revision_id, block_id,
+                label_sha256, authored_id_sha256, target_ref_sha256, body_sha256
+            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *
+        """, (runtime.article_id, prior["source_revision_id"], prior["canonical_revision_id"], link["block_id"],
+              sha256(b"Pump Service").hexdigest(), sha256(b"fixture-details").hexdigest(),
+              sha256(b"fixture-target").hexdigest(), sha256(html).hexdigest())).fetchone()
+    job = _schedule(runtime, {
+        "expected_job_id": first.job_id, "expected_source_revision_id": prior["source_revision_id"],
+        "expected_published_revision_id": prior["canonical_revision_id"],
+        "actor": "fixture", "reason": "Improve the text around a retained document link.",
+    }).job_id
+    assert run_job(runtime, job, _terra(runtime))
+    current = _served(runtime)
+    assert current["canonical_revision_id"] != prior["canonical_revision_id"], runtime.diagnostics()
+    [successor] = [node for node in _walk(current["document"]) if node.get("type") == "link"]
+    assert successor == link and _REPLACEMENT in current["body"]
+    with runtime.repo.connect() as conn:
+        rows = conn.execute("SELECT * FROM canonical_article_link_bindings WHERE canonical_article_id=%s",
+                            (runtime.article_id,)).fetchall()
+    assert len(rows) == 2 and original in rows
+    [copied] = [row for row in rows if row["canonical_article_revision_id"] == current["canonical_revision_id"]]
+    assert copied == {**original, "canonical_article_revision_id": current["canonical_revision_id"],
+                      "created_at": copied["created_at"]}

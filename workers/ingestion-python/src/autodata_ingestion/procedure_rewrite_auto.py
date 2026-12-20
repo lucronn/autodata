@@ -13,7 +13,9 @@ import json
 import re
 
 from . import procedure_rewrite_full as full
-from .article_lifecycle_types import AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, ValidationResult
+from .article_lifecycle_types import (
+    AUTOMATIC_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
+)
 from .bankone_brake_recovery import reservoir_preparation_facts
 from .procedure_rewrite_fidelity import (
     applicability_condition_changed, brake_fluid_level_facts, component_installation_modality_changed,
@@ -2185,13 +2187,15 @@ def _encode_automatic_prompt(document, *, context, retain_service_labels=True, i
 def _base_auto_prompt(document, *, context, profile_version, include_unique_tokens):
     if profile_version == PROFILE:
         return _encode_automatic_prompt(document, context=context, include_unique_tokens=include_unique_tokens)
-    if profile_version != SOURCE_BOUND_REWRITE_PROFILE:
+    if profile_version not in (SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
         raise ValueError("REWRITE_PROFILE_UNSUPPORTED")
     return _build_source_bound_prompt(
         document, preserve_notes=True, procedure_fidelity=True,
         allow_drain_subject=True, allow_rotation_removal=True, allow_optional_observation=True,
         allow_spaced_rotation=True, include_technical_tokens=True, retain_standalone_notes=True,
         recast_short_actions=True, recast_filter_preparation=True, retain_service_labels=True,
+        profile_version=profile_version,
+        link_labels=context.get("link_labels") if profile_version == PUBLISHED_REWRITE_PROFILE else None,
     )
 
 
@@ -2345,7 +2349,7 @@ def _build_source_bound_prompt(
     document, *, preserve_notes, procedure_fidelity=False, allow_drain_subject=False, allow_rotation_removal=False,
     allow_optional_observation=False, allow_spaced_rotation=False, include_technical_tokens=False,
     retain_standalone_notes=False, recast_short_actions=False, recast_filter_preparation=False,
-    retain_service_labels=False,
+    retain_service_labels=False, profile_version=SOURCE_BOUND_REWRITE_PROFILE, link_labels=None,
 ):
     builder = _auto_prompt_payload_v61 if preserve_notes else _auto_prompt_payload_v60
     if procedure_fidelity:
@@ -2364,7 +2368,11 @@ def _build_source_bound_prompt(
     if retain_service_labels:
         _apply_service_label_retention(document, payload)
     payload.pop("context", None)
-    payload["profile_version"] = SOURCE_BOUND_REWRITE_PROFILE
+    payload["profile_version"] = profile_version
+    if link_labels:
+        labels = payload.setdefault("authored_link_labels_by_path", {})
+        for path, titles in link_labels.items():
+            labels[path] = list(dict.fromkeys([*labels.get(path, []), *titles]))
     if payload["slots"]:
         payload["task"] = (
             "Draft a concise introduction grounded in the article and rewrite its editable prose. "
@@ -2668,12 +2676,14 @@ def _build_auto_prompt_v65_with_technical_tokens(document, *, context):
 
 def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROFILE):
     """Identify the rules bound to the saved model attempt."""
-    if profile_version not in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE):
+    if profile_version not in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
         return None
     base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     current_version = json.loads(base)["prompt_version"]
     if sha256(_workshop_prompt(base).encode()).hexdigest() == prompt_hash:
         return current_version
+    if profile_version == PUBLISHED_REWRITE_PROFILE:
+        return None
     # Historical editorial variants share the source-bound validation grammar.
     if prompt_hash in (
         sha256(base.encode()).hexdigest(),

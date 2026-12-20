@@ -27,7 +27,7 @@ from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILES, SOURCE_BOUND_CORRECTION_PROFILE, ValidationResult, digest_json, transformation_key,
 )
 from .procedure_normalize import normalize_procedure_article
-from .procedure_rewrite import build_rewrite_prompt, validate_article_rewrite
+from .procedure_rewrite import build_rewrite_prompt, rewrite_prompt_context, validate_article_rewrite
 from .procedure_rewrite_auto import (
     SOURCE_PRESERVING_METHOD,
     _auto_prompt_version,
@@ -292,8 +292,8 @@ def _publication_evidence_for_revision(cur, article, binding, revision_id, *, fi
             prompt_version = "full-prose-auto-prompt-v3"
         elif attempt is not None:
             prompt_version = _auto_prompt_version(
-                source, context=binding.context.vehicle, prompt_hash=attempt["prompt_hash"],
-                profile_version=profile,
+                source, context=rewrite_prompt_context(profile, job["checkpoint"], binding.context.vehicle),
+                prompt_hash=attempt["prompt_hash"], profile_version=profile,
             )
             response = attempt["response"]
             if row["model_metadata"].get("transformation_method") in ARCHIVED_FIRST_DRAFT_RECOVERY_METHODS:

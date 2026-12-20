@@ -13,7 +13,7 @@ from .source_job_persistence import (claim_source_job, heartbeat_source_job, loc
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILES, ArticleKey, BANKONE_DEFINITION_HEADING_LAYOUT, BANKONE_HTML_FLOW_LAYOUT,
     BANKONE_LIST_BOUNDARY_LAYOUT, BANKTWO_DOTTED_LIST_START_LAYOUT, BANKTWO_LIST_NOTICE_LAYOUT, HTML_DOCUMENT_LINK_LAYOUT,
-    HTML_INLINE_ARTICLE_LINK_LAYOUT,
+    HTML_INLINE_ARTICLE_LINK_LAYOUT, PUBLISHED_REWRITE_PROFILE,
     HTML_FIGURE_CAPTION_LAYOUT, HTML_FLOW_FIGURE_CAPTION_LAYOUT,
     HTML_MULTILINE_FIGURE_CAPTION_LAYOUT, HTML_SECTION_TITLE_LAYOUT, HTML_TABLE_CAPTION_LAYOUT,
     HTML_TABLE_CELL_HEADER_LAYOUT,
@@ -24,7 +24,7 @@ from .article_lifecycle_types import (
 )
 from .positioned_figure import FIGURE_LABEL_LAYOUT
 from .procedure_rewrite import (rewrite_ordered_document, validate_article_rewrite,
-                                build_rewrite_prompt, editable_slots)
+                                build_rewrite_prompt, editable_slots, rewrite_prompt_context)
 from .source_connector_client import SourceConnectorError
 from .mercury2 import MercuryResponseError, MercuryTransportError
 from .openai_terra import OpenAIResponseError, OpenAITransportError
@@ -252,13 +252,14 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
             profile = lease.rewrite_profile_version
             automatic = profile in AUTOMATIC_REWRITE_PROFILES
             correction = profile == SOURCE_BOUND_CORRECTION_PROFILE
+            operator_only = correction or profile == PUBLISHED_REWRITE_PROFILE
             bound = lease.checkpoint.get("source_bound_rewrite")
-            if (correction or "source_bound_rewrite" in lease.checkpoint) and (
-                profile not in (SOURCE_BOUND_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE)
+            if (operator_only or "source_bound_rewrite" in lease.checkpoint) and (
+                (not operator_only and profile != SOURCE_BOUND_REWRITE_PROFILE)
                 or lease.source_revision_id is None
                 or not isinstance(bound, dict)
                 or bound.get("version") != (2 if correction else 1)
-                or (correction and "new_article_rollout" in lease.checkpoint)
+                or (operator_only and "new_article_rollout" in lease.checkpoint)
             ):
                 fail_source_job(repo, lease, code="SOURCE_BOUND_REWRITE_BINDING_INVALID", retryable=False)
                 return
@@ -348,17 +349,18 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
                     elif not automatic and profile not in ("technical-prose-v1", "full-prose-review-v1"):
                         raise ValueError("REWRITE_PROFILE_UNSUPPORTED")
                     if not automatic and profile != "full-prose-review-v1" and not editable_slots(document, profile_version=profile):raise ValueError("REWRITE_NOT_APPLICABLE")
-                    prompt=build_rewrite_prompt(document,context=source.vehicle,profile_version=profile)
+                    prompt_context = rewrite_prompt_context(profile, lease.checkpoint, source.vehicle)
+                    prompt=build_rewrite_prompt(document,context=prompt_context,profile_version=profile)
                     if len(prompt.encode())>200*1024:raise ValueError("REWRITE_INPUT_LIMIT")
                     with (model_slot() if model_slot is not None else nullcontext(True)) as can_dispatch:
                         if lost.is_set():raise LeaseLost("heartbeat lost before model dispatch")
                         if not can_dispatch:
                             fail_source_job(repo,lease,code="REWRITE_WORKER_STOPPED",retryable=False)
                             return
-                        attempt=store.prepare_rewrite_attempt(repo,lease,document,context=source.vehicle,model=getattr(model_client,"_model","mercury-2"))
+                        attempt=store.prepare_rewrite_attempt(repo,lease,document,context=prompt_context,model=getattr(model_client,"_model","mercury-2"))
                         store.mark_rewrite_dispatched(repo,lease,attempt)
                         _hook(hooks,"after_model_dispatch")
-                        result=rewrite_ordered_document(document,client=model_client,context=source.vehicle,profile_version=profile)
+                        result=rewrite_ordered_document(document,client=model_client,context=prompt_context,profile_version=profile)
                     if lost.is_set():raise LeaseLost("heartbeat lost during model IO")
                     bankone_reader = None
                     if source.context.key.provider == "bankone":

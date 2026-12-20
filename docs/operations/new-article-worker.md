@@ -37,6 +37,19 @@ Verify the job and article state after the exact worker exits. Before
 returning a generic dispatcher to an older revision, finish any queued
 or in-flight v2 jobs with the compatible worker.
 
+## Replace a published article below the wording minimum
+
+Use `scripts/dev/automatic_article_refresh.py` with `--actor`, `--reason` and
+a `--selection` JSON array containing one `canonical_article_id` and its
+`expected_source_revision_id`. Add `--replace-published-from PUBLISHED_JOB_ID`
+and `--expected-published-revision-id REVISION_ID` to preview eligibility.
+A `would_replace` result means the current article has editable phrases and
+scores below 90%. Add `--apply` to reserve one draft with the retained source.
+Run `scripts/dev/article_worker.py --job-id NEW_JOB_ID` with the returned ID
+and check the result. Repeating the selection returns the existing job.
+The current text, images and layout stay live until a validated draft passes
+the technical, wording and presentation checks in the publication transaction.
+
 ## Historical rollout and verification
 
 Status: reviewed implementation merged; the first finite worker is disabled and stopped after two admissions, with both reservations retained. Bankone published automatically as UNREVIEWED; Banktwo failed once with readable source fallback. The [bounded live proof](../verification/2026-11-06-new-article-live-proof.md) does not establish two-bank publication or full-rewrite quality. The implementation gate is `docs/superpowers/plans/2026-11-06-new-article-worker.md`, record `docs/agents/records/2026-11-06-new-article-worker.json`; Issue https://github.com/lucronn/autodata/issues/186 and Project https://github.com/users/lucronn/projects/8 track the same work. Source base is merged PR350 `b3618fb6e68f1734ef029096748e30e655451a26` / tree `b686966c9bb4c01c7d35262c661f8645f9fb9f04`.
