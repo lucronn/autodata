@@ -15,6 +15,7 @@ _MAX_PIXELS = 16_000_000
 _MAX_COLORS = 8_192
 _MAX_RUNS = 500_000
 _MAX_SPANS = 99_000
+_MAX_PNG_GIF_SPANS = 225_000
 _MAX_BYTES = 4 * 1024 * 1024
 _PIXEL_RUN = re.compile(rb"(.{4})\1*", re.DOTALL)
 
@@ -134,7 +135,7 @@ def _scanlines(image, *, transparent, columns):
     yield b""  # Close components touching the bottom of the sheet.
 
 
-def _trace(image, background):
+def _trace(image, background, *, max_spans):
     # A diagonal crossing a bundle of vertical wires can make every row
     # distinct. Pick the cheaper axis up front, never retry with a fresh budget.
     transparent = background is None
@@ -146,7 +147,7 @@ def _trace(image, background):
     paths = defaultdict(list)
     remaining_runs = _MAX_RUNS
     # Include the top and bottom edges of the opaque base in the SVG budget.
-    remaining_spans = _MAX_SPANS - (2 if background is not None else 0)
+    remaining_spans = max_spans - (2 if background is not None else 0)
     previous = {}
     empty = frozenset()
     last_line = None
@@ -186,7 +187,7 @@ def _trace(image, background):
     return paths
 
 
-def trace_diagram(image: Image.Image) -> bytes | None:
+def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> bytes | None:
     """Emit a deterministic, unscaled SVG or leave the original raster in use."""
     width, height = image.size
     if (min(width, height) <= 0 or max(width, height) > _MAX_SIDE or width * height > _MAX_PIXELS
@@ -217,7 +218,10 @@ def trace_diagram(image: Image.Image) -> bytes | None:
             return None
         background = bytes(dominant)
 
-    paths = _trace(rgba, background)
+    # Diagonal wire bundles create two horizontal edges per row per
+    # conductor. Reserve the larger contour budget for PNG and GIF inputs.
+    max_spans = _MAX_PNG_GIF_SPANS if (source_format or image.format) in ("PNG", "GIF") else _MAX_SPANS
+    paths = _trace(rgba, background, max_spans=max_spans)
     if not paths:
         return None
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">']

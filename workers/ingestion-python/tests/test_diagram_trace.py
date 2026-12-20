@@ -6,7 +6,7 @@ import re
 from xml.etree import ElementTree
 
 import cairosvg
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, features
 import pytest
 
 from autodata_ingestion import diagram_trace
@@ -99,6 +99,55 @@ def test_ingestion_traces_parallel_wires_with_a_crossing_on_a_non_square_sheet()
     assert (diagram.width, diagram.height) == image.size
     assert _trace_matches(image, diagram.svg)
     assert diagram.svg == trace_diagram(image)
+
+
+def _diagonal_wires(count, height, *, monochrome):
+    image = Image.new("L" if monochrome else "RGB", (count * 6 + height + 8, height), "white")
+    draw = ImageDraw.Draw(image)
+    for index in range(count):
+        start = 4 + index * 6
+        end = start + height - 1
+        color = "black" if monochrome else ("#db4531", "#245aaf", "#303030")[index % 3]
+        draw.polygon([(start, 0), (start + 2, 0), (end + 2, height - 1), (end, height - 1)], fill=color)
+    return image
+
+
+@pytest.mark.parametrize("format_name", ["PNG", "GIF"])
+def test_dense_wiring_in_the_bounded_renderer_keeps_the_exact_lossless_span_limit(format_name):
+    # Each three-pixel conductor shifts one pixel per row. Its two edges
+    # plus the white background require 191 * 589 * 2 + 2 spans.
+    image = _diagonal_wires(191, 589, monochrome=format_name == "GIF")
+    output = BytesIO()
+    image.save(output, format=format_name)
+    diagram = render_diagram(output.getvalue())
+    assert diagram and diagram.kind == "trace"
+    assert diagram.svg.count(b"H") == 225_000
+    assert _trace_matches(image, diagram.svg)
+
+    # One extra terminal needs two more spans. Never publish a partial trace.
+    ImageDraw.Draw(image).point((0, 0), fill="black")
+    assert not _trace_matches(image, diagram.svg)
+    output = BytesIO()
+    image.save(output, format=format_name)
+    assert render_diagram(output.getvalue()) is None
+
+
+@pytest.mark.parametrize("format_name", ["JPEG", "WEBP"])
+def test_only_png_and_gif_get_the_larger_contour_budget(format_name):
+    if format_name == "WEBP" and not features.check("webp"):
+        pytest.skip("Pillow built without WebP")
+    image = _diagonal_wires(100, 510, monochrome=True)
+    output = BytesIO()
+    image.save(output, format=format_name, quality=100, lossless=True)
+    assert render_diagram(output.getvalue()) is None
+
+    # Prove that the same decoded pixels satisfy every other budget.
+    with Image.open(BytesIO(output.getvalue())) as source:
+        png = BytesIO()
+        source.save(png, format="PNG")
+        diagram = render_diagram(png.getvalue())
+        assert diagram and 99_000 < diagram.svg.count(b"H") <= 225_000
+        assert _trace_matches(source, diagram.svg)
 
 
 def test_column_scan_keeps_transparent_contours_and_the_same_run_budget(monkeypatch):
