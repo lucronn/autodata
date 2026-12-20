@@ -7609,6 +7609,11 @@ class ArticleMediaNode {
   }
   replaceWith(node) {
     if (!this.parentNode) return;
+    if (typeof node === 'string') {
+      const text = new ArticleMediaNode('#text');
+      text.textContent = node;
+      node = text;
+    }
     const parent = this.parentNode, index = parent.children.indexOf(this);
     node.remove(); this.remove(); node.parentNode = parent;
     parent.children.splice(index, 0, node);
@@ -7625,6 +7630,7 @@ class ArticleMediaNode {
   }
   dispatch(name, event = {}) { for (const handler of this.handlers.get(name) || []) handler(event); }
   dispatchEvent(event) { this.dispatch(event.type, event); }
+  querySelector(tag) { return mediaDescendants(this, tag)[0] || null; }
   querySelectorAll(selector) {
     if (selector === 'a[data-article-target]')
       return mediaDescendants(this, 'a').filter(link => link.dataset.articleTarget);
@@ -8345,6 +8351,72 @@ test('diagram links include a standalone figure prefix and preserve protected ar
   assert.equal(opened.length, 1);
 });
 
+test('table and callout diagram captions keep the figure number with the linked description', () => {
+  const target = '55555555-5555-4555-8555-555555555555';
+  const h = articleMediaHarness({
+    openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+  });
+  const label = 'Motor wiring diagram';
+  const reference = { text: 'Figure 16: ' + label, article_links: [{ label, target_article_id: target }] };
+  const content = h.render(mediaArticle([
+    { type: 'table', columns: [reference], rows: [[reference]] },
+    { type: 'callout', label: 'Note', ...reference },
+    { type: 'paragraph', ...reference, text: 'Caution: ' + reference.text },
+    { type: 'table', rows: [[{ ...reference, text: 'Figure 16: Remove plug. See ' + label }]] },
+  ], [], { id: routeArticle }));
+  const links = mediaDescendants(content, 'a');
+  const previews = [];
+  h.context.showLinkedFigurePreview = (link, id, number, generation, modal) => previews.push([id, number, modal]);
+  assert.deepEqual(links.map(link => link.textContent), Array(4).fill(reference.text).concat(label));
+  for (const link of links.slice(0, 4)) {
+    assert.ok(link.href.endsWith('#workshop-reference-16'));
+    link.dispatch('pointerenter', { pointerType: 'mouse' });
+    link.dispatch('click', { button: 0, pointerType: 'touch', preventDefault() {} });
+  }
+  assert.deepEqual(previews, Array(4).fill([[target, '16', false], [target, '16', true]]).flat());
+  assert.equal(new URL(links.at(-1).href, h.context.location.origin).hash, '');
+});
+
+test('authored figure links to the current article reuse the placed drawing without a new reader', () => {
+  const child = '55555555-5555-4555-8555-555555555555';
+  const h = articleMediaHarness({
+    openDemo: true, NodeFilter: { SHOW_TEXT: 4 },
+    scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+    openArticle() { assert.fail('local figure link opened a new reader'); },
+  });
+  h.context.document.createTreeWalker = () => ({ nextNode() { return false; } });
+  const previews = [];
+  h.context.showFigurePreview = (link, target, generation, modal) => previews.push([target.figure, modal]);
+  const link = { type: 'link', text: 'Figure 7: Wiring', target_article_id: routeArticle };
+  const drawing = { type: 'image', asset_id: 'sheet', caption: 'Figure 7: Harness' };
+  const images = [{ id: 'sheet', url: mediaURL('sheet') }];
+  const content = h.render(mediaArticle([
+    link, { ...link, target_article_id: child }, { ...link, text: 'Fig. 8: Relay' },
+    { type: 'table', rows: [[{ blocks: [drawing] }]] },
+  ], images, { id: routeArticle }));
+  const [local, other] = mediaDescendants(content, 'a');
+  const [figure] = content.querySelectorAll('figure');
+  assert.equal(local.textContent, link.text);
+  assert.equal(local.href, '#workshop-figure-1');
+  assert.deepEqual(content.querySelectorAll('a[data-article-target]'), [other]);
+  assert.equal(other.dataset.articleTarget, child);
+  assert.match(content.textContent, /Fig\. 8: Relay/);
+  local.dispatch('pointerenter', { pointerType: 'mouse' });
+  local.dispatch('click', { button: 0, pointerType: 'touch', preventDefault() {} });
+  assert.deepEqual(previews, [[figure, false], [figure, true]]);
+  local.dispatch('click', { button: 0, pointerType: 'mouse', preventDefault() {} });
+  assert.equal(figure.focusCalls, 1);
+  assert.equal(figure.lastScroll.block, 'start');
+  figure.querySelector('img').dispatch('figureunavailable');
+  assert.deepEqual(mediaDescendants(content, 'a'), [other]);
+  for (const blocks of [[link], [link, drawing, drawing]]) {
+    const ambiguous = h.content(mediaArticle(blocks, images, { id: routeArticle }));
+    h.context.linkFigureReferences(ambiguous, h.g, routeArticle);
+    assert.deepEqual(mediaDescendants(ambiguous, 'a'), []);
+    assert.match(ambiguous.textContent, /Figure 7: Wiring/);
+  }
+});
+
 test('a linked diagram uses a unique, placed, authorized child drawing', () => {
   const { context } = articleMediaHarness();
   const drawing = { type: 'image', asset_id: 'sheet' };
@@ -8372,7 +8444,7 @@ test('linked previews resolve rendered list, step, table and PDF placements with
   const create = context.document.createElement;
   context.document.createElement = tag => {
     const node = create(tag);
-    if (tag === 'img') created.push(node);
+    if (['img', 'button', 'a'].includes(tag)) created.push(tag);
     return node;
   };
   const photo = { type: 'image', asset_id: 'photo', alt: 'Engine bay' };
@@ -8387,6 +8459,7 @@ test('linked previews resolve rendered list, step, table and PDF placements with
     { type: 'ordered_list', items: [{ blocks: [table] }] },
     { type: 'unordered_list', items: [sheet] },
     { type: 'step', instructions: ['Verify the fuse.'], images: [sheet] },
+    { type: 'link', text: 'Figure 2: Other view', target_article_id: routeArticle, images: [sheet] },
     { type: 'paragraph', text: 'Figure 12A: Harness', images: [pdf] },
   ]) assert.equal(preview([photo, block]).url, context.location.origin + mediaURL('sheet'));
   assert.equal(preview([table, sheet]), null);
@@ -8394,7 +8467,7 @@ test('linked previews resolve rendered list, step, table and PDF placements with
   assert.equal(preview([{ type: 'paragraph', text: 'Figure 3: Harness' }, pdf]), null);
   assert.equal(preview([table, { ...sheet, status: 'unavailable' }]), null);
   assert.equal(preview([table, { ...sheet, alt: 'Fig. 2' }]), null);
-  assert.ok(created.every(img => !img.src));
+  assert.deepEqual(created, [], 'placement lookup should skip controls and image elements');
 });
 
 function linkedPreviewHarness() {
@@ -9381,6 +9454,40 @@ test('a figure URL aligns only the requested figure in the current untouched rea
     assert.equal(figure.lastScroll?.block, aligned ? 'start' : undefined, change);
     const fallback = ['missing', 'malformed', 'other article', 'ambiguous', 'wrong label', 'bad label'].includes(change);
     assert.equal(reader.lastScroll?.block, fallback ? 'start' : undefined, change);
+  }
+});
+
+test('a drawing stays aligned while preceding images load until the reader moves on', () => {
+  for (const interruption of ['wheel', 'touchmove', 'pointerdown', 'keydown', 'blur', 'beforeprint', 'navigation']) {
+    let resize, disconnected = false;
+    const h = articleMediaHarness({
+      openDemo: true,
+      ResizeObserver: class {
+        constructor(callback) { resize = callback; }
+        observe(target) { assert.equal(target, h.nodes.get('article-content')); }
+        disconnect() { disconnected = true; }
+      },
+    });
+    const images = ['first', 'target'].map(id => ({ id, url: mediaURL(id) }));
+    const content = h.render(mediaArticle(images.map(image => ({ type: 'image', asset_id: image.id })), images));
+    const figure = content.querySelectorAll('figure')[1];
+    let top = 1600, moves = 0;
+    figure.getBoundingClientRect = () => ({ top });
+    figure.focus = () => { h.context.document.activeElement = figure; };
+    figure.scrollIntoView = () => { moves++; top = 86; };
+    h.context.jumpToFigure(figure);
+    resize();
+    assert.equal(moves, 1);
+    top = 1200;
+    resize();
+    assert.equal(top, 86);
+    if (interruption === 'navigation') h.navigation.clear();
+    else if (interruption === 'blur') figure.dispatch('blur');
+    else h.context.window.dispatchEvent(new Event(interruption));
+    assert.equal(disconnected, true, interruption);
+    top = 1500;
+    resize();
+    assert.equal(moves, 2, interruption);
   }
 });
 
@@ -13649,8 +13756,6 @@ test('figure links use verified captions and avoid ambiguous numbers, measuremen
     { type: 'image', asset_id: 'page', alt: 'Figure from page 4' },
   ], images));
   const figures = mediaDescendants(content, 'figure');
-  for (const figure of figures)
-    figure.querySelector = tag => mediaDescendants(figure, tag)[0];
   const links = [];
   const text = (data, excluded = false) => ({
     data, parentElement: { closest: () => excluded },

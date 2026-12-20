@@ -1926,6 +1926,8 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
   const visibleCaption = available && useAltCaption ? caption || alt : caption;
   if (available) {
     figure.dataset.assetId = id;
+    // A detached placement scan only needs the id for table deduplication.
+    if (g === null) return parent.append(figure);
     const img = element("img");
     img.dataset.assetId = id;
     const imageAlt = reference?.alt === undefined ? visibleCaption : alt;
@@ -2337,23 +2339,48 @@ function figureFromFragment(content, hash) {
   return linkedFigure(content, number)?.figure;
 }
 
+function cancelOnReaderInput(cancel, signal) {
+  for (const type of ["wheel", "touchmove", "keydown", "pointerdown", "beforeprint"])
+    window.addEventListener(type, cancel, { passive: true, signal });
+}
+
 function jumpToFigure(figure) {
   activeFigurePreview?.close();
   // A linked article can have a single unnumbered drawing.
   figure.tabIndex = -1;
   figure.focus({ preventScroll: true });
-  figure.scrollIntoView({ block: "start", behavior: "instant" });
+  const align = () => figure.scrollIntoView({ block: "start", behavior: "instant" });
+  align();
+
+  // Older images may have no dimensions until they decode. Keep the chosen
+  // drawing in place until the loading window ends or the reader takes over.
+  const group = deferredArticleFigures;
+  if (typeof ResizeObserver !== "function" ||
+      !group?.figures.some(({ img }) => !img.complete || "figurePending" in img.dataset)) return;
+  let top = figure.getBoundingClientRect().top;
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, group.signal, AbortSignal.timeout(figureLoadTimeout)]);
+  const cancel = () => controller.abort();
+  cancelOnReaderInput(cancel, signal);
+  figure.addEventListener("blur", cancel, { signal });
+  const observer = new ResizeObserver(() => {
+    if (signal.aborted || document.activeElement !== figure) return;
+    if (Math.abs(figure.getBoundingClientRect().top - top) < 1) return;
+    align();
+    top = figure.getBoundingClientRect().top;
+  });
+  signal.addEventListener("abort", () => observer.disconnect(), { once: true });
+  observer.observe($("article-content"));
 }
 
-function linkFigureReferences(content, g) {
+function linkFigureReferences(content, g, articleID) {
   if (!document.createTreeWalker) return;
   const targets = figureTargets(content);
-  if (!targets.size) return;
 
   // Replace long supplier codes consistently in links and captions. Never
   // renumber an article that also uses printed figure numbers.
   const numbered = [...targets.keys()].some(key => /^\d/.test(key)) ||
-    /\bfig(?:ure)?\.?\s*#?\s*\d/i.test(content.textContent);
+    targets.size && /\bfig(?:ure)?\.?\s*#?\s*\d/i.test(content.textContent);
   let number = 0;
   for (const target of targets.values()) {
     if (!target) continue;
@@ -2371,6 +2398,27 @@ function linkFigureReferences(content, g) {
     }, { once: true });
   }
 
+  const localLink = (text, target) => {
+    const label = target.shortLabel ? text.replace(figureMention, target.shortLabel) : text;
+    const link = element("a", label, "figure-reference");
+    link.href = "#" + target.figure.id;
+    target.links.push(link);
+    bindReaderLink(link, () => {
+      if (g.current()) jumpToFigure(target.figure);
+    }, modal => showFigurePreview(link, target, g, modal));
+    return link;
+  };
+  // An authored link can point back to this article. Resolve it against the
+  // same unique placements as prose, preserving the full clickable caption.
+  for (const link of content.querySelectorAll("a[data-article-target]")) {
+    if (link.dataset.articleTarget !== articleID) continue;
+    const label = figureLabel(link.textContent, true);
+    if (!label) continue;
+    const target = targets.get(label);
+    link.replaceWith(target ? localLink(link.textContent, target) : link.textContent);
+  }
+  if (!targets.size) return;
+
   const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
   const nodes = [];
   while (walker.nextNode()) {
@@ -2385,13 +2433,7 @@ function linkFigureReferences(content, g) {
     for (const match of node.data.matchAll(figureMention)) {
       const target = targets.get(match[1].toUpperCase());
       if (!target) continue;
-      const link = element("a", target.shortLabel || match[0], "figure-reference");
-      link.href = "#" + target.figure.id;
-      target.links.push(link);
-      bindReaderLink(link, () => {
-        if (g.current()) jumpToFigure(target.figure);
-      }, modal => showFigurePreview(link, target, g, modal));
-      parts.push(node.data.slice(start, match.index), link);
+      parts.push(node.data.slice(start, match.index), localLink(match[0], target));
       start = match.index + match[0].length;
     }
     if (parts.length) node.replaceWith(...parts, node.data.slice(start));
@@ -2606,8 +2648,8 @@ function linkedDiagram(article, number) {
     return null;
   const presentation = articlePresentation(article);
   if (!presentation.documentBlocks.length) return null;
-  // Reuse the reader's table deduplication and caption placement offscreen.
-  // A deferred queue leaves every image without a src until one is selected.
+  // Reuse table deduplication and PDF captions. A null reader generation
+  // builds placement markers without interactive controls or media requests.
   const content = document.createDocumentFragment();
   renderContent(content, article, null, [], presentation);
   const match = linkedFigure(content, number);
@@ -2731,9 +2773,10 @@ function measuredText(tag, text) {
 
 function articleLinkText(value, tag, g) {
   const text = readerText(value.text);
+  if (g === null) return element(tag, text);
   const links = Array.isArray(value.article_links) ? value.article_links : [];
   if (value.type !== "link" && !links.length) return measuredText(tag, text);
-  const number = tag === "p" && figureLabel(text, true);
+  const number = figureLabel(text, true);
   const only = number && links.length === 1 ? links[0] : null;
   // In some indexes only the description after “Figure 2:” was linked.
   const label = only?.label;
@@ -3105,7 +3148,7 @@ function renderArticle(article, g, redraw = false) {
     deferredArticleFigures?.stopWatching?.();
     activeFigurePreview?.close();
     $("article-content").replaceChildren(fragment);
-    linkFigureReferences($("article-content"), g);
+    linkFigureReferences($("article-content"), g, article.id);
     renderReaderSections(readerSectionHeadings());
     deferredArticleFigures = figures ? startArticleFigures(figures, g, loaded, { loadSecond: true }) : null;
     $("print-status").hidden = true;
@@ -3197,9 +3240,7 @@ async function loadArticleView(id, g, order, {
   if (readerAlignment) {
     const controller = readerAlignment;
     const signal = AbortSignal.any([g.signal, controller.signal]);
-    const keepPosition = () => controller.abort();
-    for (const type of ["wheel", "touchmove", "keydown", "pointerdown"])
-      window.addEventListener(type, keepPosition, { passive: true, signal });
+    cancelOnReaderInput(() => controller.abort(), signal);
   }
   const selected = vehicle;
   const matchesConfiguration = (configuration) =>
