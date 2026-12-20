@@ -991,6 +991,11 @@ def _wrapped_captions(pdf, columns=2, case="below", *, image_start=5):
             "requirement": "the pin must be clean",
             "torque": "torque bolts to 20 Nm",
             "step": "2. Pull the clip",
+            "fluid": "drain the coolant",
+            "support": "support the vehicle",
+            "protection": "wear gloves",
+            "harness": "unplug the harness",
+            "wait": "wait for ten seconds",
         }.get(case, tail)
         if case == "reversed":
             pdf.drawCentredString(center, baseline - 14, tail)
@@ -1074,7 +1079,8 @@ def test_published_wrapped_pair_replays_without_joining_single_caption(capture_f
 @requires_layout
 @pytest.mark.parametrize("case", [
     "warning", "instruction", "action", "prohibition", "release", "conditional", "step",
-    "requirement", "torque", "offset", "off-center", "far", "reversed",
+    "requirement", "torque", "fluid", "support", "protection", "harness", "wait",
+    "offset", "off-center", "far", "reversed",
 ])
 def test_single_caption_preserves_adjacent_prose_and_unproven_wraps(case):
     data = _create_pdf(lambda pdf: _wrapped_captions(pdf, 1, case))

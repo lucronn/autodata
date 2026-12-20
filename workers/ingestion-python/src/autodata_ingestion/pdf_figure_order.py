@@ -704,6 +704,8 @@ def _wrapped_caption_lines(layout):
 
 _SINGLE_CAPTION_PROSE = re.compile(
     r"^(?:press|push|pull|rotate|hold|slide|release|insert|torque|adjust|measure|clean|repeat|"
+    r"drain|fill|bleed|flush|place|position|set|wear|wait|support|raise|lower|unplug|plug|"
+    r"secure|lock|unlock|isolate|align|discard|lubricate|wipe|test|confirm|"
     r"then|if|when|while|once|before|after)\b|\b(?:must|should|shall)\b", re.I,
 )
 
