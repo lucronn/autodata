@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.request import urlopen
+from unittest.mock import patch
 import os
 import uuid
 import hashlib
@@ -224,6 +226,12 @@ class LifecycleRuntime:
         for provider,server in self.servers.items():
             self.env[provider.upper()+"_BASE_URL"]=server.url;self.env[provider.upper()+"_API_TOKEN"]=server.token
         self.reset_counters()
+
+    def terra_client(self, *, transport=urlopen):
+        from autodata_ingestion.openai_terra import OpenAITerraClient
+
+        with patch.dict(os.environ, self.env, clear=True):
+            return OpenAITerraClient.from_environment(transport=transport)
 
     def start_workers(self,count=2,*,poll_seconds=0.05):
         import subprocess,sys,multiprocessing

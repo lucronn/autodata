@@ -315,7 +315,6 @@ def test_real_s3_optional_asset_failure_retains_readable_source_and_position(run
     from autodata_ingestion.article_lifecycle import run_article_job
     from autodata_ingestion.source_job_persistence import claim_source_job
     from psycopg.types.json import Jsonb
-    from autodata_ingestion.mercury2 import Mercury2Client
     provider=runtime.servers["bankone"]
     provider.body(b'<p>Remove the pump.</p><img data-resource-ref="figure" src="https://provider.invalid/image">',assets=["figure"])
     provider.body(b"fixture-image","image/png",ref="figure",kind="asset")
@@ -328,7 +327,7 @@ def test_real_s3_optional_asset_failure_retains_readable_source_and_position(run
         def put_object(self,key,payload,media_type):
             (missing if media_type=="image/png" else runtime.objects).put_object(key,payload,media_type)
     runtime.ensure();lease=claim_source_job(runtime.repo,worker_id=uuid4())
-    model=Mercury2Client(api_key="fixture-model",base_url=runtime.model.url)
+    model = runtime.terra_client()
     run_article_job(runtime.repo,lease,registry=runtime.registry,object_store=SelectiveStore(),model_client=model)
     state=runtime.read_current()
     assert state["availability"]=="available"
@@ -787,12 +786,10 @@ def test_projection_v2_append_isolates_historical_results(runtime, monkeypatch, 
     from autodata_ingestion.article_lifecycle import run_article_worker_once
     from autodata_ingestion.article_lifecycle_store import load_source_revision, store_captured_source
     from autodata_ingestion.source_job_persistence import claim_source_job, fail_source_job, LeaseLost
-    from autodata_ingestion.mercury2 import Mercury2Client
     original_capture = capture_module.capture_source_article
     monkeypatch.setattr(capture_module, "capture_source_article", lambda *a, **kw:
                         replace(original_capture(*a, **kw), projection_version="source-projection-v1"))
-    model = None if terminal else Mercury2Client(api_key="fixture-model", base_url=runtime.model.url,
-                                                 model="fixture-mercury")
+    model = None if terminal else runtime.terra_client()
     runtime.ensure()
     assert run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry,
                                    object_store=runtime.objects, model_client=model)
@@ -1006,7 +1003,6 @@ def test_automatic_missing_table_caption_refresh_preserves_revision_pair(runtime
         MISSING_TABLE_IMAGE_CAPTION_LAYOUT_V2,
         MISSING_TABLE_IMAGE_CAPTION_LAYOUT_V3,
     )
-    from autodata_ingestion.mercury2 import Mercury2Client
 
     chart_ref = "chart/pressure"
     pressure = "Read pressure above 2,000 rpm."
@@ -1044,7 +1040,7 @@ def test_automatic_missing_table_caption_refresh_preserves_revision_pair(runtime
     asset_refs = list(dict.fromkeys(ref for ref, _ in references))
     runtime.servers[provider].body(raw, media, assets=asset_refs)
     ensure = automatic_runtime(runtime, provider)
-    model = Mercury2Client(api_key="fixture-model", base_url=runtime.model.url, model="fixture-mercury")
+    model = runtime.terra_client()
 
     def work(job_id, *, hooks=None):
         assert run_article_worker_once(
@@ -2054,23 +2050,27 @@ def test_rewrite_failure_checkpoint_distinguishes_parser_and_storage(runtime, mo
     from dataclasses import replace
     from autodata_ingestion import article_lifecycle_store as store
     from autodata_ingestion.article_lifecycle import run_article_worker_once
-    from autodata_ingestion.mercury2 import Mercury2Client
+
     secret = "SECRET_PROMPT_LICENSED_SOURCE_BODY"
-    client = Mercury2Client(api_key="fixture-model", base_url=runtime.model.url, model="fixture-mercury")
     if failure == "parse":
-        client = Mercury2Client(api_key=secret, base_url="http://fixture", transport=lambda *a, **k:
-            io.BytesIO(json.dumps({"choices":[{"message":{"content":secret}}]}).encode()))
+        def malformed_response(request, timeout):
+            choice = {"finish_reason": "stop", "message": {"content": secret}}
+            return io.BytesIO(json.dumps({"choices": [choice]}).encode())
+
+        client = runtime.terra_client(transport=malformed_response)
     else:
+        client = runtime.terra_client()
         original = store.store_rewrite_result
-        def broken_store(repo, lease, result):
+
+        def broken_store(repo, lease, result, **kwargs):
             if failure == "binding":
-                return original(repo, lease, replace(result, input_hash="0" * 64))
+                return original(repo, lease, replace(result, input_hash="0" * 64), **kwargs)
             from autodata_ingestion import article_document
             with monkeypatch.context() as patcher:
                 def broken_projection(*args, **kwargs):
                     raise ValueError(secret)
                 patcher.setattr(article_document, "project_ordered_document", broken_projection)
-                return original(repo, lease, result)
+                return original(repo, lease, result, **kwargs)
         monkeypatch.setattr(store, "store_rewrite_result", broken_store)
     runtime.ensure()
     assert run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry,
@@ -2085,22 +2085,31 @@ def test_rewrite_failure_checkpoint_distinguishes_parser_and_storage(runtime, mo
     assert diagnostic["diagnostics"]["stage"] == expected_stage
     assert diagnostic["attempt_id"] == str(attempt["rewrite_attempt_id"])
     if failure == "parse":
-        assert diagnostic["code"] == "MERCURY_CONTENT_JSON_INVALID"
+        assert diagnostic["code"] == "OPENAI_CONTENT_JSON_INVALID"
     assert secret not in json.dumps(diagnostic)
     assert runtime.read_current()["content_origin"] == "source"
 
 
-def test_model_payment_refusal_records_a_final_failure_without_retry(runtime):
+def _failure_client(runtime, provider, transport):
+    if provider == "openai":
+        return runtime.terra_client(transport=transport)
+    from autodata_ingestion.mercury2 import Mercury2Client
+    return Mercury2Client(api_key="fixture", base_url=runtime.model.url, transport=transport)
+
+
+@pytest.mark.parametrize("provider, code", [
+    ("openai", "OPENAI_HTTP_ERROR"), ("inception", "MERCURY_HTTP_ERROR"),
+])
+def test_model_payment_refusal_records_a_final_failure_without_retry(runtime, provider, code):
     from urllib.error import HTTPError
     from autodata_ingestion.article_lifecycle import run_article_worker_once
-    from autodata_ingestion.mercury2 import Mercury2Client
 
     def payment_required(request, timeout):
         raise HTTPError(request.full_url, 402, "PRIVATE_PROVIDER_BODY", {}, None)
 
     ensure = automatic_runtime(runtime, "bankone")
     ensure()
-    client = Mercury2Client(api_key="fixture", base_url="http://fixture", transport=payment_required)
+    client = _failure_client(runtime, provider, payment_required)
     args = dict(worker_id=uuid4(), registry=runtime.registry, object_store=runtime.objects,
                 model_client=client, job_id=runtime.current_job_id())
     assert run_article_worker_once(runtime.repo, **args)
@@ -2114,17 +2123,21 @@ def test_model_payment_refusal_records_a_final_failure_without_retry(runtime):
     assert not job["retryable"] and job["next_attempt_at"] is None and job["retry_count"] == 1
     failure = job["checkpoint"]["rewrite_failure"]
     assert failure["attempt_id"] == str(attempt["rewrite_attempt_id"])
-    assert failure["code"] == "MERCURY_HTTP_ERROR" and failure["diagnostics"]["http_status"] == 402
+    assert (attempt["provider"], attempt["model"]) == (provider, client._model)
+    assert failure["code"] == code and failure["diagnostics"]["http_status"] == 402
     assert "PRIVATE_PROVIDER_BODY" not in str(failure)
 
 
-def test_timeout_after_dispatch_keeps_unknown_delivery_consumed(runtime):
+@pytest.mark.parametrize("provider, code", [
+    ("openai", "OPENAI_TIMEOUT"), ("inception", "MERCURY_TIMEOUT"),
+])
+def test_timeout_after_dispatch_keeps_unknown_delivery_consumed(runtime, provider, code):
     from autodata_ingestion.article_lifecycle import run_article_worker_once
-    from autodata_ingestion.mercury2 import Mercury2Client
+
     def timeout(*args, **kwargs):
         raise TimeoutError("SECRET_PROMPT_LICENSED_SOURCE_BODY")
     runtime.ensure()
-    client=Mercury2Client(api_key="fixture",base_url="http://fixture",transport=timeout)
+    client = _failure_client(runtime, provider, timeout)
     run_article_worker_once(runtime.repo,worker_id=uuid4(),registry=runtime.registry,
         object_store=runtime.objects,model_client=client,job_id=runtime.current_job_id())
     with runtime.repo.connect() as conn:
@@ -2134,7 +2147,8 @@ def test_timeout_after_dispatch_keeps_unknown_delivery_consumed(runtime):
     assert attempt["response"] is None and attempt["error_code"] == "MODEL_DELIVERY_AMBIGUOUS"
     assert job["retry_count"] == 1 and job["error_code"] == "MODEL_TRANSPORT_FAILED"
     diagnostic = job["checkpoint"]["rewrite_failure"]
-    assert diagnostic["code"] == "MERCURY_TIMEOUT"
+    assert (attempt["provider"], attempt["model"]) == (provider, client._model)
+    assert diagnostic["code"] == code
     assert diagnostic["diagnostics"]["stage"] == "transport"
     assert diagnostic["attempt_id"] == str(attempt["rewrite_attempt_id"])
     assert "SECRET_PROMPT_LICENSED_SOURCE_BODY" not in str(diagnostic)
@@ -2411,9 +2425,8 @@ def test_new_article_worker_disable_during_inflight_and_failed_source_fallback(r
     from autodata_ingestion.new_article_worker import dispatch_next
     state,job,model=prepare_new_article_runtime(runtime,tmp_path,monkeypatch)
     # Invalid automatic output must remain readable source, without replay.
-    from autodata_ingestion.mercury2 import Mercury2Client
     def fail(*args,**kwargs): raise TimeoutError('uncertain delivery')
-    bad=Mercury2Client(api_key='fixture',base_url=runtime.model.url,model='mercury-3',transport=fail)
+    bad = runtime.terra_client(transport=fail)
     def disable(name):
         if name=='after_source_commit': state.set_enabled(False)
     kwargs=dict(worker_id=uuid4(),registry=runtime.registry,object_store=runtime.objects,model_client=bad)
