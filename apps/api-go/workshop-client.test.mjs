@@ -8615,6 +8615,33 @@ test('clearing protected state also clears an earlier Library message and Load m
   assert.equal(message.textContent, '');
 });
 
+test('ordered bulletin scans use the page menu and never turn a mixed article into pages', () => {
+  const h = articleMediaHarness();
+  const menu = h.nodes.get('reader-sections');
+  const images = ['first', 'last'].map(id => ({ id, url: mediaURL(id) }));
+  const blocks = images.map(({ id }, index) => ({
+    type: 'image', asset_id: id, caption: `Page ${index + 1} of 2`,
+  }));
+  const content = h.render(mediaArticle(blocks, images));
+  assert.equal(menu.hidden, false);
+  assert.equal(menu.getAttribute('aria-label'), 'Jump to page');
+  assert.deepEqual(menu.children.map(node => node.textContent), ['Pages', 'Page 1 of 2', 'Page 2 of 2']);
+  menu.selectedIndex = 2;
+  menu.dispatch('change');
+  assert.equal(content.children[1].focusCalls, 1);
+  assert.equal(content.children[1].lastScroll.block, 'start');
+  assert.equal(menu.selectedIndex, 0);
+
+  for (const changed of [blocks.toReversed(), [...blocks, { type: 'paragraph', text: 'Check the seal.' }]]) {
+    h.render(mediaArticle(changed, images, { view_revision: 'changed-' + changed.length }));
+    assert.equal(menu.hidden, true);
+    assert.ok(content.children.every(node => !node.dataset.page));
+  }
+  h.render(mediaArticle([{ type: 'heading', text: 'Inspection' }, { type: 'heading', text: 'Service' }],
+    [], { view_revision: 'prose' }));
+  assert.equal(menu.getAttribute('aria-label'), 'Jump to article section');
+});
+
 test('reader sections jump to top-level headings and clear on article replacement or access loss', () => {
   for (const openDemo of [false, true]) {
     const h = articleMediaHarness({ openDemo });
