@@ -7,10 +7,19 @@ from copy import deepcopy
 from typing import Any
 
 from .article_intake import VehicleTarget
+from .openai_terra import OPENAI_MODEL
 
 
 DEFAULT_KNOWLEDGE_CACHE_LIMIT = 200
 MAX_KNOWLEDGE_CACHE_LIMIT = 1000
+
+# Rows predating explicit procedure metadata used 'generated' for Mercury-2.
+_PROCEDURE_GENERATIONS = {
+    OPENAI_MODEL: OPENAI_MODEL,
+    "mercury-2": "mercury-2",
+    "mercury-3": "mercury-3",
+    "generated": "mercury-2",
+}
 
 
 def _query_article_patterns(query: str) -> list[str]:
@@ -342,7 +351,7 @@ def _derived_rows_to_catalog(rows: list[tuple[Any, ...]], target: VehicleTarget)
             "steps": stored_procedure.get("steps") or steps or [],
             "generation": stored_procedure.get(
                 "generation",
-                "mercury-2" if model in {"mercury-2", "generated"} else "deterministic_fallback",
+                _PROCEDURE_GENERATIONS.get(model, "deterministic_fallback"),
             ),
             "warnings": deepcopy(stored_procedure.get("warnings") or []),
             "requires_review": requires_review,

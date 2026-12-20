@@ -208,8 +208,8 @@ def test_prefers_procedure_article_over_same_named_labor_row():
     assert result["selected_articles"] == ["P:oil-pump"]
 
 
-def test_mercury_translation_returns_only_allowlisted_autodata_component_intents():
-    class FakeMercury:
+def test_terra_translation_returns_only_allowlisted_autodata_component_intents():
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {
                 "components": ["oil_pump", "water_pump"],
@@ -220,7 +220,7 @@ def test_mercury_translation_returns_only_allowlisted_autodata_component_intents
             }
 
     result = translate_job_query_with_llm(
-        FakeMercury(),
+        FakeTerra(),
         "the coolant pump and oil pump are both leaking; what is the job?",
         VEHICLE,
     )
@@ -231,17 +231,17 @@ def test_mercury_translation_returns_only_allowlisted_autodata_component_intents
             {"component": "oil_pump", "article_terms": ["oil pump replacement"]},
             {"component": "water_pump", "article_terms": ["coolant pump service"]},
         ],
-        "generation": "mercury-2",
+        "generation": "gpt-6.1-terra",
     }
 
 
-def test_mercury_translation_normalizes_single_component_string_to_array():
-    class FakeMercury:
+def test_terra_translation_normalizes_single_component_string_to_array():
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {"components": "water_pump", "source_queries": []}
 
     result = translate_job_query_with_llm(
-        FakeMercury(),
+        FakeTerra(),
         "what cooling system service does this vehicle need?",
         VEHICLE,
     )
@@ -249,12 +249,12 @@ def test_mercury_translation_normalizes_single_component_string_to_array():
     assert result == {
         "components": ["water_pump"],
         "source_queries": [],
-        "generation": "mercury-2",
+        "generation": "gpt-6.1-terra",
     }
 
 
-def test_mercury_composition_accepts_labor_evidence_on_source_steps():
-    class FakeMercury:
+def test_terra_composition_accepts_labor_evidence_on_source_steps():
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {
                 "title": "Water pump and oil pump service",
@@ -272,7 +272,7 @@ def test_mercury_composition_accepts_labor_evidence_on_source_steps():
             }
 
     result = compose_procedure_with_llm(
-        FakeMercury(),
+        FakeTerra(),
         "replace the oil pump and water pump",
         VEHICLE,
         [
@@ -303,7 +303,7 @@ def test_mercury_composition_accepts_labor_evidence_on_source_steps():
         {"title": "fallback", "steps": [], "warnings": [], "requires_review": True},
     )
 
-    assert result["generation"] == "mercury-2"
+    assert result["generation"] == "gpt-6.1-terra"
     assert result["steps"][0]["evidence_ids"] == ["labor-evidence"]
 
 
@@ -556,7 +556,7 @@ def test_compose_procedure_revision_rejects_a_step_with_an_unsupported_component
         [article("alternator-article", "alternator", [{"operation_id": "replace-alternator", "action": "Replace alternator", "duration_hours": 1.0}])],
     )
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {
                 "title": "Alternator service",
@@ -572,7 +572,7 @@ def test_compose_procedure_revision_rejects_a_step_with_an_unsupported_component
             }
 
     with pytest.raises(ValueError, match="unsupported"):
-        compose_procedure_revision(quote, [article("alternator-article", "alternator", [{"operation_id": "replace-alternator", "action": "Replace alternator", "duration_hours": 1.0}])], mercury_client=FakeMercury())
+        compose_procedure_revision(quote, [article("alternator-article", "alternator", [{"operation_id": "replace-alternator", "action": "Replace alternator", "duration_hours": 1.0}])], mercury_client=FakeTerra())
 
 
 def test_deduplicates_one_article_that_covers_multiple_requested_components():
@@ -664,10 +664,10 @@ def test_singular_article_and_operation_evidence_ids_are_normalized():
     assert result["quote"]["evidence_ids"] == ["article-evidence", "operation-evidence"]
 
 
-def test_mercury_prompt_contains_selected_evidence_context_not_only_ids():
+def test_terra_prompt_contains_selected_evidence_context_not_only_ids():
     captured = {}
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, prompt):
             captured["payload"] = json.loads(prompt)
             return {
@@ -706,7 +706,7 @@ def test_mercury_prompt_contains_selected_evidence_context_not_only_ids():
     }
 
     result = compose_procedure_with_llm(
-        FakeMercury(),
+        FakeTerra(),
         "replace the alternator",
         VEHICLE,
         [source],
@@ -723,7 +723,7 @@ def test_mercury_prompt_contains_selected_evidence_context_not_only_ids():
         {"title": "fallback", "steps": [], "warnings": [], "requires_review": True},
     )
 
-    assert result["generation"] == "mercury-2"
+    assert result["generation"] == "gpt-6.1-terra"
     assert captured["payload"]["articles"][0]["evidence"] == [{
         "evidence_id": "evidence-context",
         "excerpt": "Remove the alternator after isolating the battery.",
@@ -735,8 +735,8 @@ def test_mercury_prompt_contains_selected_evidence_context_not_only_ids():
     }]
 
 
-def test_mercury_rejects_operation_id_not_bound_to_a_source_operation():
-    class FakeMercury:
+def test_terra_rejects_operation_id_not_bound_to_a_source_operation():
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {
                 "title": "Alternator service",
@@ -753,7 +753,7 @@ def test_mercury_rejects_operation_id_not_bound_to_a_source_operation():
 
     with pytest.raises(ValueError, match="source-bound"):
         compose_procedure_with_llm(
-            FakeMercury(),
+            FakeTerra(),
             "replace the alternator",
             VEHICLE,
             [{
@@ -900,7 +900,7 @@ def test_conflicting_part_currencies_have_no_numeric_subtotal():
     assert "conflicting_currencies" in result["review_reasons"]
 
 
-def test_mercury_step_must_match_exact_operation_provenance():
+def test_terra_step_must_match_exact_operation_provenance():
     source = article(
         "alternator-article",
         "alternator",
@@ -913,7 +913,7 @@ def test_mercury_step_must_match_exact_operation_provenance():
     ) | {"body": "Remove the alternator and install the replacement."}
     quote = build_quote_and_procedure("replace the alternator", VEHICLE, [source])
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {
                 "title": "Alternator service",
@@ -929,10 +929,10 @@ def test_mercury_step_must_match_exact_operation_provenance():
             }
 
     with pytest.raises(ValueError, match="action provenance"):
-        compose_procedure_revision(quote, [source], mercury_client=FakeMercury())
+        compose_procedure_revision(quote, [source], model_client=FakeTerra())
 
 
-def test_mercury_required_operation_exclusion_forces_review():
+def test_terra_required_operation_exclusion_forces_review():
     source = article(
         "alternator-article",
         "alternator",
@@ -945,7 +945,7 @@ def test_mercury_required_operation_exclusion_forces_review():
     ) | {"body": "Remove the alternator and install the replacement."}
     quote = build_quote_and_procedure("replace the alternator", VEHICLE, [source])
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {
                 "title": "Alternator service",
@@ -955,13 +955,13 @@ def test_mercury_required_operation_exclusion_forces_review():
                 "requires_review": False,
             }
 
-    result = compose_procedure_revision(quote, [source], mercury_client=FakeMercury())
+    result = compose_procedure_revision(quote, [source], model_client=FakeTerra())
 
     assert result["excluded_operation_ids"] == ["replace-alternator"]
     assert result["requires_review"] is True
 
 
-def test_mercury_rejects_step_with_nonmatching_article_or_evidence_provenance():
+def test_terra_rejects_step_with_nonmatching_article_or_evidence_provenance():
     source = article(
         "alternator-article",
         "alternator",
@@ -974,7 +974,7 @@ def test_mercury_rejects_step_with_nonmatching_article_or_evidence_provenance():
     )
     quote = build_quote_and_procedure("replace the alternator", VEHICLE, [source])
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {
                 "title": "Alternator service",
@@ -990,10 +990,10 @@ def test_mercury_rejects_step_with_nonmatching_article_or_evidence_provenance():
             }
 
     with pytest.raises(ValueError, match="provenance"):
-        compose_procedure_revision(quote, [source], mercury_client=FakeMercury())
+        compose_procedure_revision(quote, [source], model_client=FakeTerra())
 
 
-def test_mercury_rejects_unbound_or_unstructured_safety_warning():
+def test_terra_rejects_unbound_or_unstructured_safety_warning():
     source = article(
         "alternator-article",
         "alternator",
@@ -1012,7 +1012,7 @@ def test_mercury_rejects_unbound_or_unstructured_safety_warning():
     }
     quote = build_quote_and_procedure("replace the alternator", VEHICLE, [source])
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, _prompt):
             return {
                 "title": "Alternator service",
@@ -1028,10 +1028,10 @@ def test_mercury_rejects_unbound_or_unstructured_safety_warning():
             }
 
     with pytest.raises(ValueError, match="structured"):
-        compose_procedure_revision(quote, [source], mercury_client=FakeMercury())
+        compose_procedure_revision(quote, [source], model_client=FakeTerra())
 
 
-def test_public_builder_retains_deterministic_procedure_when_mercury_fails():
+def test_public_builder_retains_deterministic_procedure_when_terra_fails():
     source = article(
         "alternator-article",
         "alternator",
@@ -1043,7 +1043,7 @@ def test_public_builder_retains_deterministic_procedure_when_mercury_fails():
         }],
     )
 
-    class FailingMercury:
+    class FailingTerra:
         def complete_json(self, _prompt):
             raise RuntimeError("provider failed")
 
@@ -1051,7 +1051,7 @@ def test_public_builder_retains_deterministic_procedure_when_mercury_fails():
         "replace the alternator",
         VEHICLE,
         [source],
-        mercury_client=FailingMercury(),
+        mercury_client=FailingTerra(),
     )
 
     assert result["status"] == "needs_review"
@@ -1060,7 +1060,7 @@ def test_public_builder_retains_deterministic_procedure_when_mercury_fails():
     assert result["procedure"]["steps"][0]["operation_id"] == "replace-alternator"
 
 
-def test_public_builder_passes_complete_validated_context_to_mercury():
+def test_public_builder_passes_complete_validated_context_to_terra():
     source = article(
         "alternator-article",
         "alternator",
@@ -1072,7 +1072,7 @@ def test_public_builder_passes_complete_validated_context_to_mercury():
         }],
     ) | {"body": "Remove the alternator and install the replacement."}
 
-    class InspectingMercury:
+    class InspectingTerra:
         def complete_json(self, prompt):
             import json
 
@@ -1090,15 +1090,16 @@ def test_public_builder_passes_complete_validated_context_to_mercury():
                 "warnings": [],
             }
 
-    client = InspectingMercury()
+    client = InspectingTerra()
     result = build_quote_and_procedure(
         "replace the alternator",
         VEHICLE,
         [source],
-        mercury_client=client,
+        model_client=client,
     )
 
     assert result["status"] == "ready"
+    assert result["procedure"]["generation"] == "gpt-6.1-terra"
     assert client.payload["quote"]["required_hours"] == 1.0
     assert client.payload["quote"]["quote_identity"] == result["quote_identity"]
     assert client.payload["quote"]["procedure"]["steps"][0]["operation_id"] == "replace-alternator"

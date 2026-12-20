@@ -145,11 +145,12 @@ def ingest_vehicle_article(
 
 
 def _augment_unrecognized_resource(resource: Any, artifact: SourceArtifact) -> SourceArtifact:
-    """Optionally ask Mercury-2 for typed candidates from an unknown JSON shape."""
+    """Optionally ask OpenAI Terra for typed candidates from an unknown JSON shape."""
 
     if artifact.kind != "structured" or artifact.candidates:
         return artifact
-    from .mercury2 import configured_source_extractor
+    from .model_tasks import configured_source_extractor
+    from .openai_terra import OPENAI_MODEL
 
     extractor, extractor_error = configured_source_extractor()
     if extractor is None and extractor_error is None:
@@ -159,7 +160,7 @@ def _augment_unrecognized_resource(resource: Any, artifact: SourceArtifact) -> S
             artifact,
             metadata={
                 **artifact.metadata,
-                "extraction_mode": "mercury-2",
+                "extraction_mode": OPENAI_MODEL,
                 "extraction_status": "needs_review",
                 "extraction_error": extractor_error,
             },
@@ -171,7 +172,7 @@ def _augment_unrecognized_resource(resource: Any, artifact: SourceArtifact) -> S
             artifact,
             metadata={
                 **artifact.metadata,
-                "extraction_mode": "mercury-2",
+                "extraction_mode": OPENAI_MODEL,
                 "extraction_status": "needs_review",
                 "extraction_error": str(error),
             },
@@ -181,7 +182,7 @@ def _augment_unrecognized_resource(resource: Any, artifact: SourceArtifact) -> S
         candidates=candidates,
         metadata={
             **artifact.metadata,
-            "extraction_mode": "mercury-2",
+            "extraction_mode": OPENAI_MODEL,
             "candidate_count": len(candidates),
             "extraction_status": "candidate_ready" if candidates else "needs_review",
         },

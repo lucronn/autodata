@@ -173,13 +173,13 @@ def _variants(reply, literals, count):
 
 def _apply_variants(source, slots, draft, batch, alternatives):
     remaining = dict(zip(batch, alternatives, strict=True))
-    for variant in range(len(alternatives[0])):
+    for variant in range(max(map(len, alternatives), default=0)):
         if not remaining:
             break
         proposed = deepcopy(draft)
         attempted = {}
         for index, options in remaining.items():
-            if (wording := options[variant]) is not None:
+            if variant < len(options) and (wording := options[variant]) is not None:
                 row = proposed["replacements"][index]
                 row.update(text=wording, action="rewrite", reason="Distinct source-bound prose.")
                 attempted[index] = row

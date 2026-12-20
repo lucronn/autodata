@@ -4,8 +4,8 @@
   "startCommand": "docker compose -f docker-compose.base44.yml up -d",
   "secrets": [
     {
-      "name": "INCEPTION_API_KEY",
-      "description": "Inception Labs API key used by the Mercury-2 article rewrite/extraction paths. Get it from https://platform.inceptionlabs.ai (API keys).",
+      "name": "OPENAI_API_KEY",
+      "description": "OpenAI API key for Workshop article rewrites, extraction and job plans with GPT-6.1 Terra. Manage keys at https://platform.openai.com/api-keys.",
       "requiredAtBoot": false
     },
     {

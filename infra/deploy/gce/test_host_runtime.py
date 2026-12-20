@@ -67,11 +67,11 @@ class ContractTests(unittest.TestCase):
                                          'contact_url': None, 'tax_notice': None},
             'topology': copy.deepcopy(self.rt.TOPOLOGY), 'commands': copy.deepcopy(self.rt.COMMANDS),
             'tuning': {'bankone_base_url': 'https://bankone.example', 'banktwo_base_url': 'https://banktwo.example',
-                       'inception_api_base_url': 'https://model.example/v1', 'inception_model': 'mercury-2',
-                       'inception_api_timeout_seconds': 45, 'stripe_account_id': 'acct_test123',
-                       'stripe_price_id': 'price_test123', 'source_http_timeout_seconds': 30,
-                       'source_max_bytes': 52428800, 'mercury2_extraction_enabled': False,
-                       'mercury2_job_plans_enabled': True, 'mercury2_procedure_composition_enabled': True}}
+                       'stripe_account_id': 'acct_test123', 'stripe_price_id': 'price_test123',
+                       'source_http_timeout_seconds': 30, 'source_max_bytes': 52428800,
+                       'openai_extraction_enabled': False, 'openai_job_plans_enabled': True,
+                       'openai_procedure_composition_enabled': True, 'openai_extraction_max_input_bytes': 200000,
+                       'openai_extraction_max_candidates': 500}}
         files = [{'name': '001_initial.sql', 'sha256': HEX}, {'name': '002_next.sql', 'sha256': HEX}]
         self.manifest = {
             'schema_version': 1, 'source_sha': SHA, 'platform': 'linux/amd64',
@@ -215,9 +215,62 @@ class ContractTests(unittest.TestCase):
             self.rejected_manifest(lambda m: m['secret_versions'][service].update({name: value}))
         self.rejected_manifest(lambda m: m['secret_versions']['article-worker'].update(AUTODATA_STRIPE_SECRET_KEY='projects/x/secrets/y/versions/1'))
         self.rejected_manifest(lambda m: m['secret_versions']['api'].pop(name))
+        self.rejected_manifest(lambda m: m['secret_versions']['article-worker'].pop('OPENAI_API_KEY'))
+        self.rejected_manifest(lambda m: m['secret_versions']['ingestion-http'].update(
+            OPENAI_API_KEY=m['secret_versions']['article-worker']['OPENAI_API_KEY']))
+
+    def test_only_the_article_worker_receives_openai_switches_and_limits(self):
+        self.config['tuning'].update(openai_extraction_enabled=True, openai_job_plans_enabled=False,
+                                     openai_extraction_max_input_bytes=120000, openai_extraction_max_candidates=125)
+        self.manifest['service_config_sha256'] = digest(self.config)
+        bundle = self.rt.render_bundle(self.manifest, self.config)
+        services = json.loads(bundle['compose.production.yaml'])['services']
+        for name, service in services.items():
+            settings = {k: v for k, v in service.get('environment', {}).items() if 'OPENAI' in k}
+            if name == 'article-worker':
+                self.assertEqual(settings, {
+                    'AUTODATA_OPENAI_EXTRACTION_ENABLED': '1', 'AUTODATA_OPENAI_JOB_PLANS_ENABLED': '0',
+                    'AUTODATA_OPENAI_PROCEDURE_COMPOSITION_ENABLED': '1',
+                    'AUTODATA_OPENAI_EXTRACTION_MAX_INPUT_BYTES': '120000',
+                    'AUTODATA_OPENAI_EXTRACTION_MAX_CANDIDATES': '125',
+                })
+            else:
+                self.assertEqual(settings, {}, name)
+
+    def test_model_tuning_rejects_transport_overrides_and_invalid_limits(self):
+        for key, value in (('openai_model', 'other-model'), ('openai_api_base_url', 'https://model.example'),
+                           ('openai_api_timeout_seconds', 45), ('openai_api_key', 'synthetic'),
+                           ('mercury2_job_plans_enabled', False), ('openai_job_plans_enabled', 1),
+                           ('openai_extraction_max_input_bytes', 0), ('openai_extraction_max_candidates', True)):
+            changed = copy.deepcopy(self.config)
+            changed['tuning'][key] = value
+            with self.subTest(key=key), self.assertRaises(self.rt.ContractError):
+                self.rt.validate_config(changed)
+
+    def test_signed_legacy_config_keeps_its_digest_and_only_transfers_feature_switches(self):
+        legacy = copy.deepcopy(self.config)
+        legacy['tuning'] = {k: v for k, v in legacy['tuning'].items() if not k.startswith('openai_')}
+        legacy['tuning'].update(
+            inception_api_base_url='https://model.example/v1', inception_model='mercury-2',
+            inception_api_timeout_seconds=45, mercury2_extraction_enabled=False,
+            mercury2_job_plans_enabled=True, mercury2_procedure_composition_enabled=True,
+        )
+        self.manifest['service_config_sha256'] = digest(legacy)
+        bundle = self.rt.render_bundle(self.manifest, legacy)
+        self.assertEqual(digest(legacy), self.manifest['service_config_sha256'])
+        services = json.loads(bundle['compose.production.yaml'])['services']
+        self.assertEqual(services['article-worker']['environment'],
+                         self.rt._service_environments(self.config)['article-worker'])
+        self.assertNotRegex(json.dumps(services), r'(?i)inception|mercury|model\.example')
+        for key, value in (('inception_api_base_url', 'http://model.example'), ('inception_model', ''),
+                           ('inception_api_timeout_seconds', False), ('openai_job_plans_enabled', False)):
+            changed = copy.deepcopy(legacy)
+            changed['tuning'][key] = value
+            with self.subTest(key=key), self.assertRaises(self.rt.ContractError):
+                self.rt.validate_config(changed)
 
     def test_config_hash_and_origin_bind_environment(self):
-        changed = copy.deepcopy(self.config); changed['tuning']['inception_model'] = 'other-model'
+        changed = copy.deepcopy(self.config); changed['tuning']['openai_extraction_max_candidates'] = 100
         with self.assertRaises(self.rt.ContractError): self.rt.validate_manifest(self.manifest, changed)
         for origin in ('http://staging.example', 'https://user:pw@staging.example', 'https://localhost',
                        'https://staging.example/path', 'https://staging.example?token=x', 'https://cars.tk'):
@@ -569,6 +622,7 @@ class EntrypointTests(unittest.TestCase):
     def test_rejects_ambient_credentials_aliases_and_unknown_service(self):
         self.provision('api')
         for name in ('AUTODATA_POSTGRES_PASSWORD', 'OPENAI_API_KEY', 'INCEPTION_API_KEY', 'BANKONE_API_TOKEN',
+                     'OPENAI_MODEL', 'OPENAI_API_BASE_URL', 'INCEPTION_API_BASE_URL',
                      'AUTODATA_BANKONE_API_KEY', 'AUTODATA_BANKTWO_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS',
                      'CLOUDSDK_AUTH_ACCESS_TOKEN', 'AUTODATA_READINESS_MODE', 'FIREBASE_AUTH_EMULATOR_HOST',
                      'GOOGLE_API_KEY', 'AWS_SECRET_ACCESS_KEY', 'AUTODATA_STRIPE_SECRET_KEY'):

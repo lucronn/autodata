@@ -8,6 +8,8 @@ import re
 from copy import deepcopy
 from typing import Any, Mapping
 
+from .openai_terra import OPENAI_MODEL, OpenAITerraClient
+
 
 REWRITE_STATUS_PENDING = "pending"
 REWRITE_STATUS_REWRITTEN = "rewritten"
@@ -95,8 +97,6 @@ def rewrite_procedure_article(
 
 
 def configured_rewrite_client():
-    from .openai_terra import OpenAITerraClient
-
     if not os.getenv("OPENAI_API_KEY", "").strip():
         return None
     return OpenAITerraClient.from_environment()
@@ -104,8 +104,8 @@ def configured_rewrite_client():
 
 def rewrite_provider(model: str) -> str:
     """Resolve stored provenance independently of today's worker configuration."""
-    from .openai_terra import OPENAI_MODEL
-
+    # Credentials do not determine authorship. Retained revisions still bind
+    # the provider of the original attempt, including earlier model aliases.
     return "openai" if model == OPENAI_MODEL else "inception"
 
 
@@ -405,7 +405,7 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
     source = deepcopy(document)
     prompt = build_rewrite_prompt(source, context=context, profile_version=profile_version)
     prompt_hash = sha256(prompt.encode()).hexdigest()
-    model = getattr(client, "_model", "mercury-2")
+    model = getattr(client, "_model", OPENAI_MODEL)
     metadata = {"provider":rewrite_provider(model), "model":model,
                 "profile_version": profile_version, "prompt_hash":prompt_hash}
     def result(candidate, changed=(), raw=None, error=None):

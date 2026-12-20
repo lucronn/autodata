@@ -287,49 +287,49 @@ def test_unambiguous_vehicle_has_no_clarification():
     assert result.clarification is None
 
 
-def test_mercury_proposal_is_constrained_to_candidates_and_allowlisted_components():
+def test_terra_proposal_is_constrained_to_candidates_and_allowlisted_components():
     module = _module()
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, prompt):
             self.prompt = json.loads(prompt)
             return {"components": ["brake_line", "made_up_component"], "selected_candidate_key": "not-a-candidate"}
 
-    mercury = FakeMercury()
-    result = module.interpret_chat_message("97 Toyota RAV4 need service", (RAV4_2WD,), mercury_client=mercury)
+    terra = FakeTerra()
+    result = module.interpret_chat_message("97 Toyota RAV4 need service", (RAV4_2WD,), model_client=terra)
 
-    assert mercury.prompt["allowed_components"] == ["alternator", "battery", "brake_caliper", "brake_line", "brake_pads", "brake_rotor", "brakes", "oil_pump", "power_steering_pump", "starter", "timing_belt", "water_pump"]
-    assert mercury.prompt["vehicle_candidates"][0]["vehicle_id"] == "rav4-2wd"
+    assert terra.prompt["allowed_components"] == ["alternator", "battery", "brake_caliper", "brake_line", "brake_pads", "brake_rotor", "brakes", "oil_pump", "power_steering_pump", "starter", "timing_belt", "water_pump"]
+    assert terra.prompt["vehicle_candidates"][0]["vehicle_id"] == "rav4-2wd"
     assert result.requested_operations[0] == {
         "operation_id": "replace-brake-line",
         "action": "replace",
         "component": "brake_line",
         "status": "needs_review",
-        "source": "mercury2_advisory",
+        "source": "openai_terra_advisory",
     }
     assert result.requested_operations[1] == {
         "operation_id": "review-unknown-made-up-component",
         "action": "review",
         "component": "made_up_component",
         "status": "needs_review",
-        "source": "mercury2_advisory",
+        "source": "openai_terra_advisory",
         "reason": "component_not_allowlisted",
         "raw_component": "made_up_component",
     }
     assert result.vehicle_observation["status"] == "needs_review"
 
 
-def test_mercury_selection_copies_canonical_candidate_identity():
+def test_terra_selection_copies_canonical_candidate_identity():
     module = _module()
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, prompt):
             return {"components": [{"component": "brake_line", "action": "replace"}], "selected_candidate_key": "rav4-4wd"}
 
     result = module.interpret_chat_message(
         "97 Toyota RAV4 please help",
         (RAV4_4WD,),
-        mercury_client=FakeMercury(),
+        mercury_client=FakeTerra(),
     )
 
     assert result.vehicle_observation["status"] == "matched"
@@ -337,7 +337,7 @@ def test_mercury_selection_copies_canonical_candidate_identity():
     assert result.vehicle_observation["drivetrain"] == "4WD"
 
 
-def test_mercury_cannot_override_a_matched_vehicle_with_incompatible_candidate():
+def test_terra_cannot_override_a_matched_vehicle_with_incompatible_candidate():
     module = _module()
     incompatible = {
         "vehicle_id": "silverado-1",
@@ -346,31 +346,31 @@ def test_mercury_cannot_override_a_matched_vehicle_with_incompatible_candidate()
         "model": "Silverado 1500",
     }
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, prompt):
             return {"components": [{"component": "brake_line"}], "selected_candidate_key": "silverado-1"}
 
     result = module.interpret_chat_message(
         "97 Toyota RAV4 please help",
         (RAV4_2WD, incompatible),
-        mercury_client=FakeMercury(),
+        model_client=FakeTerra(),
     )
 
     assert result.vehicle_observation["selected_vehicle_id"] == "rav4-2wd"
     assert result.vehicle_observation["make"] == "Toyota"
 
 
-def test_malformed_mercury_response_becomes_explicit_review_operation():
+def test_malformed_terra_response_becomes_explicit_review_operation():
     module = _module()
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, prompt):
             return {"components": {"component": "brake_line"}}
 
     result = module.interpret_chat_message(
         "97 Toyota RAV4 please help",
         (RAV4_2WD,),
-        mercury_client=FakeMercury(),
+        model_client=FakeTerra(),
     )
 
     assert result.requested_operations == (
@@ -379,40 +379,40 @@ def test_malformed_mercury_response_becomes_explicit_review_operation():
             "action": "review",
             "component": None,
             "status": "needs_review",
-            "source": "mercury2_unavailable",
+            "source": "openai_terra_unavailable",
             "reason": "advisory_response_unavailable_or_invalid",
         },
     )
 
 
-def test_malformed_mercury_component_member_is_contained_as_review():
+def test_malformed_terra_component_member_is_contained_as_review():
     module = _module()
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, prompt):
             return {"components": [None], "selected_candidate_key": None}
 
     result = module.interpret_chat_message(
         "97 Toyota RAV4 please help",
         (RAV4_2WD,),
-        mercury_client=FakeMercury(),
+        model_client=FakeTerra(),
     )
 
     assert result.requested_operations[0]["operation_id"] == "review-chat-intent"
     assert result.requested_operations[0]["status"] == "needs_review"
 
 
-def test_unknown_mercury_component_is_preserved_when_deterministic_operation_exists():
+def test_unknown_terra_component_is_preserved_when_deterministic_operation_exists():
     module = _module()
 
-    class FakeMercury:
+    class FakeTerra:
         def complete_json(self, prompt):
             return {"components": ["mystery actuator"], "selected_candidate_key": None}
 
     result = module.interpret_chat_message(
         "97 Toyota RAV4 brake line replacement",
         (),
-        mercury_client=FakeMercury(),
+        model_client=FakeTerra(),
     )
 
     assert [operation["component"] for operation in result.requested_operations] == [
@@ -485,6 +485,21 @@ def test_derives_source_and_rule_backed_support_operations_and_keeps_advisories_
             "source_article_ids": ["M:brake-line"],
         },
     )
+
+
+def test_model_operations_cannot_become_required_by_setting_a_flag():
+    module = _module()
+    for field, origin in (
+        ("model_suggestions", {}),
+        ("supporting_operations", {"origin": "gpt-6.1-terra"}),
+        ("trusted_rules", {"origin": "rule", "source": "openai_terra_advisory"}),
+        ("supporting_operations", {"source": "mercury2_advisory"}),
+        ("supporting_operations", {"origin": "mercury-2"}),
+    ):
+        operation = {"operation_id": "bleed-brakes", "required": True, **origin}
+        support, = module.derive_supporting_operations((), ({field: [operation]},))
+        assert support["category"] == "needs_review"
+        assert support["basis"] == "model_advisory"
 
 
 def test_support_operation_merge_preserves_sources_and_upgrades_advisory():

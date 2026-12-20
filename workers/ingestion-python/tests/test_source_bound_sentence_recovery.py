@@ -13,6 +13,7 @@ from autodata_ingestion.procedure_rewrite_sentence_correction import (
     SENTENCE_TOOL_RECOVERY_METHOD,
 )
 from autodata_ingestion.published_media_publication import _publication_evidence
+from autodata_ingestion.workshop_quality import WORDING_LOW
 from lifecycle_support import fresh_database, runtime
 from test_source_bound_correction_recovery import job_and_candidates, recover
 from test_source_bound_correction_worker import attempt_rows, retained_media
@@ -61,13 +62,15 @@ class EchoedSentence:
 
 
 @pytest.fixture(params=[
-    (WIRING, RECOVERED_WIRING, SENTENCE_RECOVERY_METHOD),
-    (LINKED_REMOVAL, RECOVERED_REMOVAL, SENTENCE_INSTRUCTION_RECOVERY_METHOD),
-    (INSTALL_SOCKET, RECOVERED_SOCKET, SENTENCE_TOOL_RECOVERY_METHOD),
-    (COVER_REMOVAL, RECOVERED_COVER, SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD),
-], ids=["wiring", "numbered-removal", "socket-installation", "cover-removal"])
+    (WIRING, RECOVERED_WIRING, SENTENCE_RECOVERY_METHOD, (30, 36)),
+    (LINKED_REMOVAL, RECOVERED_REMOVAL, SENTENCE_INSTRUCTION_RECOVERY_METHOD, (24, 29)),
+    (INSTALL_SOCKET, RECOVERED_SOCKET, SENTENCE_TOOL_RECOVERY_METHOD, (20, 23)),
+    (COVER_REMOVAL, RECOVERED_COVER, SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, (23, 26)),
+    ("Install the socket (6) to the nut.", "The socket (6) must be fitted to the nut.",
+     SENTENCE_TOOL_RECOVERY_METHOD, (20, 21)),
+], ids=["wiring", "numbered-removal", "socket-installation", "cover-removal", "publishable-socket"])
 def terminal_sentence(runtime, request, monkeypatch):
-    text, wording, method = request.param
+    text, wording, method, phrase_counts = request.param
     connector = runtime.servers["bankone"]
     write = connector.body
 
@@ -94,11 +97,11 @@ def terminal_sentence(runtime, request, monkeypatch):
     assert all(row["status"] == "succeeded" and row["response_hash"] == digest_json(row["response"]) for row in archived)
     assert all(row["canonical_article_revision_id"] is None for row in archived)
     runtime.reset_counters()
-    return job.job_id, prior_id, source, text, wording, method
+    return job.job_id, prior_id, source, text, wording, method, phrase_counts
 
 
 def test_terminal_sentence_recovers_with_only_the_archived_calls(runtime, terminal_sentence):
-    job_id, prior_id, source, text, wording, method = terminal_sentence
+    job_id, prior_id, source, text, wording, method, phrase_counts = terminal_sentence
     source_id = source["source_revision_id"]
     archived = attempt_rows(runtime, job_id)
     prior_attempts = attempt_rows(runtime, prior_id)
@@ -114,6 +117,13 @@ def test_terminal_sentence_recovers_with_only_the_archived_calls(runtime, termin
     assert candidate["canonical_article_revision_id"] == revision_id and candidate["source_revision_id"] == source_id
     assert candidate["status"] == "validated" and candidate["validation_report"]["passed"]
     assert candidate["model_metadata"]["transformation_method"] == method
+    with runtime.repo.connect() as conn, conn.cursor() as cur:
+        recovered = store.resolve_source_bound_correction(cur, pending, candidate, require_current=True)
+    assert recovered.response["replacements"][-1]["text"] == wording
+    assert wording in candidate["canonical_body"] and text not in candidate["canonical_body"]
+    evidence = candidate["model_metadata"]["correction_evidence"]
+    assert evidence["original_error_code"] == "REWRITE_UNCHANGED"
+    assert evidence["base_draft_hash"] != evidence["draft_hash"] == digest_json(recovered.response)
     audit = pending["checkpoint"]["correction_recovery"]
     assert audit == candidate["model_metadata"]["correction_recovery"]
     assert audit["terminal_error"] == "REWRITE_UNCHANGED"
@@ -131,14 +141,33 @@ def test_terminal_sentence_recovers_with_only_the_archived_calls(runtime, termin
     assert not run_job(runtime, job_id, None)
 
     current = runtime.read_current()
-    assert current["content_origin"] == "canonical" and current["canonical_revision_id"] == revision_id
     assert current["source_revision_id"] == source_id
-    assert current["images"] == [
-        {**image, "source_order": image["source_order"] + 1} for image in source["images"]
-    ]
     assert runtime.objects.get_object(figure_key, max_bytes=1024 * 1024) == figure_bytes
     assert attempt_rows(runtime, prior_id) == prior_attempts
     assert attempt_rows(runtime, job_id) == [archived[0], {**archived[1], "canonical_article_revision_id": revision_id}]
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 0}
+
+    final, (stored,) = job_and_candidates(runtime, job_id)
+    quality = final["checkpoint"]["workshop_quality"]
+    assert quality["revision_id"] == str(revision_id) and quality["minimum"] == 90
+    assert (quality["new_phrases"], quality["phrases"]) == phrase_counts
+    assert quality["formatted"] == quality["blocks"]
+    changed, total = phrase_counts
+    if changed * 100 < 90 * total:
+        assert quality["below_minimum"]
+        assert (final["status"], final["error_code"], final["retryable"]) == ("needs_review", WORDING_LOW, False)
+        assert stored["status"] == "validated" and stored["published_at"] is None
+        assert current["content_origin"] == "source" and current["canonical_revision_id"] is None
+        assert current["document"] == source["document"] and current["images"] == source["images"]
+        with runtime.repo.connect() as conn:
+            assert conn.execute("SELECT 1 FROM publication_events").fetchone() is None
+        return
+
+    assert not quality["below_minimum"] and final["status"] == "completed"
+    assert current["content_origin"] == "canonical" and current["canonical_revision_id"] == revision_id
+    assert current["images"] == [
+        {**image, "source_order": image["source_order"] + 1} for image in source["images"]
+    ]
     binding = store.load_source_revision(runtime.repo, source_id)
     with runtime.repo.connect() as conn, conn.cursor() as cur:
         article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
@@ -147,11 +176,8 @@ def test_terminal_sentence_recovers_with_only_the_archived_calls(runtime, termin
             cur, article, binding, fixture_mode=True, lock=False,
         )
         events = cur.execute("SELECT canonical_article_revision_id FROM publication_events").fetchall()
-    assert effective["replacements"][-1]["text"] == wording
+    assert effective == recovered.response
     assert wording in current["body"] and text not in current["body"]
-    evidence = revision["model_metadata"]["correction_evidence"]
-    assert evidence["original_error_code"] == "REWRITE_UNCHANGED"
-    assert evidence["base_draft_hash"] != evidence["draft_hash"] == digest_json(effective)
     assert revision["canonical_article_revision_id"] == revision_id
     assert attempt["rewrite_attempt_id"] == archived[-1]["rewrite_attempt_id"]
     assert events == [{"canonical_article_revision_id": revision_id}]

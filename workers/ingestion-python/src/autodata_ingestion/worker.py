@@ -236,14 +236,14 @@ def run_job_plan(serialized_request: str) -> dict[str, object]:
         plan_job,
         translate_job_query_with_llm,
     )
+    from .model_tasks import model_feature_enabled
+    from .openai_terra import OpenAITerraClient
 
     detected_components = _components_from_query(query)
-    if not detected_components and os.getenv("AUTODATA_MERCURY2_JOB_PLANS_ENABLED") == "1":
+    if not detected_components and model_feature_enabled("JOB_PLANS"):
         try:
-            from .mercury2 import Mercury2Client
-
             translation = translate_job_query_with_llm(
-                Mercury2Client.from_environment(), query, vehicle
+                OpenAITerraClient.from_environment(), query, vehicle
             )
             translated_components = translation.get("components", [])
             if translated_components:
@@ -275,7 +275,7 @@ def run_job_plan(serialized_request: str) -> dict[str, object]:
         raise ValueError("job plan catalog must be an array")
 
     result = plan_job(query, vehicle, catalog=catalog, source_info=source_info)
-    if os.getenv("AUTODATA_MERCURY2_JOB_PLANS_ENABLED") == "1" and result.get("selected_articles"):
+    if model_feature_enabled("PROCEDURE_COMPOSITION") and result.get("selected_articles"):
         selected_ids = set(str(value) for value in result["selected_articles"])
         selected_articles = [
             record.get("article", record)
@@ -285,9 +285,7 @@ def run_job_plan(serialized_request: str) -> dict[str, object]:
             and str(record.get("article", record).get("article_id", "")) in selected_ids
         ]
         try:
-            from .mercury2 import Mercury2Client
-
-            client = Mercury2Client.from_environment()
+            client = OpenAITerraClient.from_environment()
             result["procedure"] = compose_procedure_with_llm(
                 client,
                 query,
@@ -495,7 +493,7 @@ def _cached_derived_job_plan(
             continue
         if not _derived_article_has_source_instructions(article, requested_set):
             continue
-        if _mercury2_regeneration_required(article):
+        if _procedure_regeneration_required(article):
             continue
         status = str(article.get("status") or "needs_review")
         return {
@@ -643,8 +641,11 @@ def _derived_article_covers_requested_components(
     return len(requested) == 1 and declared == requested
 
 
-def _mercury2_regeneration_required(article: Mapping[str, object]) -> bool:
-    """Regenerate an old deterministic composition when Mercury-2 is configured."""
+def _procedure_regeneration_required(article: Mapping[str, object]) -> bool:
+    """Upgrade obsolete contracts and regenerate deficient plans when Terra is available."""
+
+    from .model_tasks import model_feature_enabled
+    from .openai_terra import OPENAI_MODEL
 
     if isinstance(article.get("derived_components"), (list, tuple, set)):
         from .derived_article_persistence import DERIVED_ARTICLE_CONTRACT_VERSION
@@ -655,6 +656,9 @@ def _mercury2_regeneration_required(article: Mapping[str, object]) -> bool:
             cached_contract_version = 0
         if cached_contract_version < DERIVED_ARTICLE_CONTRACT_VERSION:
             return True
+
+    if not model_feature_enabled("PROCEDURE_COMPOSITION") or not os.getenv("OPENAI_API_KEY", "").strip():
+        return False
 
     procedure = article.get("procedure")
     declared_components = {
@@ -684,28 +688,16 @@ def _mercury2_regeneration_required(article: Mapping[str, object]) -> bool:
             for step in steps
         )
         if not has_shared_step or not isinstance(overlap_groups, list) or not overlap_groups:
-            return (
-                os.getenv("AUTODATA_MERCURY2_JOB_PLANS_ENABLED") == "1"
-                and bool(os.getenv("INCEPTION_API_KEY", "").strip())
-            )
+            return True
         if _derived_procedure_has_redundant_shared_steps(article):
-            return (
-                os.getenv("AUTODATA_MERCURY2_JOB_PLANS_ENABLED") == "1"
-                and bool(os.getenv("INCEPTION_API_KEY", "").strip())
-            )
+            return True
 
-    if (
-        os.getenv("AUTODATA_MERCURY2_JOB_PLANS_ENABLED") == "1"
-        and bool(os.getenv("INCEPTION_API_KEY", "").strip())
-        and str(article.get("model") or "deterministic") in {"mercury-2", "generated"}
-        and not _derived_procedure_covers_shared_labor(article)
-    ):
+    # Existing model-authored revisions keep their original attribution.
+    generation = procedure.get("generation") if isinstance(procedure, Mapping) else None
+    model = str(article.get("model") or generation or "deterministic")
+    if model not in {OPENAI_MODEL, "mercury-2", "mercury-3", "generated"}:
         return True
-    return (
-        os.getenv("AUTODATA_MERCURY2_JOB_PLANS_ENABLED") == "1"
-        and bool(os.getenv("INCEPTION_API_KEY", "").strip())
-        and str(article.get("model") or "deterministic") not in {"mercury-2", "generated"}
-    )
+    return not _derived_procedure_covers_shared_labor(article)
 
 
 def _derived_procedure_covers_shared_labor(article: Mapping[str, object]) -> bool:
@@ -1294,12 +1286,14 @@ def _run_connector(
 
 
 def _collect_connector(connector: object):
+    from .model_tasks import configured_source_extractor
+    from .openai_terra import OPENAI_MODEL
     from .quality import evaluate_source_bundle
     from .source_adapters import adapt_source_resource
     from .source_bundle import normalize_source_bundle
 
     resources = connector.fetch({})
-    extractor, extractor_error = _configured_mercury2_extractor()
+    extractor, extractor_error = configured_source_extractor()
     artifacts = []
     for resource in resources:
         artifact = adapt_source_resource(resource)
@@ -1311,7 +1305,7 @@ def _collect_connector(connector: object):
                     artifact,
                     metadata={
                         **artifact.metadata,
-                        "extraction_mode": "mercury-2",
+                        "extraction_mode": OPENAI_MODEL,
                         "extraction_status": "needs_review",
                         "extraction_error": str(error),
                     },
@@ -1322,7 +1316,7 @@ def _collect_connector(connector: object):
                     candidates=candidates,
                     metadata={
                         **artifact.metadata,
-                        "extraction_mode": "mercury-2",
+                        "extraction_mode": OPENAI_MODEL,
                         "candidate_count": len(candidates),
                         "extraction_status": "candidate_ready" if candidates else "needs_review",
                     },
@@ -1332,7 +1326,7 @@ def _collect_connector(connector: object):
                 artifact,
                 metadata={
                     **artifact.metadata,
-                    "extraction_mode": "mercury-2",
+                    "extraction_mode": OPENAI_MODEL,
                     "extraction_status": "needs_review",
                     "extraction_error": extractor_error,
                 },
@@ -1344,14 +1338,6 @@ def _collect_connector(connector: object):
     )
     quality = evaluate_source_bundle(bundle)
     return artifacts, bundle, quality
-
-
-def _configured_mercury2_extractor():
-    """Return the opt-in advisory extractor or a review-safe configuration error."""
-
-    from .mercury2 import configured_source_extractor
-
-    return configured_source_extractor()
 
 
 def _publication_for_request(request: object):

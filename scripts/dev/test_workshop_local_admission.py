@@ -75,6 +75,8 @@ class AdmissionTests(unittest.TestCase):
             lambda c: c["services"]["api"]["environment"].update(AUTODATA_AUTH_MODE="firebase"),
             lambda c: c["services"]["ingestion-http"]["environment"].update(BANKONE_BASE_URL="synthetic-secret-sentinel"),
             lambda c: c["services"]["ingestion-http"]["environment"].update(AUTODATA_STRIPE_SECRET_KEY="synthetic-secret-sentinel"),
+            lambda c: c["services"]["ingestion-http"]["environment"].update(OPENAI_API_KEY="synthetic-secret-sentinel"),
+            lambda c: c["services"]["ingestion-http"]["environment"].update(AUTODATA_OPENAI_JOB_PLANS_ENABLED="1"),
             lambda c: c["services"]["api"].update(env_file=["/run/base44/app.env"]),
             lambda c: c["services"]["api"]["environment"].update(AUTODATA_READINESS_MODE="static"),
         ]
@@ -179,14 +181,14 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(a.image_env_errors(metadata,safe),[])
         bad=copy.deepcopy(safe);bad["environment"]["AUTODATA_BANKONE_API_KEY"]="synthetic-secret-sentinel"
         self.assertTrue(a.image_env_errors(metadata,bad))
-        for key in ["NEW_PROVIDER_SECRET","AUTODATA_INNOCENT_CONFIG","BANKONE_NEW_FLAG","GOOGLE_NEW_FLAG","AWS_NEW_FLAG"]:
+        for key in ["NEW_PROVIDER_SECRET","AUTODATA_INNOCENT_CONFIG","BANKONE_NEW_FLAG","GOOGLE_NEW_FLAG","AWS_NEW_FLAG","OPENAI_BASE_URL","OPENAI_MODEL"]:
             extra=copy.deepcopy(metadata);extra["Config"]["Env"].append(key+"=synthetic-secret-sentinel")
             errors=a.image_env_errors(extra,safe)
             self.assertTrue(errors);self.assertNotIn("sentinel",json.dumps(errors))
         self.assertTrue(a.image_env_errors({"Config":{"Env":["AUTODATA_IMAGE_URL_KEY="]}},{"environment":{}}))
 
     def test_new_explicit_provider_secrets_still_must_be_empty(self):
-        for key in ["AUTODATA_INCEPTION_API_KEY","STRIPE_SECRET_KEY","GOOGLE_APPLICATION_CREDENTIALS","FIREBASE_NEW_TOKEN","BANKONE_ACCESS_KEY","AUTODATA_BANKTWO_PASSWORD"]:
+        for key in ["OPENAI_API_KEY","AUTODATA_OPENAI_API_KEY","AUTODATA_INCEPTION_API_KEY","STRIPE_SECRET_KEY","GOOGLE_APPLICATION_CREDENTIALS","FIREBASE_NEW_TOKEN","BANKONE_ACCESS_KEY","AUTODATA_BANKTWO_PASSWORD"]:
             with self.subTest(key=key):
                 meta={"Config":{"Env":[key+"=synthetic-secret-sentinel"]}}
                 self.assertTrue(a.image_env_errors(meta,{"environment":{key:"synthetic-secret-sentinel"}}))

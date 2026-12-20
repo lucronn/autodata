@@ -196,11 +196,11 @@ def configured_environment(monkeypatch):
 
 
 def test_main_builds_only_catalog_clients_and_installs_stop_handlers(monkeypatch):
-    from autodata_ingestion import worker as runtime, source_connector_client, mercury2
+    from autodata_ingestion import worker as runtime, source_connector_client, openai_terra
     configured_environment(monkeypatch)
     monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     model = Mock(side_effect=AssertionError('model must not be constructed'))
-    monkeypatch.setattr(mercury2.Mercury2Client, 'from_environment', model)
+    monkeypatch.setattr(openai_terra.OpenAITerraClient, 'from_environment', model)
     objects = Mock()
     monkeypatch.setattr(runtime, 'ArticleObjectStore', objects)
     monkeypatch.setattr(runtime, 'ArticleRepository', Mock())
@@ -257,7 +257,7 @@ def test_preview_service_has_no_automatic_start_or_article_state():
     assert '[Install]' not in unit and 'Restart=no' in unit
     assert '--read-only --cap-drop ALL --security-opt no-new-privileges' in unit
     assert '--stop-timeout 70' in unit and 'TimeoutStopSec=80' in unit
-    assert 'new-article' not in unit and 'INCEPTION' not in unit
+    assert 'new-article' not in unit and 'OPENAI_API_KEY' not in unit and 'INCEPTION' not in unit
     assert 'python -m autodata_ingestion.catalog_index_worker' in unit
     assert '--prepare-workshop-orders' in unit
     assert '--env-file /etc/autodata/catalog-index-runtime.env' in unit
