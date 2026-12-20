@@ -183,9 +183,9 @@ def test_relative_contours_reset_on_close_and_match_the_absolute_trace():
 def test_ruled_harness_with_dense_terminal_labels_fits_the_compact_trace_budget(monkeypatch):
     image = Image.new("L", (1500, 900), "white")
     draw = ImageDraw.Draw(image)
-    for y in (5, 892):
+    for y in (5, 845, 892):
         draw.line((5, y, 1495, y), fill=0)
-    for x in (5, 1495):
+    for x in (5, 1200, 1495):
         draw.line((x, 5, x, 892), fill=0)
     for y in range(100, 800, 2):
         for x in range(100, 800, 2):
@@ -201,13 +201,25 @@ def test_ruled_harness_with_dense_terminal_labels_fits_the_compact_trace_budget(
 
     # The same pattern with only parallel rails stays under the ordinary limit.
     no_crossings = image.copy()
-    for x in (5, 1495):
+    for x in (5, 1200, 1495):
         ImageDraw.Draw(no_crossings).line((x, 5, x, 892), fill=255)
     assert trace_diagram(no_crossings, source_format="GIF") is None
     assert trace_diagram(no_crossings.transpose(Image.Transpose.TRANSPOSE), source_format="GIF") is None
     assert trace_diagram(image, source_format="WEBP") is None
     monkeypatch.setattr(diagram_trace, "_MAX_RULED_SPANS", spans - 1)
     assert trace_diagram(image, source_format="GIF") is None
+
+
+def test_frame_around_a_photo_does_not_unlock_the_ruled_sheet_budget():
+    image = Image.new("L", (1200, 900), "white")
+    photo = Image.frombytes("L", (360, 270), Random(79).randbytes(360 * 270))
+    image.paste(photo, (400, 320))
+    ImageDraw.Draw(image).rectangle((4, 4, 1195, 895), outline=0, width=2)
+    output = BytesIO()
+    image.save(output, format="JPEG")
+    with Image.open(BytesIO(output.getvalue())) as decoded:
+        assert not diagram_trace._has_ruled_lines(decoded)
+    assert render_diagram(output.getvalue()) is None
 
 
 def test_ruled_jpeg_still_requires_pixel_exact_ink_and_separated_lines():

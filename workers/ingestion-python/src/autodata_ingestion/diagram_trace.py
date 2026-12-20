@@ -217,15 +217,17 @@ def _has_ruled_lines(image):
         width = plane.width
         stroke = bytes(max(32, width // 5))
         pixels = plane.tobytes()
-        found = False
-        gap = False
+        # A frame around a photo contributes two bands on each axis.
+        # Require a third separated band, regardless of stroke thickness.
+        bands = 0
+        on_line = False
         for start in range(0, len(pixels), width):
-            if pixels.find(stroke, start, start + width) >= 0:
-                if gap:
+            present = pixels.find(stroke, start, start + width) >= 0
+            if present and not on_line:
+                bands += 1
+                if bands == 3:
                     return True
-                found = True
-            elif found:
-                gap = True
+            on_line = present
         return False
 
     ink = image.convert("L").point([0] * 96 + [255] * 160)
