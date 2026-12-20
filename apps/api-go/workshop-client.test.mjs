@@ -7669,7 +7669,9 @@ class ArticleMediaNode {
   set textContent(value) { this.replaceChildren(); this._text = String(value); }
   get isConnected() { return this.tagName === 'body' || Boolean(this.parentNode?.isConnected); }
   contains(node) { return node === this || Boolean(node?.parentNode && this.contains(node.parentNode)); }
-  matches(tag) { return this.tagName === tag; }
+  matches(selector) {
+    return selector.startsWith('.') ? this.className === selector.slice(1) : this.tagName === selector;
+  }
   get previousElementSibling() {
     const siblings = this.parentNode?.children || [];
     return siblings[siblings.indexOf(this) - 1] || null;
@@ -8217,6 +8219,42 @@ test('returning to a repeated article reference restores only its matching, auth
   }
   assert.equal(restored.focusCalls, 1);
   assert.deepEqual(scrolls, [890]);
+});
+
+test('returning from a diagram restores nested table scroll and recenters a clipped link after resize', () => {
+  const h = articleMediaHarness({
+    openDemo: true, vehicle: { id: routeConfiguration, region: 'US' },
+    location: new URL('https://cars.example/workshop?demo=1&article=' + routeArticle),
+    scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+    crypto: { randomUUID: () => 'table-key' },
+    history: { replaceState(state) { this.state = state; } },
+  });
+  const link = { type: 'link', text: 'Figure 8: Pump', target_article_id: '55555555-5555-4555-8555-555555555555' };
+  const table = block => ({ type: 'table', rows: [[{ blocks: [block] }]] });
+  const source = mediaArticle([table(table(link))], [], { id: routeArticle });
+  const original = h.render(source);
+  const [outer, inner] = mediaDescendants(original, 'table').map(table => table.parentNode);
+  outer.scrollLeft = 210;
+  inner.scrollLeft = 480;
+  const [clicked] = mediaDescendants(original, 'a');
+  clicked.getBoundingClientRect = () => ({ top: 310 });
+  h.context.rememberArticlePosition(routeArticle, clicked);
+  h.context.resetReaderContent();
+  const content = h.render(source);
+  const [restored] = mediaDescendants(content, 'a');
+  const [wide, nested] = mediaDescendants(content, 'table').map(table => table.parentNode);
+  wide.getBoundingClientRect = () => ({ left: 10, right: 350 });
+  nested.getBoundingClientRect = () => ({ left: 20, right: 340 });
+  restored.getBoundingClientRect = () => ({ left: 515 - nested.scrollLeft, right: 590 - nested.scrollLeft, top: 900, height: 30 });
+  h.context.window.innerHeight = 800;
+  h.context.window.scrollBy = options => assert.equal(options.top, 590);
+  assert.equal(h.context.restoreArticleReference(routeArticle), true);
+  assert.deepEqual([wide.scrollLeft, nested.scrollLeft], [210, 480]);
+
+  restored.getBoundingClientRect = () => ({ left: 765 - nested.scrollLeft, right: 875 - nested.scrollLeft, top: 900, height: 30 });
+  assert.equal(h.context.restoreArticleReference(routeArticle), true);
+  assert.deepEqual([wide.scrollLeft, nested.scrollLeft], [210, 640]);
+  assert.equal(restored.focusCalls, 2);
 });
 
 test('keyboard history restoration focuses the reference without reloading its linked preview', () => {
