@@ -24,7 +24,8 @@ from .article_lifecycle_store import (
     resolve_source_bound_correction,
 )
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, SOURCE_BOUND_CORRECTION_PROFILE, ValidationResult, digest_json, transformation_key,
+    AUTOMATIC_REWRITE_PROFILES, HELD_PATCH_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, ValidationResult,
+    digest_json, transformation_key,
 )
 from .procedure_normalize import normalize_procedure_article
 from .procedure_rewrite import build_rewrite_prompt, rewrite_prompt_context, validate_article_rewrite
@@ -291,11 +292,15 @@ def _publication_evidence_for_revision(cur, article, binding, revision_id, *, fi
             response = {"introduction": document["blocks"][0]["text"], "replacements": []}
             prompt_version = "full-prose-auto-prompt-v3"
         elif attempt is not None:
+            context = rewrite_prompt_context(profile, job["checkpoint"], binding.context.vehicle)
             prompt_version = _auto_prompt_version(
-                source, context=rewrite_prompt_context(profile, job["checkpoint"], binding.context.vehicle),
-                prompt_hash=attempt["prompt_hash"], profile_version=profile,
+                source, context=context, prompt_hash=attempt["prompt_hash"], profile_version=profile,
             )
             response = attempt["response"]
+            if profile == HELD_PATCH_PROFILE:
+                from .held_draft import resolve_patch
+
+                response = resolve_patch(source, response, context)
             if row["model_metadata"].get("transformation_method") in ARCHIVED_FIRST_DRAFT_RECOVERY_METHODS:
                 response = resolve_first_draft_recovery(cur, job, row, attempt, prompt_version=prompt_version).response
         else:

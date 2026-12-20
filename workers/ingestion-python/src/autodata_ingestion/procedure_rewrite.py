@@ -246,7 +246,8 @@ __all__ = [
 # are editable; the rest of the document is an immutable comparison baseline.
 from hashlib import sha256
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, RewriteResult, ValidationResult, digest_json,
+    AUTOMATIC_REWRITE_PROFILES, HELD_PATCH_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
+    RewriteResult, ValidationResult, digest_json,
 )
 
 _PROFILE = "technical-prose-v1"
@@ -372,7 +373,12 @@ def validate_article_rewrite(source, candidate, *, profile_version):
 
 
 def rewrite_prompt_context(profile, checkpoint, vehicle):
-    """Replay the same protected titles on dispatch and saved-draft validation."""
+    """Use the same bound inputs for dispatch and saved-draft validation."""
+    if profile == HELD_PATCH_PROFILE:
+        marker = checkpoint.get("source_bound_rewrite")
+        if not isinstance(marker, dict) or not isinstance(marker.get("patch"), dict):
+            raise ValueError("HELD_PATCH_INVALID")
+        return marker["patch"]
     if profile != PUBLISHED_REWRITE_PROFILE:
         return vehicle
     marker = checkpoint.get("source_bound_rewrite")
@@ -431,14 +437,19 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
         if len(json.dumps(raw, ensure_ascii=False).encode()) > 1024*1024:
             return result(source, error="REWRITE_RESPONSE_LIMIT")
         try:
-            candidate = render_full(source, raw, **render_options)
+            response = raw
+            if profile_version == HELD_PATCH_PROFILE:
+                from .held_draft import resolve_patch
+
+                response = resolve_patch(source, raw, context)
+            candidate = render_full(source, response, **render_options)
         except ValueError as error:
             if profile_version in (SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
                 from .procedure_rewrite_auto import failed_rewrite_passages
                 if passages := failed_rewrite_passages(source, raw, prompt_version=render_options.get("prompt_version")):
                     metadata["passage_errors"] = passages
             return result(source, raw=raw if isinstance(raw, dict) else {}, error=str(error))
-        validation = validate_full(source, candidate, response=raw, **render_options)
+        validation = validate_full(source, candidate, response=response, **render_options)
         if not validation.passed:
             return result(source, raw=raw, error=validation.error_codes[0])
         if profile_version in AUTOMATIC_REWRITE_PROFILES:

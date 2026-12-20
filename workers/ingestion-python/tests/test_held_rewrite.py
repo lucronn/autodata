@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from autodata_ingestion.article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
+    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
 )
 from autodata_ingestion.held_rewrite import schedule_held_rewrite
 from autodata_ingestion.openai_terra import OPENAI_MODEL
@@ -24,6 +24,10 @@ from test_source_bound_sentence_worker import WorkerStopped, schedule, source_jo
 from test_source_revision_reprojection import all_rows
 
 
+_EXTRA_SOURCE = "Inspect the seal for cracks."
+_ACCEPTED = "Check for cracks in the seal."
+
+
 class Draft:
     _model = OPENAI_MODEL
 
@@ -35,18 +39,31 @@ class Draft:
         payload = json.loads(prompt)
         self.prompts.append(payload)
         if "slots" in payload:
-            return _reply(payload, self.text)
-        [item] = payload.get("passages") or payload["statements"]
-        assert item.get("source", item.get("statement")) == _SOURCE
-        reply = {"rewrites": [{"slot": item["slot"], "candidates": [self.text] * 3}]}
+            slots = payload["slots"]
+            reply = _reply({"slots": slots[:2]}, self.text)
+            if len(slots) == 3:
+                third = slots[2]
+                assert third["text"] == _EXTRA_SOURCE
+                reply["replacements"].append({
+                    "block_id": third["block_id"], "path": third["path"], "action": "rewrite",
+                    "text": _ACCEPTED, "reason": "",
+                })
+            return reply
+        texts = {_SOURCE: self.text, _EXTRA_SOURCE: _ACCEPTED}
+        proposals = [
+            {"slot": item["slot"], "candidates": [texts[item.get("source", item.get("statement"))]] * 3}
+            for item in payload.get("passages") or payload["statements"]
+        ]
+        reply = {"rewrites": proposals}
         if payload.get("profile_version") == HELD_REWRITE_PROFILE:
             reply["introduction"] = "This procedure describes pump cover removal."
         return reply
 
 
-def _held(runtime, kind="first"):
+def _held(runtime, kind="first", *, extra_passage=False):
     scope_fixture_article(runtime)
-    runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_TORQUE}</p>".encode())
+    extra = f"<p>{_EXTRA_SOURCE}</p>" if extra_passage else ""
+    runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_TORQUE}</p>{extra}".encode())
     job_id = ensure_article_job(
         runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
         rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE,
@@ -220,3 +237,113 @@ def test_held_rewrite_rejects_mismatched_selection_and_quality(runtime):
                         WHERE source_fetch_job_id=%s""", (arguments["expected_job_id"],))
     with pytest.raises(ValueError, match="HELD_REWRITE_CANDIDATE_INVALID"):
         schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+
+
+def _held_v5(runtime, *, kind="first", text=_PUBLISHED):
+    arguments = _held(runtime, kind, extra_passage=True)
+    job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    assert run_job(runtime, job.job_id, Draft(text))
+    prior = source_job(runtime, job.job_id)
+    assert prior["rewrite_profile_version"] == HELD_REWRITE_PROFILE
+    assert prior["error_code"] == (WORDING_LOW if text == _PUBLISHED else "REWRITE_UNCHANGED")
+    return {**arguments, "expected_job_id": job.job_id}
+
+
+@pytest.mark.parametrize("kind,text", [("wording", _PUBLISHED), ("technical", _SOURCE)])
+def test_held_patch_reuses_proven_rows_and_resumes_only_by_exact_id(runtime, kind, text):
+    arguments = _held_v5(runtime, kind=kind, text=text)
+    prior_id = arguments["expected_job_id"]
+    [attempt] = attempt_rows(runtime, prior_id)
+    before = all_rows(runtime.repo)
+    assert schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments) is None
+    assert all_rows(runtime.repo) == before
+
+    def apply(_):
+        return schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(apply, range(2))
+    assert first.created != second.created and first.job_id == second.job_id
+    job_id = first.job_id
+    job = source_job(runtime, job_id)
+    assert job["rewrite_profile_version"] == HELD_PATCH_PROFILE and job["max_attempts"] == 1
+    marker = job["checkpoint"]["source_bound_rewrite"]
+    assert marker["prior_attempt_id"] == str(attempt["rewrite_attempt_id"])
+    assert marker["prior_response_hash"] == attempt["response_hash"]
+    assert marker["prior_candidate_revision_id"] == str(attempt["canonical_article_revision_id"])
+    assert marker["patch"]["targets"] == ["/blocks/0/text"]
+    draft = marker["patch"]["draft"]
+    assert draft["introduction"] == attempt["response"]["introduction"]
+    assert [row["text"] for row in draft["replacements"]] == [text, _TORQUE, _ACCEPTED]
+
+    model = Draft(_REPLACEMENT)
+    assert not run_job(runtime, None, model)
+    with pytest.raises(WorkerStopped):
+        run_job(runtime, job_id, model, hooks=stop_after_candidate)
+    assert runtime.read_current()["content_origin"] == "source"
+    runtime.expire_lease(job_id)
+    assert not run_job(runtime, None, model)
+    assert run_job(runtime, job_id, None)
+    [prompt] = model.prompts
+    assert prompt["profile_version"] == HELD_PATCH_PROFILE
+    [passage] = prompt["passages"]
+    assert (passage["source"], passage["slot"]) == (_SOURCE, 1)
+    [saved] = attempt_rows(runtime, job_id)
+    assert saved["response"] == {"rewrites": [{"slot": 1, "candidates": [_REPLACEMENT] * 3}]}
+    current = runtime.read_current()
+    assert current["content_origin"] == "canonical", runtime.diagnostics()
+    assert current["source_revision_id"] == arguments["expected_source_revision_id"]
+    assert [block["text"] for block in current["document"]["blocks"]] == [
+        draft["introduction"], _REPLACEMENT, _TORQUE, _ACCEPTED,
+    ]
+    assert runtime.counters()["source"] == 0
+    assert not apply(None).created
+    after = all_rows(runtime.repo)
+    for table in ("source_fetch_jobs", "canonical_article_revisions", "canonical_article_rewrite_attempts"):
+        assert len(after[table]) == len(before[table]) + 1
+        assert all(row in after[table] for row in before[table])
+
+
+@pytest.mark.parametrize("point", ["before_dispatch", "before_publication"])
+def test_held_patch_rechecks_plan_and_ancestor_evidence(runtime, point):
+    arguments = _held_v5(runtime, text=_SOURCE)
+    job_id = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True).job_id
+
+    def change_binding(stage):
+        if point != stage:
+            return
+        with runtime.repo.connect() as conn:
+            if stage == "before_dispatch":
+                conn.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(checkpoint,
+                    '{source_bound_rewrite,patch,draft,introduction}', '"This article describes the pump."')
+                    WHERE source_fetch_job_id=%s""", (job_id,))
+            else:
+                conn.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(checkpoint,
+                    '{source_bound_rewrite,prior_evidence_hash}',to_jsonb(repeat('0',64)))
+                    WHERE source_fetch_job_id=%s""", (arguments["expected_job_id"],))
+
+    change_binding("before_dispatch")
+    model = Draft(_REPLACEMENT)
+    assert run_job(runtime, job_id, model, hooks=change_binding)
+    assert runtime.read_current()["content_origin"] == "source"
+    assert source_job(runtime, job_id)["error_code"] == "HELD_REWRITE_STALE"
+    assert len(model.prompts) == int(point == "before_publication")
+
+
+def test_held_patch_can_only_be_scheduled_once(runtime):
+    arguments = _held_v5(runtime)
+    job_id = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True).job_id
+    with pytest.raises(ProfileRefreshRequired):
+        refresh_article_job(runtime.repo, runtime.article_id, actor="fixture", reason="Wrong lane.",
+                            rewrite_profile_version=HELD_PATCH_PROFILE)
+    with pytest.raises(ValueError, match="HELD_REWRITE_BUSY"):
+        refresh_article_job(runtime.repo, runtime.article_id, actor="fixture", reason="Conflicting refresh.")
+    model = Draft(_PUBLISHED)
+    assert run_job(runtime, job_id, model)
+    assert source_job(runtime, job_id)["error_code"] == WORDING_LOW
+    joined = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    assert not joined.created and joined.job_id == job_id
+    with pytest.raises(ValueError, match="HELD_REWRITE_STALE"):
+        schedule_held_rewrite(runtime.repo, runtime.article_id, **{**arguments, "expected_job_id": job_id}, apply=True)
+    assert not run_job(runtime, job_id, model)
+    assert runtime.read_current()["content_origin"] == "source" and len(model.prompts) == 1
