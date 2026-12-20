@@ -676,6 +676,7 @@ def _render_labelled_crop(payload, page_number, box):
 
 
 _PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+(\d{1,5}[a-z]?)(?:[.:](?:\s+.{1,150})?)?", re.I)
+_DASH_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+[0-9]{1,5}[a-z]?\s+[-–—]\s+(.{1,150})", re.I)
 
 
 class _FigureSlot(NamedTuple):
@@ -685,6 +686,7 @@ class _FigureSlot(NamedTuple):
     crop: bytes | None
     marked_labels: bool = False
     caption_pair: bool = False
+    dash_caption: bool = False
 
 
 def _visual_rows(items):
@@ -736,6 +738,24 @@ _SINGLE_CAPTION_PROSE = re.compile(
     r"secure|lock|unlock|isolate|align|discard|lubricate|wipe|test|confirm|"
     r"then|if|when|while|once|before|after)\b|\b(?:must|should|shall)\b", re.I,
 )
+
+
+def _dash_caption_line(source, layout):
+    """Accept one isolated descriptive label, never a range or repair instruction."""
+    matches = [match for line in source if (match := _DASH_CAPTION.fullmatch(line))]
+    if len(matches) != 1:
+        return None
+    match, = matches
+    description = match[1]
+    if (not description[0].isalpha() or _STRUCTURED_LINE.match(description)
+            or _CAPTION_INSTRUCTION.match(description) or _SINGLE_CAPTION_PROSE.search(description)
+            or re.search(r"[.!?;]\s|\bfig(?:ure)?\.?\s*#?\s*\d", description, re.I)):
+        return None
+    for block in layout.findall(".//{*}block"):
+        lines = block.findall("{*}line")
+        if len(lines) == 1 and _layout_line_text(lines[0]) == match[0]:
+            return match[0]
+    return None
 
 
 def _single_wrapped_caption(layout, lines, rows, segments, picture, gap):
@@ -884,17 +904,25 @@ def _distinct_pin_labels(overlays):
 
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
-    keep_single_captions=True,
+    keep_single_captions=True, keep_dash_captions=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
     keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True,
 ):
     """Map measured diagrams to paragraph gaps, including rows of adjacent pictures."""
-    if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
+    source = text.splitlines()
+    if layout is None or len(keys) > 32 or len(segments) != len(source):
         return {}
     native = not keys
-    if native and sum(bool(_PRINTED_CAPTION.fullmatch(s)) for s in text.splitlines()) != 1:
-        return {}
     try:
+        # Preserve established caption placements. Dash labels are only a
+        # fallback for a single picture with no conventional printed label.
+        dash_caption = None
+        if len(keys) <= 1:
+            printed = sum(bool(_PRINTED_CAPTION.fullmatch(line)) for line in source)
+            if keep_dash_captions and not printed:
+                dash_caption = _dash_caption_line(source, layout)
+            if native and printed != 1 and not dash_caption:
+                return {}
         lines = [(_layout_line_text(line), _rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax")))
                  for line in layout.findall(".//{*}line")]
         marked = set()
@@ -914,7 +942,6 @@ def measured_figure_slots(
             if not keep_pdf_wiring or (AXIS_WIRING_KEY in figures and not keep_axis_wiring):
                 return {}
         marked_labels = False
-        source = text.splitlines()
         paired = None
         if keep_caption_pairs and len(figures) >= 2:
             if keep_wrapped_captions and (wraps := _wrapped_caption_lines(layout)):
@@ -971,8 +998,14 @@ def measured_figure_slots(
                     continue
                 line, (x0, y0, x1, y1) = lines[index]
                 distance = top - y1 if index < gap else y0 - bottom
-                if (0 <= distance <= 2 * (y1 - y0) and left <= (x0 + x1) / 2 <= right
-                        and _PRINTED_CAPTION.fullmatch(line) and line == segments[rows[index]].get("text")):
+                # A centered label can extend slightly past a narrow portrait diagram.
+                height = y1 - y0
+                center = (x0 + x1) / 2
+                centered_dash = (line == dash_caption and segments[rows[index]].get("kind") == "text"
+                                 and left - height <= x0 < x1 <= right + height and abs(center - (left + right) / 2) <= 2)
+                if (0 <= distance <= 2 * height and left <= center <= right
+                        and (centered_dash or _PRINTED_CAPTION.fullmatch(line))
+                        and line == segments[rows[index]].get("text")):
                     if caption_lines or index in captions:
                         return {}
                     caption_lines = (rows[index],)
@@ -994,7 +1027,8 @@ def measured_figure_slots(
             insertion = rows[-1] + 1 if rows else 0
             if gap < len(rows):
                 insertion = rows[gap]
-            slots[key] = _FigureSlot(insertion, caption_lines, consumed, crop, marked_labels, bool(paired))
+            slots[key] = _FigureSlot(insertion, caption_lines, consumed, crop, marked_labels, bool(paired),
+                                     dash_caption=bool(dash_caption and caption_lines))
         return slots
     except Exception:
         # Geometry is optional. Preserve the unmodified figure and text if
