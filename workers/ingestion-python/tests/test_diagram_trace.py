@@ -1,0 +1,110 @@
+"""Lossless diagram contours, including single-pixel wiring details."""
+
+from io import BytesIO
+from random import Random
+import re
+from xml.etree import ElementTree
+
+import cairosvg
+from PIL import Image, ImageDraw
+import pytest
+
+from autodata_ingestion import diagram_trace
+from autodata_ingestion.diagram_trace import trace_diagram
+
+
+def _check_exact(image):
+    svg = trace_diagram(image)
+    assert svg == trace_diagram(image)
+    assert svg.startswith(b'<svg xmlns="http://www.w3.org/2000/svg" ')
+    root = ElementTree.fromstring(svg)
+    assert root.attrib == {
+        "width": str(image.width), "height": str(image.height), "viewBox": f"0 0 {image.width} {image.height}",
+    }
+    assert 1 <= len(root) <= 256
+    for path in root:
+        assert path.tag == "{http://www.w3.org/2000/svg}path"
+        assert set(path.attrib) == {"fill", "fill-rule", "d"}
+        assert re.fullmatch("#[a-f0-9]{6}", path.get("fill"))
+        assert path.get("fill-rule") == "evenodd"
+        assert re.fullmatch(r"(M\d+ \d+H\d+(V\d+H\d+)+Z)+", path.get("d"))
+    with Image.open(BytesIO(cairosvg.svg2png(bytestring=svg))) as rendered:
+        assert rendered.size == image.size
+        assert rendered.convert("RGBA").tobytes() == image.convert("RGBA").tobytes()
+    return svg
+
+
+def test_colored_wires_bridges_junctions_and_terminal_numbers():
+    image = Image.new("RGB", (160, 110), "white")
+    draw = ImageDraw.Draw(image)
+    draw.fontmode = "1"
+    draw.text((8, 4), "PCM  A-12   GND", fill="black")
+    draw.rectangle((29, 22, 62, 42), outline="black")
+    draw.ellipse((40, 27, 50, 37), outline="red")
+    draw.line((45, 37, 45, 109), fill="red")
+    draw.line((0, 61, 39, 61), fill="blue")
+    draw.arc((39, 55, 51, 67), 180, 360, fill="blue")
+    draw.line((51, 61, 159, 61), fill="blue")
+    draw.line((116, 61, 116, 104), fill="blue")
+    draw.ellipse((114, 59, 118, 63), fill="blue")
+    draw.line((118, 67, 157, 95), fill="green")
+    draw.point((12, 90), fill="black")
+    draw.point((13, 91), fill="black")
+    svg = _check_exact(image)
+    assert svg.count(b"<path ") == 5
+    assert _check_exact(image.convert("P", palette=Image.Palette.ADAPTIVE)) == svg
+
+
+def test_single_component_with_holes_uses_contours_instead_of_scanline_tiles():
+    image = Image.new("1", (256, 256), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((18, 18, 236, 236), outline="black", width=5)
+    draw.rectangle((48, 48, 98, 98), fill="black")
+    draw.rectangle((68, 68, 77, 77), fill="white")
+    svg = _check_exact(image)
+    assert svg.count(b"M") == 5
+    assert svg.count(b"H") == 10
+    assert len(svg) < 400
+
+
+def test_grayscale_labels_and_diagonal_pixel_contacts():
+    image = Image.new("L", (200, 60), 255)
+    draw = ImageDraw.Draw(image)
+    draw.text((3, 2), "Connector 4, terminal 8", fill=0)
+    rng = Random(85)
+    for y in range(24, 57):
+        for x in range(1, 78):
+            image.putpixel((x, y), rng.choice((0, 255)))
+    assert len(image.getcolors()) > 2
+    _check_exact(image)
+
+
+def test_binary_alpha_keeps_transparent_holes_clear():
+    image = Image.new("RGBA", (96, 48))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 95, 47), outline="blue")
+    draw.line((1, 16, 94, 16), fill="black")
+    _check_exact(image)
+    image.putpixel((44, 17), (1, 2, 3, 128))
+    assert trace_diagram(image) is None
+
+
+def test_skip_blank_low_contrast_photographic_and_oversize_inputs():
+    assert trace_diagram(Image.new("RGB", (120, 90), "white")) is None
+    faint = Image.new("L", (75, 75), 215)
+    ImageDraw.Draw(faint).rectangle((1, 1, 74, 74), outline=190)
+    assert trace_diagram(faint) is None
+    assert trace_diagram(Image.linear_gradient("L")) is None
+    photo = Image.frombytes("RGB", (200, 200), Random(19).randbytes(120_000))
+    assert trace_diagram(photo) is None
+    long_line = Image.new("L", (8_193, 2), 255)
+    long_line.putpixel((0, 0), 0)
+    assert trace_diagram(long_line) is None
+
+
+@pytest.mark.parametrize("budget", ["_MAX_RUNS", "_MAX_SPANS", "_MAX_BYTES", "_MAX_PIXELS"])
+def test_skip_the_entire_diagram_when_over_budget(monkeypatch, budget):
+    image = Image.new("RGB", (160, 160), "white")
+    ImageDraw.Draw(image).line((0, 0, 159, 159), fill="black")
+    monkeypatch.setattr(diagram_trace, budget, 10)
+    assert trace_diagram(image) is None

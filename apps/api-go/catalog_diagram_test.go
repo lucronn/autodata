@@ -1,0 +1,273 @@
+package main
+
+import (
+	"compress/gzip"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testTraceSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16" viewBox="0 0 24 16"><path fill="#ffffff" fill-rule="evenodd" d="M0 0H24V16H0Z"/><path fill="#112233" fill-rule="evenodd" d="M1 1V4H5V1ZM8 8H12V12H8Z"/></svg>`
+
+const testGeometrySVG = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="24" height="16" viewBox="0 0 24 16">
+<defs><g id="glyph-0-1"><path d="M 0 0 C 0 1 1 2 3 4 Z"/></g></defs>
+<rect x="0" y="0" width="24" height="16" fill="rgb(100%, 100%, 100%)" fill-opacity="1"/>
+<g fill-opacity="1" fill="rgb(1.234%, 0%, 0%)"><use xlink:href="#glyph-0-1" x="6.25" y="8"/></g>
+<path stroke-linecap="butt" stroke-linejoin="miter" stroke-width="1.2" stroke-miterlimit="4" stroke-dasharray="1 2" stroke-dashoffset="0.5" transform="matrix(1,0,0,1,1,1)" stroke-opacity="1" stroke="rgb(0%,0%,0%)" fill="none" d="M 0 0 L 8 12 "/>
+</svg>`
+
+func TestCatalogDiagramAccept(t *testing.T) {
+	for _, value := range []string{"image/svg+xml", "image/webp,image/svg+xml,image/*,*/*;q=0.8", "IMAGE/SVG+XML; q=0.5"} {
+		if !acceptsCatalogDiagram(http.Header{"Accept": {value}}) {
+			t.Errorf("explicit SVG missing for %q", value)
+		}
+	}
+	for _, value := range []string{"", "*/*", "image/*", "image/png", "image/svg+xml;q=0,image/*", "image/svg+xml;q=2", "image/svg+xml;q=bogus", "application/image/svg+xml"} {
+		if acceptsCatalogDiagram(http.Header{"Accept": {value}}) {
+			t.Errorf("unexpected SVG for %q", value)
+		}
+	}
+}
+
+func TestCatalogDiagramDimensions(t *testing.T) {
+	d := catalogDiagram{Version: 1, Kind: "trace", SHA256: paidCatalogSourceHash(testTraceSVG)}
+	for _, size := range []struct {
+		width, height int
+		valid         bool
+	}{
+		{8192, 1, true}, {1, 8193, false}, {4000, 4000, true}, {4000, 4001, false}, {0, 10, false},
+	} {
+		d.Width, d.Height = size.width, size.height
+		if d.valid() != size.valid {
+			t.Errorf("unexpected metadata validation for %dx%d", size.width, size.height)
+		}
+	}
+}
+
+func TestCatalogDiagramRestrictsVectorVocabulary(t *testing.T) {
+	d := catalogDiagram{Version: 1, Kind: "geometry", Width: 24, Height: 16}
+	if !validCatalogDiagram([]byte(testGeometrySVG), d) {
+		t.Fatal("Cairo geometry rejected")
+	}
+	mutate := func(old, new string) string { return strings.Replace(testGeometrySVG, old, new, 1) }
+	for name, svg := range map[string]string{
+		"wrong dimensions":        mutate(`width="24"`, `width="23"`),
+		"wrong coordinate system": mutate("0 0 24 16", "0 0 48 32"),
+		"external href":           mutate("#glyph-0-1", "https://example.invalid/#glyph-0-1"),
+		"duplicate xlink":         mutate(`xmlns:xlink=`, `xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xlink=`),
+		"unqualified href":        mutate("xlink:href", "href"),
+		"invalid stroke offset":   mutate(`stroke-dashoffset="0.5"`, `stroke-dashoffset="var(--offset)"`),
+		"missing glyph":           mutate("#glyph-0-1", "#glyph-0-2"),
+		"recursive use":           mutate("<defs>", `<defs><use xlink:href="#glyph-0-1" x="0" y="0"/>`),
+		"untrusted namespace":     mutate(diagramXLink, "https://example.invalid"),
+		"image":                   mutate("<defs>", `<image href="data:image/png;base64,AA=="/><defs>`),
+		"script":                  mutate("<defs>", `<script>alert(1)</script><defs>`),
+		"event":                   mutate("<rect ", `<rect onload="x" `),
+		"stylesheet":              mutate("<rect ", `<rect style="fill:red" `),
+		"linked fill":             mutate(`fill="none"`, `fill="url(#glyph-0-1)"`),
+		"foreign content":         mutate("<defs>", `<foreignObject/><defs>`),
+		"duplicate attribute":     mutate(`x="0"`, `x="0" x="2"`),
+		"processing instruction":  `<?xml-stylesheet href="https://example.invalid"?>` + testGeometrySVG,
+		"doctype":                 "<!DOCTYPE svg>" + testGeometrySVG,
+		"second root":             testGeometrySVG + testTraceSVG,
+		"truncated":               strings.TrimSuffix(testGeometrySVG, "</svg>"),
+		"oversize":                testGeometrySVG + strings.Repeat(" ", diagramMaxBytes),
+	} {
+		if validCatalogDiagram([]byte(svg), d) {
+			t.Errorf("accepted %s", name)
+		}
+	}
+	d.Kind = "trace"
+	if !validCatalogDiagram([]byte(testTraceSVG), d) || validCatalogDiagram([]byte(testGeometrySVG), d) {
+		t.Fatal("trace format validation failed")
+	}
+}
+
+type diagramMediaStore struct {
+	*paidMediaCatalog
+	diagram catalogDiagram
+	key     string
+	reads   int
+}
+
+func (store *diagramMediaStore) catalogDiagramForImage(_ context.Context, key string) (catalogDiagram, bool) {
+	store.reads++
+	return store.diagram, key == store.key
+}
+
+type diagramMediaReader struct {
+	original *paidMediaReader
+	vector   *paidMediaReader
+	key      string
+}
+
+func (reader *diagramMediaReader) ReadImage(ctx context.Context, key string) ([]byte, string, error) {
+	if key == reader.key {
+		return reader.original.ReadImage(ctx, key)
+	}
+	return reader.vector.ReadImage(ctx, key)
+}
+
+func diagramMediaFixture() (*Server, *diagramMediaStore, *paidMediaGrant, *diagramMediaReader, Principal, paidCatalogImageReference) {
+	s, c, g, r, p, ref := paidMediaFixture()
+	d := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16, SHA256: paidCatalogSourceHash(testTraceSVG)}
+	store := &diagramMediaStore{paidMediaCatalog: c, diagram: d, key: ref.ObjectKey}
+	reader := &diagramMediaReader{original: r, vector: &paidMediaReader{body: []byte(testTraceSVG), contentType: "image/svg+xml"}, key: ref.ObjectKey}
+	s.catalog = store
+	s.catalogImageReader = reader
+	s.catalogImageCache = &catalogImageCache{capacity: 1024}
+	return s, store, g, reader, p, ref
+}
+
+func diagramMediaRequest(t *testing.T, s *Server, p Principal, ref paidCatalogImageReference, accept string, encodings ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	token, err := sealPaidCatalogImageReference(ref, s.catalogImageKey, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("GET", "/v1/catalog/images/"+token, nil)
+	request.SetPathValue("token", token)
+	request.Header.Set("Accept", accept)
+	for _, encoding := range encodings {
+		request.Header.Add("Accept-Encoding", encoding)
+	}
+	w := httptest.NewRecorder()
+	if ref.CustomerAccountID == workshopOpenDemoImageAccountID {
+		s.serveOpenDemoCatalogImage(w, request)
+	} else {
+		s.servePaidCatalogImage(w, request, p)
+	}
+	return w
+}
+
+func TestCatalogDiagramAuthorizedDeliveryAndWithdrawal(t *testing.T) {
+	s, c, g, r, p, ref := diagramMediaFixture()
+	svg := func() {
+		t.Helper()
+		w := diagramMediaRequest(t, s, p, ref, "image/svg+xml")
+		if w.Code != 200 || w.Header().Get("Content-Type") != "image/svg+xml" || w.Body.String() != testTraceSVG ||
+			w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("Vary") != "Accept, Accept-Encoding" ||
+			!strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox") {
+			t.Fatalf("invalid diagram response %d %v", w.Code, w.Header())
+		}
+	}
+	svg()
+	svg()
+	digest := c.diagram.SHA256
+	if r.vector.key != "sources/"+digest[:16]+"/"+digest || r.vector.calls.Load() != 1 || r.original.calls.Load() != 0 || c.reads != 2 || g.calls.Load() != 4 {
+		t.Fatal("warm media did not reauthorize, or storage bytes were fetched again")
+	}
+	g.errorAfterFirst = ErrVehicleGrantRevoked
+	if w := diagramMediaRequest(t, s, p, ref, "image/svg+xml"); w.Code != 403 || c.reads != 2 {
+		t.Fatal("revoked grant reached diagram metadata")
+	}
+	g.errorAfterFirst = nil
+	ref.CustomerAccountID = workshopOpenDemoImageAccountID
+	svg()
+	c.view.Withdrawn = true
+	if w := diagramMediaRequest(t, s, p, ref, "image/svg+xml"); w.Code != 410 || c.reads != 3 {
+		t.Fatal("withdrawn demo reached diagram metadata")
+	}
+	c.view.Withdrawn = false
+	c.source.Images = nil
+	if w := diagramMediaRequest(t, s, p, ref, "image/svg+xml"); w.Code != 404 || c.reads != 3 {
+		t.Fatal("removed source asset reached diagram metadata")
+	}
+}
+
+func TestCatalogDiagramFallsBackToOriginal(t *testing.T) {
+	for _, reason := range []string{"Original", "no explicit SVG", "metadata missing", "version", "kind", "dimensions", "digest", "MIME", "unsafe SVG", "storage error", "withdrawn mapping"} {
+		t.Run(reason, func(t *testing.T) {
+			s, c, _, r, p, ref := diagramMediaFixture()
+			accept := "image/svg+xml"
+			switch reason {
+			case "Original":
+				ref.Projection = "source"
+			case "no explicit SVG":
+				accept = "image/*"
+			case "metadata missing":
+				c.diagram = catalogDiagram{}
+			case "version":
+				c.diagram.Version = 2
+			case "kind":
+				c.diagram.Kind = "unknown"
+			case "dimensions":
+				c.diagram.Width = 25
+			case "digest":
+				c.diagram.SHA256 = strings.Repeat("f", 64)
+			case "MIME":
+				r.vector.contentType = "image/png"
+			case "unsafe SVG":
+				r.vector.body = []byte(strings.Replace(testTraceSVG, "<path ", `<path onload="x" `, 1))
+				c.diagram.SHA256 = paidCatalogSourceHash(string(r.vector.body))
+			case "storage error":
+				r.vector.err = errors.New("storage unavailable")
+			case "withdrawn mapping":
+				if w := diagramMediaRequest(t, s, p, ref, accept); w.Body.String() != testTraceSVG {
+					t.Fatal("did not warm cache")
+				}
+				c.key = ""
+			}
+			w := diagramMediaRequest(t, s, p, ref, accept, "gzip")
+			if w.Code != 200 || w.Header().Get("Content-Encoding") != "" || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != string(r.original.body) || r.original.calls.Load() != 1 {
+				t.Fatalf("lost original: status %d", w.Code)
+			}
+			if (reason == "Original" || reason == "no explicit SVG") && (c.reads != 0 || r.vector.calls.Load() != 0) {
+				t.Fatal("ineligible request attempted a derivative lookup")
+			}
+			if reason != "Original" && w.Header().Get("Vary") != "Accept, Accept-Encoding" {
+				t.Fatal("fallback omitted Vary")
+			}
+			if reason != "withdrawn mapping" && len(s.catalogImageCache.entries) != 0 {
+				t.Fatal("invalid derivative was cached")
+			}
+		})
+	}
+}
+
+func TestCatalogDiagramGzip(t *testing.T) {
+	s, c, _, r, p, ref := diagramMediaFixture()
+	for _, tc := range []struct {
+		accepted []string
+		want     string
+	}{
+		{[]string{"br, gzip"}, "gzip"},
+		{nil, ""},
+		{[]string{"gzip;q=0", "*;q=1"}, ""},
+		{[]string{"identity;q=1, gzip;q=0.3"}, ""},
+		{[]string{"*"}, "gzip"},
+	} {
+		w := diagramMediaRequest(t, s, p, ref, "image/svg+xml", tc.accepted...)
+		if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != tc.want ||
+			w.Header().Get("Content-Length") != strconv.Itoa(w.Body.Len()) ||
+			w.Header().Get("Server-Timing") != `workshop-figure-size;desc="`+strconv.Itoa(len(testTraceSVG))+`"` ||
+			w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("Vary") != "Accept, Accept-Encoding" {
+			t.Fatalf("invalid diagram encoding for %q: %d %v", tc.accepted, w.Code, w.Header())
+		}
+		var payload io.Reader = w.Body
+		if tc.want == "gzip" {
+			if w.Body.Len() >= len(testTraceSVG) || s.catalogImageCache.size != w.Body.Len()+len(testTraceSVG) {
+				t.Fatal("compressed diagram was not smaller or cached with the original")
+			}
+			reader, err := gzip.NewReader(w.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			payload = reader
+		}
+		decoded, err := io.ReadAll(payload)
+		if err != nil || string(decoded) != testTraceSVG {
+			t.Fatal("diagram bytes changed", err)
+		}
+	}
+	if r.vector.calls.Load() != 1 || c.reads != 5 {
+		t.Fatal("encoding change bypassed reauthorization or fetched new bytes")
+	}
+}

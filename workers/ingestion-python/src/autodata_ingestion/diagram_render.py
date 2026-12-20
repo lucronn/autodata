@@ -1,0 +1,201 @@
+"""Render inert Workshop diagrams in a bounded process without object-store access."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+import os
+import re
+import struct
+import subprocess
+import sys
+
+from .article_lifecycle_types import RETAINED_MEDIA_REPLAY_MAX_BYTES
+from .svg_rasterization import MAX_INPUT_BYTES, _deny_fetch, _prepare_svg
+
+MAX_VECTOR_BYTES = 4 << 20
+_HEADER = struct.Struct(">BHH")
+
+
+@dataclass(frozen=True)
+class Diagram:
+    kind: str
+    width: int
+    height: int
+    svg: bytes
+
+
+def render_diagram(raster: bytes, original: bytes = b"", *, timeout=6.0) -> Diagram | None:
+    """Preserve the raster on unsupported content, renderer failure or timeout."""
+    if (os.name != "posix" or timeout <= 0 or len(original) > MAX_INPUT_BYTES
+            or not 0 < len(raster) <= RETAINED_MEDIA_REPLAY_MAX_BYTES):
+        return None
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "autodata_ingestion.diagram_render"],
+            input=struct.pack(">I", len(raster)) + raster + original,
+            env={"LANG": "C.UTF-8"}, cwd=Path(__file__).resolve().parents[1],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(timeout, 6.0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode or not _HEADER.size < len(result.stdout) <= MAX_VECTOR_BYTES + _HEADER.size:
+        return None
+    geometry, width, height = _HEADER.unpack_from(result.stdout)
+    return Diagram("geometry" if geometry else "trace", width, height, result.stdout[_HEADER.size:])
+
+
+def _trace_matches(image, svg):
+    """Repaint the emitted orthogonal contours, including holes and transparency.
+
+    Use Cairo directly here. CairoSVG repeatedly slices the remaining path data,
+    which is expensive on wiring sheets with many thousands of short segments.
+    """
+    import cairocffi as cairo
+    from defusedxml.ElementTree import fromstring
+    from PIL import Image
+
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, *image.size)
+    context = cairo.Context(surface)
+    context.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+    for path in fromstring(svg):
+        color = bytes.fromhex(path.attrib["fill"][1:])
+        context.set_source_rgb(*(value / 255 for value in color))
+        for contour in path.attrib["d"].rstrip("Z").split("Z"):
+            start, *segments = contour[1:].split("H")
+            x, y = map(int, start.split())
+            context.move_to(x, y)
+            for segment in segments:
+                horizontal, _, vertical = segment.partition("V")
+                x = int(horizontal)
+                context.line_to(x, y)
+                if vertical:
+                    y = int(vertical)
+                    context.line_to(x, y)
+            context.close_path()
+        context.fill()
+    surface.flush()
+    mode = "BGRA" if sys.byteorder == "little" else "ARGB"
+    rendered = Image.frombytes("RGBA", image.size, bytes(surface.get_data()), "raw", mode)
+    # Transparent palette entries may contain arbitrary, invisible RGB values.
+    return rendered == image.convert("RGBA").convert("RGBa").convert("RGBA")
+
+
+def _same_ink(image, proof):
+    """Bound antialiasing differences after converting hinted glyphs to paths."""
+    from PIL import Image
+
+    if image.size != proof.size:
+        return False
+
+    # Proof against both light and dark paper. Antialiased edges can shift
+    # within one pixel. Larger or missing strokes must retain the raster.
+    def channels(background):
+        paper = Image.new("RGBA", image.size, background)
+        for source in (image, proof):
+            yield Image.alpha_composite(paper, source).convert("RGB").split()
+
+    for paper in ("white", "black"):
+        if not _compare_channels(*channels(paper)):
+            return False
+    return True
+
+
+def _compare_channels(reference, rendered):
+    from PIL import ImageChops, ImageFilter, ImageStat
+
+    for left, right in zip(reference, rendered, strict=True):
+        if left == right:
+            continue
+        if ImageStat.Stat(ImageChops.difference(left, right)).mean[0] > 6:
+            return False
+        for first, second in ((left, right), (right, left)):
+            excess = ImageChops.subtract(first, second.filter(ImageFilter.MaxFilter(3)))
+            if excess.getextrema()[1] > 160 or ImageStat.Stat(excess).mean[0] > 0.04:
+                return False
+    return True
+
+
+def _geometry(image, original):
+    import cairosvg
+    from defusedxml.ElementTree import fromstring
+    from PIL import Image
+
+    payload, width, height, embedded = _prepare_svg(original)
+    if embedded or (width, height) != image.size or cairosvg.__version__ != "2.9.1":
+        return None
+    options = dict(output_width=width, output_height=height, unsafe=False, url_fetcher=_deny_fetch)
+    source = cairosvg.surface.PNGSurface.convert(bytestring=payload, **options)
+    if Image.open(BytesIO(source)).convert("RGBA") != image:
+        return None
+    # Export the renderer's drawing operations, never provider XML or text.
+    result = cairosvg.surface.SVGSurface.convert(bytestring=payload, **options)
+    if not result or len(result) > MAX_VECTOR_BYTES:
+        return None
+    svg = result[result.index(b"<svg "):].strip()
+    tree = fromstring(svg)
+    if (tree.get("width"), tree.get("height"), tree.get("viewBox")) != (
+            str(width), str(height), f"0 0 {width} {height}"):
+        return None
+    visible = False
+    for node in tree.iter():
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag not in {"svg", "defs", "g", "path", "rect", "use"}:
+            return None
+        if tag == "use" and not re.fullmatch(r"#glyph-\d+-\d+", node.get("{http://www.w3.org/1999/xlink}href", "")):
+            return None
+        if tag in {"path", "rect", "use"}:
+            visible = True
+    if not visible:
+        return None
+    rendered = cairosvg.surface.PNGSurface.convert(bytestring=svg, **options)
+    if _same_ink(image, Image.open(BytesIO(rendered)).convert("RGBA")):
+        return svg
+    return None
+
+
+def _render(raster, original):
+    from PIL import Image
+    from .diagram_trace import trace_diagram
+
+    with Image.open(BytesIO(raster), formats=["PNG", "GIF", "WEBP", "JPEG"]) as source:
+        width, height = source.size
+        if (max(source.size) > 8192 or width * height > 16_000_000 or getattr(source, "is_animated", False)
+                or source.getexif().get(274, 1) != 1 or source.info.get("icc_profile")):
+            return None
+        image = source.convert("RGBA")
+    if original:
+        svg = _geometry(image, original)
+        if svg:
+            return Diagram("geometry", width, height, svg)
+    svg = trace_diagram(image)
+    if svg and _trace_matches(image, svg):
+        return Diagram("trace", width, height, svg)
+    return None
+
+
+def _child():
+    import resource
+    import socket
+
+    resource.setrlimit(resource.RLIMIT_AS, (640 << 20, 640 << 20))
+    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+    stream = sys.stdin.buffer
+    length, = struct.unpack(">I", stream.read(4))
+    if not 0 < length <= RETAINED_MEDIA_REPLAY_MAX_BYTES:
+        return
+    raster = stream.read(length)
+    original = stream.read(MAX_INPUT_BYTES + 1)
+    if original:
+        import cairosvg  # Initialize urllib and its SSL socket subclass before denying network access.
+    socket.socket = socket.create_connection = _deny_fetch
+    result = _render(raster, original)
+    if result:
+        sys.stdout.buffer.write(_HEADER.pack(result.kind == "geometry", result.width, result.height))
+        sys.stdout.buffer.write(result.svg)
+
+
+if __name__ == "__main__":
+    _child()

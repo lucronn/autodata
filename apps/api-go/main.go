@@ -78,6 +78,7 @@ type Server struct {
 	catalogIndexChanges        *catalogIndexNotifications
 	catalogImageKey            []byte
 	catalogImageReader         catalogImageObjectReader
+	catalogImageCache          *catalogImageCache
 	metrics                    *apiMetrics
 }
 
@@ -108,6 +109,7 @@ func NewServerWithDependenciesAndPublisher(readiness ReadinessChecker, auth Auth
 		catalog:                    newMemoryCatalogStore(),
 		catalogImageKey:            configuredCatalogImageKey(),
 		catalogImageReader:         configuredCatalogImageReader(),
+		catalogImageCache:          &catalogImageCache{capacity: catalogImageCacheBytes},
 		metrics:                    new(apiMetrics),
 	}
 }
