@@ -95,6 +95,30 @@ def test_no_expansion_for_unproven_or_mixed_articles(html, options):
     assert not result.reference_only and not result.diagram_index_paths
 
 
+@pytest.mark.parametrize("query", [
+    "locale%3Den_US",
+    "region%3DUS%26locale%3Den_US",
+])
+def test_localized_component_index_retains_exact_vehicle_and_slots(query):
+    html = _ID + _sheet(1) + _sheet(2)
+    reference = _capture(html)
+    localized = _capture(html, locator=_LOCATOR + "&sourceQuery=" + query)
+    assert localized.reference_only
+    assert localized.diagram_index_paths == reference.diagram_index_paths
+    assert len(localized.diagram_index_paths) == 2
+
+
+@pytest.mark.parametrize("query", [
+    "sourceQuery=locale%3D", "sourceQuery=locale%3Den%26locale%3Dfr",
+    "sourceQuery=locale%3Den&sourceQuery=locale%3Dfr", "sourceQuery=region%3DUS%26path%3Devil",
+    "sourceQuery=locale%3D..%2Fother", "sourceQuery=locale%3Den%26", "sourceQuery=locale",
+    "sourceQuery=region%3D" + "a" * 33, "binary=1", "path=" + _PARENT,
+])
+def test_ambiguous_resource_filters_do_not_expand(query):
+    captured = _capture(_sheet(1), locator=_LOCATOR + "&" + query)
+    assert not captured.reference_only and not captured.diagram_index_paths
+
+
 def test_lookup_429_uses_the_same_bounded_cooldown_as_resource_reads():
     from contextlib import nullcontext
 
@@ -162,7 +186,7 @@ def test_continuous_index_is_readable_and_queues_pristine_children_once(runtime,
             ])
         status, response = respond(path, request_payload)
         if status == 200 and "/resources/" in path:
-            response["source_locator"] = _LOCATOR
+            response["source_locator"] = _LOCATOR + "&sourceQuery=locale%3Den_US"
         return status, response
 
     supplier.response = serve
