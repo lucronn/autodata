@@ -9,10 +9,12 @@ from autodata_ingestion.article_lifecycle_types import digest_json
 from autodata_ingestion.bankone_first_draft_recovery import _plain_wording, check_bankone_passage, recover_bankone_draft
 from autodata_ingestion.bankone_first_draft_structure import REFERENCED_STRUCTURE_VERSION, extract_bankone_structure
 from autodata_ingestion.procedure_rewrite_auto import (
-    _NOTE_LABEL_PROMPT_VERSION, _near_copy, render_auto, validate_auto,
+    _NOTE_LABEL_PROMPT_VERSION, _near_copy, failed_rewrite_passages, render_auto, require_current_publication_checks,
+    validate_auto,
 )
 from autodata_ingestion.procedure_rewrite_recovery import (
-    BANKONE_LINKED_RECOVERY_METHOD, recover_archived_first_draft, recover_structured_bankone_first_draft,
+    BANKONE_LINKED_RECOVERY_METHOD, BANKONE_REFERENCED_RECOVERY_METHOD, NEUTRAL_INTRODUCTION,
+    recover_archived_first_draft, recover_structured_bankone_first_draft,
 )
 from test_procedure_rewrite_full import document, response
 
@@ -222,6 +224,67 @@ def test_versioned_recovery_recasts_only_failed_sections_and_linked_instructions
     )
     assert rebuilt.response == checked.response
     assert rebuilt.evidence["first_draft_recovery"] == checked.evidence
+
+
+@pytest.mark.parametrize("link_index,original_error", [(0, "REWRITE_UNCHANGED"), (2, "REWRITE_ACTION_MUTATION")])
+def test_replay_referenced_brake_draft_preserves_both_fluid_thresholds(link_index, original_error):
+    limits = "between the maximum-full point and the minimum allowable level"
+    directive = "Install the hinge bracket. Refer to Hinge Bracket Installation."
+    rows = [
+        (f"If the brake fluid level is midway {limits}, no brake fluid needs to be removed before proceeding.",
+         "At the center mark, leave the reservoir as it is.",
+         f"There is no need to remove brake fluid before proceeding when the brake fluid level is at the midpoint {limits}."),
+        (f"If the brake fluid level is higher than midway {limits}, remove brake fluid to the midway point before proceeding.",
+         "Above the center mark, drain the reservoir halfway before continuing.",
+         f"When the brake fluid level is above the midpoint {limits}, "
+         "remove brake fluid until it reaches that midpoint before proceeding."),
+        ("Note: Inspect the fixture reservoir.", "Note: Check the fixture reservoir.", "Note: Check the fixture reservoir."),
+    ]
+    # An unchanged link fails during structural rendering, ahead of prose
+    # validation. Change its action instead to exercise the level error first.
+    linked_reply = directive if link_index == 0 else "Inspect the hinge bracket. See Hinge Bracket Installation."
+    rows.insert(link_index, (
+        directive, linked_reply, "The hinge bracket must be installed. See Hinge Bracket Installation for the procedure.",
+    ))
+    originals, rejected, approved = zip(*rows, strict=True)
+    source = document(*originals)
+    raw = response(*rejected, introduction=NEUTRAL_INTRODUCTION)
+    expected = response(*approved, introduction=NEUTRAL_INTRODUCTION)
+    block = source["blocks"][link_index]
+    block.update(type="ordered_list", items=[block.pop("text")])
+    for draft in (raw, expected):
+        draft["replacements"][link_index]["path"] = f"/blocks/{link_index}/items/0"
+    html = [f"<p>{text}</p>" for text in originals]
+    html[link_index] = (
+        '<ol><li>Install the hinge bracket. Refer to <mtr-doc-link id="bracket">'
+        'Hinge Bracket Installation</mtr-doc-link>.</li></ol>'
+    )
+    proof = extract_bankone_structure(source, "".join(html).encode(), version=REFERENCED_STRUCTURE_VERSION)
+    guard = _NOTE_LABEL_PROMPT_VERSION
+    attempt = {"guard_version": guard, "response": raw, "error_code": original_error,
+               "rewrite_attempt_id": "fixture-attempt", "prompt_hash": "fixture-prompt"}
+    before = deepcopy(raw)
+    # Pin the saved output independently of the recovery code. Current checks
+    # classify both rejected level statements as qualifier errors.
+    failures = failed_rewrite_passages(source, raw, prompt_version=guard)
+    assert [issue["code"] for issue in failures].count("REWRITE_QUALIFIER_MUTATION") == 2
+    saved = render_auto(source, expected, prompt_version=guard, bankone_structure=proof)
+    rebuilt = recover_archived_first_draft(
+        source, attempt, method=BANKONE_REFERENCED_RECOVERY_METHOD, expected_hash=digest_json(saved),
+        bankone_structure=proof,
+    )
+    assert raw == before and rebuilt.response == expected
+    evidence = rebuilt.evidence["first_draft_recovery"]
+    assert evidence["original_error_code"] == original_error
+    assert evidence["corrected_paths"] == [row["path"] for row in raw["replacements"][:3]]
+
+    for phrase, changed in (("at the midpoint", "above the midpoint"), ("above the midpoint", "at the midpoint"),
+                            ("reaches that midpoint before proceeding", "reaches that midpoint after proceeding")):
+        damaged = deepcopy(rebuilt.document)
+        row = next(block for block in damaged["blocks"] if phrase in block.get("text", ""))
+        row["text"] = row["text"].replace(phrase, changed)
+        with pytest.raises(ValueError, match="^REWRITE_QUALIFIER_MUTATION$"):
+            require_current_publication_checks(source, damaged, saved_prompt_version=guard, bankone_structure=proof)
 
 
 def test_referenced_directive_keeps_the_exact_authored_target_and_action():

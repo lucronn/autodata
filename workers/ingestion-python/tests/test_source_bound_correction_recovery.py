@@ -17,15 +17,19 @@ from test_source_bound_rewrite_worker import run_job
 class UnchangedCorrection:
     _model = "fixture-unchanged"
 
+    def __init__(self, passage):
+        self.passage = passage
+
     def complete_json(self, prompt):
         request = json.loads(prompt)
         count = len(request["response_shape"]["rewrites"][0]["candidates"])
-        assert [passage["source"] for passage in request["passages"]] == ["Remove the upper cover."]
-        return {"rewrites": [{"slot": 1, "candidates": ["Remove the upper cover."] * count}]}
+        assert [passage["source"] for passage in request["passages"]] == [self.passage]
+        return {"rewrites": [{"slot": 1, "candidates": [self.passage] * count}]}
 
 
 @pytest.fixture
-def terminal_correction(runtime):
+def terminal_correction(runtime, request):
+    passage = getattr(request, "param", "Remove the upper cover.")
     configuration_id = seed_configuration(runtime.repo, runtime.vehicle)
     with runtime.repo.connect() as conn:
         conn.execute("UPDATE vehicle_configurations SET trim='Touring' WHERE vehicle_configuration_id=%s",
@@ -39,7 +43,7 @@ def terminal_correction(runtime):
             WHERE vehicle_configuration_id=%s AND provider_slug='bankone'""",
             (configuration_id,)).fetchone()["canonical_article_id"]
     runtime.servers["bankone"].body(
-        "<h2>Upper Cover Service</h2><ol start='3'><li>Remove the upper cover.</li>"
+        f"<h2>Upper Cover Service</h2><ol start='3'><li>{passage}</li>"
         "<li>Tighten the bolts to 18 N·m.</li></ol>".encode(),
     )
     captured = ensure_article_job(
@@ -54,7 +58,7 @@ def terminal_correction(runtime):
     )
     assert run_job(runtime, prior.job_id, CopiedSource())
     job = schedule_correction(runtime, prior.job_id, source_id, 2)
-    assert run_job(runtime, job.job_id, UnchangedCorrection())
+    assert run_job(runtime, job.job_id, UnchangedCorrection(passage))
     assert runtime.read_current()["processing_error_code"] == "REWRITE_UNCHANGED"
     assert [item["status"] for item in attempt_rows(runtime, job.job_id)] == ["succeeded", "succeeded"]
     runtime.reset_counters()
@@ -76,6 +80,7 @@ def job_and_candidates(runtime, job_id):
     return job, candidates
 
 
+@pytest.mark.parametrize("terminal_correction", ["Remove the cover."], indirect=True)
 def test_terminal_correction_replays_and_publishes_exactly_once(runtime, terminal_correction):
     job_id, source_id, prior_id = terminal_correction
     archived = attempt_rows(runtime, job_id)
@@ -94,7 +99,7 @@ def test_terminal_correction_replays_and_publishes_exactly_once(runtime, termina
     assert candidate["source_revision_id"] == source_id
     assert candidate["status"] == "validated"
     assert candidate["validation_report"]["passed"]
-    assert "The upper cover must be removed." in candidate["canonical_body"]
+    assert "The cover must be removed." in candidate["canonical_body"]
     assert "Tighten the bolts to 18 N·m." in candidate["canonical_body"]
     assert [
         block["start"] for block in candidate["canonical_document"]["blocks"] if block["type"] == "ordered_list"
@@ -130,6 +135,22 @@ def test_terminal_correction_replays_and_publishes_exactly_once(runtime, termina
             WHERE canonical_article_id=%s AND event_type='catalog.article.published'""",
             (runtime.article_id,)).fetchall()
     assert events == [{"canonical_article_revision_id": revision_id}]
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 0}
+
+
+def test_terminal_correction_holds_repeated_phrases_after_recovery(runtime, terminal_correction):
+    job_id, source_id, _ = terminal_correction
+    revision_id = recover(runtime, job_id, source_id)
+    assert run_job(runtime, job_id, None)
+    job, (candidate,) = job_and_candidates(runtime, job_id)
+    assert candidate["canonical_article_revision_id"] == revision_id
+    assert "The upper cover must be removed." in candidate["canonical_body"]
+    assert (job["status"], job["error_code"]) == ("needs_review", "REWRITE_WORDING_BELOW_90")
+    score = job["checkpoint"]["workshop_quality"]
+    assert (score["new_phrases"], score["phrases"]) == (1, 2)
+    current = runtime.read_current()
+    assert current["content_origin"] == "source" and current["source_revision_id"] == source_id
+    assert current["canonical_revision_id"] is None
     assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 0}
 
 
