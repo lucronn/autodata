@@ -1297,6 +1297,9 @@ dialog.figure-preview .figure-preview-header {
   margin-top: 6px;
 }
 @media screen {
+  .article-content > figure[data-page] {
+    --figure-height: 1200px;
+  }
   .article-content figure[tabindex]:focus {
     outline: 3px solid var(--blue);
     outline-offset: 3px;
@@ -2157,6 +2160,14 @@ footer a {
   }
   .article-content figure + figure {
     break-before: auto;
+  }
+  .article-content > figure[data-page] {
+    --figure-height: 72vh;
+    margin-block: 0;
+  }
+  .article-content > figure[data-page] + figure[data-page] {
+    --figure-height: 90vh;
+    break-before: page;
   }
   .article-content .figure-viewport, .article-content .table-scroll {
     overflow: visible;

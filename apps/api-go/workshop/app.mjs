@@ -294,7 +294,9 @@ function resetReaderContent() {
   document.body.dataset.printable = "false";
 }
 function readerSectionHeadings() {
-  const headings = $("article-content").querySelectorAll(":scope > h3.article-heading");
+  const content = $("article-content");
+  if (content.children[0]?.dataset.page) return Array.from(content.children);
+  const headings = content.querySelectorAll(":scope > h3.article-heading");
   return Array.from(headings).filter((heading) => heading.textContent.trim());
 }
 function renderReaderSections(headings = []) {
@@ -303,11 +305,13 @@ function renderReaderSections(headings = []) {
   sections.replaceChildren();
   sections.hidden = headings.length < 2;
   if (sections.hidden) return;
-  const prompt = element("option", "Sections");
+  const pages = Boolean(headings[0].dataset.page);
+  sections.setAttribute("aria-label", pages ? "Jump to page" : "Jump to article section");
+  const prompt = element("option", pages ? "Pages" : "Sections");
   prompt.value = "";
   sections.append(prompt);
   for (const heading of headings)
-    sections.append(element("option", heading.textContent.trim()));
+    sections.append(element("option", heading.dataset.page || heading.textContent.trim()));
 }
 function clearUnavailableArticle() {
   resetReaderContent();
@@ -2861,9 +2865,19 @@ function renderContent(parent, article, g, figures = null) {
     const alt = !placeholder(standalone.alt) ? standalone.alt :
       single.caption || standalone.caption || displayArticleTitle(article.title, article.component);
     addImage(parent, standalone, { ...single, alt }, g, figures);
-  } else if (presentation.documentBlocks.length)
-    renderBlocks(parent, presentation.documentBlocks, imagesByID, g, figures);
-  else if (presentation.steps.length) {
+  } else if (presentation.documentBlocks.length) {
+    const blocks = presentation.documentBlocks;
+    renderBlocks(parent, blocks, imagesByID, g, figures);
+    // Only a complete, ordered scan is a paged document. Mixed procedures
+    // keep their own section headings and inline figure placement.
+    if (blocks.length > 1 && blocks.every((block, index) =>
+      block?.type === "image" && block.status !== "unavailable" && block.caption === `Page ${index + 1} of ${blocks.length}`
+    )) {
+      blocks.forEach((block, index) => {
+        parent.children[index].dataset.page = block.caption;
+      });
+    }
+  } else if (presentation.steps.length) {
     renderBlocks(parent, presentation.introBlocks, imagesByID, g);
     for (const step of presentation.steps) {
       const section = element("section", undefined, "procedure-step");
