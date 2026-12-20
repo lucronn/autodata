@@ -373,6 +373,9 @@ def _wired_housings(paths, kinds):
     return True
 
 
+_PIN_CODE = re.compile(r"[A-Z]?[0-9]{1,3}[A-Z]?")
+
+
 def _pin_labels_match(paths, kinds, labels, height):
     """Match a short identifier inside a housing to one distinct pin on its axis."""
     frames = [box for box, kind in zip(paths, kinds) if kind == "housing"]
@@ -383,7 +386,7 @@ def _pin_labels_match(paths, kinds, labels, height):
     axis = 0 if frames[0][0] == frames[1][0] else 1
     used = set()
     for code, (left, top, right, bottom) in labels:
-        if not re.fullmatch(r"[A-Z]?[0-9]{1,3}[A-Z]?", code):
+        if not _PIN_CODE.fullmatch(code):
             return False
         box = left, height - bottom, right, height - top
         center = (box[axis] + box[axis + 2]) / 2
@@ -630,7 +633,7 @@ def _render_labelled_crop(payload, page_number, box):
 _PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+\d{1,5}[a-z]?(?:[.:](?:\s+.{1,150})?)?", re.I)
 
 
-def _figure_text_rows(lines, source, figures, native, pins):
+def _figure_text_rows(lines, source, figures, native, *, match_labels):
     """Keep each prose line's source index when labels are part of the drawing."""
     overlays = []
     ordered = lines
@@ -638,7 +641,7 @@ def _figure_text_rows(lines, source, figures, native, pins):
         box, = figures.values()
         overlays = [line for line in lines if _contains_figure(box, line[1])]
         lines = [line for line in lines if not _contains_figure(box, line[1])]
-    if pins:
+    if match_labels:
         # Poppler groups pins visually. A PDF can paint them between
         # instructions or after the final paragraph, in either axis order.
         ordered = lines
@@ -661,9 +664,22 @@ def _figure_text_rows(lines, source, figures, native, pins):
     return lines, rows, overlays, consumed
 
 
+def _distinct_pin_labels(overlays):
+    """Only consume short, non-overlapping pin identifiers on a marked picture."""
+    if not 1 <= len(overlays) <= 64:
+        return False
+    for index, (code, (left, top, right, bottom)) in enumerate(overlays):
+        if not _PIN_CODE.fullmatch(code):
+            return False
+        if any(left < x1 and top < y1 and right > x0 and bottom > y0
+               for _, (x0, y0, x1, y1) in overlays[:index]):
+            return False
+    return True
+
+
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
-    keep_pin_labels=True, keep_figure_marks=True,
+    keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True,
 ):
     """Map measured diagrams to paragraph gaps, including same-row pairs."""
     if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
@@ -684,7 +700,20 @@ def measured_figure_slots(
         if native and (NATIVE_WIRING_KEY in figures or AXIS_WIRING_KEY in figures):
             if not keep_pdf_wiring or (AXIS_WIRING_KEY in figures and not keep_axis_wiring):
                 return {}
-        lines, rows, overlays, consumed = _figure_text_rows(lines, text.splitlines(), figures, native, pins)
+        marked_labels = False
+        source = text.splitlines()
+        try:
+            lines, rows, overlays, consumed = _figure_text_rows(lines, source, figures, native, match_labels=pins)
+        except ValueError:
+            # A bitmap can supply the connector housings while separate paths
+            # and same-row text supply the wires and pins. Match these labels
+            # by their exact source occurrences, preserving every prose row.
+            if not (keep_marked_labels and marked and len(figures) == 1):
+                return {}
+            lines, rows, overlays, consumed = _figure_text_rows(lines, source, figures, native, match_labels=True)
+            if not _distinct_pin_labels(overlays):
+                return {}
+            marked_labels = True
         if not lines:
             return {}
 
@@ -719,12 +748,12 @@ def measured_figure_slots(
                         return {}
                     caption = rows[index]
                     captions.add(index)
-            if native and caption is None:
+            if (native or marked_labels) and caption is None:
                 return {}
             crop = None
             if overlays or native:
                 crop = _render_labelled_crop(payload, page_number, box)
-                if not crop or (native and not _complete_drawing_crop(crop, box, overlays)):
+                if not crop or ((native or marked_labels) and not _complete_drawing_crop(crop, box, overlays)):
                     return {}
             elif key in marked:
                 # Failure here still leaves a useful embedded original,
@@ -734,7 +763,7 @@ def measured_figure_slots(
                 except (OSError, subprocess.SubprocessError):
                     crop = None
             insertion = rows[gap] if gap < len(rows) else rows[-1] + 1
-            slots[key] = (insertion, caption, consumed, crop)
+            slots[key] = (insertion, caption, consumed, crop, marked_labels)
         return slots
     except Exception:
         # Geometry is optional. Preserve the unmodified figure and text if
