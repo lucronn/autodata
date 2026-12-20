@@ -4846,13 +4846,14 @@ async function printArticle() {
     }
     if (!g.current() || deferred !== deferredArticleFigures || (!openDemo && !session.state.authenticated)) return;
     // A failed request replaces its image with a visible placeholder.
-    if (deferred.figures.some(entry => !entry.img.isConnected || waiting(entry))) {
+    if (deferred.figures.some(missingPrintFigure)) {
       message.textContent = "Some illustrations are still unavailable. Refresh the article and try printing again.";
       message.hidden = false;
       return;
     }
     message.hidden = true;
-    window.print();
+    // A diagram may have opened while the rest of the article was loading.
+    if (document.body.dataset.printable === "true" && !document.querySelector(".figure-viewer[open]")) window.print();
   } catch (error) {
     if (!signal.aborted) throw error;
   } finally {
@@ -4860,9 +4861,51 @@ async function printArticle() {
     deferred.printing = null;
   }
 }
+function missingPrintFigure({ img }) {
+  return !img.isConnected || !img.complete || !img.naturalWidth;
+}
+
+function needsPrintFigures() {
+  return document.body.dataset.printable === "true" && deferredArticleFigures?.figures.some(missingPrintFigure);
+}
+
+function suspendOffscreenFigures(group) {
+  // Browsers start lazy images during print, even in the hidden article behind the viewer.
+  const suspended = new Map();
+  for (const { img } of group.figures) {
+    if (img.loading !== "lazy" || !img.isConnected || img.complete || img.currentSrc || !img.src) continue;
+    suspended.set(img, img.src);
+    img.removeAttribute("src");
+  }
+  if (!suspended.size) return;
+  window.addEventListener("afterprint", () => {
+    if (group !== deferredArticleFigures) return;
+    for (const [img, url] of suspended)
+      if (img.isConnected && !img.src) img.src = url;
+  }, { once: true, signal: group.signal });
+}
+
 $("print").addEventListener("click", printArticle);
+window.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey) ||
+      event.key.toLowerCase() !== "p" || !needsPrintFigures() || document.querySelector(".figure-viewer[open]")) return;
+  event.preventDefault();
+  if (!event.repeat) void printArticle();
+});
 window.addEventListener("beforeprint", () => {
-  if (document.body.dataset.printable === "true") releaseArticleFigures(deferredArticleFigures);
+  // The browser menu opens a synchronous preview. Never present a partial procedure.
+  const reader = $("reader");
+  delete reader.dataset.printIncomplete;
+  if (!needsPrintFigures()) return;
+  if (document.querySelector(".figure-viewer[open]")) {
+    suspendOffscreenFigures(deferredArticleFigures);
+    return;
+  }
+  reader.dataset.printIncomplete = "";
+  releaseArticleFigures(deferredArticleFigures);
+});
+window.addEventListener("afterprint", () => {
+  delete $("reader").dataset.printIncomplete;
 });
 window.addEventListener("popstate", () => void restoreHistoryEntry());
 window.addEventListener("pagehide", () => invalidate());

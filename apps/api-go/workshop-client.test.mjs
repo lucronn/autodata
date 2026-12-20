@@ -8412,8 +8412,11 @@ function warmFigureHarness({ count = 7, origin = 'canonical', repeated = false }
   const blocks = assets.map(({ id }) => ({ type: 'image', asset_id: id }));
   const content = h.render(mediaArticle(blocks, assets, { content_origin: origin }));
   const images = mediaDescendants(content, 'img');
-  runInNewContext(appSection('async function printArticle()', '$("print").addEventListener') +
-    appSection('window.addEventListener("beforeprint"', 'window.addEventListener("popstate"'), h.context);
+  h.context.document.querySelector = selector => {
+    assert.equal(selector, '.figure-viewer[open]');
+    return null;
+  };
+  runInNewContext(appSection('async function printArticle()', 'window.addEventListener("popstate"'), h.context);
   return { ...h, window, timeout, printed, images, timers };
 }
 
@@ -8433,6 +8436,67 @@ test('large paid documents eagerly load the first figure and keep placeholders u
     const h = warmFigureHarness(options);
     assert.ok(h.images.every(image => image.src && image.loading !== 'lazy' && !Object.hasOwn(image.dataset, 'figurePending')));
   }
+});
+
+test('print shortcuts wait for every illustration and leave ready articles to the browser', async () => {
+  for (const modifier of ['ctrlKey', 'metaKey']) {
+    const h = warmFigureHarness();
+    const shortcut = (overrides = {}) => h.window.dispatchEvent(Object.assign(
+      new Event('keydown', { cancelable: true }), { key: 'p', [modifier]: true }, overrides,
+    ));
+    assert.ok(shortcut({ shiftKey: true }));
+    assert.ok(shortcut({ altKey: true }));
+    assert.ok(shortcut({ key: 's' }));
+    assert.ok(h.images.some(img => img.loading === 'lazy'));
+    assert.equal(shortcut(), false);
+    assert.equal(shortcut({ repeat: true }), false);
+    assert.ok(h.images.every(img => img.loading === 'eager'));
+    assert.deepEqual(h.printed, []);
+    for (const img of h.images) {
+      img.complete = true;
+      img.naturalWidth = 200;
+      img.dispatch('load');
+    }
+    await new Promise(setImmediate);
+    assert.deepEqual(h.printed, [true]);
+    assert.ok(shortcut());
+    h.window.dispatchEvent(new Event('beforeprint'));
+    assert.equal(h.nodes.get('reader').dataset.printIncomplete, undefined);
+  }
+});
+
+test('native print handles incomplete articles separately from an open illustration', async () => {
+  const h = warmFigureHarness();
+  const reader = h.nodes.get('reader');
+  let viewer = {};
+  h.context.document.querySelector = () => viewer;
+  const urls = h.images.map(img => img.src);
+  h.images[1].currentSrc = urls[1];
+  h.images[2].complete = true;
+  h.window.dispatchEvent(new Event('beforeprint'));
+  assert.equal(reader.dataset.printIncomplete, undefined);
+  assert.deepEqual(h.images.slice(0, 3).map(img => img.src), urls.slice(0, 3));
+  assert.ok(h.images.slice(3).every(img => !img.src));
+  h.images[3].src = mediaURL('renewed');
+  h.window.dispatchEvent(new Event('afterprint'));
+  urls[3] = mediaURL('renewed');
+  assert.deepEqual(h.images.map(img => img.src), urls);
+  assert.ok(h.window.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), { key: 'p', ctrlKey: true })));
+  viewer = null;
+  h.window.dispatchEvent(new Event('beforeprint'));
+  assert.equal(reader.dataset.printIncomplete, '');
+  assert.ok(h.images.every(img => img.loading === 'eager'));
+  h.window.dispatchEvent(new Event('afterprint'));
+  assert.equal(reader.dataset.printIncomplete, undefined);
+  const pending = h.context.printArticle();
+  viewer = {};
+  for (const img of h.images) {
+    img.complete = true;
+    img.naturalWidth = 200;
+    img.dispatch('load');
+  }
+  await pending;
+  assert.deepEqual(h.printed, []);
 });
 
 test('reader Print releases offscreen images and blocks printing when a requested illustration fails', async () => {

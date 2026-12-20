@@ -2091,6 +2091,12 @@ footer a {
   .document h2 {
     font-size: 26pt;
   }
+  .reader[data-print-incomplete] .article-content {
+    display: none;
+  }
+  .reader[data-print-incomplete] .document::after {
+    content: "Some illustrations are missing. Cancel this preview and select Print / PDF in the article to load them before printing.";
+  }
   .figure-reference {
     color: inherit;
     text-decoration: none;
