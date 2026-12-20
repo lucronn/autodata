@@ -80,14 +80,39 @@ class _Contours:
         return "".join(commands)
 
 
-def _scanlines(image):
-    # Avoid a second full-size RGBA allocation for tall wiring sheets.
+def _bands(image, *, transparent):
+    # Normalize invisible RGB without a second full-size allocation. Premultiplying
+    # keeps opaque colors and alpha intact, so partial opacity can still be rejected.
     width, height = image.size
-    stride = width * 4
     for top in range(0, height, 64):
-        band = image.crop((0, top, width, min(top + 64, height))).tobytes()
-        for offset in range(0, len(band), stride):
-            yield band[offset:offset + stride]
+        band = image.crop((0, top, width, min(top + 64, height)))
+        yield band.convert("RGBa") if transparent else band
+
+
+def _palette(image):
+    colors = image.getcolors(_MAX_COLORS)
+    if colors and sum(color[3] == 0 for _, color in colors) < 2:
+        return colors
+
+    # A single transparent background can hide thousands of distinct RGB values.
+    counts = {}
+    for band in _bands(image, transparent=True):
+        colors = band.getcolors(_MAX_COLORS)
+        if not colors:
+            return None
+        for count, color in colors:
+            counts[color] = counts.get(color, 0) + count
+        if len(counts) > _MAX_COLORS:
+            return None
+    return [(count, color) for color, count in counts.items()]
+
+
+def _scanlines(image, *, transparent):
+    stride = image.width * 4
+    for band in _bands(image, transparent=transparent):
+        pixels = band.tobytes()
+        for offset in range(0, len(pixels), stride):
+            yield pixels[offset:offset + stride]
     yield b""  # Close components touching the bottom of the sheet.
 
 
@@ -96,7 +121,7 @@ def _trace(image, background):
     remaining_runs = _MAX_RUNS
     previous = {}
     last_line = None
-    for y, line in enumerate(_scanlines(image)):
+    for y, line in enumerate(_scanlines(image, transparent=background is None)):
         if line == last_line:
             continue
         last_line = line
@@ -141,7 +166,7 @@ def trace_diagram(image: Image.Image) -> bytes | None:
     if image.mode == "RGB" and image.getcolors(_MAX_COLORS) is None:
         return None
     rgba = image if image.mode == "RGBA" else image.convert("RGBA")
-    colors = rgba.getcolors(_MAX_COLORS)
+    colors = _palette(rgba)
     if not colors or len(colors) < 2 or any(color[3] not in (0, 255) for _, color in colors):
         return None
     count, dominant = max(colors)

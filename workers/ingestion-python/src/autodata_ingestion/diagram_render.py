@@ -46,6 +46,13 @@ def render_diagram(raster: bytes, original: bytes = b"", *, timeout=6.0) -> Diag
     return Diagram("geometry" if geometry else "trace", width, height, result.stdout[_HEADER.size:])
 
 
+def _same_pixels(left, right):
+    """Compare all four RGBA channels without comparing file metadata."""
+    from PIL import ImageChops
+
+    return left.size == right.size and ImageChops.difference(left, right).getbbox(alpha_only=False) is None
+
+
 def _trace_matches(image, svg):
     """Repaint the emitted orthogonal contours, including holes and transparency.
 
@@ -54,7 +61,7 @@ def _trace_matches(image, svg):
     """
     import cairocffi as cairo
     from defusedxml.ElementTree import fromstring
-    from PIL import Image, ImageChops
+    from PIL import Image
 
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, *image.size)
     context = cairo.Context(surface)
@@ -78,10 +85,9 @@ def _trace_matches(image, svg):
     surface.flush()
     mode = "BGRA" if sys.byteorder == "little" else "ARGB"
     rendered = Image.frombytes("RGBA", image.size, bytes(surface.get_data()), "raw", mode)
-    # Normalize invisible RGB in transparent entries. Compare all pixel channels
-    # explicitly since Pillow image equality also checks file metadata.
+    # Normalize invisible RGB in transparent entries.
     expected = image.convert("RGBA").convert("RGBa").convert("RGBA")
-    return ImageChops.difference(rendered, expected).getbbox(alpha_only=False) is None
+    return _same_pixels(rendered, expected)
 
 
 def _same_ink(image, proof):
@@ -129,7 +135,7 @@ def _geometry(image, original):
         return None
     options = dict(output_width=width, output_height=height, unsafe=False, url_fetcher=_deny_fetch)
     source = cairosvg.surface.PNGSurface.convert(bytestring=payload, **options)
-    if Image.open(BytesIO(source)).convert("RGBA") != image:
+    if not _same_pixels(Image.open(BytesIO(source)).convert("RGBA"), image):
         return None
     # Export the renderer's drawing operations, never provider XML or text.
     # Cairo's SVG backend defaults to fractional advances. Match the PNG

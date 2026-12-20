@@ -55,6 +55,44 @@ def test_indexed_wiring_proof_ignores_file_metadata_but_checks_every_pixel(forma
         assert not _trace_matches(changed, result.svg)
 
 
+def test_geometry_ignores_png_dpi_but_rejects_an_rgb_or_alpha_change():
+    svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160">
+        <rect width="300" height="160" fill="white"/>
+        <text x="30" y="38" font-size="22">Connection 7255</text>
+        <path d="M12 27H45V108" stroke="red" fill="none"/></svg>"""
+    pinned = rasterize_svg(svg)
+    baseline = render_diagram(pinned, svg)
+    assert baseline and baseline.kind == "geometry"
+    with Image.open(BytesIO(pinned)) as source:
+        image = source.convert("RGBA")
+
+    def render():
+        output = BytesIO()
+        image.save(output, format="PNG", dpi=(100, 100))
+        return render_diagram(output.getvalue(), svg)
+
+    assert render() == baseline
+    for pixel in ((254, 255, 255, 255), (255, 255, 255, 254)):
+        image.putpixel((0, 0), pixel)
+        result = render()
+        assert result is None or result.kind == "trace"
+
+
+def test_trace_of_transparent_png_ignores_invisible_color_noise():
+    image = Image.new("RGBA", (180, 90))
+    for y in range(image.height):
+        for x in range(image.width):
+            image.putpixel((x, y), (x, y, 32, 0))
+    ImageDraw.Draw(image).line([(15, 15), (100, 15), (100, 78)], fill="blue", width=2)
+    output = BytesIO()
+    image.save(output, format="PNG")
+    result = render_diagram(output.getvalue())
+    assert result and result.kind == "trace"
+    assert _trace_matches(image, result.svg)
+    image.putpixel((15, 15), (0, 0, 254, 255))
+    assert not _trace_matches(image, result.svg)
+
+
 def test_geometry_keeps_long_wire_labels_over_their_terminals():
     svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="640" height="260">
        <rect width="640" height="260" fill="white"/>

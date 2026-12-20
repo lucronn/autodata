@@ -89,6 +89,32 @@ def test_binary_alpha_keeps_transparent_holes_clear():
     assert trace_diagram(image) is None
 
 
+def test_invisible_colors_do_not_split_the_background_or_consume_run_budget(monkeypatch):
+    clean = Image.new("RGBA", (96, 160))
+    ImageDraw.Draw(clean).line((10, 4, 10, 150), fill="blue")
+    expected = _check_exact(clean)
+    noisy = clean.copy()
+    for y in range(noisy.height):
+        for x in range(noisy.width):
+            if not clean.getpixel((x, y))[3]:
+                noisy.putpixel((x, y), ((x + y) % 8, 32, 0, 0))
+
+    monkeypatch.setattr(diagram_trace, "_MAX_RUNS", 10)
+    assert trace_diagram(noisy) == expected
+    assert noisy.getpixel((1, 0)) == (1, 32, 0, 0)
+    noisy.putpixel((10, 1), (0, 0, 255, 128))
+    assert trace_diagram(noisy) is None
+
+
+def test_visible_color_budget_applies_across_scanline_bands(monkeypatch):
+    image = Image.new("RGBA", (128, 128))
+    image.putpixel((1, 1), (255, 0, 0, 255))
+    image.putpixel((1, 100), (0, 0, 255, 255))
+    image.putpixel((1, 101), (0, 255, 0, 255))
+    monkeypatch.setattr(diagram_trace, "_MAX_COLORS", 3)
+    assert trace_diagram(image) is None
+
+
 def test_skip_blank_low_contrast_photographic_and_oversize_inputs():
     assert trace_diagram(Image.new("RGB", (120, 90), "white")) is None
     faint = Image.new("L", (75, 75), 215)
