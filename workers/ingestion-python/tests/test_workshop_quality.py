@@ -9,7 +9,7 @@ import pytest
 from autodata_ingestion import procedure_rewrite as rewrite
 from autodata_ingestion import procedure_rewrite_auto as auto
 from autodata_ingestion import workshop_quality as quality
-from autodata_ingestion.article_lifecycle_types import SOURCE_BOUND_REWRITE_PROFILE
+from autodata_ingestion.article_lifecycle_types import PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE
 from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
 from test_procedure_rewrite_full import Draft, document, response
 
@@ -192,6 +192,36 @@ def test_workshop_examples_and_references_survive_a_complete_rewrite(profile):
     payload["replacements"][4]["text"] = "Read the seal renewal procedure before installing the cover."
     result = rewrite.rewrite_ordered_document(source, client=Draft(payload), context={}, profile_version=profile)
     assert result.error_code == "REWRITE_INLINE_ARTICLE_LINK_MUTATION" and result.document == source
+
+
+@pytest.mark.parametrize("profile", [auto.PROFILE, SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE])
+def test_figure_punctuation_guidance_preserves_numeric_tokens_and_prior_prompts(profile, monkeypatch):
+    source = document("Check the pump harness routing in Figure 7.")
+    context = {"link_labels": {}} if profile == PUBLISHED_REWRITE_PROFILE else {}
+    prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=profile)
+    instructions = json.loads(prompt)
+    assert instructions["technical_tokens_by_path"] == {"/blocks/0/text": ["7"]}
+    assert instructions["figure_references_by_path"] == {"/blocks/0/text": ["Figure 7"]}
+    assert any("punctuation immediately after" in rule for rule in instructions["rules"])
+
+    base = auto._base_auto_prompt(source, context=context, profile_version=profile, include_unique_tokens=True)
+    prior = auto._workshop_prompt(base, figure_punctuation=False)
+    assert prior != prompt
+    with monkeypatch.context() as limited:
+        limited.setattr(auto, "_MAX_PROMPT_BYTES", len(prior.encode()))
+        assert auto._workshop_prompt(base) == prior
+    for saved in (prior, prompt):
+        assert auto._auto_prompt_version(
+            source, context=context, prompt_hash=sha256(saved.encode()).hexdigest(), profile_version=profile,
+        ) == instructions["prompt_version"]
+
+    payload = response("Inspect how the harness for the pump is routed in Fig. 7.")
+    result = rewrite.rewrite_ordered_document(source, client=Draft(payload), context=context, profile_version=profile)
+    assert result.error_code is None
+    quality.require_workshop_revision(source, result.document, uuid4())
+    payload = response("Use Fig. 7 to check how the harness for the pump is routed.")
+    result = rewrite.rewrite_ordered_document(source, client=Draft(payload), context=context, profile_version=profile)
+    assert result.error_code == "REWRITE_TECHNICAL_MUTATION" and result.document == source
 
 
 @pytest.mark.parametrize("original,draft", [

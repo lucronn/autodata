@@ -2257,7 +2257,14 @@ def require_preserved_figure_references(source, body):
             raise ValueError("REWRITE_FIGURE_REFERENCE_MUTATION")
 
 
-def _workshop_prompt(prompt):
+_FIGURE_PUNCTUATION_RULE = (
+    "Keep any punctuation immediately after a figure number. If the reference ends a sentence, "
+    "finish the rewritten sentence with that reference. A word placed directly after the number "
+    "becomes part of its protected technical value."
+)
+
+
+def _workshop_prompt(prompt, *, figure_punctuation=True):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     slots = payload["slots"]
@@ -2307,6 +2314,8 @@ def _workshop_prompt(prompt):
             "Preserve each figure reference in its own instruction, in order. Keep a leading figure caption "
             "at the start of its paragraph with its original punctuation. Rephrase only the surrounding prose."
         )
+        if figure_punctuation:
+            rules.append(_FIGURE_PUNCTUATION_RULE)
         payload["figure_references_by_path"] = figures
     rules.append(
         "Check every row against its slot before returning JSON. Correct copied phrases and verify that "
@@ -2323,6 +2332,9 @@ def _workshop_prompt(prompt):
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     result = encode()
+    if figures and figure_punctuation and len(result.encode()) > _MAX_PROMPT_BYTES:
+        rules.remove(_FIGURE_PUNCTUATION_RULE)
+        result = encode()
     if len(result.encode()) > _MAX_PROMPT_BYTES and figures:
         del payload["figure_references_by_path"]
         result = encode()
@@ -2680,8 +2692,13 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
         return None
     base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     current_version = json.loads(base)["prompt_version"]
-    if sha256(_workshop_prompt(base).encode()).hexdigest() == prompt_hash:
+    prompt = _workshop_prompt(base)
+    if sha256(prompt.encode()).hexdigest() == prompt_hash:
         return current_version
+    if _FIGURE_PUNCTUATION_RULE in prompt:
+        previous = _workshop_prompt(base, figure_punctuation=False)
+        if sha256(previous.encode()).hexdigest() == prompt_hash:
+            return current_version
     if profile_version == PUBLISHED_REWRITE_PROFILE:
         return None
     # Historical editorial variants share the source-bound validation grammar.
