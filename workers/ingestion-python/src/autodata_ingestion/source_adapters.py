@@ -880,6 +880,7 @@ def _adapt_pdf_resource(
     keep_wordless_pdf_figures: bool = False,
     keep_typed_pdf_layout: bool = False,
     keep_pdf_reading_order: bool = False,
+    keep_native_pdf_drawings: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -921,6 +922,7 @@ def _adapt_pdf_resource(
     keep_pdf_reading_order = (keep_pdf_reading_order and 0 < len(pages) <= _MAX_BOUND_EMBEDDED_PDF_PAGES
                               and len(resource.payload) <= _MAX_BOUND_EMBEDDED_PDF_BYTES)
     reading_layout = False
+    native_drawings = False
     page_errors: list[dict[str, str]] = []
     page_texts: list[tuple[int, str]] = []
     page_image_digests: dict[str, set[int]] = {}
@@ -996,24 +998,32 @@ def _adapt_pdf_resource(
             first_page_dates = native_pdf_document_dates(layout, segments)
             first_page_header = native_pdf_header_fields(layout, segments, first_page_dates)
         measured_gaps = {}
+        drawing_page = keep_native_pdf_drawings and not page_image_keys and not tables
+        image_page = len(page_image_keys) == 1 or (keep_multiple_pdf_figures and len(page_image_keys) > 1)
         if (keep_pdf_reading_order and layout is not None and figure_gaps is not None and segments
-                and extracted_images and len(extracted_images) == len(page_image_keys)
-                and (keep_multiple_pdf_figures or len(extracted_images) == 1)):
+                and len(extracted_images) == len(page_image_keys) and (drawing_page or image_page)):
             slots = measured_figure_slots(
                 page, layout, text, segments, page_image_keys, payload=resource.payload, page_number=index,
             )
             extracted_by_key = {image["pdf_key"]: image for image in extracted_images}
             for key, (gap, caption, overlays, crop) in slots.items():
-                image = extracted_by_key[key]
+                image = extracted_by_key.get(key)
                 if crop:
-                    # A crop can only replace one fully measured, labelled figure.
                     converted = _browser_safe_image_payload(crop, fast_png=fast_png)
                     if not converted or len(converted[1]) > _MAX_WORKSHOP_IMAGE_BYTES:
                         continue
-                    replacement, = _pdf_page_image_records(index, [
-                        (image["pdf_index"], key, image["source_name"], False, converted),
-                    ])
-                    image.update(replacement)
+                    if drawing_page:
+                        # Treat the proven crop like embedded artwork from here
+                        # on, including repeated placements and diagram tracing.
+                        image, = _pdf_page_image_records(index, [(1, key, key, False, converted)])
+                        extracted_images.append(image)
+                        page_image_keys.append(key)
+                        native_drawings = True
+                    else:
+                        replacement, = _pdf_page_image_records(index, [
+                            (image["pdf_index"], key, image["source_name"], False, converted),
+                        ])
+                        image.update(replacement)
                 if caption is not None or overlays:
                     image["_pdf_consumed"] = (caption, overlays)
                 measured_gaps[key] = gap
@@ -1245,6 +1255,7 @@ def _adapt_pdf_resource(
     extraction_metadata: dict[str, Any] = {
         **metadata,
         **({"pdf_reading_layout": True} if reading_layout else {}),
+        **({"native_pdf_drawings": True} if native_drawings else {}),
         "page_count": len(pages),
         "text_extractor_status": text_extractor_status,
         "extracted_page_count": len({
@@ -2109,6 +2120,7 @@ def adapt_bound_article(
     keep_clipped_pdf_figures: bool = False,
     keep_compact_pdf_figures: bool = False,
     keep_pdf_reading_order: bool = False,
+    keep_native_pdf_drawings: bool = True,
     keep_html_figure_captions: bool = False,
     keep_html_table_captions: bool = False,
     keep_html_media_table_headers: bool = False,
@@ -2351,6 +2363,7 @@ def adapt_bound_article(
                         keep_clipped_pdf_figures=keep_clipped_pdf_figures,
                         keep_compact_pdf_figures=keep_compact_pdf_figures,
                         keep_pdf_reading_order=keep_pdf_reading_order,
+                        keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_single_line_compact_figures=keep_pdf_reading_order,
                         keep_wordless_pdf_figures=keep_pdf_reading_order,
                         skip_blank_pages=keep_pdf_reading_order,
@@ -2417,6 +2430,7 @@ def adapt_bound_article(
                         keep_clipped_pdf_figures=keep_clipped_pdf_figures,
                         keep_compact_pdf_figures=keep_compact_pdf_figures,
                         keep_pdf_reading_order=keep_pdf_reading_order,
+                        keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_html_figure_captions=keep_html_figure_captions,
                         keep_html_table_captions=keep_html_table_captions,
                         keep_html_media_table_headers=keep_html_media_table_headers,
@@ -2507,6 +2521,7 @@ def adapt_bound_article(
             keep_clipped_pdf_figures=keep_clipped_pdf_figures,
             keep_compact_pdf_figures=keep_compact_pdf_figures,
             keep_pdf_reading_order=keep_pdf_reading_order,
+            keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_single_line_compact_figures=keep_pdf_reading_order,
             keep_wordless_pdf_figures=keep_pdf_reading_order,
             skip_blank_pages=keep_pdf_reading_order,
@@ -2536,6 +2551,7 @@ def adapt_bound_pdf_embed(
     keep_wordless_pdf_figures: bool = False,
     keep_typed_pdf_layout: bool = False,
     keep_pdf_reading_order: bool = False,
+    keep_native_pdf_drawings: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2553,6 +2569,7 @@ def adapt_bound_pdf_embed(
         keep_wordless_pdf_figures=keep_wordless_pdf_figures,
         keep_typed_pdf_layout=keep_typed_pdf_layout,
         keep_pdf_reading_order=keep_pdf_reading_order,
+        keep_native_pdf_drawings=keep_native_pdf_drawings,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2564,8 +2581,8 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_pdf_figures_with_margins=False, keep_clipped_pdf_figures=False,
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
-                     keep_typed_pdf_layout=False, keep_pdf_reading_order=False, step_parser=None,
-                     on_native_text=None, fast_png=False):
+                     keep_typed_pdf_layout=False, keep_pdf_reading_order=False, keep_native_pdf_drawings=True,
+                     step_parser=None, on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
             or not resource.payload.startswith(b"%PDF-")):
@@ -2585,6 +2602,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_wordless_pdf_figures=keep_wordless_pdf_figures,
             keep_typed_pdf_layout=keep_typed_pdf_layout,
             keep_pdf_reading_order=keep_pdf_reading_order,
+            keep_native_pdf_drawings=keep_native_pdf_drawings,
             step_parser=step_parser,
             on_native_text=on_native_text,
             fast_png=fast_png,
@@ -2596,6 +2614,8 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
     result = _bound_pdf_blocks(
         artifact, figure_gaps or {}, step_parser=step_parser, keep_pdf_reading_order=keep_pdf_reading_order,
     )
+    if artifact.metadata.get("native_pdf_drawings") is True:
+        result["native_pdf_drawings"] = True
     if artifact.metadata.get("skipped_blank_pages") is True:
         result["skipped_blank_pages"] = True
     if artifact.metadata.get("retained_wordless_pdf_figures") is True:

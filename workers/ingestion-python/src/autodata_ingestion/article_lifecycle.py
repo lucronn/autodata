@@ -19,7 +19,7 @@ from .article_lifecycle_types import (
     HTML_TABLE_CELL_HEADER_LAYOUT,
     HTML_TABLE_LIST_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT, PDF_CLIPPED_FIGURE_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT, PDF_FAST_PNG_ENCODING,
-    PDF_LEGACY_FIGURE_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT, SourceArticleContext,
+    PDF_LEGACY_FIGURE_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT, SourceArticleContext,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
 )
 from .positioned_figure import FIGURE_LABEL_LAYOUT
@@ -128,6 +128,7 @@ def _capture_context(repo,lease):
         previous_pdf_roots = {previous_body} if previous_body is not None else set()
         legacy_blank_pdf_roots = set()
         reading_layout_roots = set()
+        drawing_layout_roots = set()
         compact_layout_roots = set()
         clipped_layout_roots = set()
         margin_layout_roots = set()
@@ -184,6 +185,8 @@ def _capture_context(repo,lease):
             if is_pdf or (resource.get("role") == "body" and digest == previous_body):
                 if resource.get("pdf_reading_layout") == PDF_READING_LAYOUT:
                     reading_layout_roots.add(digest)
+                if resource.get("pdf_native_drawing_layout") == PDF_NATIVE_DRAWING_LAYOUT:
+                    drawing_layout_roots.add(digest)
                 if resource.get("pdf_compact_figure_layout") == PDF_COMPACT_FIGURE_LAYOUT:
                     compact_layout_roots.add(digest)
                 if resource.get("pdf_clipped_figure_layout") == PDF_CLIPPED_FIGURE_LAYOUT:
@@ -205,6 +208,7 @@ def _capture_context(repo,lease):
             ),
             published_legacy_pdf_layout_roots=frozenset(legacy_layout_roots) if previous_has_repeats else frozenset(),
             legacy_published_pdf_reading_roots=frozenset(previous_pdf_roots - reading_layout_roots),
+            legacy_published_pdf_drawing_roots=frozenset(previous_pdf_roots - drawing_layout_roots),
             legacy_published_pdf_compact_roots=frozenset(previous_pdf_roots - compact_layout_roots),
             legacy_published_pdf_clipped_roots=frozenset(previous_pdf_roots - clipped_layout_roots),
             legacy_published_pdf_blank_roots=frozenset(legacy_blank_pdf_roots),
