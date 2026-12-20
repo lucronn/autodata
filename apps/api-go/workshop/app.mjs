@@ -2498,6 +2498,10 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
   for (const event of ["pagehide", "beforeprint"]) window.addEventListener(event, close, { signal });
   document.addEventListener("visibilitychange", close, { signal });
   document.body.append(box);
+  let leaveTimer, resumeHover;
+  const waitForPointer = () => {
+    if (leaveTimer) return new Promise(resolve => { resumeHover = resolve; });
+  };
   if (modal) {
     const dismiss = element("button", "×");
     dismiss.type = "button";
@@ -2539,12 +2543,16 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
       const left = rect.left + (rect.width - box.offsetWidth) / 2;
       box.style.left = Math.max(12, Math.min(left, innerWidth - box.offsetWidth - 12)) + "px";
     }
-    let timer;
-    const stay = () => clearTimeout(timer);
+    const stay = () => {
+      clearTimeout(leaveTimer);
+      leaveTimer = null;
+      resumeHover?.();
+      resumeHover = null;
+    };
     signal.addEventListener("abort", stay);
     for (const node of [link, box]) {
       node.addEventListener("pointerenter", stay, { signal });
-      node.addEventListener("pointerleave", () => { timer = setTimeout(close, 140); }, { signal });
+      node.addEventListener("pointerleave", () => { leaveTimer = setTimeout(close, 140); }, { signal });
     }
     link.addEventListener("blur", event => {
       if (!box.contains(event.relatedTarget)) close();
@@ -2555,7 +2563,7 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
       if (event.key === "Escape") close();
     }, { signal });
   }
-  return { body, signal };
+  return { body, signal, waitForPointer };
 }
 
 function showFigurePreview(link, { figure, img, caption }, g, modal) {
@@ -2655,9 +2663,13 @@ async function decodeLinkedDiagram(drawing, target, number, signal, current) {
 // rechecks the child article, vehicle, placement and current image access.
 const lastLinkedPreview = new WeakMap();
 async function showLinkedFigurePreview(link, target, number, g, modal, navigate, current) {
-  const { body, signal } = createFigurePreview(link, link.textContent, g, modal, navigate);
+  const { body, signal, waitForPointer } = createFigurePreview(link, link.textContent, g, modal, navigate);
   try {
-    if (!modal) await delay(160, signal);
+    if (!modal) {
+      await delay(160, signal);
+      // The pointer may still be crossing the gap to the preview when the delay ends.
+      await waitForPointer();
+    }
     if (signal.aborted || !current()) return;
     let drawing = await readLinkedDiagram(target, number, signal);
     if (signal.aborted || !current()) return;

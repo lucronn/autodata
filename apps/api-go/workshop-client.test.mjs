@@ -8433,6 +8433,34 @@ function linkedPreviewHarness() {
   return Object.assign(h, { open, close: () => dialog.abort(), reads, decodes, response, image, article });
 }
 
+test('crossing a diagram link skips the read unless the pointer reaches the preview or returns', async () => {
+  for (const destination of ['away', 'preview', 'link']) {
+    const h = linkedPreviewHarness();
+    let close;
+    Object.assign(h.context, {
+      innerWidth: 1280, innerHeight: 800, delay: async () => {},
+      setTimeout(callback) { close = callback; return 1; },
+      clearTimeout() { close = null; },
+    });
+    h.context.document.addEventListener = () => {};
+    const link = new ArticleMediaNode('a');
+    link.closest = () => null;
+    link.getBoundingClientRect = () => ({ top: 220, bottom: 250, right: 220, left: 120, width: 100 });
+    const opening = h.context.showLinkedFigurePreview(link, routeArticle, '1', h.g, false, () => {}, h.g.current);
+    const box = h.context.document.body.children.at(-1);
+    link.dispatch('pointerleave');
+    await new Promise(setImmediate);
+    assert.equal(h.reads.length, 0);
+    if (destination === 'away') close();
+    else (destination === 'preview' ? box : link).dispatch('pointerenter');
+    await opening;
+    assert.equal(h.reads.length, destination === 'away' ? 0 : 1);
+    assert.equal(h.decodes.length, h.reads.length);
+    assert.equal(close, null);
+    h.navigation.clear();
+  }
+});
+
 test('reopening a diagram revalidates access and reuses only the same placed image and revision', async () => {
   const h = linkedPreviewHarness();
   const [first] = (await h.open()).children;
