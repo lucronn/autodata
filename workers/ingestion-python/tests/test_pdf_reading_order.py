@@ -13,7 +13,9 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 from autodata_ingestion import source_adapters
-from autodata_ingestion.article_lifecycle_types import PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT
+from autodata_ingestion.article_lifecycle_types import (
+    PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT,
+)
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
 from autodata_ingestion.procedure_normalize import normalize_procedure_article
@@ -85,13 +87,7 @@ def _native_captioned(pdf):
 requires_rendering = pytest.mark.skipif(not which("pdftoppm"), reason="requires Poppler rendering")
 
 
-@requires_layout
-@pytest.mark.parametrize("container", ["direct", "linked", "wrapped"])
-@pytest.mark.parametrize("artwork", [_captioned, pytest.param(_native_captioned, marks=requires_rendering)])
-def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capture_fixture, container, artwork):
-    from autodata_ingestion.procedure_rewrite_auto import render_auto, validate_auto
-
-    data = _create_pdf(artwork)
+def _provide_pdf(capture_fixture, container, data):
     provider = "banktwo" if container == "linked" else "bankone"
     context = capture_fixture.context(provider)
     root = data
@@ -108,6 +104,16 @@ def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capt
     else:
         capture_fixture.body(provider, data, "application/pdf", kind="binary")
     options = dict(registry=capture_fixture.registry, object_store=capture_fixture.objects, **WORKSHOP_CAPTURE_OPTIONS)
+    return context, root, options
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "linked", "wrapped"])
+@pytest.mark.parametrize("artwork", [_captioned, pytest.param(_native_captioned, marks=requires_rendering)])
+def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capture_fixture, container, artwork):
+    from autodata_ingestion.procedure_rewrite_auto import render_auto, validate_auto
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(artwork))
     captured = capture_source_article(context, **options)
     digest = sha256(root).hexdigest()
     parent, = [entry for entry in captured.resource_manifest if entry.get("sha256") == digest]
@@ -222,6 +228,107 @@ def test_native_drawing_above_caption_keeps_the_exact_reference_and_renders_a_ve
             assert image.getpixel(((x - 161) * 3, (660 - y) * 3)) == (0, 0, 0)
     trace = render_diagram(raster)
     assert trace and (trace.kind, trace.width, trace.height) == ("trace", 864, 522)
+
+
+def _pump_wiring(pdf, case="connected"):
+    pdf.drawString(72, 710, "Check the pump harness routing in Figure 7.")
+    pdf.setLineWidth(2)
+    pdf.rect(108, 490, 96, 150)
+    pdf.rect(408, 495 if case == "offset" else 490, 96, 150)
+    rows = [(610, "red"), (565, "blue"), (520, "black")]
+    if case == "single":
+        rows = rows[:1]
+    for y, color in rows:
+        pdf.setStrokeColor(color)
+        pdf.circle(183, y, 8)
+        if case != "missing-pin" or y != 565:
+            pdf.circle(429, y, 8)
+        if y == 565:
+            if case == "disconnected":
+                continue
+            if case == "dashed":
+                pdf.setDash([3, 4])
+            if case == "invisible":
+                pdf.setStrokeColor("white")
+        right = 415 if case == "gap" and y == 565 else 421
+        pdf.line(191, y, right, y + 8 if case == "sloped" else y)
+    pdf.setStrokeColor("black")
+    if case == "extra-art":
+        pdf.line(72, 458, 540, 458)
+    pdf.drawCentredString(306, 472, "Figure 7: Pump harness wiring")
+    pdf.drawString(72, 410, "Connect both plugs.")
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_wiring_between_separate_housings_preserves_text_and_conductors(capture_fixture, container):
+    from autodata_ingestion.diagram_render import render_diagram
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(_pump_wiring))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_wiring_roots=frozenset({digest}))
+    legacy = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    assert current.source_body == legacy.source_body and not legacy.source_images
+    assert current.source_body.count("Figure 7: Pump harness wiring") == 1
+    parent, = [r for r in current.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_native_drawing_layout"] == PDF_WIRING_DRAWING_LAYOUT
+    assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+    first, figure, last = current.source_document["blocks"]
+    assert first["text"] == "Check the pump harness routing in Figure 7."
+    assert figure["type"] == "image" and figure["caption"] == "Figure 7: Pump harness wiring"
+    assert last["text"] == "Connect both plugs."
+    raster, mime = capture_fixture.objects.data[figure["storage_key"]]
+    assert mime == "image/png"
+    with Image.open(BytesIO(raster)) as image:
+        assert image.size == (1212, 474)
+        for y, color in ((610, (255, 0, 0)), (565, (0, 0, 255)), (520, (0, 0, 0))):
+            row = (644 - y) * 3
+            # Check each pixel from one terminal to the other, even where
+            # the conductor crosses the outlines of the housings.
+            assert all(image.getpixel((x, row)) == color for x in range(261, 952))
+            assert image.getpixel((213, row)) == image.getpixel((999, row)) == color
+    trace = render_diagram(raster)
+    assert trace and (trace.kind, trace.width, trace.height) == ("trace", 1212, 474)
+
+
+@requires_layout
+@requires_rendering
+def test_mixed_pdf_keeps_published_single_frame_drawings_on_v1(capture_fixture):
+    def draw(pdf):
+        _native_captioned(pdf)
+        pdf.showPage()
+        _pump_wiring(pdf)
+
+    context, root, options = _provide_pdf(capture_fixture, "direct", _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_wiring_roots=frozenset({digest}))
+    before = capture_source_article(pinned, **options)
+    after = capture_source_article(context, **options)
+    assert before.resource_manifest[0]["pdf_native_drawing_layout"] == PDF_NATIVE_DRAWING_LAYOUT
+    assert after.resource_manifest[0]["pdf_native_drawing_layout"] == PDF_WIRING_DRAWING_LAYOUT
+    assert before.source_body == after.source_body
+    assert before.source_document["blocks"][:3] == after.source_document["blocks"][:3]
+    assert [b["type"] for b in before.source_document["blocks"][3:]] == ["paragraph"] * 3
+    assert [b["type"] for b in after.source_document["blocks"][3:]] == ["paragraph", "image", "paragraph"]
+    assert capture_source_article(pinned, **options).source_fingerprint == before.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("case", [
+    "single", "offset", "missing-pin", "disconnected", "gap", "sloped", "dashed", "invisible", "extra-art",
+])
+def test_ambiguous_wiring_keeps_the_caption_as_text(monkeypatch, case):
+    def reject(*_):
+        pytest.fail("unproven connections reached the renderer")
+
+    monkeypatch.setattr("autodata_ingestion.pdf_figure_order._render_labelled_crop", reject)
+    result = _read(_create_pdf(lambda pdf: _pump_wiring(pdf, case)))
+    assert [block["text"] for block in result["blocks"]] == [
+        "Check the pump harness routing in Figure 7.", "Figure 7: Pump harness wiring", "Connect both plugs.",
+    ]
 
 
 @requires_layout

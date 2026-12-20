@@ -309,6 +309,53 @@ def native_pdf_paragraph_continuations(layout, segments, *, join_instructions=Fa
     return sorted(continuations)
 
 
+NATIVE_WIRING_KEY = "native-wiring"
+
+
+def _wiring_stroke(commands, points, box):
+    if commands == [b"re"]:
+        return "housing"
+    if commands == [b"m", b"l"] and box[1] == box[3]:
+        return "wire"
+    # Four cubic arcs must close at the same cardinal points touched by
+    # the conductors. A curve's control box alone cannot prove a contact.
+    if commands != [b"m", b"c", b"c", b"c", b"c"] or points[0] != points[-1]:
+        return None
+    x0, y0, x1, y1 = box
+    x, y = (x0 + x1) / 2, (y0 + y1) / 2
+    if x0 < x1 and y0 < y1 and set(points[::3]) == {(x0, y), (x1, y), (x, y0), (x, y1)}:
+        return "terminal"
+    return None
+
+
+def _wired_housings(paths, kinds):
+    """Prove every painted path belongs to a pair of aligned connectors."""
+    if None in kinds or kinds.count("housing") != 2 or not 2 <= kinds.count("wire") <= 32:
+        return False
+    frames = sorted(box for box, kind in zip(paths, kinds) if kind == "housing")
+    left, right = frames
+    if (left[2] >= right[0] or left[1] != right[1] or left[3] != right[3]
+            or any(min(x1 - x0, y1 - y0) < 64 for x0, y0, x1, y1 in frames)):
+        return False
+    terminals = [box for box, kind in zip(paths, kinds) if kind == "terminal"]
+    wires = sorted((box for box, kind in zip(paths, kinds) if kind == "wire"), key=lambda box: box[1])
+    if len(terminals) != len(wires) * 2:
+        return False
+
+    def pins_in(frame):
+        return sorted((box for box in terminals if _contains_figure(frame, box)), key=lambda box: box[1])
+
+    left_pins, right_pins = pins_in(left), pins_in(right)
+    for pins in (left_pins, right_pins):
+        if len(pins) != len(wires) or any(a[3] >= b[1] for a, b in zip(pins, pins[1:])):
+            return False
+    for start, end, wire in zip(left_pins, right_pins, wires):
+        row = (start[1] + start[3]) / 2
+        if row != (end[1] + end[3]) / 2 or wire != (start[2], row, end[0], row):
+            return False
+    return True
+
+
 def _native_drawing(page, media):
     """Recognize one isolated drawing on a page without bitmap objects.
 
@@ -321,11 +368,18 @@ def _native_drawing(page, media):
         return {}
     paths = []
     points = []
+    commands = []
+    kinds = []
+    solid_strokes = True
     curved = False
     curves = 0
 
     def visit(op, args, matrix, _text_matrix):
-        nonlocal curved, curves
+        nonlocal curved, curves, solid_strokes
+        # Limit the pair fallback to solid, visible gray or RGB strokes.
+        if (op in {b"CS", b"SC", b"K"} or (op == b"d" and args[0])
+                or (op in {b"G", b"RG"} and min(map(float, args)) > 0.95)):
+            solid_strokes = False
         if op in _AMBIGUOUS_OPERATORS or op in {b"Do", b"sh", b"scn", b"SCN"}:
             raise ValueError("unsupported native PDF artwork")
         if op in _PATH_BUILDERS and op != b"h":
@@ -337,6 +391,7 @@ def _native_drawing(page, media):
                 coords[2] += coords[0]
                 coords[3] += coords[1]
             points.extend((sx * x + tx, sy * y + ty) for x, y in zip(coords[::2], coords[1::2]))
+            commands.append(op)
             curved |= op in {b"c", b"v", b"y"}
         elif op in _PATH_PAINTS or op == b"n":
             if points and op != b"n":
@@ -345,6 +400,8 @@ def _native_drawing(page, media):
                 xs, ys = zip(*points)
                 paths.append((min(xs), min(ys), max(xs), max(ys)))
                 curves += int(curved)
+                kinds.append(_wiring_stroke(commands, points, paths[-1]) if op == b"S" else None)
+            commands.clear()
             points.clear()
             curved = False
 
@@ -353,16 +410,20 @@ def _native_drawing(page, media):
         return {}
     frame = max(paths, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
     left, bottom, right, top = frame
-    if (min(right - left, top - bottom) < 64
-            or any(x1 < left or x0 > right or y1 < bottom or y0 > top for x0, y0, x1, y1 in paths)):
+    if min(right - left, top - bottom) < 64:
         return {}
+    key = "native-drawing"
+    if any(x1 < left or x0 > right or y1 < bottom or y0 > top for x0, y0, x1, y1 in paths):
+        if not solid_strokes or not _wired_housings(paths, kinds):
+            return {}
+        key = NATIVE_WIRING_KEY
     # Leave room for stroke widths on every edge.
     x0, y0, x1, y1 = zip(*paths)
     left, bottom, right, top = _rectangle((min(x0) - 4, min(y0) - 4, max(x1) + 4, max(y1) + 4))
     height = media[3]
     if not _contains_figure(media, (left, bottom, right, top)):
         return {}
-    return {"native-drawing": (left, height - top, right, height - bottom)}
+    return {key: (left, height - top, right, height - bottom)}
 
 
 def _complete_drawing_crop(png):
@@ -460,7 +521,7 @@ def _render_labelled_crop(payload, page_number, box):
 _PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+\d{1,5}[a-z]?(?:[.:](?:\s+.{1,150})?)?", re.I)
 
 
-def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_number):
+def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True):
     """Map measured diagrams to paragraph gaps, including same-row pairs."""
     if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
         return {}
@@ -469,7 +530,7 @@ def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_n
         return {}
     try:
         figures = _drawn_figures(page, layout, keys)
-        if not figures:
+        if not figures or (native and not keep_pdf_wiring and NATIVE_WIRING_KEY in figures):
             return {}
         lines = [(_layout_line_text(line), _rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax")))
                  for line in layout.findall(".//{*}line")]

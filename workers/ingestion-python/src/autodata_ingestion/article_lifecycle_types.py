@@ -64,6 +64,7 @@ PDF_FAST_PNG_ENCODING = "png-level-3-v1"
 PDF_LEGACY_FIGURE_LAYOUT = "legacy-pdf-figures-v1"
 PDF_READING_LAYOUT = "pdf-reading-order-v1"
 PDF_NATIVE_DRAWING_LAYOUT = "pdf-native-drawing-v1"
+PDF_WIRING_DRAWING_LAYOUT = "pdf-native-drawing-v2"
 PDF_REPEAT_MARGIN_LAYOUT = "repeated-pdf-margins-v1"
 PDF_SINGLE_LINE_FIGURE_LAYOUT = "single-line-pdf-figure-v1"
 PDF_WORDLESS_FIGURE_LAYOUT = "wordless-pdf-figure-v1"
@@ -231,6 +232,7 @@ class SourceArticleContext:
     legacy_published_html_table_list_body: str | None = None
     legacy_published_pdf_reading_roots: frozenset[str] = frozenset()
     legacy_published_pdf_drawing_roots: frozenset[str] = frozenset()
+    legacy_published_pdf_wiring_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
