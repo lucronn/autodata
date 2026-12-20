@@ -11,7 +11,7 @@ provider scope, and spent reservations are preserved.
 
 The continuous worker and the exact-job CLI use OpenAI `gpt-6.1-terra`
 with JSON output, storage disabled, a 32,768-token completion limit and a
-60-second timeout. Set `OPENAI_API_KEY` in the root-only
+120-second socket timeout per request. Set `OPENAI_API_KEY` in the root-only
 `/etc/autodata/new-article-runtime.env` and restart
 `autodata-new-article-worker.service` after a key change.
 Without the key, continuous capture keeps source articles readable and parks
@@ -19,6 +19,12 @@ editable prose until the worker has credentials. OpenAI access and quota
 refusals pause both suppliers' rewrite requests for up to one hour.
 A later model response clears the pause. The worker records the provider and
 model for each attempt and verifies that evidence during publication.
+
+The worker renews the 90-second job lease every 10 seconds during model calls.
+On shutdown it stops admitting jobs and lets a correction finish both rounds.
+The service allows Docker 270 seconds for those requests and publication, with
+a 280-second systemd stop limit. A timeout after dispatch leaves the attempt
+consumed because delivery is uncertain.
 
 ## Re-author an unpublished retained article
 

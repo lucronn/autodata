@@ -111,11 +111,20 @@ def test_fsync_failure_after_reservation_cannot_dispatch_and_consumes_quota(stat
 
 
 def test_both_article_worker_entrypoints_use_terra(monkeypatch):
+    from unittest.mock import Mock
+
+    from autodata_ingestion.openai_terra import OpenAITransportError
     from autodata_ingestion.procedure_rewrite import configured_rewrite_client
 
     monkeypatch.setattr(os, 'environ', {'OPENAI_API_KEY': 'fixture', 'INCEPTION_API_KEY': 'legacy'})
     for model in (worker.configured_model(), configured_rewrite_client()):
         assert (model.provider, model._model) == ('openai', 'gpt-6.1-terra')
+        transport = Mock(side_effect=TimeoutError)
+        monkeypatch.setattr(model, '_transport', transport)
+        with pytest.raises(OpenAITransportError, match='OPENAI_TIMEOUT'):
+            model.complete_json('Rewrite a long procedure.')
+        transport.assert_called_once()
+        assert transport.call_args.kwargs['timeout'] == 120
 
 
 @pytest.mark.parametrize('env', [{}, {'OPENAI_API_KEY': '  '},
@@ -426,9 +435,20 @@ def test_continuous_waits_for_notifications_and_falls_back_if_listener_fails(
 
 def test_continuous_preview_unit_is_inert_and_throttled():
     unit=(Path(__file__).parents[3]/'infra/deploy/preview/autodata-new-article-worker.service').read_text()
-    for text in ['--continuous','Restart=on-failure','RestartSec=5','StartLimitIntervalSec=60','StartLimitBurst=3','WantedBy=multi-user.target','TimeoutStopSec=80','--read-only','--cap-drop ALL','--security-opt no-new-privileges','StateDirectoryMode=0700']:
+    for text in ['--continuous','Restart=on-failure','RestartSec=5','StartLimitIntervalSec=60','StartLimitBurst=3','WantedBy=multi-user.target','--read-only','--cap-drop ALL','--security-opt no-new-privileges','StateDirectoryMode=0700']:
         assert text in unit
     assert 'ExecStartPre=' not in unit and '--initialize' not in unit and '--enable' not in unit
+
+
+def test_continuous_shutdown_allows_both_correction_rounds_and_publication():
+    from autodata_ingestion.procedure_rewrite import REWRITE_TIMEOUT_SECONDS
+    from autodata_ingestion.procedure_rewrite_sentence_correction import MAX_SENTENCE_CORRECTION_CALLS
+
+    unit = (Path(__file__).parents[3] / 'infra/deploy/preview/autodata-new-article-worker.service').read_text()
+    grace = MAX_SENTENCE_CORRECTION_CALLS * REWRITE_TIMEOUT_SECONDS + 30
+    assert f'--stop-timeout {grace} ' in unit
+    assert f'docker stop --time {grace} autodata-new-article-worker' in unit
+    assert f'TimeoutStopSec={grace + 10}\n' in unit
 
 
 def test_continuous_parked_model_gets_only_the_retained_reader(continuous_state, monkeypatch):

@@ -11,6 +11,7 @@ from typing import Any, Mapping
 from .openai_terra import OPENAI_MODEL, OpenAITerraClient
 
 
+REWRITE_TIMEOUT_SECONDS = 120
 REWRITE_STATUS_PENDING = "pending"
 REWRITE_STATUS_REWRITTEN = "rewritten"
 REWRITE_STATUS_SKIPPED = "skipped"
@@ -99,7 +100,7 @@ def rewrite_procedure_article(
 def configured_rewrite_client():
     if not os.getenv("OPENAI_API_KEY", "").strip():
         return None
-    return OpenAITerraClient.from_environment()
+    return OpenAITerraClient.from_environment(timeout_seconds=REWRITE_TIMEOUT_SECONDS)
 
 
 def rewrite_provider(model: str) -> str:

@@ -109,14 +109,20 @@ class OpenAITerraClient:
     _model = OPENAI_MODEL
     _endpoint = "https://api.openai.com/v1/chat/completions"
 
-    def __init__(self, *, api_key: str, transport: JsonTransport = urlopen) -> None:
+    def __init__(
+        self, *, api_key: str, transport: JsonTransport = urlopen,
+        timeout_seconds: float = OPENAI_API_TIMEOUT_SECONDS,
+    ) -> None:
         self._api_key = api_key.strip()
         if not self._api_key or not self._api_key.isascii() or not self._api_key.isprintable():
             raise ValueError("OPENAI_API_KEY is required")
         self._transport = transport
+        self._timeout_seconds = timeout_seconds
 
     @classmethod
-    def from_environment(cls, *, transport: JsonTransport = urlopen) -> OpenAITerraClient:
+    def from_environment(
+        cls, *, transport: JsonTransport = urlopen, timeout_seconds: float = OPENAI_API_TIMEOUT_SECONDS,
+    ) -> OpenAITerraClient:
         api_key = os.getenv("OPENAI_API_KEY", "")
         fixture_url = os.getenv("AUTODATA_TEST_OPENAI_URL", "")
         if os.getenv("AUTODATA_LIFECYCLE_TEST") == "1":
@@ -125,12 +131,12 @@ class OpenAITerraClient:
                 raise ValueError("invalid OpenAI lifecycle fixture configuration")
             if transport is urlopen:
                 transport = build_opener(ProxyHandler({}), _NoRedirects()).open
-            client = cls(api_key=api_key, transport=transport)
+            client = cls(api_key=api_key, transport=transport, timeout_seconds=timeout_seconds)
             client._endpoint = fixture_url + "/chat/completions"
             return client
         if fixture_url or api_key.strip() == "fixture-model":
             raise ValueError("OpenAI fixture requires AUTODATA_LIFECYCLE_TEST=1")
-        return cls(api_key=api_key, transport=transport)
+        return cls(api_key=api_key, transport=transport, timeout_seconds=timeout_seconds)
 
     def complete_json(self, prompt: str) -> dict[str, Any]:
         if not prompt.strip() or len(prompt.encode()) > 200 * 1024:
@@ -156,7 +162,7 @@ class OpenAITerraClient:
         diagnostics: dict[str, Any] = {"max_output_tokens": OPENAI_MAX_TOKENS}
         failure = None
         try:
-            with self._transport(request, timeout=OPENAI_API_TIMEOUT_SECONDS) as response:
+            with self._transport(request, timeout=self._timeout_seconds) as response:
                 diagnostics["http_status"] = getattr(response, "status", None)
                 raw = response.read(_WIRE_LIMIT + 1)
         except (OSError, HTTPException) as error:
