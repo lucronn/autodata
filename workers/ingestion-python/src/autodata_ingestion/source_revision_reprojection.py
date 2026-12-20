@@ -225,7 +225,7 @@ def _apply_source_only(cur, article, captured, checkpoint):
 
 def apply_media_reprojection(repo, canonical_article_id, expected_source_revision_id, *, object_store,
                              expected_observation_id, expected_fingerprint, expected_body_sha256,
-                             expected_document_sha256, actor, reason, positioned_labels=False):
+                             expected_document_sha256, actor, reason, positioned_labels=False, bulletin_pages=False):
     """Replay again and install a verified media correction on a source-only article."""
     from .source_media_replay import (
         load_media_replay_binding, media_replay_document_hash,
@@ -234,7 +234,12 @@ def apply_media_reprojection(repo, canonical_article_id, expected_source_revisio
 
     _validate_actor_reason(actor, reason)
     preview, validate = preview_media_replay, validate_media_replay_result
-    if positioned_labels:
+    if bulletin_pages and positioned_labels:
+        raise ValueError("SOURCE_MEDIA_REPLAY_UNSUPPORTED")
+    if bulletin_pages:
+        from .bulletin_page_replay import preview_bulletin_page_replay, validate_bulletin_page_replay
+        preview, validate = preview_bulletin_page_replay, validate_bulletin_page_replay
+    elif positioned_labels:
         from .positioned_figure_replay import preview_positioned_figure_replay, validate_positioned_figure_replay
         preview, validate = preview_positioned_figure_replay, validate_positioned_figure_replay
     binding, captured = preview(repo, expected_source_revision_id, object_store=object_store)
@@ -254,6 +259,7 @@ def apply_media_reprojection(repo, canonical_article_id, expected_source_revisio
         "expected_body_sha256": expected_body_sha256,
         "projection_document_hash": expected_document_sha256,
         **({"positioned_figure_reprojection": True} if positioned_labels else {}),
+        **({"bulletin_page_reprojection": True, "image_only_source": True} if bulletin_pages else {}),
     }
     with repo.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
         article = cur.execute(
@@ -286,7 +292,7 @@ def apply_media_reprojection(repo, canonical_article_id, expected_source_revisio
                     "job_id": str(current["source_fetch_job_id"])}
         if article["current_source_revision_id"] != expected_source_revision_id:
             raise ValueError("SOURCE_REPLAY_CURRENT_SOURCE_CHANGED")
-        if positioned_labels:
+        if positioned_labels or bulletin_pages:
             from .source_job_persistence import source_bound_rewrite_source_allowed
             predecessor = (locked_binding.source_observation_id, article["current_job_id"], article["request_generation"])
             if not source_bound_rewrite_source_allowed(
@@ -294,7 +300,8 @@ def apply_media_reprojection(repo, canonical_article_id, expected_source_revisio
                 require_current_observation_scope=True,
             ):
                 raise ValueError("SOURCE_MEDIA_REPLAY_SOURCE_UNAVAILABLE")
-            _verify_projection_conflict(cur, canonical_article_id, captured, error="SOURCE_FIGURE_LABEL_PROJECTION_CONFLICT")
+            conflict = "SOURCE_BULLETIN_PAGE_CONFLICT" if bulletin_pages else "SOURCE_FIGURE_LABEL_PROJECTION_CONFLICT"
+            _verify_projection_conflict(cur, canonical_article_id, captured, error=conflict)
         _require_no_active_normal_job(cur, canonical_article_id)
         return _apply_source_only(cur, article, captured, checkpoint)
 

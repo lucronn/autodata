@@ -652,6 +652,8 @@ def _capture_retained_layout(binding, objects, remaining, **options):
                 row["derivation_version"] = saved["derivation_version"]
     document = _remap_snapshot_references(parsed.source_document, snapshots)
     body, steps, images = project_document(document)
+    if parsed.image_only:
+        body = parsed.source_body
     return replace(
         parsed, captured_at=binding.captured_at, body_source_snapshot_id=binding.body_source_snapshot_id,
         source_fingerprint=_replay_fingerprint(binding.context, manifest, provenance[0].get("asset_bindings")),

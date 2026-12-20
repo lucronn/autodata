@@ -57,6 +57,7 @@ from .article_lifecycle_types import (
     digest_json,
 )
 from .banktwo_authored_article_links import diagram_index_paths, preserve_guid_index
+from .banktwo_bulletin_pages import BULLETIN_PAGES_LAYOUT, bulletin_page_refs, verified_bulletin_pages
 from .banktwo_service_schedule import banktwo_service_schedule
 from .figure_references import bankone_figure_labels
 from .source_adapters import adapt_bound_article, adapt_bound_pdf_embed
@@ -538,6 +539,7 @@ WORKSHOP_CAPTURE_OPTIONS = {
     "keep_mixed_html_pdf_embeds": True,
     "keep_bound_html_images": True,
     "keep_positioned_figure_labels": True,
+    "keep_bulletin_pages": True,
 }
 
 
@@ -576,6 +578,7 @@ def capture_source_article(
     keep_mixed_html_pdf_embeds=False,
     keep_bound_html_images=False,
     keep_positioned_figure_labels=False,
+    keep_bulletin_pages=False,
     on_body_preview=None,
     on_linked_preview=None,
 ):
@@ -974,7 +977,10 @@ def capture_source_article(
                     on_body_preview(body_resource, native_preview)
         article = body_parse.result(timeout=remaining())
         typed_pdf_body_ref = article.get("typed_pdf_body_ref")
-        if recover_legacy_bankone_svg:
+        bulletin_pages = ()
+        if keep_bulletin_pages and provider == "banktwo":
+            bulletin_pages = bulletin_page_refs(body_payload, context.descriptor, article["blocks"])
+        if recover_legacy_bankone_svg or bulletin_pages:
             on_linked_preview = None
         elif on_body_preview is not None or on_linked_preview is not None:
             body_preview = build_preview(article)
@@ -1395,6 +1401,15 @@ def capture_source_article(
         recovered_svg_digests = _recovered_bankone_svg_digests(
             blocks, prior_svg_refs, bindings, resources, localized,
         )
+
+    if bulletin_pages and not failures and verified_bulletin_pages(bulletin_pages, localized, raster_dimensions, cache):
+        # Only the last block is the hidden search layer. Keep the scan order from the markup.
+        blocks.pop()
+        for number, page in enumerate(blocks, 1):
+            page["alt"] = page["caption"] = f"Page {number} of {len(blocks)}"
+        new_structure = True
+        for record in (resources[0], provenance[0], manifest[0]):
+            record["banktwo_bulletin_pages"] = BULLETIN_PAGES_LAYOUT
 
     # Embedded figures are derived only from verified bytes and never fetched by URL.
     evidence_sources = {

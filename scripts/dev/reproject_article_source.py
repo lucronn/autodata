@@ -33,6 +33,8 @@ def main(argv=None, *, repo=None, object_store=None):
     parser.add_argument("--source-revision-id", type=UUID, required=True)
     replays = parser.add_mutually_exclusive_group()
     replays.add_argument("--retained-media", action="store_true", help="Replay retained article figures")
+    replays.add_argument("--retained-bulletin-pages", action="store_true",
+                         help="Restore a scanned bulletin without its hidden duplicate search text")
     replays.add_argument("--retained-table-spans", action="store_true", help="Restore authored spans in retained HTML tables")
     replays.add_argument("--retained-table-geometry", action="store_true",
                          help="Restore authored headers and spans in retained HTML tables")
@@ -51,8 +53,8 @@ def main(argv=None, *, repo=None, object_store=None):
     args = parser.parse_args(argv)
     if args.apply and not all((args.actor, args.reason, args.expected_fingerprint, args.expected_body_sha256)):
         parser.error("--apply requires --actor, --reason, --expected-fingerprint and --expected-body-sha256")
-    if (args.apply and (args.retained_media or args.retained_table_spans or args.retained_table_geometry
-                        or args.svg_archive is not None)
+    if (args.apply and (args.retained_media or args.retained_bulletin_pages or args.retained_table_spans
+                        or args.retained_table_geometry or args.svg_archive is not None)
             and not (args.expected_observation_id and args.expected_document_sha256)):
         parser.error("retained repair requires --expected-observation-id and --expected-document-sha256 on apply")
     if (args.apply and args.svg_archive is not None
@@ -65,7 +67,7 @@ def main(argv=None, *, repo=None, object_store=None):
     if args.retained_table_spans or args.retained_table_geometry:
         print(json.dumps(replay_retained_table(args, repo, object_store), sort_keys=True))
         return 0
-    if args.retained_media:
+    if args.retained_media or args.retained_bulletin_pages:
         result = replay_media(args, repo, object_store)
         print(json.dumps(result, sort_keys=True))
         return 0
@@ -93,6 +95,10 @@ def replay_media(args, repo, object_store):
     from autodata_ingestion.source_revision_reprojection import apply_media_reprojection
 
     result = {"article_id": str(args.article_id), "original_source_revision_id": str(args.source_revision_id)}
+    preview = preview_media_replay
+    if args.retained_bulletin_pages:
+        from autodata_ingestion.bulletin_page_replay import preview_bulletin_page_replay
+        preview = preview_bulletin_page_replay
     if args.apply:
         result.update(apply_media_reprojection(
             repo, args.article_id, args.source_revision_id, object_store=object_store,
@@ -100,11 +106,11 @@ def replay_media(args, repo, object_store):
             expected_fingerprint=args.expected_fingerprint,
             expected_body_sha256=args.expected_body_sha256,
             expected_document_sha256=args.expected_document_sha256,
-            actor=args.actor, reason=args.reason,
+            actor=args.actor, reason=args.reason, bulletin_pages=args.retained_bulletin_pages,
         ))
         return result
 
-    binding, captured = preview_media_replay(repo, args.source_revision_id, object_store=object_store)
+    binding, captured = preview(repo, args.source_revision_id, object_store=object_store)
     if binding.canonical_article_id != args.article_id:
         raise ValueError("SOURCE_REPLAY_ARTICLE_MISMATCH")
     return {
