@@ -4816,6 +4816,14 @@ function articleNavigationSession() {
   }
   return articleIndexHistorySession;
 }
+function referenceTables(link) {
+  const tables = [];
+  const content = $("article-content");
+  for (let node = link.parentNode; node && node !== content; node = node.parentNode) {
+    if (node.matches(".table-scroll")) tables.push(node);
+  }
+  return tables;
+}
 function rememberArticlePosition(articleID, link = null) {
   if (!uuid(articleID)) return;
   const positions = articleNavigationSession()?.positions;
@@ -4826,7 +4834,7 @@ function rememberArticlePosition(articleID, link = null) {
     const index = Array.from(links).indexOf(link);
     if (index < 0) return;
     position.reference = { index, target: link.dataset.articleTarget, revision: renderedRevision,
-      top: link.getBoundingClientRect().top };
+      top: link.getBoundingClientRect().top, tableOffsets: referenceTables(link).map(table => table.scrollLeft) };
   }
   const key = crypto.randomUUID();
   if (positions.size >= 32) positions.delete(positions.keys().next().value);
@@ -4851,6 +4859,14 @@ function restoreArticleReference(id) {
     link.focus({ preventScroll: true });
   } finally {
     restoringArticleLink = null;
+  }
+  // Restore inner tables first. A resize can leave the link clipped at its old offset.
+  for (const [index, table] of referenceTables(link).entries()) {
+    table.scrollLeft = ref.tableOffsets[index] ?? 0;
+    const bounds = table.getBoundingClientRect();
+    const { left, right } = link.getBoundingClientRect();
+    if (left < bounds.left + 8 || right > bounds.right - 8)
+      table.scrollLeft += (left + right - bounds.left - bounds.right) / 2;
   }
   const rect = link.getBoundingClientRect();
   if (ref.top > 0 && ref.top + rect.height <= window.innerHeight)
