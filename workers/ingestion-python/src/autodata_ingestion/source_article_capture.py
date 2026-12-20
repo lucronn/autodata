@@ -51,6 +51,7 @@ from .article_lifecycle_types import (
     PDF_READING_LAYOUT,
     PDF_CAPTION_PAIR_LAYOUT,
     PDF_CAPTION_ROW_LAYOUT,
+    PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_REPEAT_MARGIN_LAYOUT,
     PDF_SINGLE_LINE_FIGURE_LAYOUT,
     PDF_WIRING_DRAWING_LAYOUT,
@@ -506,6 +507,8 @@ def _source_body_preview(
 
 
 def _caption_layout(document):
+    if document.get("pdf_wrapped_captions") is True:
+        return PDF_WRAPPED_CAPTION_LAYOUT
     if document.get("pdf_caption_rows") is True:
         return PDF_CAPTION_ROW_LAYOUT
     if document.get("pdf_caption_pairs") is True:
@@ -805,6 +808,9 @@ def capture_source_article(
                         keep_wordless_pdf_figures=keep_wordless_linked_pdf_figures,
                         keep_typed_pdf_layout=ref == typed_pdf_body_ref,
                         keep_pdf_reading_order=retain_pdf_reading_order(payload.content_sha256),
+                        keep_wrapped_captions=(
+                            payload.content_sha256 not in context.legacy_published_pdf_wrapped_caption_roots
+                        ),
                         keep_caption_rows=(
                             payload.content_sha256 not in context.legacy_published_pdf_caption_row_roots
                         ),
@@ -958,6 +964,7 @@ def capture_source_article(
             keep_marked_labels=body_digest not in context.legacy_published_pdf_marked_label_roots,
             keep_caption_pairs=body_digest not in context.legacy_published_pdf_caption_pair_roots,
             keep_caption_rows=body_digest not in context.legacy_published_pdf_caption_row_roots,
+            keep_wrapped_captions=body_digest not in context.legacy_published_pdf_wrapped_caption_roots,
             keep_html_table_captions=(
                 keep_html_table_captions and body.body["sha256"] != context.legacy_published_html_table_caption_body
             ),

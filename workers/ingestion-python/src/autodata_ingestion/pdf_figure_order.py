@@ -636,7 +636,7 @@ _PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+(\d{1,5}[a-z]?)(?:[.:](?:\s+.{1
 
 class _FigureSlot(NamedTuple):
     gap: int
-    caption: int | None
+    caption_lines: tuple[int, ...]
     overlays: tuple[int, ...]
     crop: bytes | None
     marked_labels: bool = False
@@ -656,15 +656,46 @@ def _visual_rows(items):
     return rows
 
 
-def _paired_captions(lines, source, segments, figures):
+_CAPTION_INSTRUCTION = re.compile(
+    r"^(?:do|don't|never|always|avoid|keep|ensure|make sure|remove|replace|take|lift|inspect|check|"
+    r"connect|reconnect|disconnect|attach|detach|install|fit|seat|tighten|loosen|open|close|turn|"
+    r"switch|start|stop|use|apply|verify|refer|see)\b", re.I,
+)
+
+
+def _wrapped_caption_lines(layout):
+    """Accept a close, centered continuation in the same two-line text block."""
+    wraps = {}
+    for block in layout.findall(".//{*}block"):
+        lines = block.findall("{*}line")
+        if len(lines) != 2:
+            continue
+        first, second = map(_layout_line_text, lines)
+        if (not _PRINTED_CAPTION.fullmatch(first) or not _PRINTED_CAPTION.fullmatch(first + " " + second)
+                or first.endswith((".", "!", "?")) or not second[:1].islower()
+                or _STRUCTURED_LINE.match(second) or _CAPTION_INSTRUCTION.match(second)
+                or second.endswith((".", "!", "?"))):
+            continue
+        head, tail = [_rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax"))
+                      for line in lines]
+        height = head[3] - head[1]
+        center = (head[0] + head[2]) / 2
+        if (0 <= tail[1] - head[3] <= height / 2 and abs(tail[3] - tail[1] - height) <= 0.5
+                and abs(center - (tail[0] + tail[2]) / 2) <= 2):
+            wraps[(first, head)] = (second, tail)
+    return wraps
+
+
+def _paired_captions(lines, source, segments, figures, wraps):
     """Match printed captions to rows of pictures, independently of PDF paint order."""
     labels, prose = [], []
+    continuations = set(wraps.values())
     numbers = set()
     for text, box in lines:
         if match := _PRINTED_CAPTION.fullmatch(text):
             labels.append((text, box))
             numbers.add(match[1].lower())
-        else:
+        elif (text, box) not in continuations:
             prose.append((text, box))
     if len(labels) != len(figures) or len(numbers) != len(labels):
         return None
@@ -686,14 +717,25 @@ def _paired_captions(lines, source, segments, figures):
         above = labels[0][1][3] <= top
         for (key, picture), (text, bounds) in zip(pictures, labels):
             # The entire caption must fit under or over just its own picture.
-            x0, y0, x1, y1 = bounds
-            distance = picture[1] - y1 if above else y0 - picture[3]
-            if not (picture[0] <= x0 < x1 <= picture[2] and 0 <= distance <= 2 * (y1 - y0) and source.count(text) == 1):
+            if source.count(text) != 1:
                 return None
             index = source.index(text)
             if segments[index].get("text") != text:
                 return None
-            captions[key] = index
+            x0, y0, x1, y1 = bounds
+            line_height = y1 - y0
+            captions[key] = (index,)
+            if continuation := wraps.get((text, bounds)):
+                tail, (left, _, right, y1) = continuation
+                next_index = index + 1
+                if (next_index >= len(source) or source[next_index] != tail
+                        or segments[next_index].get("kind") != "text" or segments[next_index].get("text") != tail):
+                    return None
+                captions[key] = (index, next_index)
+                x0, x1 = min(x0, left), max(x1, right)
+            distance = picture[1] - y1 if above else y0 - picture[3]
+            if not (picture[0] <= x0 < x1 <= picture[2] and 0 <= distance <= 2 * line_height):
+                return None
             top, bottom = min(top, y0), max(bottom, y1)
         if bands and top < bands[-1][1]:
             return None
@@ -701,7 +743,8 @@ def _paired_captions(lines, source, segments, figures):
 
     # Keep all prose in source order and clear of every figure/caption band.
     prose.sort(key=lambda item: item[1][1])
-    rows = [i for i in range(len(source)) if i not in captions.values()]
+    consumed = {i for indices in captions.values() for i in indices}
+    rows = [i for i in range(len(source)) if i not in consumed]
     if ([source[i] for i in rows] != [line for line, _ in prose]
             or any(box[1] < bottom and box[3] > top for _, box in prose for top, bottom in bands)
             or any(a[1][3] > b[1][1] for a, b in zip(prose, prose[1:]))):
@@ -756,6 +799,7 @@ def _distinct_pin_labels(overlays):
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
+    keep_wrapped_captions=True,
 ):
     """Map measured diagrams to paragraph gaps, including rows of adjacent pictures."""
     if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
@@ -780,7 +824,10 @@ def measured_figure_slots(
         source = text.splitlines()
         paired = None
         if keep_caption_pairs and len(figures) >= 2:
-            paired = _paired_captions(lines, source, segments, figures)
+            if keep_wrapped_captions and (wraps := _wrapped_caption_lines(layout)):
+                paired = _paired_captions(lines, source, segments, figures, wraps)
+            if not paired:
+                paired = _paired_captions(lines, source, segments, figures, {})
         captions_by_key = {}
         try:
             if paired:
@@ -823,7 +870,7 @@ def measured_figure_slots(
             ):
                 # Keep small recurring header/footer artwork on the legacy path.
                 return {}
-            caption = captions_by_key.get(key)
+            caption_lines = captions_by_key.get(key, ())
             for index in (gap - 1, gap):
                 if not 0 <= index < len(lines):
                     continue
@@ -831,11 +878,11 @@ def measured_figure_slots(
                 distance = top - y1 if index < gap else y0 - bottom
                 if (0 <= distance <= 2 * (y1 - y0) and left <= (x0 + x1) / 2 <= right
                         and _PRINTED_CAPTION.fullmatch(line) and line == segments[rows[index]].get("text")):
-                    if caption is not None or index in captions:
+                    if caption_lines or index in captions:
                         return {}
-                    caption = rows[index]
+                    caption_lines = (rows[index],)
                     captions.add(index)
-            if (native or marked_labels) and caption is None:
+            if (native or marked_labels) and not caption_lines:
                 return {}
             crop = None
             if overlays or native:
@@ -852,7 +899,7 @@ def measured_figure_slots(
             insertion = rows[-1] + 1 if rows else 0
             if gap < len(rows):
                 insertion = rows[gap]
-            slots[key] = _FigureSlot(insertion, caption, consumed, crop, marked_labels, bool(paired))
+            slots[key] = _FigureSlot(insertion, caption_lines, consumed, crop, marked_labels, bool(paired))
         return slots
     except Exception:
         # Geometry is optional. Preserve the unmodified figure and text if

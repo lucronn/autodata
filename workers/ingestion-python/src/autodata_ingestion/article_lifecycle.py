@@ -19,7 +19,7 @@ from .article_lifecycle_types import (
     HTML_TABLE_CELL_HEADER_LAYOUT,
     HTML_TABLE_LIST_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_CLIPPED_FIGURE_LAYOUT,
-    PDF_COMPACT_FIGURE_LAYOUT, PDF_FAST_PNG_ENCODING,
+    PDF_COMPACT_FIGURE_LAYOUT, PDF_FAST_PNG_ENCODING, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_LEGACY_FIGURE_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT,
     PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_PIN_LABEL_LAYOUT,
     PDF_WIRING_DRAWING_LAYOUT, SourceArticleContext,
@@ -132,6 +132,7 @@ def _capture_context(repo,lease):
         reading_layout_roots = set()
         caption_pair_roots = set()
         caption_row_roots = set()
+        wrapped_caption_roots = set()
         drawing_layout_roots = set()
         wiring_layout_roots = set()
         axis_wiring_roots = set()
@@ -195,9 +196,11 @@ def _capture_context(repo,lease):
                 if resource.get("pdf_reading_layout") == PDF_READING_LAYOUT:
                     reading_layout_roots.add(digest)
                 captions = resource.get("pdf_caption_pair_layout")
-                if captions == PDF_CAPTION_ROW_LAYOUT:
+                if captions == PDF_WRAPPED_CAPTION_LAYOUT:
+                    wrapped_caption_roots.add(digest)
+                if captions in (PDF_CAPTION_ROW_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT):
                     caption_row_roots.add(digest)
-                if captions in (PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT):
+                if captions == PDF_CAPTION_PAIR_LAYOUT or digest in caption_row_roots:
                     caption_pair_roots.add(digest)
                 marks = resource.get("pdf_figure_mark_layout")
                 if marks == PDF_MARKED_LABEL_LAYOUT:
@@ -236,6 +239,7 @@ def _capture_context(repo,lease):
             legacy_published_pdf_reading_roots=frozenset(previous_pdf_roots - reading_layout_roots),
             legacy_published_pdf_caption_pair_roots=frozenset(previous_pdf_roots - caption_pair_roots),
             legacy_published_pdf_caption_row_roots=frozenset(previous_pdf_roots - caption_row_roots),
+            legacy_published_pdf_wrapped_caption_roots=frozenset(previous_pdf_roots - wrapped_caption_roots),
             legacy_published_pdf_drawing_roots=frozenset(previous_pdf_roots - drawing_layout_roots),
             legacy_published_pdf_wiring_roots=frozenset(previous_pdf_roots - wiring_layout_roots),
             legacy_published_pdf_axis_wiring_roots=frozenset(previous_pdf_roots - axis_wiring_roots),

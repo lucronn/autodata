@@ -16,7 +16,7 @@ from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT,
-    PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT,
+    PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
@@ -824,6 +824,93 @@ def test_ambiguous_caption_rows_preserve_the_previous_projection(case):
     prior = adapt_bound_pdf_embed(
         resource, keep_pdf_figure_order=True, keep_multiple_pdf_figures=True,
         keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_caption_rows=False,
+    )
+    assert _read(data) == prior
+
+
+def _wrapped_captions(pdf, columns=2, case="below"):
+    pdf.drawString(32, 735, "Compare the terminals.")
+    width = 210 if columns == 2 else 164
+    baseline = 668 if case == "above" else 492
+    for index in reversed(range(columns)):
+        x = 36 + (width + 24) * index
+        center = x + width / 2
+        pdf.drawImage(_row_image(index + 5), x, 510, width, 132)
+        label = ["Alternator", "Starter", "Battery"][index]
+        head = f"Figure {index + 1}: {label} harness"
+        tail = f"connector at pin {index + 1}"
+        tail = {
+            "warning": "warning: high voltage",
+            "instruction": "Disconnect the battery.",
+            "action": "disconnect the battery",
+            "prohibition": "do not touch the cable",
+        }.get(case, tail)
+        if case == "reversed":
+            pdf.drawCentredString(center, baseline - 14, tail)
+        pdf.drawCentredString(center, baseline, head)
+        if case != "reversed":
+            pdf.drawCentredString(center + (10 if case == "offset" else 0),
+                                  baseline - (30 if case == "far" else 14), tail)
+    pdf.drawString(32, 420, "Seat the plugs.")
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("columns, case", [(2, "above"), (3, "below")])
+def test_wrapped_captions_stay_with_their_own_diagrams(capture_fixture, container, columns, case):
+    data = _create_pdf(lambda pdf: _wrapped_captions(pdf, columns, case))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    captured = capture_source_article(context, **options)
+    digest = sha256(root).hexdigest()
+    parent, = [r for r in captured.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_caption_pair_layout"] == PDF_WRAPPED_CAPTION_LAYOUT
+    assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
+    before, *pictures, after = captured.source_document["blocks"]
+    assert before["text"] == "Compare the terminals." and after["text"] == "Seat the plugs."
+    assert len(pictures) == columns
+    for index, picture in enumerate(pictures):
+        label = ["Alternator", "Starter", "Battery"][index]
+        caption = f"Figure {index + 1}: {label} harness connector at pin {index + 1}"
+        assert picture["caption"] == caption and captured.source_body.count(caption) == 1
+        raster, _ = capture_fixture.objects.data[picture["storage_key"]]
+        with Image.open(BytesIO(raster)) as image:
+            assert image.convert("RGB").tobytes() == _row_image(index + 5).getRGBData()
+    normalized = normalize_procedure_article({
+        "title": "Harness connectors", "normalized_document": captured.source_document,
+        "steps": captured.source_steps, "body": captured.source_body,
+    }, resource_manifest=captured.resource_manifest)
+    assert normalized["normalized_document"] == captured.source_document
+    assert capture_source_article(context, **options).source_fingerprint == captured.source_fingerprint
+
+
+@requires_layout
+def test_published_caption_rows_replay_without_joining_wraps(capture_fixture):
+    def draw(pdf):
+        _caption_rows(pdf)
+        pdf.showPage()
+        _wrapped_captions(pdf)
+
+    context, root, options = _provide_pdf(capture_fixture, "linked", _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_wrapped_caption_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for capture, layout in [(prior, PDF_CAPTION_ROW_LAYOUT), (current, PDF_WRAPPED_CAPTION_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_caption_pair_layout"] == layout
+    assert prior.source_document["blocks"][:5] == current.source_document["blocks"][:5]
+    assert len(prior.source_images) == 4 and len(current.source_images) == 5
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["warning", "instruction", "action", "prohibition", "offset", "far", "reversed"])
+def test_unproven_wrapped_captions_preserve_the_previous_projection(case):
+    data = _create_pdf(lambda pdf: _wrapped_captions(pdf, case=case))
+    resource = SourceResource.from_bytes("fixture:pdf", "fixture", data, "application/pdf")
+    prior = adapt_bound_pdf_embed(
+        resource, keep_pdf_figure_order=True, keep_multiple_pdf_figures=True,
+        keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_wrapped_captions=False,
     )
     assert _read(data) == prior
 
