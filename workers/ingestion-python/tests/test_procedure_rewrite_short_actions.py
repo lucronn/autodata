@@ -74,7 +74,8 @@ def test_fresh_prompt_binds_both_actions_and_recognizes_the_previous_hash(profil
 
 BELT = "Rotate the accessory drive belt tensioner counter clockwise and remove the accessory drive belt."
 BELT_REWRITE = "Turn the belt tensioner for the accessory drive counterclockwise. Then take off the belt."
-SCREEN_REWRITE = "Take out the bolts. Remove the fluid pump’s screen and its return tube."
+LEGACY_SCREEN = "Take out the bolts. Remove the fluid pump’s screen and its return tube."
+SCREEN_REWRITE = "Take out the bolts. Remove both fluid pump parts: the screen and the return tube."
 
 
 @pytest.mark.parametrize("direction", ("counter clockwise", "anti-clockwise"))
@@ -86,8 +87,11 @@ def test_component_action_recasts_split_rotation_only_for_the_matching_accessory
 @pytest.mark.parametrize("tube", ("pickup", "feed", "return"))
 def test_component_action_keeps_the_specific_pump_and_tube(fluid, tube):
     original = f"Remove the bolts and the {fluid} pump screen and {tube} tube."
-    expected = f"Take out the bolts. Remove the {fluid} pump’s screen and its {tube} tube."
+    expected = f"Take out the bolts. Remove both {fluid} pump parts: the screen and the {tube} tube."
     assert auto.recast_component_action(original) == expected
+    assert auto.recast_component_action(original, pump_actions=False) == (
+        f"Take out the bolts. Remove the {fluid} pump’s screen and its {tube} tube."
+    )
 
 
 @pytest.mark.parametrize("original", (
@@ -130,8 +134,21 @@ def test_component_action_prompt_replays_prior_slots_and_preserves_other_recasts
     historical = auto.validate_auto(source, saved, response=prior, prompt_version=prior_version, profile_version=profile)
     assert historical.passed and historical.report["validator_version"] == "full-prose-auto-validator-v65"
 
+    component_hash = {
+        auto.PROFILE: "2b05330241abc783c8fe90cdc49bc4b5f941571769d6bd155dcb258a5cd724f5",
+        auto.SOURCE_BOUND_REWRITE_PROFILE: "4e4e6440cc7559261bac7a862eec8eff2fd5359338461968cb16e093190b9fc1",
+        auto.PUBLISHED_REWRITE_PROFILE: "cea4d9a60d510d725bd422dd1111686552032777f336ac6feed2546734a104e6",
+    }[profile]
+    component = auto._auto_prompt_version(source, prompt_hash=component_hash, **options)
+    assert component == auto._COMPONENT_ACTION_PROMPT_VERSION
+    old_reply = response(BELT_REWRITE, LEGACY_SCREEN, *tail, introduction=intro)
+    archived = auto.render_auto(source, old_reply, prompt_version=component, profile_version=profile)
+    checked = auto.validate_auto(source, archived, response=old_reply, prompt_version=component, profile_version=profile)
+    assert checked.passed and checked.report["validator_version"] == "full-prose-auto-validator-v70"
+    auto.require_current_publication_checks(source, archived, saved_prompt_version=component)
+
     current = json.loads(rewrite.build_rewrite_prompt(source, **options))
-    assert current["prompt_version"] == auto._COMPONENT_ACTION_PROMPT_VERSION
+    assert current["prompt_version"] == "full-prose-auto-prompt-v76"
     assert [slot["required_text"] for slot in current["slots"][:2]] == [BELT_REWRITE, SCREEN_REWRITE]
     assert current["slots"][2:] == json.loads(previous)["slots"][2:]
     draft = response(BELT_REWRITE, SCREEN_REWRITE, *tail, introduction=intro)
@@ -149,12 +166,15 @@ def test_component_action_prompt_replays_prior_slots_and_preserves_other_recasts
     (1, SCREEN_REWRITE.replace("bolts", "nuts")),
     (1, SCREEN_REWRITE.replace("fluid pump", "fuel pump")),
     (1, SCREEN_REWRITE.replace("return tube", "feed tube")),
-    (1, SCREEN_REWRITE.replace("screen and its ", "")),
+    (1, SCREEN_REWRITE.replace("screen and the ", "")),
+    (1, LEGACY_SCREEN),
 ))
 def test_component_action_checks_both_the_model_reply_and_the_saved_document(index, altered):
     source = document(BELT, REMOVE)
-    version = auto._COMPONENT_ACTION_PROMPT_VERSION
+    version = "full-prose-auto-prompt-v76"
     draft = response(BELT_REWRITE, SCREEN_REWRITE, introduction="This article describes service procedures.")
+    with pytest.raises(ValueError, match="REWRITE_SHORT_PROCEDURE_MUTATION"):
+        auto.render_auto(source, draft, prompt_version=auto._COMPONENT_ACTION_PROMPT_VERSION)
     candidate = auto.render_auto(source, draft, prompt_version=version)
     draft["replacements"][index]["text"] = altered
     error = "REWRITE_ROTATION_DIRECTION_MUTATION" if index == 0 else "REWRITE_SHORT_PROCEDURE_MUTATION"
@@ -165,29 +185,38 @@ def test_component_action_checks_both_the_model_reply_and_the_saved_document(ind
         auto.require_current_publication_checks(source, candidate, saved_prompt_version=version)
 
 
+@pytest.mark.parametrize("instruction", [BELT, REMOVE])
 @pytest.mark.parametrize("tool,parts,version", (
     (False, False, "full-prose-auto-prompt-v72"),
     (False, True, "full-prose-auto-prompt-v73"),
     (True, False, "full-prose-auto-prompt-v74"),
     (True, True, "full-prose-auto-prompt-v75"),
 ))
-def test_belt_recast_preserves_service_labels_and_single_use_parts(tool, parts, version):
+def test_component_recast_preserves_service_labels_and_single_use_parts(tool, parts, version, instruction):
     from test_service_label_retention import TOOL, service_reply
     from test_single_use_part_labels import HEADING, LABELS
 
     texts = ["Special Tool", TOOL] if tool else []
     if parts:
         texts.extend([HEADING, "list"])
-    source = document(*texts, BELT)
+    source = document(*texts, instruction)
     if parts:
         listing = source["blocks"][-2]
         listing.pop("text")
         listing.update(type="unordered_list", items=list(LABELS))
+    if instruction == REMOVE:
+        base = auto._base_auto_prompt(source, context={}, profile_version=auto.PROFILE, include_unique_tokens=True)
+        old = auto._workshop_prompt(base, component_actions=True, pump_actions=False)
+        assert auto._auto_prompt_version(source, context={}, prompt_hash=sha256(old.encode()).hexdigest()) == version
+        archived = auto.render_auto(source, service_reply(json.loads(old)), prompt_version=version)
+        assert archived["blocks"][-1]["text"] == LEGACY_SCREEN
+        auto.require_current_publication_checks(source, archived, saved_prompt_version=version)
+        version = auto._PUMP_ACTION_VERSIONS[version]
     prompt = auto.build_auto_prompt(source, context={}, include_unique_tokens=True)
     assert auto._auto_prompt_version(source, context={}, prompt_hash=sha256(prompt.encode()).hexdigest()) == version
     draft = service_reply(json.loads(prompt))
     candidate = auto.render_auto(source, draft, prompt_version=version)
-    assert candidate["blocks"][-1]["text"] == BELT_REWRITE
+    assert candidate["blocks"][-1]["text"] == (BELT_REWRITE if instruction == BELT else SCREEN_REWRITE)
     auto.require_current_publication_checks(source, candidate, saved_prompt_version=version)
     if tool:
         altered = deepcopy(candidate)

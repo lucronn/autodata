@@ -194,7 +194,11 @@ def _matches_binding(cur, article, row, job):
 
 def require_published_rewrite_rights(cur, job, article):
     """Recheck the original, its review and access before dispatch and publication."""
-    row = _publication(cur, article)
+    return _require_publication_binding(cur, job, article, _publication(cur, article))
+
+
+def _require_publication_binding(cur, job, article, row):
+    """Bind every reserved generation to the verified publication it replaced."""
     if (not transform_owner_matches(article, job)
             or not _matches_binding(cur, article, row, job)
             or job["checkpoint"].get("normalized_hash") != row["normalized_source_hash"]
