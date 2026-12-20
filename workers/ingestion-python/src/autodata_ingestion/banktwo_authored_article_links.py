@@ -100,9 +100,21 @@ def _catalog_car_id(locator):
         return None
     wrapper = _RESOURCE_PATH.fullmatch(parsed.path)
     if wrapper:
-        query = parse_qs(parsed.query, keep_blank_values=True)
-        if set(query) != {"path"} or len(query["path"]) != 1:
+        query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+        if set(query) - {"path", "sourceQuery"} or len(query.get("path", [])) != 1:
             return None
+        # Banktwo wraps the upstream localization separately from the resource
+        # path. Accept only the same bounded fields as the resource connector.
+        if "sourceQuery" in query:
+            filters = query["sourceQuery"]
+            if len(filters) != 1 or not 1 <= len(filters[0]) <= 128:
+                return None
+            fields = parse_qs(filters[0], keep_blank_values=True, strict_parsing=True)
+            if not fields or set(fields) - {"locale", "region"} or any(
+                len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", values[0])
+                for values in fields.values()
+            ):
+                return None
         path = query["path"][0]
     elif not parsed.query:
         path = parsed.path
