@@ -1,5 +1,6 @@
 """Stage a retained Terra draft or one targeted follow-up using verified unpublished evidence."""
 
+from copy import deepcopy
 from uuid import UUID
 
 from . import article_lifecycle_store as store
@@ -7,9 +8,9 @@ from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json, transformation_key,
 )
-from .held_draft import patch_plan
+from .held_draft import _held_options, patch_plan
 from .openai_terra import OPENAI_MODEL
-from .procedure_rewrite_auto import _auto_prompt_version, render_auto
+from .procedure_rewrite_auto import _auto_prompt_version, failed_rewrite_passages, render_auto
 from .procedure_rewrite_correction import rebuild_retained_correction
 from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHOD
 from .source_job_persistence import (
@@ -65,12 +66,12 @@ def _verify_failed_correction(cur, prior, rounds):
         raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
 
 
-def _verify_unchanged(prior, candidate, attempt):
+def _verify_rejected_draft(prior, candidate, attempt):
     """A rejected v5 reply leaves a building copy of the source, not the proposed prose."""
     checkpoint = prior["checkpoint"]
     source = checkpoint["normalized_document"]
     if (prior["status"] != "dead_letter" or prior["phase"] != "validating"
-            or prior["error_code"] != "REWRITE_UNCHANGED"
+            or prior["error_code"] not in ("REWRITE_UNCHANGED", "REWRITE_DIRECTION_MUTATION")
             or checkpoint.get("rewrite_error_code") != prior["error_code"]
             or checkpoint.get("workshop_quality") is not None or checkpoint.get("validation_hash") is not None
             or attempt["status"] != "failed" or attempt["error_code"] != prior["error_code"]
@@ -86,9 +87,33 @@ def _verify_unchanged(prior, candidate, attempt):
     try:
         render_auto(source, attempt["response"], prompt_version=version, profile_version=HELD_REWRITE_PROFILE)
     except ValueError as error:
-        if str(error) == "REWRITE_UNCHANGED":
+        if str(error) == prior["error_code"]:
             return
     raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+
+
+def _verify_direction_targets(source, response, patch):
+    """Prove every rejected passage changed direction in all three saved alternatives."""
+    plan, options = _held_options(source, response)
+    draft = deepcopy(patch["draft"])
+
+    def errors():
+        failures = failed_rewrite_passages(source, draft, prompt_version=plan["prompt_version"])
+        return {failure["path"]: failure["code"] for failure in failures}
+
+    # Localization leaves source text in each rejected slot. Overlapping, valid
+    # passages can also be targets, but must not obscure other technical errors.
+    placeholders = errors()
+    if (not placeholders or set(placeholders.values()) != {"REWRITE_UNCHANGED"}
+            or not placeholders.keys() <= options.keys() or not placeholders.keys() <= set(patch["targets"])):
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    rows = [row for row in draft["replacements"] if row["path"] in placeholders]
+    expected = dict.fromkeys(placeholders, "REWRITE_DIRECTION_MUTATION")
+    for column in zip(*(options[row["path"]] for row in rows), strict=True):
+        for row, text in zip(rows, column, strict=True):
+            row["text"] = text
+        if errors() != expected:
+            raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
 
 
 def _patch_binding(cur, prior, candidate, rounds):
@@ -118,12 +143,16 @@ def _patch_binding(cur, prior, candidate, rounds):
             raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
         _verify_wording_hold(cur, prior, candidate)
     else:
-        _verify_unchanged(prior, candidate, attempt)
+        _verify_rejected_draft(prior, candidate, attempt)
+    source = checkpoint["normalized_document"]
+    patch = patch_plan(source, attempt["response"])
+    if prior["error_code"] == "REWRITE_DIRECTION_MUTATION":
+        _verify_direction_targets(source, attempt["response"], patch)
     return {
         "prior_candidate_revision_id": str(revision),
         "prior_attempt_id": str(attempt["rewrite_attempt_id"]),
         "prior_response_hash": attempt["response_hash"],
-        "patch": patch_plan(checkpoint["normalized_document"], attempt["response"]),
+        "patch": patch,
     }
 
 
