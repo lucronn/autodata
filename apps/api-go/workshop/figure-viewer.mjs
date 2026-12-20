@@ -227,6 +227,16 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     close();
   });
   listen(signal, "abort", close);
+  // Printing only the illustration hides the full article and can reset the
+  // document scroll. Restore it before focus returns to the opener.
+  let readerScroll;
+  listen(window, "beforeprint", () => {
+    readerScroll = { left: window.scrollX, top: window.scrollY, behavior: "instant" };
+  });
+  listen(window, "afterprint", () => {
+    if (readerScroll) window.scrollTo(readerScroll);
+    readerScroll = null;
+  });
   listen(window, "pagehide", close);
   const observer = new ResizeObserver(() => resize(scale));
   document.body.append(dialog);
