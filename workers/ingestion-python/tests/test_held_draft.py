@@ -368,6 +368,13 @@ def test_scoped_selection_reopens_missing_referral_and_requires_a_valid_alternat
     options = {"published_labels": {}, "publication_scope": True}
     with pytest.raises(ValueError, match="^REWRITE_UNCHANGED$"):
         held_draft.resolve_patch(source, choices, patch, **options)
+    before = deepcopy((source, choices, patch))
+    localized, invalid = held_draft._select_patch(source, choices, patch, localize=True, **options)
+    assert invalid == {"/blocks/0/text"}
+    assert [row["text"] for row in localized["replacements"]] == [
+        source["blocks"][0]["text"], "Check for cracks in the seal.", "Take the cover off the pump.",
+    ]
+    assert (source, choices, patch) == before
     choices["rewrites"][0]["candidates"][2] = _REFERRAL
     result = held_draft.resolve_patch(source, choices, patch, **options)
     assert result["replacements"][0]["text"] == _REFERRAL

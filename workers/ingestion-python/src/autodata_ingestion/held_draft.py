@@ -311,8 +311,7 @@ def build_patch_prompt(
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def resolve_patch(source, response, patch, *, published_labels=None, publication_scope=False):
-    """Keep proven rows and compare only requested alternatives with the previous wording."""
+def _select_patch(source, response, patch, *, published_labels, publication_scope, localize):
     plan = _plan(source, published_labels)
     previous = _patch_rows(plan, patch)
     variants = _variants(response, [None] * len(patch["targets"]), 3)
@@ -320,5 +319,15 @@ def resolve_patch(source, response, patch, *, published_labels=None, publication
     options = {
         path: [text, *changes.get(path, [text] * 3)] for path, text in previous.items()
     }
-    draft, _ = _select(source, plan, patch["draft"]["introduction"], options, publication_scope=publication_scope)
+    return _select(
+        source, plan, patch["draft"]["introduction"], options,
+        localize=localize, publication_scope=publication_scope,
+    )
+
+
+def resolve_patch(source, response, patch, *, published_labels=None, publication_scope=False):
+    """Keep proven rows and compare only requested alternatives with the previous wording."""
+    draft, _ = _select_patch(
+        source, response, patch, published_labels=published_labels, publication_scope=publication_scope, localize=False,
+    )
     return draft
