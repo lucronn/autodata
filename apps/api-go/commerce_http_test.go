@@ -203,6 +203,10 @@ func TestWorkshopSessionIndexUsesTheVerifiedExactGrant(t *testing.T) {
 		{query, workshopSessionIndexPreference},
 		{query + "&region=US", preference},
 		{query + "&order=not-an-index", preference},
+		{query + "&category=", preference},
+		{query + "&category=Brake", preference},
+		{query + "&category=brakes&category=engine", preference},
+		{query + "&category=" + strings.Repeat("a", 65), preference},
 		{query + "&offset=1", preference},
 		{query + "&anchor=" + id + "&offset=100", preference},
 		{strings.Replace(query, "=US", "=CA", 1), preference},
@@ -214,9 +218,11 @@ func TestWorkshopSessionIndexUsesTheVerifiedExactGrant(t *testing.T) {
 	}
 	for _, grantErr := range []error{ErrVehicleGrantRequired, ErrVehicleGrantRevoked} {
 		grant.err = grantErr
-		w := read(query, preference, cookie)
-		if w.Code != 200 || strings.Contains(w.Body.String(), "workshop_article_index") {
-			t.Fatalf("denied scope changed the session response: %d %s", w.Code, w.Body.String())
+		for _, filter := range []string{"", "&category=brakes&offset=100"} {
+			w := read(query+filter, preference, cookie)
+			if w.Code != 200 || strings.Contains(w.Body.String(), "workshop_article_index") || catalog.protected != 0 {
+				t.Fatalf("denied scope changed the session response: %d %s", w.Code, w.Body.String())
+			}
 		}
 	}
 	grant.err = nil
@@ -228,9 +234,28 @@ func TestWorkshopSessionIndexUsesTheVerifiedExactGrant(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.CSRF != csrf ||
 		reply.Index == nil || reply.Index.Configuration == nil || reply.Index.Configuration.ID != commerceConfigID ||
 		reply.Index.Configuration.Region != "US" || len(reply.Index.Items) != 1 || reply.Index.Items[0].ID != id ||
-		grant.calls != 3 || grant.account != "11111111-1111-4111-8111-111111111111" || grant.region != "US" ||
+		grant.calls != 5 || grant.account != "11111111-1111-4111-8111-111111111111" || grant.region != "US" ||
 		w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "hidden") {
 		t.Fatalf("verified session missing its exact descriptor: %d %s", w.Code, w.Body.String())
+	}
+
+	ids := fillPaidIndexPageFixture(catalog, 103)
+	for _, page := range []string{"&offset=100", "&anchor=" + ids[102]} {
+		grantCalls := grant.calls
+		w := read(query+"&category=brakes"+page, preference, cookie)
+		reply.Index = nil
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.Index == nil ||
+			grant.calls != grantCalls+1 || grant.configuration != commerceConfigID || grant.region != "US" ||
+			grant.account != "11111111-1111-4111-8111-111111111111" || grant.org != "44444444-4444-4444-8444-444444444444" ||
+			w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "private") {
+			t.Fatalf("filtered session index did not verify the exact grant for %s", page)
+		}
+		index := reply.Index
+		if index.Category != "brakes" || index.Page == nil || index.Page.Offset != 100 || index.Page.Total != 103 ||
+			len(index.Items) != 3 || index.Items[0].ID != ids[100] || index.Items[2].Category != "brakes" ||
+			len(index.Categories) != 2 || index.Categories[0].Count != 103 || index.Categories[1].Count != 1 {
+			t.Fatalf("wrong filtered session page for %s: %+v, categories %+v", page, index.Page, index.Categories)
+		}
 	}
 }
 

@@ -6936,6 +6936,69 @@ test('navigation and search discard a pending page and a denied page scrubs coun
   assert.equal(h.shown.at(-1), 'welcome');
 });
 
+test('refocusing a paid category reuses only a matching current-session page and keeps its anchor', async () => {
+  const { createSession } = await import('./workshop/auth.mjs');
+  const descriptors = pageFixtureArticles.slice(0, 103).map(item => ({ ...item, category: 'brakes' }));
+  const categories = [{ id: 'brakes', label: 'Brakes', count: 103 }, { id: 'engine', label: 'Engine', count: 102 }];
+  const page = { ...pagedIndexResponse(100, { descriptors }), version: 'v1', category: 'brakes', categories };
+  const refreshed = { ...page, items: page.items.map(item => ({ ...item, title: 'Updated brake procedure' })) };
+  const empty = { ...indexResponse('completed', { complete: true }), version: 'v1',
+    configuration: page.configuration, category: 'brakes', categories: categories.slice(1) };
+  for (const [scenario, bundle, fallback] of [
+    ['offset', refreshed, false],
+    ['anchor', refreshed, false],
+    ['removed', empty, false],
+    ['legacy', { ...page, category: undefined }, true],
+    ['wrong region', { ...page, configuration: { ...page.configuration, region: 'CA' } }, true],
+    ['wrong count', { ...page, categories: categories.slice(1) }, true],
+    ['wrong rows', { ...page, items: page.items.map(item => ({ ...item, category: 'engine' })) }, true],
+    ['changed session', refreshed, false],
+  ]) {
+    const calls = [];
+    const session = createSession({ request: async (path, options) => {
+      calls.push([path, options.headers.Prefer]);
+      return { mode: 'firebase', authenticated: true, roles: ['dataset_viewer'], expires_at: '2099-01-01T00:00:00Z',
+        csrf_token: scenario === 'changed session' ? 'other' : 'verified', workshop_article_index: bundle };
+    } });
+    Object.assign(session.state, { mode: 'firebase', authenticated: true, csrf: 'verified' });
+    const h = articleIndexHarness([refreshed]);
+    let bootstraps = 0;
+    Object.assign(h.context, {
+      session, sessionRequest: null, vehicle: page.configuration, articleCategory: 'brakes', URLSearchParams,
+      location: new URL('https://cars.example/workshop?configuration=' + scope.configuration_id + '&region=US&category=brakes'),
+      bootstrap() { bootstraps++; },
+    });
+    h.$('catalog').append(h.$('articles'));
+    runInNewContext(appSection('function show(id)', 'function clearProtected()') +
+      appSection('function refreshOwnedIndex()', 'function refreshLibrary()'), h.context);
+    await h.context.loadArticles(h.navigation.next(), '', { offset: 100, firstIndex: { value: page } });
+    const row = h.$('articles').firstElementChild.firstElementChild;
+    if (scenario === 'anchor') {
+      row.firstElementChild.closest = () => row;
+      row.firstElementChild.focus();
+    }
+    const pending = h.context.refreshOwnedIndex();
+    assert.equal(h.$('articles').children.length, 0, scenario);
+    await pending;
+    const position = scenario === 'anchor' ? 'anchor=' + row.dataset.articleId : 'offset=100';
+    assert.deepEqual(calls, [[`/auth/session?configuration_id=${scope.configuration_id}&region=US&${position}&category=brakes`,
+      'workshop-session-mode, workshop-session-article-index']], scenario);
+    assert.deepEqual(h.requests.map(r => r.path), fallback
+      ? [`/v1/catalog/vehicles/${scope.configuration_id}/articles?offset=100&category=brakes&region=US`] : [], scenario);
+    assert.equal(bootstraps, scenario === 'changed session' ? 1 : 0, scenario);
+    if (scenario === 'changed session') {
+      assert.equal(h.$('articles').children.length, 0);
+    } else if (scenario === 'removed') {
+      assert.equal(h.$('no-results').textContent, 'No articles in this category. Try All articles.');
+    } else {
+      assert.equal(h.$('article-page-range').textContent, '101–103 of 103', scenario);
+      assert.equal(h.$('article-category').children[0].textContent, 'All articles (205)', scenario);
+      assert.equal(h.context.articles[0].title, refreshed.items[0].title, scenario);
+      if (scenario === 'anchor') assert.equal(h.context.document.activeElement.parentElement.dataset.articleId, row.dataset.articleId);
+    }
+  }
+});
+
 test('a buffered paid page is rendered without another index request', async () => {
   const h = articleIndexHarness([]);
   h.context.vehicle = { id: scope.configuration_id, region: scope.region };

@@ -1235,10 +1235,16 @@ function indexResponsePage(result, requested, configuration, offset, anchor) {
 
 function bundledIndexForVehicle(index, configuration, { offset = null, indexAnchor = "" } = {}) {
   if (index?.version !== "v1" || index.configuration?.id !== configuration.id ||
-      index.configuration.region !== configuration.region || !Array.isArray(index.items) || !index.items.length)
-    return null;
+      index.configuration.region !== configuration.region || !Array.isArray(index.items)) return null;
+  if (!index.items.length && !index.category) return null;
   try {
-    indexResponsePage(index, true, configuration, offset, indexAnchor);
+    const page = indexResponsePage(index, true, configuration, offset, indexAnchor);
+    if (index.category) {
+      if (!Array.isArray(index.categories)) return null;
+      const selected = index.categories.find(({ id }) => id === index.category);
+      if ((selected?.count ?? 0) !== (page?.total ?? index.items.length) ||
+          index.items.some(item => item.category !== index.category)) return null;
+    }
     return { value: index };
   } catch {
     // An unusable first page falls back to the ordinary authorized index read.
@@ -1261,7 +1267,8 @@ async function loadArticles(g, articleID = "", {
   // Demo and search responses already contain all matches. A paid page
   // needs the category applied to the whole index before taking its slice.
   const requestedCategory = !openDemo && !articleID && !trimArticleSearch($("search").value) ? articleCategory : "";
-  if (requestedCategory) firstIndex = null;
+  // An older session endpoint may return an unfiltered page for a category request.
+  if ((firstIndex?.value?.category ?? "") !== requestedCategory) firstIndex = null;
   let showedAvailable = false;
   const pageQuery = indexAnchor ? { anchor: indexAnchor } : offset !== null ? { offset } : undefined;
   const previousFocus = focusArticle ? document.activeElement : null;
@@ -5101,7 +5108,9 @@ function refreshOwnedIndex() {
     show("welcome");
     renderPurchase();
     status("Checking your account…", { busy: true });
-    const confirmed = await session.readCurrentIndex({ signal: g.signal, selection, anchor, offset }).catch(() => null);
+    const confirmed = await session.readCurrentIndex({
+      signal: g.signal, selection, anchor, offset, category: articleCategory,
+    }).catch(() => null);
     if (!g.current()) return;
     if (!confirmed) return bootstrap();
     await loadArticles(g, "", { ...page, firstIndex: bundledIndexForVehicle(confirmed.page, vehicle, page) });
