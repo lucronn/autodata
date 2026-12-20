@@ -206,10 +206,12 @@ def test_figure_punctuation_guidance_preserves_numeric_tokens_and_prior_prompts(
 
     base = auto._base_auto_prompt(source, context=context, profile_version=profile, include_unique_tokens=True)
     assert any("descriptive sentence" in rule and "three ordinary words" in rule for rule in instructions["rules"])
-    punctuated = auto._workshop_prompt(base, draft_check=False)
-    prior = auto._workshop_prompt(base, figure_punctuation=False, draft_check=False)
-    assert prior != punctuated != prompt
-    for saved in (prior, punctuated, prompt):
+    assert instructions["actions_by_path"] == {"/blocks/0/text": ["inspect"]}
+    checked = auto._workshop_prompt(base, action_hints=False)
+    punctuated = auto._workshop_prompt(base, draft_check=False, action_hints=False)
+    prior = auto._workshop_prompt(base, figure_punctuation=False, draft_check=False, action_hints=False)
+    assert prior != punctuated != checked != prompt
+    for saved in (prior, punctuated, checked, prompt):
         with monkeypatch.context() as limited:
             limited.setattr(auto, "_MAX_PROMPT_BYTES", len(saved.encode()))
             assert auto._workshop_prompt(base) == saved

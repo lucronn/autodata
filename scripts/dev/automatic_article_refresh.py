@@ -98,6 +98,8 @@ def main(argv=None, *, repo=None, object_store=None):
     drafting = parser.add_mutually_exclusive_group()
     drafting.add_argument("--replace-published-from", type=UUID, metavar="PUBLISHED_JOB_ID",
                           help="preview or stage a new draft for an article below the wording minimum")
+    drafting.add_argument("--rewrite-held-from", type=UUID, metavar="PRIOR_JOB_ID",
+                          help="preview or stage a fresh Terra draft for a held unpublished article")
     drafting.add_argument("--source-bound-from", type=UUID, metavar="PRIOR_JOB_ID",
                           help="schedule one new draft from the selected article's retained source")
     drafting.add_argument("--correct-from", type=UUID, metavar="FAILED_V2_JOB_ID",
@@ -134,11 +136,12 @@ def main(argv=None, *, repo=None, object_store=None):
     note_repair = args.repair_retained_note_labels_from or args.repair_retained_conditional_note_from
     repair = args.repair_retained_procedure_from or note_repair
     correction_job = args.correct_from or args.correct_first_draft_from
+    preview_job = args.replace_published_from or args.rewrite_held_from
     retained_job = (args.source_bound_from or correction_job or args.recover_first_draft_from or args.recover_from
-                    or args.recover_staged_media_from or repair or args.replace_published_from)
-    if args.replace_published_from and len(targets) != 1:
-        parser.error("--replace-published-from requires one selected article")
-    if retained_job and not args.replace_published_from and (len(targets) != 1 or not args.apply):
+                    or args.recover_staged_media_from or repair or preview_job)
+    if preview_job and len(targets) != 1:
+        parser.error("drafting requires one selected article")
+    if retained_job and not preview_job and (len(targets) != 1 or not args.apply):
         parser.error("retained-source drafting requires one selected article and --apply")
     if args.correct_from is not None and (
         args.model_call_budget is None or not 1 <= args.model_call_budget <= MAX_CORRECTION_CALLS
@@ -175,15 +178,20 @@ def main(argv=None, *, repo=None, object_store=None):
             actor=args.actor, reason=args.reason,
         )
         article_id = UUID(target["canonical_article_id"])
-        if args.replace_published_from:
-            from autodata_ingestion.published_rewrite import schedule_published_rewrite
+        if preview_job:
+            if args.rewrite_held_from:
+                from autodata_ingestion.held_rewrite import schedule_held_rewrite
 
-            job = schedule_published_rewrite(
-                repo, article_id, expected_published_revision_id=args.expected_published_revision_id,
-                apply=args.apply, **arguments,
-            )
+                job = schedule_held_rewrite(repo, article_id, apply=args.apply, **arguments)
+            else:
+                from autodata_ingestion.published_rewrite import schedule_published_rewrite
+
+                job = schedule_published_rewrite(
+                    repo, article_id, expected_published_revision_id=args.expected_published_revision_id,
+                    apply=args.apply, **arguments,
+                )
             if job is None:
-                results = [{**target, "action": "would_replace"}]
+                results = [{**target, "action": "would_rewrite" if args.rewrite_held_from else "would_replace"}]
             else:
                 results = [{**target, "job_id": str(job.job_id), "action": "scheduled" if job.created else "joined_existing"}]
         elif note_repair is not None:

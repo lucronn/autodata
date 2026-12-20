@@ -52,6 +52,18 @@ the article below 90%. It can also replace a rejected introduction in the same
 request. Publication replays the saved replies and verifies the complete
 article, including figure references and both quality thresholds.
 
+## Rewrite a held article from the original source
+
+Select one unpublished article and its exact retained source revision in
+`scripts/dev/automatic_article_refresh.py`. Use `--rewrite-held-from PRIOR_JOB_ID`
+with `--selection`, `--actor` and `--reason` to preview a Terra draft held below
+90% wording originality or a rejected Terra sentence correction. A
+`would_rewrite` result means the saved evidence and current source permissions
+passed review. Add `--apply` to schedule one fresh draft, then run
+`scripts/dev/article_worker.py --job-id NEW_JOB_ID` with the returned ID.
+Repeating the selection returns the same job. The source stays readable until
+the new draft passes technical validation and both publication thresholds.
+
 ## Replace a published article below the wording minimum
 
 Use `scripts/dev/automatic_article_refresh.py` with `--actor`, `--reason` and

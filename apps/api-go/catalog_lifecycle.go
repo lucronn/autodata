@@ -257,7 +257,9 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 					AND job.request_generation=a.request_generation AND job.request_generation=0
 					AND job.rewrite_profile_version='full-prose-auto-v1' AND job.status='dead_letter'
 					AND job.phase='validating' AND NOT job.retryable
-					AND job.error_code IN ('REWRITE_UNCHANGED','REWRITE_PROSE_TOO_SIMILAR','REWRITE_TECHNICAL_MUTATION')
+					AND job.error_code IN ('REWRITE_UNCHANGED','REWRITE_PROSE_TOO_SIMILAR','REWRITE_TECHNICAL_MUTATION',
+						'REWRITE_ACTION_MUTATION','REWRITE_QUALIFIER_MUTATION','REWRITE_INTRODUCTION_INSTRUCTION',
+						'REWRITE_FIGURE_REFERENCE_MUTATION')
 					AND job.checkpoint ? 'new_article_rollout' AND job.checkpoint ? 'rollout_model_observation_id'
 			) ELSE false END,
 		CASE WHEN $4 AND a.provider_slug='banktwo' AND view_row.takedown_status='active'
