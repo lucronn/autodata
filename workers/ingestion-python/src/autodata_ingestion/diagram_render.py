@@ -183,12 +183,13 @@ def _render(raster, original):
         if (max(source.size) > 8192 or width * height > 16_000_000 or getattr(source, "is_animated", False)
                 or source.getexif().get(274, 1) != 1 or source.info.get("icc_profile")):
             return None
+        source_format = source.format
         image = source.convert("RGBA")
     if original:
         svg = _geometry(image, original)
         if svg:
             return Diagram("geometry", width, height, svg)
-    svg = trace_diagram(image)
+    svg = trace_diagram(image, source_format=source_format)
     if svg and _trace_matches(image, svg):
         return Diagram("trace", width, height, svg)
     return None
