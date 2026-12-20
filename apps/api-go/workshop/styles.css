@@ -1591,13 +1591,29 @@ dialog.figure-preview .figure-preview-header {
   .article-content > [data-layout=checklist] > li + li {
     border-block-start: 1px solid var(--rule);
   }
-  .article-content > [data-layout=notice]:not(.schedule-detail):not(:has(> strong:only-child)) {
+  .article-content > [data-layout=notice]:not(.schedule-detail) {
     border: 0;
     border-block-start: 3px solid var(--blue);
     border-radius: 0;
   }
-  .article-content > [data-layout=notice][data-safety]:not(.schedule-detail):not(:has(> strong:only-child)) {
+  .article-content > [data-layout=notice][data-safety]:not(.schedule-detail) {
     border-color: #bd5507;
+  }
+  .article-content > p.notice[data-layout=notice]:has(> strong:only-child) {
+    border-radius: 0;
+  }
+  .article-content > p.notice[data-layout=notice]:has(> strong:only-child) + ul {
+    border-inline-start: 0;
+    border-radius: 0;
+    padding-inline-start: 2.15em;
+  }
+  .article-content > .schedule-detail[data-layout=notice] {
+    padding-inline-start: .8em;
+    border-inline-start: 3px solid var(--rule);
+    line-height: 1.6;
+  }
+  .article-content > .schedule-detail[data-layout=notice] > strong {
+    color: var(--blue);
   }
   .article-content > figure[data-layout=diagram][data-asset-id] {
     border-radius: 0;
