@@ -393,7 +393,9 @@ async function operation(work, retry = null) {
     }
   }
 }
-function updateURL({ article = "", replace = false, library = false, previousArticle = "", indexRow = null } = {}) {
+function updateURL({
+  article = "", replace = false, library = false, previousArticle = "", indexRow = null, referenceFigure = "",
+} = {}) {
   const p = new URLSearchParams();
   if (openDemo) p.set('demo', '1');
   for (const name of names) if ($(name).value) p.set(name, $(name).value);
@@ -412,7 +414,8 @@ function updateURL({ article = "", replace = false, library = false, previousArt
   if (!article && currentOrder && new URLSearchParams(location.search).get("order") === currentOrder)
     p.set("order", currentOrder);
   const url = `${location.pathname}${p.size ? `?${p}` : ""}`;
-  if (url !== location.pathname + location.search) {
+  const fragment = referenceFigure ? "#workshop-reference-" + referenceFigure : "";
+  if (url !== location.pathname + location.search || fragment && fragment !== location.hash) {
     const state = previousArticle || indexRow ? {} : null;
     if (previousArticle) state.workshopRelatedFrom = previousArticle;
     if (indexRow) {
@@ -420,7 +423,7 @@ function updateURL({ article = "", replace = false, library = false, previousArt
       // separate from the immediate parent used by Previous article.
       state.workshopIndexRow = { articleID: indexRow.articleID, marker: indexRow.marker, readerURL: url };
     }
-    history[replace ? "replaceState" : "pushState"](state, "", url);
+    history[replace ? "replaceState" : "pushState"](state, "", url + fragment);
   }
 }
 function rememberOrderRoute(id) {
@@ -1906,6 +1909,8 @@ function positionDrawing(drawing, layout) {
   return placement;
 }
 
+// Keep authored labels available even when the reader shortens supplier codes.
+const figurePlacements = new WeakMap();
 function addImage(parent, image, reference, g, figures = null, useAltCaption = false) {
   const { figure_layout: layout } = reference || {};
   const caption = reference?.caption || image?.caption;
@@ -1915,6 +1920,7 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
   const url = localImageURL(image?.url, location.origin, { authMode: session.state.mode }),
     id = assetID(image);
   const available = Boolean(url && id);
+  figurePlacements.set(figure, { reference, image, url: available ? url : null });
   const missing = missingSourceImage(reference);
   const preparing = reference?.unavailable_reason === "SOURCE_MEDIA_PENDING";
   const visibleCaption = available && useAltCaption ? caption || alt : caption;
@@ -2256,15 +2262,16 @@ function articleReferenceLink(text, target, g, figure = "") {
   url.searchParams.set("region", selected.region);
   url.searchParams.set("article", target);
   if (openDemo) url.searchParams.set("demo", "1");
+  if (figure) url.hash = "workshop-reference-" + figure;
   const link = element("a", text);
-  link.href = url.pathname + url.search;
+  link.href = url.pathname + url.search + url.hash;
   link.dataset.articleTarget = target;
   const current = () => g.current() && link.isConnected && sameScope(selected, scope()) &&
     (openDemo || session.state.authenticated && session.state.csrf === csrf);
   const navigate = () => {
     if (!current()) return;
     if (currentArticle?.id !== target) rememberArticlePosition(currentArticle?.id, link);
-    openArticle(target, null, { referenceTitle: typeof text === "string" ? text : "" });
+    openArticle(target, null, { referenceTitle: typeof text === "string" ? text : "", referenceFigure: figure });
   };
   // Only the protected reader and demo have a read-only article GET.
   const readOnly = () => openDemo || session.state.mode === "firebase" && csrf;
@@ -2291,6 +2298,13 @@ function figureLabel(text = "", standalone = false) {
   return match[1].toUpperCase();
 }
 
+// PDF captions can be separate paragraphs immediately before their page.
+function pdfFigureLabel(figure, alt) {
+  const previous = figure.previousElementSibling;
+  return /^Figure from page \d+$/i.test(alt) && previous?.matches("p")
+    ? figureLabel(previous.textContent, true) : "";
+}
+
 function figureTargets(content) {
   const targets = new Map();
   const figures = content.querySelectorAll("figure");
@@ -2298,14 +2312,10 @@ function figureTargets(content) {
     const img = figure.querySelector("img");
     let caption = figure.querySelector("figcaption");
     const labels = new Set([figureLabel(caption?.textContent), figureLabel(img?.alt)].filter(Boolean));
-    // PDF captions can be separate paragraphs immediately before their page.
-    const previous = figure.previousElementSibling;
-    if (!labels.size && /^Figure from page \d+$/i.test(img?.alt) && previous?.matches("p")) {
-      const label = figureLabel(previous.textContent, true);
-      if (label) {
-        labels.add(label);
-        caption = previous;
-      }
+    const pdfLabel = !labels.size && pdfFigureLabel(figure, img?.alt);
+    if (pdfLabel) {
+      labels.add(pdfLabel);
+      caption = figure.previousElementSibling;
     }
     for (const label of labels) {
       if (!img || labels.size > 1 || targets.has(label)) {
@@ -2318,8 +2328,19 @@ function figureTargets(content) {
   return targets;
 }
 
+function figureFromFragment(content, hash) {
+  if (/^#workshop-figure-[1-9]\d*$/.test(hash))
+    return content.querySelector("figure" + hash);
+  // Cross-article references carry the authored label, not a DOM ordinal.
+  const number = /^#workshop-reference-(.+)$/.exec(hash)?.[1];
+  if (!number || figureLabel("Figure " + number) !== number) return null;
+  return linkedFigure(content, number)?.figure;
+}
+
 function jumpToFigure(figure) {
   activeFigurePreview?.close();
+  // A linked article can have a single unnumbered drawing.
+  figure.tabIndex = -1;
   figure.focus({ preventScroll: true });
   figure.scrollIntoView({ block: "start", behavior: "instant" });
 }
@@ -2477,6 +2498,10 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
   for (const event of ["pagehide", "beforeprint"]) window.addEventListener(event, close, { signal });
   document.addEventListener("visibilitychange", close, { signal });
   document.body.append(box);
+  let leaveTimer, resumeHover;
+  const waitForPointer = () => {
+    if (leaveTimer) return new Promise(resolve => { resumeHover = resolve; });
+  };
   if (modal) {
     const dismiss = element("button", "×");
     dismiss.type = "button";
@@ -2518,12 +2543,16 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
       const left = rect.left + (rect.width - box.offsetWidth) / 2;
       box.style.left = Math.max(12, Math.min(left, innerWidth - box.offsetWidth - 12)) + "px";
     }
-    let timer;
-    const stay = () => clearTimeout(timer);
+    const stay = () => {
+      clearTimeout(leaveTimer);
+      leaveTimer = null;
+      resumeHover?.();
+      resumeHover = null;
+    };
     signal.addEventListener("abort", stay);
     for (const node of [link, box]) {
       node.addEventListener("pointerenter", stay, { signal });
-      node.addEventListener("pointerleave", () => { timer = setTimeout(close, 140); }, { signal });
+      node.addEventListener("pointerleave", () => { leaveTimer = setTimeout(close, 140); }, { signal });
     }
     link.addEventListener("blur", event => {
       if (!box.contains(event.relatedTarget)) close();
@@ -2534,7 +2563,7 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
       if (event.key === "Escape") close();
     }, { signal });
   }
-  return { body, signal };
+  return { body, signal, waitForPointer };
 }
 
 function showFigurePreview(link, { figure, img, caption }, g, modal) {
@@ -2554,25 +2583,36 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
   }
 }
 
-// An authored diagram link identifies the child article. Only display an
-// image placed by that document, never an arbitrary image from its manifest.
+// Resolve a printed number against actual placements, including nested cells,
+// lists and steps. A manifest entry alone cannot identify a drawing.
+function linkedFigure(content, number) {
+  const figures = content.querySelectorAll("figure");
+  let match = null;
+  for (const figure of figures) {
+    const { reference, image, url } = figurePlacements.get(figure);
+    const labels = [reference?.caption, reference?.alt, image?.caption, image?.alt]
+      .filter(value => typeof value === "string").map(value => figureLabel(value)).filter(Boolean);
+    const pdfLabel = pdfFigureLabel(figure, reference?.alt || image?.alt);
+    if (pdfLabel) labels.push(pdfLabel);
+    if (labels.length ? !labels.includes(number) : figures.length !== 1) continue;
+    if (match || !url || labels.some(label => label !== number)) return null;
+    match = { figure, url, layout: reference?.figure_layout, digest: image.content_sha256 };
+  }
+  return match;
+}
+
 function linkedDiagram(article, number) {
   if (!Array.isArray(article?.document?.blocks) || article.source_body_preview || !hasRetainedArticleRevision(article))
     return null;
-  const images = indexRenderableImages(imageMap(article));
-  const placements = article.document.blocks.filter(block => block?.type === "image");
-  const matches = [];
-  for (const ref of placements) {
-    const image = images.get(imageReferenceID(ref));
-    const labels = [ref.caption, ref.alt, image?.caption, image?.alt]
-      .filter(value => typeof value === "string").map(value => figureLabel(value)).filter(Boolean);
-    if (labels.length ? labels.every(label => label === number) : placements.length === 1)
-      matches.push({ ref, image });
-  }
-  if (matches.length !== 1 || matches[0].ref.status === "unavailable") return null;
-  const { ref, image } = matches[0];
-  const url = localImageURL(image?.url, location.origin, { authMode: session.state.mode });
-  return url ? { url, layout: ref.figure_layout, digest: image.content_sha256, revision: article.view_revision } : null;
+  const presentation = articlePresentation(article);
+  if (!presentation.documentBlocks.length) return null;
+  // Reuse the reader's table deduplication and caption placement offscreen.
+  // A deferred queue leaves every image without a src until one is selected.
+  const content = document.createDocumentFragment();
+  renderContent(content, article, null, [], presentation);
+  const match = linkedFigure(content, number);
+  if (!match) return null;
+  return { url: match.url, layout: match.layout, digest: match.digest, revision: article.view_revision };
 }
 
 async function readLinkedDiagram(target, number, signal) {
@@ -2623,9 +2663,13 @@ async function decodeLinkedDiagram(drawing, target, number, signal, current) {
 // rechecks the child article, vehicle, placement and current image access.
 const lastLinkedPreview = new WeakMap();
 async function showLinkedFigurePreview(link, target, number, g, modal, navigate, current) {
-  const { body, signal } = createFigurePreview(link, link.textContent, g, modal, navigate);
+  const { body, signal, waitForPointer } = createFigurePreview(link, link.textContent, g, modal, navigate);
   try {
-    if (!modal) await delay(160, signal);
+    if (!modal) {
+      await delay(160, signal);
+      // The pointer may still be crossing the gap to the preview when the delay ends.
+      await waitForPointer();
+    }
     if (signal.aborted || !current()) return;
     let drawing = await readLinkedDiagram(target, number, signal);
     if (signal.aborted || !current()) return;
@@ -2923,9 +2967,8 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
       parent.append(element("aside", block.text || "Part of this article is unavailable.", "article-callout"));
   }
 }
-function renderContent(parent, article, g, figures = null) {
-  const presentation = articlePresentation(article),
-    images = imageMap(article),
+function renderContent(parent, article, g, figures = null, presentation = articlePresentation(article)) {
+  const images = imageMap(article),
     imagesByID = indexRenderableImages(images);
   const single = presentation.documentBlocks.length === 1 && presentation.documentBlocks[0];
   const standalone = single?.type === "image" && single.status !== "unavailable" &&
@@ -3287,8 +3330,8 @@ async function loadArticleView(id, g, order, {
         if (!g.current() || document.activeElement !== heading) return;
         if (restoreArticleReference(id) || heading.getBoundingClientRect().bottom <= 0) return;
         // New tabs and reloads can resolve the fragment before the article arrives.
-        if (/^#workshop-figure-[1-9]\d*$/.test(location.hash) && new URLSearchParams(location.search).get("article") === id) {
-          const figure = $("article-content").querySelector("figure" + location.hash);
+        if (location.hash && new URLSearchParams(location.search).get("article") === id) {
+          const figure = figureFromFragment($("article-content"), location.hash);
           if (figure) return jumpToFigure(figure);
         }
         $("reader").scrollIntoView({ behavior: "instant", block: "start" });
@@ -3516,7 +3559,9 @@ async function loadArticleView(id, g, order, {
   }
   return true;
 }
-function openArticle(id, indexLink = null, { refreshOnly = false, preferRetained = false, referenceTitle = "" } = {}) {
+function openArticle(id, indexLink = null, {
+  refreshOnly = false, preferRetained = false, referenceTitle = "", referenceFigure = "",
+} = {}) {
   const indexURL = location.href;
   const params = (indexLink || referenceTitle) && new URL(indexURL).searchParams;
   const sameVehicle = params && params.get("configuration") === vehicle?.id && params.get("region") === vehicle?.region;
@@ -3540,7 +3585,7 @@ function openArticle(id, indexLink = null, { refreshOnly = false, preferRetained
   let indexRow = previousArticle && readerIndexRow();
   if (indexOrigin || (previousArticle && !indexRow))
     indexRow = { articleID: indexOrigin ? id : previousArticle, marker: articleIndexHistorySession?.marker };
-  updateURL({ article: id, previousArticle, indexRow });
+  updateURL({ article: id, previousArticle, indexRow, referenceFigure });
   if (indexURL !== location.href) {
     articleIndexOrigin = indexOrigin && { ...indexOrigin, readerURL: location.href };
   }
@@ -3550,7 +3595,7 @@ function openArticle(id, indexLink = null, { refreshOnly = false, preferRetained
         articleIndexOrigin.generation = g;
       return loadArticle(id, g, { refreshOnly, preferRetained, indexedArticle, referenceTitle });
     },
-    () => openArticle(id, null, { refreshOnly, preferRetained, referenceTitle }),
+    () => openArticle(id, null, { refreshOnly, preferRetained, referenceTitle, referenceFigure }),
   );
 }
 function recentMediaURLs(issuedAt, now) {

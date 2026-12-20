@@ -5604,10 +5604,12 @@ test('Back to articles keeps the filtered index row across nested readers, histo
     const row = context.articleIndexLink(root.id);
     row.events.click({ button: 0, preventDefault() {} });
     context.currentArticle = root;
-    context.openArticle(child.id, null, { referenceTitle: child.title });
+    context.openArticle(child.id, null, { referenceTitle: child.title, referenceFigure: '12A' });
+    assert.equal(context.location.hash, '#workshop-reference-12A');
     context.currentArticle = child;
     const previous = { url: context.location, state: context.history.state };
     context.openArticle(leaf, null, { referenceTitle: 'Lifting' });
+    assert.equal(context.location.hash, '');
     context.currentArticle = { id: leaf };
     assert.equal(context.history.state.workshopRelatedFrom, child.id, change);
     assert.equal(JSON.stringify(context.history.state).includes('fixture-current'), false);
@@ -7561,6 +7563,7 @@ test('purchase readiness fails closed for unavailable merchant fields', () => {
 class ArticleMediaNode {
   constructor(tagName) {
     this.tagName = tagName;
+    this.style = { setProperty(name, value) { this[name] = value; } };
     this.children = [];
     this.parentNode = null;
     this.dataset = {};
@@ -7577,6 +7580,11 @@ class ArticleMediaNode {
   set textContent(value) { this.replaceChildren(); this._text = String(value); }
   get isConnected() { return this.tagName === 'body' || Boolean(this.parentNode?.isConnected); }
   contains(node) { return node === this || Boolean(node?.parentNode && this.contains(node.parentNode)); }
+  matches(tag) { return this.tagName === tag; }
+  get previousElementSibling() {
+    const siblings = this.parentNode?.children || [];
+    return siblings[siblings.indexOf(this) - 1] || null;
+  }
   get nextSibling() {
     const siblings = this.parentNode?.children || [];
     return siblings[siblings.indexOf(this) + 1] || null;
@@ -8295,7 +8303,9 @@ test('diagram links include a standalone figure prefix and preserve protected ar
   const h = articleMediaHarness({
     vehicle: selected, session: { state: { authenticated: true, mode: 'firebase', csrf: 'first' } },
     scope: () => ({ configuration_id: selected.id, region: selected.region }),
-    openArticle(id, origin, { referenceTitle }) { opened.push([id, referenceTitle]); },
+    openArticle(id, origin, { referenceTitle, referenceFigure }) {
+      opened.push([id, referenceTitle, referenceFigure]);
+    },
   });
   h.context.showLinkedFigurePreview = (link, id, number, generation, modal) => {
     previews.push([id, number, modal]);
@@ -8323,7 +8333,9 @@ test('diagram links include a standalone figure prefix and preserve protected ar
     [targets[0], '3', false], [targets[1], '2', true]]);
   assert.deepEqual(opened, []);
   links[0].dispatch('click', { ...tap, pointerType: 'mouse' });
-  assert.deepEqual(opened, [[targets[0], paragraphs[0].text]]);
+  assert.deepEqual(opened, [[targets[0], paragraphs[0].text, '1']]);
+  assert.deepEqual(links.map(link => new URL(link.href, h.context.location.origin).hash),
+    ['#workshop-reference-1', '#workshop-reference-2', '#workshop-reference-3', '', '']);
   selected.region = 'CA';
   links[0].dispatch('click', tap);
   selected.region = 'US';
@@ -8352,6 +8364,37 @@ test('a linked diagram uses a unique, placed, authorized child drawing', () => {
     { images: [images[0]] }, { images: [{ ...images[1], status: 'unavailable' }] },
     { images: [{ ...images[1], url: 'https://example.invalid/private' }] },
   ]) assert.equal(preview(change), null);
+});
+
+test('linked previews resolve rendered list, step, table and PDF placements without starting other images', () => {
+  const { context } = articleMediaHarness();
+  const created = [];
+  const create = context.document.createElement;
+  context.document.createElement = tag => {
+    const node = create(tag);
+    if (tag === 'img') created.push(node);
+    return node;
+  };
+  const photo = { type: 'image', asset_id: 'photo', alt: 'Engine bay' };
+  const sheet = { type: 'image', asset_id: 'sheet', caption: 'Figure 12a: Harness' };
+  const pdf = { type: 'image', asset_id: 'sheet', alt: 'Figure from page 3' };
+  const images = ['photo', 'sheet'].map(id => ({ id, url: mediaURL(id) }));
+  const preview = blocks => context.linkedDiagram(mediaArticle(blocks, images, { availability: 'available' }), '12A');
+  const table = { type: 'table', rows: [{ cells: [{ blocks: [sheet] }] }], images: [sheet] };
+  for (const block of [
+    table,
+    { type: 'table', columns: [{ images: [sheet] }], rows: [] },
+    { type: 'ordered_list', items: [{ blocks: [table] }] },
+    { type: 'unordered_list', items: [sheet] },
+    { type: 'step', instructions: ['Verify the fuse.'], images: [sheet] },
+    { type: 'paragraph', text: 'Figure 12A: Harness', images: [pdf] },
+  ]) assert.equal(preview([photo, block]).url, context.location.origin + mediaURL('sheet'));
+  assert.equal(preview([table, sheet]), null);
+  assert.equal(preview([photo, { ...sheet, caption: 'Harness' }]), null);
+  assert.equal(preview([{ type: 'paragraph', text: 'Figure 3: Harness' }, pdf]), null);
+  assert.equal(preview([table, { ...sheet, status: 'unavailable' }]), null);
+  assert.equal(preview([table, { ...sheet, alt: 'Fig. 2' }]), null);
+  assert.ok(created.every(img => !img.src));
 });
 
 function linkedPreviewHarness() {
@@ -8389,6 +8432,34 @@ function linkedPreviewHarness() {
   }
   return Object.assign(h, { open, close: () => dialog.abort(), reads, decodes, response, image, article });
 }
+
+test('crossing a diagram link skips the read unless the pointer reaches the preview or returns', async () => {
+  for (const destination of ['away', 'preview', 'link']) {
+    const h = linkedPreviewHarness();
+    let close;
+    Object.assign(h.context, {
+      innerWidth: 1280, innerHeight: 800, delay: async () => {},
+      setTimeout(callback) { close = callback; return 1; },
+      clearTimeout() { close = null; },
+    });
+    h.context.document.addEventListener = () => {};
+    const link = new ArticleMediaNode('a');
+    link.closest = () => null;
+    link.getBoundingClientRect = () => ({ top: 220, bottom: 250, right: 220, left: 120, width: 100 });
+    const opening = h.context.showLinkedFigurePreview(link, routeArticle, '1', h.g, false, () => {}, h.g.current);
+    const box = h.context.document.body.children.at(-1);
+    link.dispatch('pointerleave');
+    await new Promise(setImmediate);
+    assert.equal(h.reads.length, 0);
+    if (destination === 'away') close();
+    else (destination === 'preview' ? box : link).dispatch('pointerenter');
+    await opening;
+    assert.equal(h.reads.length, destination === 'away' ? 0 : 1);
+    assert.equal(h.decodes.length, h.reads.length);
+    assert.equal(close, null);
+    h.navigation.clear();
+  }
+});
 
 test('reopening a diagram revalidates access and reuses only the same placed image and revision', async () => {
   const h = linkedPreviewHarness();
@@ -9256,7 +9327,8 @@ test('a figure URL aligns only the requested figure in the current untouched rea
   const hash = '#workshop-figure-2';
   const article = mediaArticle([{ type: 'image', asset_id: 'pump', caption: 'Figure 2' }],
     [{ id: 'pump', url: mediaURL('pump') }]);
-  for (const change of ['valid', 'missing', 'malformed', 'other article', 'reference', 'focus', 'wheel', 'touchmove', 'navigation']) {
+  for (const change of ['valid', 'missing', 'malformed', 'other article', 'reference', 'focus', 'wheel', 'touchmove', 'navigation',
+    'authored', 'ambiguous', 'wrong label', 'bad label', 'interrupted']) {
     const frames = [];
     const h = articleMediaHarness({
       location: new URL('https://cars.example/workshop?article=a' + hash),
@@ -9275,9 +9347,21 @@ test('a figure URL aligns only the requested figure in the current untouched rea
     heading.getBoundingClientRect = () => ({ bottom: 180 });
     const content = h.nodes.get('article-content');
     const reader = h.nodes.get('reader');
+    const printed = ['authored', 'ambiguous', 'wrong label', 'bad label', 'interrupted'].includes(change);
+    if (printed) {
+      const sheet = { type: 'image', asset_id: 'pump', caption: 'Figure 12a: Pump' };
+      const child = mediaArticle([
+        { ...sheet, caption: change === 'ambiguous' ? sheet.caption : 'Engine bay' },
+        { type: 'table', rows: [[{ blocks: [sheet] }]], images: [sheet] },
+      ], article.images, { availability: 'available' });
+      h.context.requestArticleJSON = async () => ({ data: { article: child } });
+      h.context.location.hash = '#workshop-reference-' +
+        (change === 'wrong label' ? '3' : change === 'bad label' ? '12A,button' : '12A');
+    }
     runInNewContext(appSection('async function loadArticle(', 'function openArticle('), h.context);
     await h.context.loadArticle('a', h.g);
-    const [figure] = content.querySelectorAll('figure');
+    const figures = content.querySelectorAll('figure');
+    const figure = figures.at(-1);
     content.querySelector = selector => {
       assert.equal(selector, 'figure' + hash);
       return change === 'missing' ? null : figure;
@@ -9287,12 +9371,15 @@ test('a figure URL aligns only the requested figure in the current untouched rea
     if (change === 'reference') h.context.restoreArticleReference = () => true;
     if (change === 'focus') h.context.document.activeElement = h.nodes.get('print');
     if (change === 'wheel' || change === 'touchmove') h.context.window.dispatchEvent(new Event(change));
+    if (change === 'interrupted') h.context.window.dispatchEvent(new Event('wheel'));
     if (change === 'navigation') h.navigation.clear();
     assert.equal(frames.length, 1);
     frames[0]();
-    assert.equal(figure.focusCalls, change === 'valid' ? 1 : undefined, change);
-    assert.equal(figure.lastScroll?.block, change === 'valid' ? 'start' : undefined, change);
-    const fallback = ['missing', 'malformed', 'other article'].includes(change);
+    if (printed) assert.equal(figures[0].focusCalls, undefined);
+    const aligned = change === 'valid' || change === 'authored';
+    assert.equal(figure.focusCalls, aligned ? 1 : undefined, change);
+    assert.equal(figure.lastScroll?.block, aligned ? 'start' : undefined, change);
+    const fallback = ['missing', 'malformed', 'other article', 'ambiguous', 'wrong label', 'bad label'].includes(change);
     assert.equal(reader.lastScroll?.block, fallback ? 'start' : undefined, change);
   }
 });

@@ -69,6 +69,7 @@ PDF_NATIVE_DRAWING_LAYOUT = "pdf-native-drawing-v1"
 PDF_WIRING_DRAWING_LAYOUT = "pdf-native-drawing-v2"
 PDF_AXIS_WIRING_LAYOUT = "pdf-native-drawing-v3"
 PDF_PIN_LABEL_LAYOUT = "pdf-native-drawing-v4"
+PDF_FIGURE_MARK_LAYOUT = "pdf-figure-marks-v1"
 PDF_REPEAT_MARGIN_LAYOUT = "repeated-pdf-margins-v1"
 PDF_SINGLE_LINE_FIGURE_LAYOUT = "single-line-pdf-figure-v1"
 PDF_WORDLESS_FIGURE_LAYOUT = "wordless-pdf-figure-v1"
@@ -239,6 +240,7 @@ class SourceArticleContext:
     legacy_published_pdf_wiring_roots: frozenset[str] = frozenset()
     legacy_published_pdf_axis_wiring_roots: frozenset[str] = frozenset()
     legacy_published_pdf_pin_label_roots: frozenset[str] = frozenset()
+    legacy_published_pdf_mark_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

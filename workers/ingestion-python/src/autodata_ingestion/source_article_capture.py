@@ -40,6 +40,7 @@ from .article_lifecycle_types import (
     MISSING_TABLE_IMAGE_CAPTION_LAYOUT_V3,
     PDF_AXIS_WIRING_LAYOUT,
     PDF_PIN_LABEL_LAYOUT,
+    PDF_FIGURE_MARK_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT,
     PDF_CLIPPED_FIGURE_LAYOUT,
     PDF_COMPACT_FIGURE_LAYOUT,
@@ -789,6 +790,7 @@ def capture_source_article(
                         keep_pdf_wiring=payload.content_sha256 not in context.legacy_published_pdf_wiring_roots,
                         keep_axis_wiring=payload.content_sha256 not in context.legacy_published_pdf_axis_wiring_roots,
                         keep_pin_labels=payload.content_sha256 not in context.legacy_published_pdf_pin_label_roots,
+                        keep_figure_marks=payload.content_sha256 not in context.legacy_published_pdf_mark_roots,
                         step_parser=linked_step_parser,
                         on_native_text=native_text if native_ready is not None else None,
                         fast_png=fast_png,
@@ -924,6 +926,7 @@ def capture_source_article(
             keep_pdf_wiring=body_digest not in context.legacy_published_pdf_wiring_roots,
             keep_axis_wiring=body_digest not in context.legacy_published_pdf_axis_wiring_roots,
             keep_pin_labels=body_digest not in context.legacy_published_pdf_pin_label_roots,
+            keep_figure_marks=body_digest not in context.legacy_published_pdf_mark_roots,
             keep_html_table_captions=(
                 keep_html_table_captions and body.body["sha256"] != context.legacy_published_html_table_caption_body
             ),
@@ -1211,6 +1214,8 @@ def capture_source_article(
         manifest[0]["article_link_bindings"] = deepcopy(resources[0]["article_link_bindings"])
     if pdf_reading_layout:
         resources[0]["pdf_reading_layout"] = manifest[0]["pdf_reading_layout"] = PDF_READING_LAYOUT
+    if article.get("pdf_figure_marks") is True:
+        resources[0]["pdf_figure_mark_layout"] = manifest[0]["pdf_figure_mark_layout"] = PDF_FIGURE_MARK_LAYOUT
     if layout := _native_drawing_layout(article):
         resources[0]["pdf_native_drawing_layout"] = manifest[0]["pdf_native_drawing_layout"] = layout
     if article.get("retained_pdf_figures_with_margins") is True:
@@ -1353,6 +1358,8 @@ def capture_source_article(
                 if adapted.get("pdf_reading_layout") is True:
                     pdf_reading_layout = True
                     resource["pdf_reading_layout"] = PDF_READING_LAYOUT
+                if adapted.get("pdf_figure_marks") is True:
+                    resource["pdf_figure_mark_layout"] = PDF_FIGURE_MARK_LAYOUT
                 if layout := _native_drawing_layout(adapted):
                     resource["pdf_native_drawing_layout"] = layout
                 if adapted.get("positioned_pdf_tables") is True:
@@ -1387,7 +1394,7 @@ def capture_source_article(
                     "pdf_blank_page_layout", "pdf_single_line_figure_layout",
                     "pdf_wordless_figure_layout", "pdf_figure_encoding", "pdf_table_layout",
                     "pdf_document_date_layout", "pdf_document_header_layout", "pdf_reading_layout",
-                    "pdf_native_drawing_layout",
+                    "pdf_native_drawing_layout", "pdf_figure_mark_layout",
                 ) if key in resource}
             )
             if role == "asset":

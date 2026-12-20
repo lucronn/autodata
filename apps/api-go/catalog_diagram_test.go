@@ -50,6 +50,16 @@ func TestCatalogDiagramDimensions(t *testing.T) {
 	}
 }
 
+func TestCatalogDiagramTracePaletteLimit(t *testing.T) {
+	d := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16}
+	const root = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16" viewBox="0 0 24 16">`
+	const path = `<path fill="#112233" fill-rule="evenodd" d="M0 0H24V16H0Z"/>`
+	atLimit := root + strings.Repeat(path, 1024)
+	if !validCatalogDiagram([]byte(atLimit+"</svg>"), d) || validCatalogDiagram([]byte(atLimit+path+"</svg>"), d) {
+		t.Fatal("trace validator must accept up to 1024 color paths")
+	}
+}
+
 func TestCatalogDiagramRestrictsVectorVocabulary(t *testing.T) {
 	d := catalogDiagram{Version: 1, Kind: "geometry", Width: 24, Height: 16}
 	if !validCatalogDiagram([]byte(testGeometrySVG), d) {

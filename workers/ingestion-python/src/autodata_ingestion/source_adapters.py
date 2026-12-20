@@ -884,6 +884,7 @@ def _adapt_pdf_resource(
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
     keep_pin_labels: bool = True,
+    keep_figure_marks: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -929,6 +930,7 @@ def _adapt_pdf_resource(
     native_wiring = False
     axis_wiring = False
     pin_labels = False
+    figure_marks = False
     page_errors: list[dict[str, str]] = []
     page_texts: list[tuple[int, str]] = []
     page_image_digests: dict[str, set[int]] = {}
@@ -1012,7 +1014,7 @@ def _adapt_pdf_resource(
                 page, layout, text, segments, page_image_keys, payload=resource.payload, page_number=index,
                 keep_pdf_wiring=keep_pdf_wiring,
                 keep_axis_wiring=keep_axis_wiring,
-                keep_pin_labels=keep_pin_labels,
+                keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
             )
             extracted_by_key = {image["pdf_key"]: image for image in extracted_images}
             for key, (gap, caption, overlays, crop) in slots.items():
@@ -1020,8 +1022,9 @@ def _adapt_pdf_resource(
                 if crop:
                     converted = _browser_safe_image_payload(crop, fast_png=fast_png)
                     if not converted or len(converted[1]) > _MAX_WORKSHOP_IMAGE_BYTES:
-                        continue
-                    if drawing_page:
+                        if drawing_page or overlays:
+                            continue
+                    elif drawing_page:
                         # Treat the proven crop like embedded artwork from here
                         # on, including repeated placements and diagram tracing.
                         image, = _pdf_page_image_records(index, [(1, key, key, False, converted)])
@@ -1036,6 +1039,7 @@ def _adapt_pdf_resource(
                             (image["pdf_index"], key, image["source_name"], False, converted),
                         ])
                         image.update(replacement)
+                        figure_marks |= not overlays
                 if caption is not None or overlays:
                     image["_pdf_consumed"] = (caption, overlays)
                 measured_gaps[key] = gap
@@ -1271,6 +1275,7 @@ def _adapt_pdf_resource(
         **({"native_pdf_wiring": True} if native_wiring else {}),
         **({"native_axis_wiring": True} if axis_wiring else {}),
         **({"native_pin_labels": True} if pin_labels else {}),
+        **({"pdf_figure_marks": True} if figure_marks else {}),
         "page_count": len(pages),
         "text_extractor_status": text_extractor_status,
         "extracted_page_count": len({
@@ -2139,6 +2144,7 @@ def adapt_bound_article(
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
     keep_pin_labels: bool = True,
+    keep_figure_marks: bool = True,
     keep_html_figure_captions: bool = False,
     keep_html_table_captions: bool = False,
     keep_html_media_table_headers: bool = False,
@@ -2384,7 +2390,7 @@ def adapt_bound_article(
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
-                        keep_pin_labels=keep_pin_labels,
+                        keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
                         keep_single_line_compact_figures=keep_pdf_reading_order,
                         keep_wordless_pdf_figures=keep_pdf_reading_order,
                         skip_blank_pages=keep_pdf_reading_order,
@@ -2454,7 +2460,7 @@ def adapt_bound_article(
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
-                        keep_pin_labels=keep_pin_labels,
+                        keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
                         keep_html_figure_captions=keep_html_figure_captions,
                         keep_html_table_captions=keep_html_table_captions,
                         keep_html_media_table_headers=keep_html_media_table_headers,
@@ -2548,7 +2554,7 @@ def adapt_bound_article(
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
-            keep_pin_labels=keep_pin_labels,
+            keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
             keep_single_line_compact_figures=keep_pdf_reading_order,
             keep_wordless_pdf_figures=keep_pdf_reading_order,
             skip_blank_pages=keep_pdf_reading_order,
@@ -2582,6 +2588,7 @@ def adapt_bound_pdf_embed(
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
     keep_pin_labels: bool = True,
+    keep_figure_marks: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2602,7 +2609,7 @@ def adapt_bound_pdf_embed(
         keep_native_pdf_drawings=keep_native_pdf_drawings,
         keep_pdf_wiring=keep_pdf_wiring,
         keep_axis_wiring=keep_axis_wiring,
-        keep_pin_labels=keep_pin_labels,
+        keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2615,7 +2622,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
                      keep_typed_pdf_layout=False, keep_pdf_reading_order=False, keep_native_pdf_drawings=True,
-                     keep_pdf_wiring=True, keep_axis_wiring=True, keep_pin_labels=True,
+                     keep_pdf_wiring=True, keep_axis_wiring=True, keep_pin_labels=True, keep_figure_marks=True,
                      step_parser=None, on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
@@ -2639,7 +2646,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
-            keep_pin_labels=keep_pin_labels,
+            keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
             step_parser=step_parser,
             on_native_text=on_native_text,
             fast_png=fast_png,
@@ -2652,7 +2659,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
         artifact, figure_gaps or {}, step_parser=step_parser, keep_pdf_reading_order=keep_pdf_reading_order,
     )
     for flag in ("native_pdf_drawings", "native_pdf_wiring", "native_axis_wiring", "native_pin_labels",
-                 "skipped_blank_pages", "retained_wordless_pdf_figures"):
+                 "pdf_figure_marks", "skipped_blank_pages", "retained_wordless_pdf_figures"):
         if artifact.metadata.get(flag) is True:
             result[flag] = True
     return result

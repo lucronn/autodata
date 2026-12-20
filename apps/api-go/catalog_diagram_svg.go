@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	diagramSVG      = "http://www.w3.org/2000/svg"
-	diagramXLink    = "http://www.w3.org/1999/xlink"
-	diagramMaxBytes = 4 << 20
+	diagramSVG           = "http://www.w3.org/2000/svg"
+	diagramXLink         = "http://www.w3.org/1999/xlink"
+	diagramMaxBytes      = 4 << 20
+	diagramMaxTracePaths = 1024 // One path per color in diagram_trace.py.
 )
 
 var (
@@ -68,7 +69,7 @@ func validCatalogDiagram(body []byte, diagram catalogDiagram) bool {
 					return false
 				}
 			case diagram.Kind == "trace":
-				if name != "path" || depth != 1 || elements > 257 || len(attrs) != 3 ||
+				if name != "path" || depth != 1 || elements > diagramMaxTracePaths+1 || len(attrs) != 3 ||
 					attrs["fill-rule"] != "evenodd" || !strings.HasPrefix(attrs["fill"], "#") ||
 					!diagramColor.MatchString(attrs["fill"]) || !diagramPath.MatchString(attrs["d"]) {
 					return false
