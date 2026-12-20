@@ -2882,7 +2882,8 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
     if (!block || typeof block !== "object") continue;
     const type = block.type;
     const append = (node, role = block[workshopRole]) => {
-      if (block[workshopRole]) node.dataset.layout = role;
+      // A linked figure caption is a reference even when it arrived as a paragraph.
+      if (block[workshopRole]) node.dataset.layout ??= role;
       parent.append(node);
     };
     if (type !== "ordered_list" && type !== "image") nextStep = 1;
