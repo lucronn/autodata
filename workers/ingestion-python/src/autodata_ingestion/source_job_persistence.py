@@ -7,6 +7,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from .openai_terra import OPENAI_MODEL
 from .procedure_rewrite import rewrite_provider
+from .workshop_quality import WORDING_LOW
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS,
     NORMALIZATION_VERSION, RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE, RETAINED_INTRODUCTION_REPAIR_PROFILE,
@@ -402,22 +403,71 @@ def _rollout_admission(job):
         )"""
 
 
-def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False):
+def _failed_draft_attempt(cur, prior_job, profile):
+    checkpoint = prior_job["checkpoint"]
+    attempts = cur.execute("""SELECT r.* FROM canonical_article_rewrite_attempts r
+        JOIN canonical_article_revisions c
+          ON c.canonical_article_revision_id=r.canonical_article_revision_id
+        WHERE r.source_fetch_job_id=%s AND r.lease_token=%s
+          AND r.attempt_number=%s AND r.status='failed' AND r.profile_version=%s
+          AND r.dispatched_at IS NOT NULL AND r.completed_at IS NOT NULL
+          AND r.error_code=%s AND r.input_hash=%s
+          AND c.canonical_article_id=%s AND c.source_revision_id=%s AND c.transformation_key=%s
+          AND c.rewrite_profile_version=%s AND c.normalization_version=%s AND c.status='building'
+          AND c.canonical_article_revision_id::text=%s
+          AND c.normalized_source_hash=r.input_hash AND c.normalized_source_document=%s
+          AND c.canonical_document=c.normalized_source_document AND c.rewrite_result_hash=r.input_hash
+          AND c.model_metadata->>'provider'=r.provider AND c.model_metadata->>'model'=r.model
+          AND c.model_metadata->>'profile_version'=r.profile_version
+          AND c.model_metadata->>'prompt_hash'=r.prompt_hash
+        """, (prior_job["source_fetch_job_id"], prior_job["lease_token"], prior_job["retry_count"],
+              profile, prior_job["error_code"], checkpoint["normalized_hash"],
+              prior_job["canonical_article_id"], prior_job["source_revision_id"], prior_job["transformation_key"],
+              profile, prior_job["normalization_version"], checkpoint.get("candidate_revision_id"),
+              Jsonb(checkpoint["normalized_document"]))).fetchall()
+    return attempts[0] if len(attempts) == 1 else None
+
+
+def _wording_hold_attempt(cur, prior_job):
+    """A quality hold has a validated, unpublished draft and a successful model reply."""
+    from .held_rewrite import _verify_wording_hold
+
+    candidate = cur.execute("""
+        SELECT * FROM canonical_article_revisions WHERE transformation_key=%s
+        """, (prior_job["transformation_key"],)).fetchone()
+    if candidate is None:
+        raise ValueError("SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID")
+    _verify_wording_hold(cur, prior_job, candidate)
+    # A resumed validation may own a newer lease than the single successful dispatch.
+    return cur.execute("""
+        SELECT * FROM canonical_article_rewrite_attempts
+        WHERE source_fetch_job_id=%s AND canonical_article_revision_id=%s
+          AND attempt_number=1 AND lease_token BETWEEN 1 AND %s
+          AND status='succeeded' AND error_code IS NULL
+          AND dispatched_at IS NOT NULL AND completed_at IS NOT NULL
+        """, (prior_job["source_fetch_job_id"], candidate["canonical_article_revision_id"],
+              prior_job["lease_token"])).fetchone()
+
+
+def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False, allow_wording_hold=False):
     """Rebuild immutable draft evidence independently of today's catalog pointers."""
     rejected = "SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID"
     profile = AUTOMATIC_REWRITE_PROFILE if first_draft else SOURCE_BOUND_REWRITE_PROFILE
     if (prior_job is None or prior_job["job_kind"] != "article"
         or prior_job["rewrite_profile_version"] != profile
-        or prior_job["status"] != "dead_letter" or prior_job["phase"] != "validating"
         or prior_job["retryable"] or prior_job["lease_owner"] is not None
         or not prior_job["source_revision_id"] or not prior_job["transformation_key"]):
         raise ValueError(rejected)
     checkpoint = prior_job["checkpoint"]
     source = checkpoint.get("normalized_document")
     if (not isinstance(source, dict) or not isinstance(source.get("blocks"), list)
-        or not source["blocks"] or not checkpoint.get("rewrite_error_code")
-        or prior_job["error_code"] != checkpoint["rewrite_error_code"]
-        or checkpoint.get("normalized_hash") != digest_json(source)):
+        or not source["blocks"] or checkpoint.get("normalized_hash") != digest_json(source)):
+        raise ValueError(rejected)
+    wording_hold = first_draft and allow_wording_hold and prior_job["error_code"] == WORDING_LOW
+    if not wording_hold and (
+        prior_job["status"] != "dead_letter" or prior_job["phase"] != "validating"
+        or not checkpoint.get("rewrite_error_code") or prior_job["error_code"] != checkpoint["rewrite_error_code"]
+    ):
         raise ValueError(rejected)
     observed = None
     context = {}
@@ -448,29 +498,12 @@ def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False):
             or observed["captured_at"] < admission_time):
             raise ValueError(rejected)
         context = observed["vehicle"]
-    attempts = cur.execute("""SELECT r.* FROM canonical_article_rewrite_attempts r
-        JOIN canonical_article_revisions c
-          ON c.canonical_article_revision_id=r.canonical_article_revision_id
-        WHERE r.source_fetch_job_id=%s AND r.lease_token=%s
-          AND r.attempt_number=%s AND r.status='failed' AND r.profile_version=%s
-          AND r.dispatched_at IS NOT NULL AND r.completed_at IS NOT NULL
-          AND r.error_code=%s AND r.input_hash=%s
-          AND c.canonical_article_id=%s AND c.source_revision_id=%s AND c.transformation_key=%s
-          AND c.rewrite_profile_version=%s AND c.normalization_version=%s AND c.status='building'
-          AND c.canonical_article_revision_id::text=%s
-          AND c.normalized_source_hash=r.input_hash AND c.normalized_source_document=%s
-          AND c.canonical_document=c.normalized_source_document AND c.rewrite_result_hash=r.input_hash
-          AND c.model_metadata->>'provider'=r.provider AND c.model_metadata->>'model'=r.model
-          AND c.model_metadata->>'profile_version'=r.profile_version
-          AND c.model_metadata->>'prompt_hash'=r.prompt_hash
-        """, (prior_job["source_fetch_job_id"], prior_job["lease_token"], prior_job["retry_count"],
-              profile, prior_job["error_code"], checkpoint["normalized_hash"],
-              prior_job["canonical_article_id"], prior_job["source_revision_id"], prior_job["transformation_key"],
-              profile, prior_job["normalization_version"], checkpoint.get("candidate_revision_id"),
-              Jsonb(source))).fetchall()
-    if len(attempts) != 1 or attempts[0]["provider"] != rewrite_provider(attempts[0]["model"]):
+    if wording_hold:
+        attempt = _wording_hold_attempt(cur, prior_job)
+    else:
+        attempt = _failed_draft_attempt(cur, prior_job, profile)
+    if attempt is None or attempt["provider"] != rewrite_provider(attempt["model"]):
         raise ValueError(rejected)
-    attempt = attempts[0]
     response = attempt["response"]
     if (not isinstance(response, dict) or set(response) != {"introduction", "replacements"}
         or not isinstance(response["replacements"], list) or not response["replacements"]
@@ -815,8 +848,23 @@ def _schedule_source_bound_job(
                 if observation != predecessor_observation:
                     raise ValueError("FIRST_DRAFT_ARCHIVE_RECOVERY_MISMATCH")
             else:
-                attempt = source_bound_correction_prior_attempt(cur, prior, first_draft=first_draft)
-                if by_sentence and archived_recovery is None:
+                sentence_correction = by_sentence and archived_recovery is None
+                attempt = source_bound_correction_prior_attempt(
+                    cur, prior, first_draft=first_draft, allow_wording_hold=sentence_correction,
+                )
+                if sentence_correction:
+                    if (first_draft and prior["error_code"] in ("REWRITE_SLOT_MISMATCH", WORDING_LOW)
+                            and article["target_rewrite_profile_version"] == prior_profile):
+                        from .procedure_rewrite_auto import _keeps_authored_note_labels
+                        from .procedure_rewrite_sentence_correction import require_terra_first_draft_targets
+
+                        if attempt["model"] != OPENAI_MODEL or attempt["provider"] != "openai":
+                            raise ValueError("SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID")
+                        require_terra_first_draft_targets(
+                            prior["checkpoint"]["normalized_document"], attempt["response"],
+                            preserve_notes=_keeps_authored_note_labels(attempt["guard_version"]),
+                            require_blank=prior["error_code"] == "REWRITE_SLOT_MISMATCH",
+                        )
                     legacy_method = first_draft_sentence_correction_method(
                         prior["checkpoint"]["normalized_document"], attempt["guard_version"],
                     ) if first_draft else SENTENCE_CORRECTION_METHOD

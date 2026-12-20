@@ -15,7 +15,7 @@ from autodata_ingestion.procedure_rewrite_sentence_correction import (
     STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
     _instruction_equivalent, _service_procedure_equivalent, _statement_options,
     _tool_installation_equivalent, correct_sentence_draft, recover_numbered_sentence_instructions,
-    recover_sentence_correction,
+    recover_sentence_correction, require_terra_first_draft_targets,
 )
 from test_procedure_rewrite_full import document, response
 
@@ -163,6 +163,26 @@ def test_protected_or_legacy_blanks_remain_invalid():
         with pytest.raises(ValueError, match="REWRITE_CORRECTION_PRIOR_INVALID"):
             correct_sentence_draft(document(text), response(""), complete_json=pytest.fail,
                                    model_call_budget=1, correction_method=method)
+
+
+def test_new_terra_correction_requires_a_blank_at_an_editable_target():
+    source = document("Inspect the seal for cracks.", "Remove the cover.")
+    prior = response("Check the seal for cracks.", "Take the cover off.")
+    require_terra_first_draft_targets(source, prior, preserve_notes=True)
+    with pytest.raises(ValueError, match="SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID"):
+        require_terra_first_draft_targets(source, prior, preserve_notes=True, require_blank=True)
+    prior["replacements"][1]["text"] = " "
+    require_terra_first_draft_targets(source, prior, preserve_notes=True, require_blank=True)
+
+
+def test_terra_blank_recovery_never_exposes_retained_labels_to_the_correction_rounds():
+    from test_service_label_retention import ACTION, service_reply, service_source
+
+    source = service_source()
+    prior = service_reply(json.loads(auto.build_auto_prompt(source, context={})))
+    next(row for row in prior["replacements"] if row["path"] == ACTION)["text"] = ""
+    with pytest.raises(ValueError, match="SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID"):
+        require_terra_first_draft_targets(source, prior, preserve_notes=True, require_blank=True)
 
 
 def test_terra_keeps_figure_target_when_selecting_less_similar_wording():

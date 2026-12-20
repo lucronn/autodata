@@ -965,7 +965,9 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         observation_id = observation[0]
     else:
-        attempt = source_bound_correction_prior_attempt(cur, prior, first_draft=first_draft)
+        attempt = source_bound_correction_prior_attempt(
+            cur, prior, first_draft=first_draft, allow_wording_hold=method == TERRA_SENTENCE_CORRECTION_METHOD,
+        )
         observation_id = attempt.get("observation_id")
     if (binding.get("prior_attempt_id") != str(attempt["rewrite_attempt_id"])
         or binding.get("prior_response_hash") != attempt["response_hash"]
