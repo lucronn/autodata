@@ -12,6 +12,7 @@ from .article_lifecycle_types import (
 )
 from .new_article_worker import WINDOW, _PAID_SOURCE_SCOPE, _timestamp
 from .procedure_rewrite_sentence_correction import MAX_SENTENCE_CORRECTION_CALLS
+from .workshop_quality import WORDING_LOW
 from .source_job_persistence import (
     _SOURCE_BOUND_CURRENT_OWNER_SQL, _claim_automatic_resume, _finalize_exhausted_source_jobs,
     _lease_from_row, _rollout_admission, claim_source_job, schedule_source_bound_correction, source_bound_rewrite_source_allowed,
@@ -24,7 +25,7 @@ _CORRECTION_ACTOR = "workshop-automatic-sentence-correction"
 _CORRECTION_ERRORS = [
     "REWRITE_UNCHANGED", "REWRITE_PROSE_TOO_SIMILAR", "REWRITE_TECHNICAL_MUTATION",
     "REWRITE_ACTION_MUTATION", "REWRITE_QUALIFIER_MUTATION", "REWRITE_INTRODUCTION_INSTRUCTION",
-    "REWRITE_FIGURE_REFERENCE_MUTATION",
+    "REWRITE_FIGURE_REFERENCE_MUTATION", "REWRITE_SLOT_MISMATCH",
 ]
 
 
@@ -41,8 +42,11 @@ def _claim_automatic_correction(repo, args, *, worker_id, model_budget_available
             WHERE failed.job_kind='article' AND failed.rewrite_profile_version=%(profile)s
               AND failed.normalization_version=%(normalization)s
               AND admission.created_at>%(cutoff_at)s AND failed.provider_slug=ANY(%(providers)s)
-              AND failed.status='dead_letter' AND failed.phase='validating' AND NOT failed.retryable
-              AND failed.error_code=ANY(%(correction_errors)s)
+              AND NOT failed.retryable
+              AND ((failed.status='dead_letter' AND failed.phase='validating'
+                    AND failed.error_code=ANY(%(correction_errors)s))
+                   OR (failed.status='needs_review' AND failed.phase='publishing'
+                       AND failed.error_code=%(wording_low)s))
               AND failed.source_revision_id=j.source_revision_id
               AND (admission.source_fetch_job_id=ANY(%(reserved)s::uuid[])
                    OR admission.checkpoint ? 'paid_source_reserved_at')
@@ -106,7 +110,7 @@ def _rollout_model_args(snapshot):
         "reserved": [UUID(item["job_id"]) for item in snapshot["reservations"]],
         "profile": AUTOMATIC_REWRITE_PROFILE, "normalization": NORMALIZATION_VERSION,
         "correction_actor": _CORRECTION_ACTOR, "correction_profile": SOURCE_BOUND_CORRECTION_PROFILE,
-        "correction_errors": _CORRECTION_ERRORS,
+        "correction_errors": _CORRECTION_ERRORS, "wording_low": WORDING_LOW,
     }
 
 

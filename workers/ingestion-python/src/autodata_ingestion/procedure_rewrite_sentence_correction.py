@@ -139,6 +139,27 @@ def _preserves_conditional_installation(source, wording):
     return True
 
 
+def require_terra_first_draft_targets(source, response, *, preserve_notes, require_blank=False):
+    """Admit a new correction only when it can edit the original first-draft slots."""
+    rejected = "SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID"
+    _, slots, draft = _initial_draft(
+        source, response, preserve_notes=preserve_notes, retain_standalone_notes=preserve_notes,
+        allow_blank_rewrites=require_blank,
+    )
+    # A second round can select additional overlapping prose. Neither round
+    # may target a protected label or a passage with prescribed wording.
+    original = json.loads(auto.build_auto_prompt(source, context={}))["slots"]
+    for slot, first in zip(slots, original, strict=True):
+        if (slot["block_id"] != first["block_id"] or slot["path"] != first["path"]
+                or slot["required_action"] != first["required_action"] or "required_text" in first):
+            raise ValueError(rejected)
+    targets = _correction_targets(source, slots, draft, TERRA_SENTENCE_CORRECTION_METHOD)
+    if not targets or (require_blank and not any(
+        not response["replacements"][index]["text"].strip() for index in targets
+    )):
+        raise ValueError(rejected)
+
+
 def _remaining_passage_errors(source, slots, draft):
     failures = _passage_errors(source, slots, draft)
     for index, (slot, row) in enumerate(zip(slots, draft["replacements"], strict=True)):

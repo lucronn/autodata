@@ -263,29 +263,80 @@ def grant_scope(repo, configuration, monkeypatch):
     return receipt["order_id"]
 
 
-def test_automatic_correction_can_repair_a_changed_action(fresh_database, monkeypatch):
+def rejected_terra_draft(repo, snapshot, source_text, payload):
+    from autodata_ingestion.openai_terra import OPENAI_MODEL
+    from test_procedure_rewrite_full import Draft
+
+    job, _ = parked_job(repo, snapshot, provider="banktwo", source_body=source_text)
+    lease = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    assert lease.job_id == job
+    model = Draft(payload)
+    model._model = OPENAI_MODEL
+    run_article_job(repo, lease, registry={}, object_store=None, model_client=model)
+    with repo.connect() as conn:
+        return conn.execute("""SELECT j.source_fetch_job_id,j.error_code,j.source_revision_id,
+                j.canonical_article_id,a.vehicle_configuration_id
+            FROM source_fetch_jobs j JOIN canonical_articles a USING (canonical_article_id)
+            WHERE j.source_fetch_job_id=%s""", (job,)).fetchone()
+
+
+@pytest.mark.parametrize("draft_text, error", [
+    ("Install the cover on the pump.", "REWRITE_ACTION_MUTATION"),
+    ("", "REWRITE_SLOT_MISMATCH"),
+])
+def test_automatic_correction_repairs_a_changed_action_or_blank(fresh_database, monkeypatch, draft_text, error):
     from autodata_ingestion.openai_terra import OPENAI_MODEL
     from test_procedure_rewrite_full import Draft, response
 
     repo = fresh_database()
     snapshot = rollout()
-    job, _ = parked_job(repo, snapshot, provider="banktwo", source_body="Remove the cover from the pump.")
-    lease = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
-    model = Draft(response("Install the cover on the pump."))
-    model._model = OPENAI_MODEL
-    run_article_job(repo, lease, registry={}, object_store=None, model_client=model)
-    with repo.connect() as conn:
-        prior = conn.execute("""SELECT j.error_code,j.source_revision_id,a.vehicle_configuration_id
-            FROM source_fetch_jobs j JOIN canonical_articles a USING (canonical_article_id)
-            WHERE j.source_fetch_job_id=%s""", (job,)).fetchone()
-    assert prior["error_code"] == "REWRITE_ACTION_MUTATION"
+    source_text = "Remove the cover from the pump."
+    payload = response(draft_text)
+    prior = rejected_terra_draft(repo, snapshot, source_text, payload)
+    assert prior["error_code"] == error
     assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
     grant_scope(repo, prior["vehicle_configuration_id"], monkeypatch)
     correction = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
     assert correction.source_revision_id == prior["source_revision_id"]
     assert correction.rewrite_profile_version == SOURCE_BOUND_CORRECTION_PROFILE
-    assert correction.checkpoint["source_bound_rewrite"]["prior_job_id"] == str(job)
-    assert correction.checkpoint["source_bound_rewrite"]["model_call_budget"] == 2
+    binding = correction.checkpoint["source_bound_rewrite"]
+    assert binding["prior_job_id"] == str(prior["source_fetch_job_id"])
+    assert binding["prior_response_hash"] == digest_json(payload)
+    assert binding["model_call_budget"] == 2
+
+    wording = "Take the cover off the pump."
+    repair = Draft({"rewrites": [{"slot": 1, "candidates": ["Install the cover on the pump.", source_text, wording]}]})
+    repair._model = OPENAI_MODEL
+    run_article_job(repo, correction, registry={}, object_store=None, model_client=repair)
+    assert repair.calls == 1 and repair.prompt["passages"][0]["source"] == source_text
+    with repo.connect() as conn:
+        published = conn.execute("""SELECT r.canonical_document FROM canonical_articles a
+            JOIN canonical_article_revisions r ON r.canonical_article_revision_id=a.current_canonical_revision_id
+            WHERE a.canonical_article_id=%s AND r.source_revision_id=%s""",
+            (prior["canonical_article_id"], prior["source_revision_id"])).fetchone()
+    assert published["canonical_document"]["blocks"][1]["text"] == wording
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+
+
+@pytest.mark.parametrize("source_text, change", [
+    ("Remove the cover from the pump.", {"path": "/blocks/1/text"}),
+    ("Tighten the bolts to 25 Nm.", {}),
+    ("Start the engine and allow it to run until the fixture indicator goes off.", {}),
+])
+def test_automatic_correction_rejects_unbound_or_protected_blanks(fresh_database, monkeypatch, source_text, change):
+    from test_procedure_rewrite_full import response
+
+    repo = fresh_database()
+    snapshot = rollout()
+    payload = response(" ")
+    payload["replacements"][0].update(change)
+    prior = rejected_terra_draft(repo, snapshot, source_text, payload)
+    assert prior["error_code"] == "REWRITE_SLOT_MISMATCH"
+    grant_scope(repo, prior["vehicle_configuration_id"], monkeypatch)
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+    with repo.connect() as conn:
+        assert conn.execute("""SELECT count(*) AS total FROM source_fetch_jobs
+            WHERE canonical_article_id=%s""", (prior["canonical_article_id"],)).fetchone()["total"] == 1
 
 
 def test_automatic_correction_admits_once_and_resumes_its_pending_job(fresh_database, monkeypatch):
