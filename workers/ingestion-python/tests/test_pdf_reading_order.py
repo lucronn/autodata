@@ -14,9 +14,9 @@ from reportlab.pdfgen import canvas
 
 from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
-    PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT, PDF_FIGURE_MARK_LAYOUT,
-    PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_READING_LAYOUT,
-    PDF_WIRING_DRAWING_LAYOUT,
+    PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
+    PDF_FIGURE_MARK_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT,
+    PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
@@ -723,6 +723,109 @@ def test_incomplete_sparse_caption_pair_releases_neither_image(case):
     result = _read(_create_pdf(lambda pdf: _sparse_pair(pdf, case)))
     assert "pdf_caption_pairs" not in result
     assert all(block["kind"] == "text" for block in result["blocks"])
+
+
+def _row_image(number):
+    if number % 2 == 0:
+        return _image(number)
+    image = Image.new("RGB", (200, 150), "white")
+    pen = ImageDraw.Draw(image)
+    pen.rectangle((8, 8, 191, 141), outline="black", width=2)
+    pen.line((20, 75, 175, 75), width=3, fill=(30 * number, 0, 0))
+    return ImageReader(image)
+
+
+def _caption_rows(pdf, columns=3, rows=1, case="below"):
+    pdf.drawString(32, 735, "Check the harness.")
+    width = 164 if columns == 3 else 210
+    for row in range(rows):
+        y = 550 - 260 * row
+        # The paint order differs from the visual order within each row.
+        for column in reversed(range(columns)):
+            number = row * columns + column + 1
+            x = 36 + column * (width + 24)
+            pdf.drawImage(_row_image(number), x, y, width, 132)
+            baseline = y + 142 if case == "above" else y - 18
+            if number == 3:
+                if case == "missing":
+                    continue
+                if case == "duplicate":
+                    number = 1
+                if case == "far":
+                    baseline -= 32
+                if case == "straddle":
+                    x -= width / 2
+            pdf.drawCentredString(x + width / 2, baseline, f"Figure {number}: Plug")
+        if case == "overlap":
+            pdf.drawString(72, y + 60, "Do not remove this plug.")
+        pdf.drawString(32, y - 70, "Inspect the pins." if row == rows - 1 else "Disconnect the leads.")
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("columns, rows, case", [(3, 1, "below"), (2, 2, "above")])
+def test_caption_rows_follow_the_diagrams_and_prose(capture_fixture, container, columns, rows, case):
+    data = _create_pdf(lambda pdf: _caption_rows(pdf, columns, rows, case))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    captured = capture_source_article(context, **options)
+    digest = sha256(root).hexdigest()
+    parent, = [r for r in captured.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_caption_pair_layout"] == PDF_CAPTION_ROW_LAYOUT
+    assert parent["pdf_compact_figure_layout"] == PDF_COMPACT_FIGURE_LAYOUT
+    blocks = iter(captured.source_document["blocks"])
+    assert next(blocks)["text"] == "Check the harness."
+    for row in range(rows):
+        if row:
+            assert next(blocks)["text"] == "Disconnect the leads."
+        for column in range(columns):
+            number = row * columns + column + 1
+            block = next(blocks)
+            assert block["caption"] == f"Figure {number}: Plug"
+            assert captured.source_body.count(block["caption"]) == 1
+            raster, _ = capture_fixture.objects.data[block["storage_key"]]
+            with Image.open(BytesIO(raster)) as image:
+                assert image.convert("RGB").tobytes() == _row_image(number).getRGBData()
+    assert next(blocks)["text"] == "Inspect the pins."
+    assert next(blocks, None) is None
+    normalized = normalize_procedure_article({
+        "title": "Harness inspection", "normalized_document": captured.source_document,
+        "steps": captured.source_steps, "body": captured.source_body,
+    }, resource_manifest=captured.resource_manifest)
+    assert normalized["normalized_document"] == captured.source_document
+    assert capture_source_article(context, **options).source_fingerprint == captured.source_fingerprint
+
+
+@requires_layout
+def test_pair_layout_replays_pairs_without_adding_new_rows(capture_fixture):
+    def draw(pdf):
+        _caption_pair(pdf)
+        pdf.showPage()
+        _caption_rows(pdf)
+
+    context, root, options = _provide_pdf(capture_fixture, "linked", _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_caption_row_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for capture, layout in [(prior, PDF_CAPTION_PAIR_LAYOUT), (current, PDF_CAPTION_ROW_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_caption_pair_layout"] == layout
+    assert prior.source_document["blocks"][:4] == current.source_document["blocks"][:4]
+    assert len(prior.source_images) == 3
+    assert len(current.source_images) == 5
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["missing", "duplicate", "straddle", "far", "overlap"])
+def test_ambiguous_caption_rows_preserve_the_previous_projection(case):
+    data = _create_pdf(lambda pdf: _caption_rows(pdf, case=case))
+    resource = SourceResource.from_bytes("fixture:pdf", "fixture", data, "application/pdf")
+    prior = adapt_bound_pdf_embed(
+        resource, keep_pdf_figure_order=True, keep_multiple_pdf_figures=True,
+        keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_caption_rows=False,
+    )
+    assert _read(data) == prior
 
 
 def _marked_picture(pdf, case="arrow"):
