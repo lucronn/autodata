@@ -242,3 +242,29 @@ def test_draft_and_publication_reject_changed_figure_targets_even_with_the_same_
     assert result.raw_response == payload
     with pytest.raises(ValueError, match="REWRITE_FIGURE_REFERENCE_MUTATION"):
         quality.require_workshop_revision(source, document(draft), uuid4())
+
+
+def test_mandatory_recast_can_make_the_wording_minimum_unreachable():
+    source = document("Remove the bolts and the oil pump screen and pickup tube.")
+    prompt = json.loads(rewrite.build_rewrite_prompt(
+        source, context={}, profile_version=PUBLISHED_REWRITE_PROFILE,
+    ))
+    [slot] = prompt["slots"]
+    fixed = document(slot["required_text"])
+    score = quality.assess_workshop_revision(source, fixed, uuid4())
+    assert score["below_minimum"] and score["new_phrases"] < score["phrases"]
+    assert quality.fixed_wording_below_minimum(source, [slot], {})
+
+
+def test_wording_limit_allows_an_exact_ninety_percent_and_honors_retained_titles():
+    source, _ = pair(unformatted=0)
+    slots = json.loads(rewrite.build_rewrite_prompt(
+        source, context={}, profile_version=PUBLISHED_REWRITE_PROFILE,
+    ))["slots"]
+    assert not quality.fixed_wording_below_minimum(source, slots, {})
+    slots[0]["required_text"] = slots[0]["text"]
+    assert not quality.fixed_wording_below_minimum(source, slots, {})
+    slots[1]["required_text"] = slots[1]["text"]
+    assert quality.fixed_wording_below_minimum(source, slots, {})
+    labels = {s["path"]: [s["text"]] for s in slots[:2]}
+    assert not quality.fixed_wording_below_minimum(source, slots, labels)

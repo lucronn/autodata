@@ -81,6 +81,11 @@ A `would_replace` result means the current article has editable phrases and
 scores below 90%. Add `--apply` to reserve one draft with the retained source.
 Run `scripts/dev/article_worker.py --job-id NEW_JOB_ID` with the returned ID
 and check the result. Repeating the selection returns the existing job.
+Preview and apply check the current normalized source, the encoded prompt
+size and the wording required by the technical rules before reserving a new
+job. A blocked result reports `PUBLISHED_REWRITE_SOURCE_CHANGED`,
+`REWRITE_INPUT_LIMIT` or `PUBLISHED_REWRITE_FIXED_WORDING`. The last code means
+that even completely original prose in all free passages would miss 90%.
 The current text, images and layout stay live until a validated draft passes
 the technical, wording and presentation checks in the publication transaction.
 

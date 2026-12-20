@@ -56,6 +56,21 @@ CONTENT_STATUS_LIST_ONLY = "list_only"
 CONTENT_STATUS_COMPLETE = "content_complete"
 
 
+def normalize_captured_document(captured):
+    """Rebuild the worker input from the retained observation and its media manifest."""
+    context = captured["captured_context"]
+    return normalize_procedure_article({
+        "article_id": str(captured["canonical_article_id"]),
+        "title": context["descriptor"].get("title"),
+        "normalized_document": captured["source_document"],
+        "blocks": captured["source_document"]["blocks"],
+        "images": captured["source_images"],
+        "body": captured["source_body"],
+        "steps": captured["source_steps"],
+        "evidence_ids": context["evidence_ids"],
+    }, resource_manifest=captured["resource_manifest"])["normalized_document"]
+
+
 def normalize_procedure_article(
     article: Mapping[str, Any], *, resource_manifest: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:

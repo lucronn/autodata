@@ -1493,7 +1493,7 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
     from .article_lifecycle_types import digest_json
     from .procedure_rewrite_auto import _auto_prompt_version, require_current_publication_checks, validate_auto
     from .procedure_rewrite import rewrite_prompt_context
-    from .procedure_normalize import normalize_procedure_article
+    from .procedure_normalize import normalize_captured_document
     if candidate is None:
         raise ValueError("automatic candidate binding missing")
     profile = job["rewrite_profile_version"]
@@ -1537,12 +1537,7 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
         (job["source_revision_id"],job["canonical_article_id"])).fetchone()
     if captured is None:
         raise ValueError("automatic source binding missing")
-    context = captured["captured_context"]
-    normalized = normalize_procedure_article({"normalized_document":captured["source_document"],
-        "blocks":captured["source_document"]["blocks"],"images":captured["source_images"],
-        "body":captured["source_body"],"steps":captured["source_steps"],
-        "evidence_ids":context["evidence_ids"],"title":context["descriptor"].get("title"),
-        "article_id":str(job["canonical_article_id"])}, resource_manifest=captured["resource_manifest"])["normalized_document"]
+    normalized = normalize_captured_document(captured)
     if profile == SOURCE_BOUND_CORRECTION_PROFILE:
         if normalized != source:
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
@@ -1591,7 +1586,7 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
         or not _matches_rewrite_model(attempt, candidate["model_metadata"])
         or candidate["model_metadata"].get("profile_version") != profile):
         raise ValueError("automatic saved evidence binding mismatch")
-    prompt_context = rewrite_prompt_context(profile, job["checkpoint"], context["vehicle"])
+    prompt_context = rewrite_prompt_context(profile, job["checkpoint"], captured["captured_context"]["vehicle"])
     prompt_version = _auto_prompt_version(
         source, context=prompt_context, prompt_hash=attempt["prompt_hash"], profile_version=profile,
     )
