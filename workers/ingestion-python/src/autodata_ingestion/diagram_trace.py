@@ -16,6 +16,7 @@ _MAX_COLORS = 8_192
 _MAX_RUNS = 500_000
 _MAX_SPANS = 99_000
 _MAX_PNG_GIF_SPANS = 225_000
+_MAX_RULED_SPANS = 330_000
 _MAX_BYTES = 4 * 1024 * 1024
 _PIXEL_RUN = re.compile(rb"(.{4})\1*", re.DOTALL)
 
@@ -36,17 +37,23 @@ def _path(vertices):
     if open_ends:
         return None
 
+    # Closing a subpath returns to its start. Relative moves keep repeated
+    # one-pixel details compact even thousands of pixels from the origin.
     commands = []
+    start_x = start_y = 0
     for first in range(0, len(vertices), 2):
         if vertical[first] is None:
             continue
-        top, left = vertices[first]
-        commands.append(f"M{left} {top}")
+        y, x = vertices[first]
+        commands.append(f"m{x - start_x} {y - start_y}")
+        start_x, start_y = x, y
         index = first
         while True:
             # The other end of a horizontal edge is its even/odd neighbor.
             across = index ^ 1
-            commands.append(f"H{vertices[across][1]}")
+            next_x = vertices[across][1]
+            commands.append(f"h{next_x - x}")
+            x = next_x
             index = vertical[across]
             if index is None:
                 return None
@@ -54,7 +61,9 @@ def _path(vertices):
             if index == first:
                 commands.append("Z")
                 break
-            commands.append(f"V{vertices[index][0]}")
+            next_y = vertices[index][0]
+            commands.append(f"v{next_y - y}")
+            y = next_y
     return "".join(commands)
 
 
@@ -202,6 +211,27 @@ def _translucent_fill(color):
     return "rgb(" + ",".join(f"{value * 100 / alpha:.8f}%" for value in premultiplied) + ")"
 
 
+def _has_ruled_lines(image):
+    """Find separated long ink strokes in both directions on a light sheet."""
+    def separated_lines(plane):
+        width = plane.width
+        stroke = bytes(max(32, width // 5))
+        pixels = plane.tobytes()
+        found = False
+        gap = False
+        for start in range(0, len(pixels), width):
+            if pixels.find(stroke, start, start + width) >= 0:
+                if gap:
+                    return True
+                found = True
+            elif found:
+                gap = True
+        return False
+
+    ink = image.convert("L").point([0] * 96 + [255] * 160)
+    return separated_lines(ink) and separated_lines(ink.transpose(Image.Transpose.TRANSPOSE))
+
+
 def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> bytes | None:
     """Emit a deterministic, unscaled SVG or leave the original raster in use."""
     width, height = image.size
@@ -239,13 +269,20 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
 
     # Diagonal wire bundles create two horizontal edges per row per
     # conductor. Reserve the larger contour budget for PNG and GIF inputs.
-    max_spans = _MAX_PNG_GIF_SPANS if (source_format or image.format) in ("PNG", "GIF") else _MAX_SPANS
+    format_name = source_format or image.format
+    max_spans = _MAX_PNG_GIF_SPANS if format_name in ("PNG", "GIF") else _MAX_SPANS
+    # Multi-color ruled sheets have many tiny contours around printed labels.
+    # Keep the normal limits for gradients, photos and unstructured JPEGs.
+    if (format_name in ("PNG", "GIF", "JPEG") and background and min(background[:3]) >= 240
+            and count * 5 >= width * height * 3 and width * height > max_spans
+            and _has_ruled_lines(rgba)):
+        max_spans = _MAX_RULED_SPANS
     paths = _trace(rgba, background, max_spans=max_spans)
     if not paths:
         return None
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">']
     if background is not None:
-        parts.append(f'<path fill="#{background[:3].hex()}" fill-rule="evenodd" d="M0 0H{width}V{height}H0Z"/>')
+        parts.append(f'<path fill="#{background[:3].hex()}" fill-rule="evenodd" d="m0 0h{width}v{height}h-{width}Z"/>')
     for color, vertices in sorted(paths.items()):
         path = _path(vertices)
         if not path:

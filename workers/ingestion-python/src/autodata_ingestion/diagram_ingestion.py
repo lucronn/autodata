@@ -2,6 +2,8 @@
 
 from hashlib import sha256
 import logging
+import re
+import zlib
 from time import monotonic
 
 from psycopg.types.json import Jsonb
@@ -68,19 +70,35 @@ def _publish(repo, objects, inputs, digest, diagram):
         return result.rowcount == 1
 
 
-def _derivative(objects, approved, resource, deadline):
+def _smaller_trace(objects, previous, diagram):
+    """Only replace a verified trace if both its raw and compressed forms shrink."""
+    if (diagram.kind != "trace" or diagram.width != previous.get("width")
+            or diagram.height != previous.get("height")):
+        return False
+    digest = previous.get("sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        return False
+    if sha256(diagram.svg).hexdigest() == digest:
+        return False
+    old = _read(objects, digest, MAX_VECTOR_BYTES)
+    return len(diagram.svg) < len(old) and len(zlib.compress(diagram.svg)) < len(zlib.compress(old))
+
+
+def _derivative(objects, approved, resource, deadline, *, compact_traces=False):
     digest = resource["sha256"]
     parent = resource.get("derived_from_sha256")
     if digest not in approved or approved[digest]["media_type"] != resource["media_type"]:
         return None
     previous = approved[digest]["vector"]
-    # Only native geometry predating the dark-stroke check needs a new proof.
-    # Keep its object until a verified replacement is ready and its inputs still match.
-    if previous is not None and not (
-        parent and isinstance(previous, dict) and previous.get("kind") == "geometry"
-        and previous.get("version") == 1 and "ink_check" not in previous
-    ):
-        return None
+    # Ordinary ingestion reuses existing proofs, except geometry predating
+    # the dark-stroke check. Compacting old traces is a separate opt-in pass.
+    compact = False
+    if previous is not None:
+        if not isinstance(previous, dict) or previous.get("version") != 1:
+            return None
+        compact = compact_traces and previous.get("kind") == "trace"
+        if not compact and not (parent and previous.get("kind") == "geometry" and "ink_check" not in previous):
+            return None
     inputs = {digest: approved[digest]}
     svg = b""
     if parent:
@@ -89,11 +107,13 @@ def _derivative(objects, approved, resource, deadline):
         inputs[parent] = approved[parent]
         svg = _read(objects, parent, MAX_INPUT_BYTES)
     raster = _read(objects, digest, RETAINED_MEDIA_REPLAY_MAX_BYTES)
-    diagram = render_diagram(raster, svg, timeout=deadline - monotonic())
-    return (inputs, diagram) if diagram else None
+    diagram = render_diagram(raster, b"" if compact else svg, timeout=deadline - monotonic())
+    if not diagram or compact and not _smaller_trace(objects, previous, diagram):
+        return None
+    return inputs, diagram
 
 
-def enrich_diagrams(repo, objects, images, provenance, *, stopped, budget=12.0):
+def enrich_diagrams(repo, objects, images, provenance, *, stopped, budget=12.0, compact_traces=False):
     """Run after committing the readable source. A missing vector never blocks publication."""
     if not images or not callable(getattr(objects, "get_replay_asset", None)):
         return 0
@@ -118,8 +138,8 @@ def enrich_diagrams(repo, objects, images, provenance, *, stopped, budget=12.0):
         if stopped() or monotonic() >= deadline:
             break
         try:
-            result = _derivative(objects, approved, asset, deadline)
-            if result and not stopped():
+            result = _derivative(objects, approved, asset, deadline, compact_traces=compact_traces)
+            if result and monotonic() < deadline and not stopped():
                 inputs, diagram = result
                 count += _publish(repo, objects, inputs, digest, diagram)
         except Exception as error:

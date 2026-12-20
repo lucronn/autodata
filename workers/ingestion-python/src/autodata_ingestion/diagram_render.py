@@ -82,16 +82,26 @@ def _trace_matches(image, svg):
                 alpha = round(opacity * 255)
                 needs_rounding = any(channel * alpha % 255 for channel in color)
         context.set_source_rgba(*channels, opacity)
-        for contour in path.attrib["d"].rstrip("Z").split("Z"):
-            start, *segments = contour[1:].split("H")
+        commands = path.attrib["d"]
+        relative = commands.startswith("m")
+        move, across, down = ("m", "h", "v") if relative else ("M", "H", "V")
+        start_x = start_y = 0
+        for contour in commands.rstrip("Z").split("Z"):
+            if not contour.startswith(move):
+                return False
+            start, *segments = contour[1:].split(across)
             x, y = map(int, start.split())
+            if relative:
+                x += start_x
+                y += start_y
+            start_x, start_y = x, y
             context.move_to(x, y)
             for segment in segments:
-                horizontal, _, vertical = segment.partition("V")
-                x = int(horizontal)
+                horizontal, _, vertical = segment.partition(down)
+                x = x + int(horizontal) if relative else int(horizontal)
                 context.line_to(x, y)
                 if vertical:
-                    y = int(vertical)
+                    y = y + int(vertical) if relative else int(vertical)
                     context.line_to(x, y)
             context.close_path()
         context.fill()

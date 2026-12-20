@@ -14,6 +14,10 @@ from autodata_ingestion.diagram_render import _trace_matches, render_diagram
 from autodata_ingestion.diagram_trace import trace_diagram
 
 
+def _command_count(svg, command):
+    return sum(path.get("d").count(command) for path in ElementTree.fromstring(svg))
+
+
 def _check_exact(image):
     svg = trace_diagram(image)
     assert svg == trace_diagram(image)
@@ -37,7 +41,7 @@ def _check_exact(image):
         else:
             assert re.fullmatch("#[a-f0-9]{6}", fill)
         assert path.get("fill-rule") == "evenodd"
-        assert re.fullmatch(r"(M\d+ \d+H\d+(V\d+H\d+)+Z)+", path.get("d"))
+        assert re.fullmatch(r"(m-?\d+ \d+h-?\d+(v-?\d+h-?\d+)+Z)+", path.get("d"))
     with Image.open(BytesIO(cairosvg.svg2png(bytestring=svg))) as rendered:
         assert rendered.size == image.size
         assert rendered.convert("RGBA").tobytes() == image.convert("RGBA").tobytes()
@@ -72,8 +76,8 @@ def test_single_component_with_holes_uses_contours_instead_of_scanline_tiles():
     draw.rectangle((48, 48, 98, 98), fill="black")
     draw.rectangle((68, 68, 77, 77), fill="white")
     svg = _check_exact(image)
-    assert svg.count(b"M") == 5
-    assert svg.count(b"H") == 10
+    assert _command_count(svg, "m") == 5
+    assert _command_count(svg, "h") == 10
     assert len(svg) < 400
 
 
@@ -128,7 +132,7 @@ def test_dense_wiring_in_the_bounded_renderer_keeps_the_exact_lossless_span_limi
     image.save(output, format=format_name)
     diagram = render_diagram(output.getvalue())
     assert diagram and diagram.kind == "trace"
-    assert diagram.svg.count(b"H") == 225_000
+    assert _command_count(diagram.svg, "h") == 225_000
     assert _trace_matches(image, diagram.svg)
 
     # One extra terminal needs two more spans. Never publish a partial trace.
@@ -153,8 +157,79 @@ def test_only_png_and_gif_get_the_larger_contour_budget(format_name):
         png = BytesIO()
         source.save(png, format="PNG")
         diagram = render_diagram(png.getvalue())
-        assert diagram and 99_000 < diagram.svg.count(b"H") <= 225_000
+        assert diagram and 99_000 < _command_count(diagram.svg, "h") <= 225_000
         assert _trace_matches(source, diagram.svg)
+
+
+def test_relative_contours_reset_on_close_and_match_the_absolute_trace():
+    image = Image.new("RGB", (4100, 60), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((4030, 1, 4090, 20), outline="black")
+    draw.point((19, 24), fill="black")
+    draw.point((4002, 38), fill="red")
+    svg = _check_exact(image)
+    assert b"m-4012 22" in svg
+    assert _trace_matches(image, svg)
+    assert not _trace_matches(image, svg.replace(b"m-4012 22", b"m-4011 22"))
+    absolute = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="4100" height="60">'
+        b'<path fill="#ffffff" d="M0 0H4100V60H0Z"/>'
+        b'<path fill="#000000" d="M4030 1H4091V21H4030ZM4031 2H4090V20H4031ZM19 24H20V25H19Z"/>'
+        b'<path fill="#ff0000" d="M4002 38H4003V39H4002Z"/></svg>'
+    )
+    assert _trace_matches(image, absolute)
+
+
+def test_ruled_harness_with_dense_terminal_labels_fits_the_compact_trace_budget(monkeypatch):
+    image = Image.new("L", (1500, 900), "white")
+    draw = ImageDraw.Draw(image)
+    for y in (5, 892):
+        draw.line((5, y, 1495, y), fill=0)
+    for x in (5, 1495):
+        draw.line((x, 5, x, 892), fill=0)
+    for y in range(100, 800, 2):
+        for x in range(100, 800, 2):
+            image.putpixel((x, y), (x + y) % 230)
+    output = BytesIO()
+    image.save(output, format="GIF")
+    diagram = render_diagram(output.getvalue())
+    assert diagram and diagram.kind == "trace"
+    spans = _command_count(diagram.svg, "h")
+    assert diagram_trace._MAX_PNG_GIF_SPANS < spans <= diagram_trace._MAX_RULED_SPANS
+    assert len(diagram.svg) < 2 << 20
+    assert _trace_matches(image, diagram.svg)
+
+    # The same pattern with only parallel rails stays under the ordinary limit.
+    no_crossings = image.copy()
+    for x in (5, 1495):
+        ImageDraw.Draw(no_crossings).line((x, 5, x, 892), fill=255)
+    assert trace_diagram(no_crossings, source_format="GIF") is None
+    assert trace_diagram(no_crossings.transpose(Image.Transpose.TRANSPOSE), source_format="GIF") is None
+    assert trace_diagram(image, source_format="WEBP") is None
+    monkeypatch.setattr(diagram_trace, "_MAX_RULED_SPANS", spans - 1)
+    assert trace_diagram(image, source_format="GIF") is None
+
+
+def test_ruled_jpeg_still_requires_pixel_exact_ink_and_separated_lines():
+    image = Image.new("L", (1200, 400), "white")
+    draw = ImageDraw.Draw(image)
+    for x in range(12, 1200, 180):
+        draw.line((x, 2, x, 397), fill=0)
+    for y in range(2, 400, 32):
+        draw.line((12, y, 1092, y), fill=0)
+        for x in range(15, 1090, 180):
+            draw.text((x, y + 3), "X4-A  05  GND", font_size=17, fill=0)
+    output = BytesIO()
+    image.save(output, format="JPEG", quality=92)
+    diagram = render_diagram(output.getvalue())
+    assert diagram and _command_count(diagram.svg, "h") > diagram_trace._MAX_SPANS
+    with Image.open(BytesIO(output.getvalue())) as decoded:
+        assert _trace_matches(decoded, diagram.svg)
+        decoded.putpixel((12, 117), 255)
+        assert not _trace_matches(decoded, diagram.svg)
+    block = Image.new("L", (1024, 512), "white")
+    ImageDraw.Draw(block).rectangle((10, 10, 280, 180), fill=0)
+    assert not diagram_trace._has_ruled_lines(block)
 
 
 def test_column_scan_keeps_transparent_contours_and_the_same_run_budget(monkeypatch):
@@ -188,7 +263,7 @@ def test_ingestion_traces_dense_diagonal_contacts_without_losing_single_pixels()
     diagram = render_diagram(output.getvalue())
     assert diagram and diagram.kind == "trace"
     assert diagram.svg == _check_exact(image)
-    assert diagram.svg.count(b"H") == 2 * image.width - 1 + 2
+    assert _command_count(diagram.svg, "h") == 2 * image.width - 1 + 2
     image.putpixel((128, 128), 255)
     assert not _trace_matches(image, diagram.svg)
 
@@ -204,7 +279,7 @@ def test_multicolor_contours_share_the_exact_edge_and_byte_budgets(monkeypatch, 
     svg = _check_exact(image)
     # Each color has its own crossings. A painted base contributes two more edges.
     spans = 255 * (2 * tile.width - 1) + (2 if opaque else 0)
-    assert svg.count(b"H") == spans
+    assert _command_count(svg, "h") == spans
     monkeypatch.setattr(diagram_trace, "_MAX_SPANS", spans)
     monkeypatch.setattr(diagram_trace, "_MAX_BYTES", len(svg))
     assert trace_diagram(image) == svg
