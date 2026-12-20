@@ -397,13 +397,7 @@ def seed_historical_figure(runtime, monkeypatch, provider, *, version="source-pr
         return replace(captured, source_document=document, source_body=body, source_steps=steps,
                        source_images=images, projection_version=version)
 
-    model = None
-    if publish:
-        from autodata_ingestion.mercury2 import Mercury2Client
-        with monkeypatch.context() as env:
-            for name, value in runtime.env.items():
-                env.setenv(name, value)
-            model = Mercury2Client.from_environment()
+    model = runtime.terra_client() if publish else None
     with monkeypatch.context() as legacy:
         legacy.setattr(capture_module, "capture_source_article", historical)
         runtime.ensure()
@@ -510,19 +504,24 @@ def test_positioned_figure_reprojection_keeps_the_source_readable_and_is_idempot
     assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 1}
 
 
-def test_archived_rewrite_publishes_against_the_reprojected_figure_source(runtime, monkeypatch):
+@pytest.mark.parametrize("requires_direction_repair", [False, True])
+def test_archived_rewrite_publishes_against_the_reprojected_figure_source(runtime, monkeypatch, requires_direction_repair):
     from uuid import UUID
 
     from autodata_ingestion.article_lifecycle_store import automatic_candidate_validation
     from autodata_ingestion.article_lifecycle_types import AUTOMATIC_REWRITE_PROFILE
     from autodata_ingestion.positioned_figure_draft import METHOD, recover_positioned_figure_draft
+    from autodata_ingestion.workshop_quality import QualityHold, WORDING_LOW
     from autodata_ingestion.source_job_persistence import load_projected_first_draft, publish_source_bound_first_draft
     from autodata_ingestion.source_revision_reprojection import apply_media_reprojection
     from test_source_bound_correction_worker import attempt_rows
 
-    instruction = (
-        "Install the inlet tube, and install the front access shield; refer to the appropriate Example Service Manual."
-    )
+    if requires_direction_repair:
+        instruction = "Install the inlet tube, and install the front access shield; refer to the appropriate Example Service Manual."
+        rewrite = "Put the inlet tube and front access shield in place, consulting the appropriate Example Service Manual."
+    else:
+        instruction = "Install the shield."
+        rewrite = "Fit the shield."
     measurement = "Tube length: 18 mm."
     description = "The protective cover prevents dirt from entering the connector."
 
@@ -531,8 +530,8 @@ def test_archived_rewrite_publishes_against_the_reprojected_figure_source(runtim
 
         def complete_json(self, prompt):
             edits = {
-                instruction: "Put the inlet tube and front access shield in place, consulting the appropriate Example Service Manual.",
-                description: "Dirt stays out of the connector because of the protective cover.",
+                instruction: rewrite,
+                description: "Dirt stays out of the connector because the cover blocks it.",
             }
             return {"introduction": "The tube has a length of 18 mm.", "replacements": [
                 {"block_id": slot["block_id"], "path": slot["path"], "text": edits.get(slot["text"], slot["text"]),
@@ -559,8 +558,12 @@ def test_archived_rewrite_publishes_against_the_reprojected_figure_source(runtim
         document, previous, attempt, _ = load_projected_first_draft(cursor, job, old_job)
     candidate = recover_positioned_figure_draft(previous, document, attempt)
     assert candidate.evidence["removed_label_slots"] == 3
-    assert len(candidate.evidence["corrected_paths"]) == 1
-    assert "The front access shield must also be installed." in candidate.response["replacements"][1]["text"]
+    assert candidate.evidence["introduction_replaced"]
+    if requires_direction_repair:
+        assert len(candidate.evidence["corrected_paths"]) == 1
+        assert "The front access shield must also be installed." in candidate.response["replacements"][1]["text"]
+    else:
+        assert candidate.evidence["corrected_paths"] == []
     arguments = dict(
         expected_job_id=current["job_id"], expected_source_revision_id=current["source_revision_id"],
         recovery_method=METHOD, expected_recovery_hash=candidate.evidence["output_hash"],
@@ -572,6 +575,14 @@ def test_archived_rewrite_publishes_against_the_reprojected_figure_source(runtim
         with pytest.raises(ValueError, match="FIRST_DRAFT_ARCHIVE_RECOVERY_MISMATCH"):
             publish_source_bound_first_draft(runtime.repo, banktwo, **{**arguments, **override})
     assert all_rows(runtime.repo) == before
+
+    if requires_direction_repair:
+        # The repaired compound instruction still repeats too much of the source.
+        with pytest.raises(QualityHold, match=WORDING_LOW):
+            publish_source_bound_first_draft(runtime.repo, banktwo, **arguments)
+        assert all_rows(runtime.repo) == before
+        assert runtime.read_current() == source_only
+        return
 
     def interrupt(phase):
         assert phase == "inside_publication"
@@ -591,7 +602,7 @@ def test_archived_rewrite_publishes_against_the_reprojected_figure_source(runtim
     assert attempt_rows(runtime, old_job) == [archived] and attempt_rows(runtime, result.job_id) == []
     canonical = runtime.read_current()
     assert canonical["content_origin"] == "canonical" and str(canonical["source_revision_id"]) == current["source_revision_id"]
-    assert "The front access shield must also be installed." in canonical["body"]
+    assert rewrite in canonical["body"]
     layouts = lambda state: [block["figure_layout"] for block in state["document"]["blocks"] if block.get("figure_layout")]
     assert layouts(canonical) == layouts(source_only) and layouts(source_only)
     with runtime.repo.connect() as conn, conn.cursor() as cursor:
@@ -697,7 +708,6 @@ def test_list_capture_uses_new_projection_without_replacing_published_prose(runt
     from autodata_ingestion import source_article_capture as capture_module
     from autodata_ingestion.article_lifecycle import _capture_context, run_article_worker_once
     from autodata_ingestion.article_lifecycle_store import load_source_revision, store_captured_source
-    from autodata_ingestion.mercury2 import Mercury2Client
     from autodata_ingestion.source_job_persistence import claim_source_job
 
     warning = {"type": "callout", "label": "Warning", "text": "Do not run the pump dry."}
@@ -706,8 +716,8 @@ def test_list_capture_uses_new_projection_without_replacing_published_prose(runt
     if numbered:
         procedure["start"] = 4
         procedure["items"].extend([
-            {"text": "Inspect the pump.", "number": 9},
-            "Refit the pump.",
+            {"text": "Discard the seal.", "number": 9},
+            "Install the pump.",
         ])
     runtime.servers[runtime.provider].body(json.dumps({"blocks": [procedure]}).encode(), "application/json")
 
@@ -719,17 +729,15 @@ def test_list_capture_uses_new_projection_without_replacing_published_prose(runt
         document["blocks"][0].pop("start", None)
         document["blocks"][0]["items"] = ["Remove the pump."]
         if numbered:
-            document["blocks"][0]["items"].extend(["Inspect the pump.", "Refit the pump."])
+            document["blocks"][0]["items"].extend(["Discard the seal.", "Install the pump."])
         body, steps, images = capture_module.project_document(document)
         return replace(captured, source_document=document, source_body=body, source_steps=steps, source_images=images)
 
     with monkeypatch.context() as legacy:
         legacy.setattr(capture_module, "capture_source_article", flattened)
-        for key, value in runtime.env.items():
-            legacy.setenv(key, value)
         runtime.ensure()
         run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry, object_store=runtime.objects,
-                                model_client=Mercury2Client.from_environment() if published else None)
+                                model_client=runtime.terra_client() if published else None)
     old = runtime.read_current()
     assert (old["canonical_revision_id"] is not None) == published
     revision = load_source_revision(runtime.repo, old["source_revision_id"])
@@ -763,11 +771,10 @@ def test_apply_authored_heading_projection_preserves_existing_publication(runtim
     from autodata_ingestion import source_article_capture as capture
     from autodata_ingestion.article_lifecycle import _capture_context, run_article_worker_once
     from autodata_ingestion.article_lifecycle_store import load_source_revision, store_captured_source
-    from autodata_ingestion.mercury2 import Mercury2Client
     from autodata_ingestion.source_job_persistence import claim_source_job
 
     runtime.servers[runtime.provider].body(
-        b"<h2>Pump service</h2><p>Remove the pump.</p><h3>Inspection</h3>", "text/html",
+        b"<h2>Remove the cover</h2><p>Remove the pump.</p><h3>Install the pump</h3>", "text/html",
     )
     capture_current = capture.capture_source_article
 
@@ -776,11 +783,9 @@ def test_apply_authored_heading_projection_preserves_existing_publication(runtim
 
     with monkeypatch.context() as legacy:
         legacy.setattr(capture, "capture_source_article", historical)
-        for key, value in runtime.env.items():
-            legacy.setenv(key, value)
         runtime.ensure()
         run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry, object_store=runtime.objects,
-                                model_client=Mercury2Client.from_environment() if published else None)
+                                model_client=runtime.terra_client() if published else None)
     old = runtime.read_current()
     assert (old["canonical_revision_id"] is not None) == published
     before = load_source_revision(runtime.repo, old["source_revision_id"])
