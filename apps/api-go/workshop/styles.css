@@ -2055,6 +2055,8 @@ footer a {
     font-size: 11pt;
   }
   .page {
+    /* Let the final article margin collapse at the end of a printed page. */
+    display: block;
     max-width: none;
     min-height: 0;
     padding: 0;
