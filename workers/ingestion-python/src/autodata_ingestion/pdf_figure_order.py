@@ -313,6 +313,8 @@ def native_pdf_paragraph_continuations(layout, segments, *, join_instructions=Fa
 NATIVE_WIRING_KEY = "native-wiring"
 AXIS_WIRING_KEY = "native-axis-wiring"
 PIN_LABEL_KEY = "native-wiring-pin-labels"
+GROUPED_WIRE_KEY = "native-wiring-grouped-conductors"
+GROUPED_PIN_KEY = "native-wiring-grouped-pin-labels"
 
 
 def _wiring_stroke(commands, points, box):
@@ -424,6 +426,7 @@ def _native_drawing(page, media, lines):
     points = []
     commands = []
     kinds = []
+    wire_groups = []
     solid_strokes = True
     curved = False
     curves = 0
@@ -450,6 +453,11 @@ def _native_drawing(page, media, lines):
                 paths.append((min(xs), min(ys), max(xs), max(ys)))
                 curves += int(curved)
                 kinds.append(_wiring_stroke(commands, points, paths[-1]) if op == b"S" else None)
+                if (op == b"S" and 4 <= len(commands) <= 64 and len(wire_groups) < 16
+                        and commands == [b"m", b"l"] * (len(commands) // 2)):
+                    wires = [(min(x, u), min(y, v), max(x, u), max(y, v))
+                             for (x, y), (u, v) in zip(points[::2], points[1::2])]
+                    wire_groups.append((len(paths) - 1, wires))
             commands.clear()
             points.clear()
             curved = False
@@ -459,13 +467,9 @@ def _native_drawing(page, media, lines):
         return {}
     frame = max(paths, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
     left, bottom, right, top = frame
-    if min(right - left, top - bottom) < 64:
-        return {}
-    key = "native-drawing"
-    if any(x1 < left or x0 > right or y1 < bottom or y0 > top for x0, y0, x1, y1 in paths):
-        if not solid_strokes or not _wired_housings(paths, kinds):
-            return {}
-        key = AXIS_WIRING_KEY if "axis-wire" in kinds else NATIVE_WIRING_KEY
+    single_frame = min(right - left, top - bottom) >= 64 and all(
+        x1 >= left and x0 <= right and y1 >= bottom and y0 <= top for x0, y0, x1, y1 in paths
+    )
     # Leave room for stroke widths on every edge.
     x0, y0, x1, y1 = zip(*paths)
     left, bottom, right, top = _rectangle((min(x0) - 4, min(y0) - 4, max(x1) + 4, max(y1) + 4))
@@ -473,13 +477,25 @@ def _native_drawing(page, media, lines):
     if not _contains_figure(media, (left, bottom, right, top)):
         return {}
     crop = left, height - top, right, height - bottom
-    if key in (NATIVE_WIRING_KEY, AXIS_WIRING_KEY):
-        labels = [line for line in lines if _contains_figure(crop, line[1])]
-        if labels:
-            if not _pin_labels_match(paths, kinds, labels, height):
-                return {}
-            key = PIN_LABEL_KEY
-    return {key: crop}
+    labels = [line for line in lines if _contains_figure(crop, line[1])]
+    if single_frame and not (labels and wire_groups):
+        return {"native-drawing": crop}
+    # The bounds of multiple conductors painted together can be wider
+    # but thinner than a housing. Verify each move/line as a complete
+    # wire, using the actual connector rectangles as the two frames.
+    if wire_groups:
+        for index, wires in reversed(wire_groups):
+            paths[index:index + 1] = wires
+            kinds[index:index + 1] = ["wire"] * len(wires)
+    if not solid_strokes or not _wired_housings(paths, kinds):
+        return {}
+    if labels:
+        if not _pin_labels_match(paths, kinds, labels, height):
+            return {}
+        return {GROUPED_PIN_KEY if wire_groups else PIN_LABEL_KEY: crop}
+    if wire_groups:
+        return {GROUPED_WIRE_KEY: crop}
+    return {AXIS_WIRING_KEY if "axis-wire" in kinds else NATIVE_WIRING_KEY: crop}
 
 
 _CROP_SCALE = 3
@@ -799,7 +815,7 @@ def _distinct_pin_labels(overlays):
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
-    keep_wrapped_captions=True,
+    keep_wrapped_captions=True, keep_grouped_wires=True,
 ):
     """Map measured diagrams to paragraph gaps, including rows of adjacent pictures."""
     if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
@@ -814,7 +830,10 @@ def measured_figure_slots(
         figures = _drawn_figures(page, layout, keys, lines, marked if keep_figure_marks else None)
         if not figures:
             return {}
-        pins = native and PIN_LABEL_KEY in figures
+        grouped = native and (GROUPED_WIRE_KEY in figures or GROUPED_PIN_KEY in figures)
+        if grouped and not (keep_pdf_wiring and keep_axis_wiring and keep_grouped_wires):
+            return {}
+        pins = native and (PIN_LABEL_KEY in figures or GROUPED_PIN_KEY in figures)
         if pins and not (keep_pdf_wiring and keep_axis_wiring and keep_pin_labels):
             return {}
         if native and (NATIVE_WIRING_KEY in figures or AXIS_WIRING_KEY in figures):

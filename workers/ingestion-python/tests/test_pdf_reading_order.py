@@ -15,7 +15,8 @@ from reportlab.pdfgen import canvas
 from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
-    PDF_FIGURE_MARK_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT,
+    PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
+    PDF_PIN_LABEL_LAYOUT,
     PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
@@ -232,7 +233,8 @@ def test_native_drawing_above_caption_keeps_the_exact_reference_and_renders_a_ve
     assert trace and (trace.kind, trace.width, trace.height) == ("trace", 864, 522)
 
 
-def _pump_wiring(pdf, case="connected"):
+def _pump_wiring(pdf, case="connected", *, emit_wire=None):
+    emit_wire = emit_wire or pdf.line
     pdf.drawString(72, 710, "Check the pump harness routing in Figure 7.")
     pdf.setLineWidth(2)
     pdf.rect(108, 490, 96, 150)
@@ -265,7 +267,7 @@ def _pump_wiring(pdf, case="connected"):
             pdf.drawPath(wire)
             continue
         right = 415 if case == "gap" and y == 565 else 421
-        pdf.line(191, y, right, y + 8 if case == "sloped" else y)
+        emit_wire(191, y, right, y + 8 if case == "sloped" else y)
     pdf.setStrokeColor("black")
     if case == "extra-art":
         pdf.line(72, 458, 540, 458)
@@ -362,7 +364,8 @@ def test_ambiguous_wiring_keeps_the_caption_as_text(monkeypatch, case):
     ]
 
 
-def _stacked_wiring(pdf, case="connected"):
+def _stacked_wiring(pdf, case="connected", *, emit_wire=None):
+    emit_wire = emit_wire or pdf.line
     pdf.drawString(72, 710, "Check the pump supply wiring in Figure 8.")
     pdf.setLineWidth(2)
     pdf.rect(231, 244, 150, 96)
@@ -393,7 +396,7 @@ def _stacked_wiring(pdf, case="connected"):
                 wire.lineTo(x, 327)
                 pdf.drawPath(wire)
                 continue
-        pdf.line(x, 557, x, 335 if case == "gap" and x == 306 else 327)
+        emit_wire(x, 557, x, 335 if case == "gap" and x == 306 else 327)
     pdf.setStrokeColor("black")
     pdf.drawCentredString(306, 226, "Figure 8: Pump supply wiring")
     pdf.drawString(72, 164, "Connect both plugs.")
@@ -494,6 +497,142 @@ def test_labels_painted_after_the_caption_need_a_visible_unique_pin(case):
             keep_pdf_figure_order=True, keep_pdf_reading_order=True, keep_pin_labels=False,
         )
         assert result == legacy
+
+
+def _narrow_harness(pdf, vertical, spacing, labelled, grouped):
+    def point(x, y):
+        return (y - 259, x + 136) if vertical else (x, y)
+
+    pdf.drawString(72, 710, "Check the harness.")
+    pdf.setLineWidth(2)
+    for x in (108, 408):
+        size = (150, 96) if vertical else (96, 150)
+        pdf.rect(*point(x, 490), *size)
+    wires = []
+    for number, y in enumerate((535, 535 + spacing), 1):
+        if labelled:
+            for x, tag in ((140, "A"), (471, "B")):
+                center, row = point(x, y)
+                pdf.drawCentredString(center, row - 4, f"{tag}{number}")
+        for x in (183, 429):
+            pdf.circle(*point(x, y), 8)
+        wires.append((*point(191, y), *point(421, y)))
+    if grouped:
+        pdf.lines(wires)
+    else:
+        for wire in wires:
+            pdf.line(*wire)
+    pdf.drawCentredString(306, 226 if vertical else 472, "Figure 7: Pump harness wiring")
+    pdf.drawString(72, 164 if vertical else 410, "Connect both plugs.")
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("spacing, labelled", [(45, False), (63, False), (63, True), (70, False)])
+def test_two_grouped_wires_use_housing_bounds_and_replay_the_previous_crop(vertical, spacing, labelled):
+    def pdf_data(grouped):
+        return _create_pdf(lambda pdf: _narrow_harness(pdf, vertical, spacing, labelled, grouped))
+
+    data = pdf_data(True)
+    result = _read(data)
+    assert result["blocks"] == _read(pdf_data(False))["blocks"]
+    assert [block["kind"] for block in result["blocks"]] == ["text", "image", "text"]
+    resource = SourceResource.from_bytes("fixture:pdf", "fixture", data, "application/pdf")
+    prior = adapt_bound_pdf_embed(
+        resource, keep_pdf_figure_order=True, keep_multiple_pdf_figures=True,
+        keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_grouped_wires=False,
+    )
+    if spacing == 70:
+        # Wide unlabelled groups already met the original single-frame rules.
+        assert result == prior
+    else:
+        assert result["native_grouped_wires"]
+        assert bool(result.get("native_pin_labels")) == labelled
+        assert all(block["kind"] == "text" for block in prior["blocks"])
+
+
+def _wire_stroke(pdf, draw, case="grouped"):
+    # Export the same visible conductors either individually or in one
+    # stroked path. Neither move-to commands nor subpath order join wires.
+    wires = []
+    draw(pdf, "labelled", emit_wire=lambda *points: wires.append(points))
+    pdf.setStrokeColor("white" if case == "invisible" else "#a64b00")
+    if case == "separate":
+        for wire in wires:
+            pdf.line(*wire)
+        return
+    if case == "dashed":
+        pdf.setDash([3, 4])
+    if case == "duplicate":
+        wires[1] = wires[0]
+    if case == "gap":
+        x, y, right, bottom = wires[1]
+        wires[1:2] = [(x, y, 290, y), (300, y, right, bottom)]
+    if case == "slope":
+        x, y, right, bottom = wires[1]
+        wires[1] = (x, y, right, bottom + 2)
+    pdf.lines(list(reversed(wires)))
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("draw", [_pump_wiring, _stacked_wiring])
+def test_grouped_wiring_keeps_the_exact_individual_strokes_and_pin_labels(capture_fixture, container, draw):
+    from autodata_ingestion.diagram_render import _trace_matches, render_diagram
+
+    reference = _read(_create_pdf(lambda pdf: _wire_stroke(pdf, draw, "separate")))
+    data = _create_pdf(lambda pdf: _wire_stroke(pdf, draw))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    digest = sha256(root).hexdigest()
+    captured = capture_source_article(context, **options)
+    parent, = [entry for entry in captured.resource_manifest if entry.get("sha256") == digest]
+    assert parent["pdf_native_drawing_layout"] == PDF_GROUPED_WIRE_LAYOUT
+    before, figure, after = captured.source_document["blocks"]
+    first, original, last = reference["blocks"]
+    assert before["text"] == first["text"] and after["text"] == last["text"]
+    assert figure["caption"] == original["caption"] and captured.source_body.count(figure["caption"]) == 1
+    raster, _ = capture_fixture.objects.data[figure["storage_key"]]
+    assert raster == base64.b64decode(original["url"].split(",", 1)[1])
+    trace = render_diagram(raster)
+    assert trace and trace.kind == "trace"
+    with Image.open(BytesIO(raster)) as image:
+        assert _trace_matches(image, trace.svg)
+    assert capture_source_article(context, **options).source_fingerprint == captured.source_fingerprint
+
+
+@requires_layout
+@requires_rendering
+def test_published_labelled_harness_replays_without_grouped_strokes(capture_fixture):
+    def draw(pdf):
+        _pump_wiring(pdf, "labelled")
+        pdf.showPage()
+        _wire_stroke(pdf, _stacked_wiring)
+
+    context, root, options = _provide_pdf(capture_fixture, "linked", _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_grouped_wire_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for capture, layout in [(prior, PDF_PIN_LABEL_LAYOUT), (current, PDF_GROUPED_WIRE_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_native_drawing_layout"] == layout
+    assert prior.source_document["blocks"][:3] == current.source_document["blocks"][:3]
+    assert len(prior.source_images) == 1 and len(current.source_images) == 2
+    assert "A1" in prior.source_body and "A1" not in current.source_body
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["gap", "slope", "duplicate", "dashed", "invisible"])
+def test_incomplete_grouped_wires_preserve_all_pin_text(monkeypatch, case):
+    def reject(*_):
+        pytest.fail("invalid grouped wire reached the renderer")
+
+    monkeypatch.setattr("autodata_ingestion.pdf_figure_order._render_labelled_crop", reject)
+    result = _read(_create_pdf(lambda pdf: _wire_stroke(pdf, _pump_wiring, case)))
+    assert [b["text"] for b in result["blocks"][1:-2]] == ["A1", "B1", "A2", "B2", "A3", "B3"]
 
 
 @requires_layout

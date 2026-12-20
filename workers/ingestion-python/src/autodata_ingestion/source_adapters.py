@@ -884,6 +884,7 @@ def _adapt_pdf_resource(
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
     keep_pin_labels: bool = True,
+    keep_grouped_wires: bool = True,
     keep_figure_marks: bool = True,
     keep_marked_labels: bool = True,
     keep_caption_pairs: bool = True,
@@ -898,7 +899,8 @@ def _adapt_pdf_resource(
     from .ocr import build_ocr_candidates
     from .article_document import segment_plain_article_text
     from .pdf_figure_order import (
-        AXIS_WIRING_KEY, NATIVE_WIRING_KEY, PIN_LABEL_KEY, clipped_figure_text_gap, figure_text_gaps,
+        AXIS_WIRING_KEY, GROUPED_PIN_KEY, GROUPED_WIRE_KEY, NATIVE_WIRING_KEY, PIN_LABEL_KEY,
+        clipped_figure_text_gap, figure_text_gaps,
         is_single_wordless_figure, leading_figure_text_gap, native_pdf_document_dates, native_pdf_header_fields,
         native_pdf_layout, measured_figure_slots, native_pdf_paragraph_continuations, normalized_native_pdf_text,
     )
@@ -934,6 +936,7 @@ def _adapt_pdf_resource(
     native_wiring = False
     axis_wiring = False
     pin_labels = False
+    grouped_wires = False
     figure_marks = False
     marked_labels = False
     caption_pairs = False
@@ -1027,7 +1030,8 @@ def _adapt_pdf_resource(
                 page, layout, text, segments, page_image_keys, payload=resource.payload, page_number=index,
                 keep_pdf_wiring=keep_pdf_wiring,
                 keep_axis_wiring=keep_axis_wiring,
-                keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
+                keep_pin_labels=keep_pin_labels, keep_grouped_wires=keep_grouped_wires,
+                keep_figure_marks=keep_figure_marks,
                 keep_marked_labels=keep_marked_labels, keep_caption_pairs=check_captions,
                 keep_wrapped_captions=keep_caption_rows and keep_wrapped_captions,
             )
@@ -1059,9 +1063,11 @@ def _adapt_pdf_resource(
                         extracted_images.append(image)
                         page_image_keys.append(key)
                         native_drawings = True
-                        native_wiring |= key in (NATIVE_WIRING_KEY, AXIS_WIRING_KEY, PIN_LABEL_KEY)
+                        grouped = key in (GROUPED_WIRE_KEY, GROUPED_PIN_KEY)
+                        native_wiring |= grouped or key in (NATIVE_WIRING_KEY, AXIS_WIRING_KEY, PIN_LABEL_KEY)
                         axis_wiring |= key == AXIS_WIRING_KEY
-                        pin_labels |= key == PIN_LABEL_KEY
+                        pin_labels |= key in (PIN_LABEL_KEY, GROUPED_PIN_KEY)
+                        grouped_wires |= grouped
                     else:
                         replacement, = _pdf_page_image_records(index, [
                             (image["pdf_index"], key, image["source_name"], False, converted),
@@ -1307,6 +1313,7 @@ def _adapt_pdf_resource(
         **({"native_pdf_wiring": True} if native_wiring else {}),
         **({"native_axis_wiring": True} if axis_wiring else {}),
         **({"native_pin_labels": True} if pin_labels else {}),
+        **({"native_grouped_wires": True} if grouped_wires else {}),
         **({"pdf_figure_marks": True} if figure_marks else {}),
         **({"pdf_marked_labels": True} if marked_labels else {}),
         **({"pdf_caption_pairs": True} if caption_pairs else {}),
@@ -2180,6 +2187,7 @@ def adapt_bound_article(
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
     keep_pin_labels: bool = True,
+    keep_grouped_wires: bool = True,
     keep_figure_marks: bool = True,
     keep_marked_labels: bool = True,
     keep_caption_pairs: bool = True,
@@ -2430,7 +2438,8 @@ def adapt_bound_article(
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
-                        keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
+                        keep_pin_labels=keep_pin_labels, keep_grouped_wires=keep_grouped_wires,
+                        keep_figure_marks=keep_figure_marks,
                         keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
                         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
                         keep_single_line_compact_figures=keep_pdf_reading_order,
@@ -2502,7 +2511,8 @@ def adapt_bound_article(
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
-                        keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
+                        keep_pin_labels=keep_pin_labels, keep_grouped_wires=keep_grouped_wires,
+                        keep_figure_marks=keep_figure_marks,
                         keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
                         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
                         keep_html_figure_captions=keep_html_figure_captions,
@@ -2598,7 +2608,8 @@ def adapt_bound_article(
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
-            keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
+            keep_pin_labels=keep_pin_labels, keep_grouped_wires=keep_grouped_wires,
+            keep_figure_marks=keep_figure_marks,
             keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
             keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
             keep_single_line_compact_figures=keep_pdf_reading_order,
@@ -2634,6 +2645,7 @@ def adapt_bound_pdf_embed(
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
     keep_pin_labels: bool = True,
+    keep_grouped_wires: bool = True,
     keep_figure_marks: bool = True,
     keep_marked_labels: bool = True,
     keep_caption_pairs: bool = True,
@@ -2659,7 +2671,8 @@ def adapt_bound_pdf_embed(
         keep_native_pdf_drawings=keep_native_pdf_drawings,
         keep_pdf_wiring=keep_pdf_wiring,
         keep_axis_wiring=keep_axis_wiring,
-        keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
+        keep_pin_labels=keep_pin_labels, keep_grouped_wires=keep_grouped_wires,
+        keep_figure_marks=keep_figure_marks,
         keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
         step_parser=step_parser,
@@ -2674,7 +2687,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
                      keep_typed_pdf_layout=False, keep_pdf_reading_order=False, keep_native_pdf_drawings=True,
-                     keep_pdf_wiring=True, keep_axis_wiring=True, keep_pin_labels=True,
+                     keep_pdf_wiring=True, keep_axis_wiring=True, keep_pin_labels=True, keep_grouped_wires=True,
                      keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True, keep_caption_rows=True,
                      keep_wrapped_captions=True,
                      step_parser=None, on_native_text=None, fast_png=False):
@@ -2700,7 +2713,8 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
-            keep_pin_labels=keep_pin_labels, keep_figure_marks=keep_figure_marks,
+            keep_pin_labels=keep_pin_labels, keep_grouped_wires=keep_grouped_wires,
+            keep_figure_marks=keep_figure_marks,
             keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
             keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
             step_parser=step_parser,
@@ -2716,7 +2730,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
     )
     for flag in ("native_pdf_drawings", "native_pdf_wiring", "native_axis_wiring", "native_pin_labels",
                  "pdf_figure_marks", "pdf_marked_labels", "pdf_caption_pairs", "pdf_caption_rows",
-                 "pdf_wrapped_captions",
+                 "native_grouped_wires", "pdf_wrapped_captions",
                  "skipped_blank_pages", "retained_wordless_pdf_figures"):
         if artifact.metadata.get(flag) is True:
             result[flag] = True
