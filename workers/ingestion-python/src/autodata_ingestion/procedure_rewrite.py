@@ -422,6 +422,13 @@ def resolve_rewrite_response(source, response, profile, context):
 
     if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE):
         if context.get("publication_scope"):
+            if profile == HELD_PATCH_PROFILE and not context.get("pooled"):
+                # The saved v2 passage selection predates compact side labels.
+                # Rendering and current publication checks still run outside replay.
+                from .procedure_rewrite_auto import legacy_direction_spelling
+
+                with legacy_direction_spelling():
+                    return resolve_patch(source, response, context["patch"], publication_scope=True)
             return resolve_patch(
                 source, response, context["patch"], publication_scope=True, pooled=context.get("pooled", False),
             )

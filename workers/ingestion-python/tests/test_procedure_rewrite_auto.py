@@ -897,6 +897,14 @@ def test_introduction_cannot_reassign_an_exact_source_specification():
 
 
 @pytest.mark.parametrize("source_text,draft", [
+    ("Remove the rear lefthand cover.", "Take off the rear cover."),
+    ("Install the front righthand cap.", "Fit the cap at the left front."),
+    ("Disconnect the lefthand sensor and remove the righthand cover.",
+     "Detach the right sensor, then take off the left cover."),
+    ("Remove the rear lefthand and righthand covers.", "Take off the rear covers."),
+    ("Remove the rear lefthand and righthand covers.", "Take off the front covers on both sides."),
+    ("Remove the lefthand thread adapter.", "Take off the left adapter."),
+    ("Inspect the righthand thread.", "Check the LH thread."),
     ("Remove the left rear splash shield for access.",
      "Take off the splash shield from the right rear to gain access."),
     ("Inspect the left front harness connector.",
@@ -922,6 +930,12 @@ def test_automatic_rewrite_rejects_changed_direction_for_each_recognized_action(
 
 
 @pytest.mark.parametrize("source_text,draft", [
+    ("Remove the rear lefthand cover.", "Take the rear left cover off."),
+    ("Install the righthand front cap.", "Fit the front RH cap."),
+    ("Inspect the front LEFTHAND connector.", "Check the LH front connector."),
+    ("Remove the right-hand cover.", "Take off the righthand cover."),
+    ("Install the righthand cover.", "Fit the right hand cover."),
+    ("Remove the rear lefthand and righthand covers.", "Take off the rear covers on both sides."),
     ("Remove the left rear splash shield for access.",
      "Take off the splash shield from the left rear to gain access."),
     ("Remove the left-hand wheel-arch liner.",
@@ -945,6 +959,17 @@ def test_automatic_rewrite_rejects_changed_direction_for_each_recognized_action(
 def test_automatic_rewrite_accepts_equivalent_direction_and_ordinary_prose(source_text, draft):
     result = run(document(source_text), response(draft))
     assert result.error_code is None
+
+
+def test_compact_directions_match_whole_words_and_preserve_legacy_evidence():
+    from autodata_ingestion import procedure_rewrite_auto as auto
+
+    assert auto._direction_labels("lefthanded, righthanded, clefthand, righthandling") == ()
+    assert auto._explicit_intro_directions("Righthand panel service") == {"right"}
+    with auto.legacy_direction_spelling():
+        assert auto._direction_labels("rear lefthand") == ("rear",)
+        assert auto._explicit_intro_directions("Righthand panel service") == set()
+    assert auto._direction_labels("rear lefthand") == ("rear left",)
 
 
 @pytest.mark.parametrize("source_text,draft", [

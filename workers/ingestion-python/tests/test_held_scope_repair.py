@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from autodata_ingestion import procedure_rewrite_auto as auto
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
 )
@@ -15,7 +16,10 @@ from autodata_ingestion.source_job_persistence import ensure_article_job
 from autodata_ingestion.workshop_quality import WORDING_LOW
 from lifecycle_support import fresh_database, runtime
 from test_first_draft_recovery_worker import scope_fixture_article
-from test_published_rewrite import _PUBLISHED, _REPLACEMENT, _SOURCE, _TORQUE, _reply
+from test_held_rewrite import Draft, _first_draft
+from test_published_rewrite import (
+    _PUBLISHED, _REPLACEMENT, _SOURCE, _TORQUE, _reply, _saved_publication, _set_queued_format,
+)
 from test_source_bound_correction_worker import attempt_rows
 from test_source_bound_rewrite_worker import run_job
 from test_source_bound_sentence_worker import WorkerStopped, source_job
@@ -171,5 +175,90 @@ def test_recover_held_patch_rechecks_owner_and_provenance_on_apply(runtime):
     with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
         recover_held_patch(runtime.repo, runtime.article_id, **args)
     assert all_rows(runtime.repo) == forged
+    assert runtime.read_current()["content_origin"] == "source"
+    assert runtime.counters()["model"] == 0
+
+
+_COMPACT = {
+    "Remove the rear lefthand cover from the housing.": "Take off the housing's rear left cover.",
+    "Install the rear righthand seal on the housing.": "Fit the housing's rear right seal.",
+}
+
+
+def _compact_side_patch(runtime, *, swapped=False):
+    # The old guard recognized only the rear axis in the original wording.
+    preserved = {
+        source: text.replace("left", "lefthand").replace("right", "righthand")
+        for source, text in _COMPACT.items()
+    }
+    with auto.legacy_direction_spelling():
+        first, source_id = _first_draft(runtime, Draft(_PUBLISHED, rear=preserved), _COMPACT)
+        assert source_job(runtime, first)["error_code"] == WORDING_LOW
+        args = {
+            "expected_job_id": first, "expected_source_revision_id": source_id,
+            "actor": "fixture", "reason": "Check the original side designations.",
+        }
+        held = schedule_held_rewrite(runtime.repo, runtime.article_id, **args, apply=True)
+        assert run_job(runtime, held.job_id, Draft(_PUBLISHED, rear=_COMPACT))
+        assert source_job(runtime, held.job_id)["error_code"] == "REWRITE_DIRECTION_MUTATION"
+        args["expected_job_id"] = held.job_id
+        patch = schedule_held_rewrite(runtime.repo, runtime.article_id, **args, apply=True)
+        _set_queued_format(runtime, patch.job_id, "held-passages-v2")
+        choices = _COMPACT
+        if swapped:
+            choices = {source: text.replace("right", "left") for source, text in _COMPACT.items()}
+        assert run_job(runtime, patch.job_id, Draft(_REPLACEMENT, rear=choices))
+    job = source_job(runtime, patch.job_id)
+    assert job["rewrite_profile_version"] == HELD_PATCH_PROFILE
+    assert (job["status"], job["phase"], job["error_code"]) == ("dead_letter", "validating", "REWRITE_UNCHANGED")
+    assert runtime.read_current()["content_origin"] == "source"
+    runtime.reset_counters()
+    return {**args, "expected_job_id": patch.job_id}
+
+
+def test_recover_compact_sides_replays_both_failed_drafts_without_dispatch(runtime):
+    args = _compact_side_patch(runtime)
+    [attempt] = attempt_rows(runtime, args["expected_job_id"])
+    before = all_rows(runtime.repo)
+    preview = recover_held_patch(runtime.repo, runtime.article_id, **args)
+    assert preview["revision_id"] is None and preview["paths"] == ["/blocks/2/text", "/blocks/3/text"]
+    assert all_rows(runtime.repo) == before
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        recover_held_patch(runtime.repo, runtime.article_id, **args, apply=True, expected_repaired_hash="0" * 64)
+    assert all_rows(runtime.repo) == before
+
+    result = recover_held_patch(
+        runtime.repo, runtime.article_id, **args, apply=True, expected_repaired_hash=preview["repaired_document_hash"],
+    )
+    current = runtime.read_current()
+    assert result == {**preview, "revision_id": str(current["canonical_revision_id"])}
+    assert current["content_origin"] == "canonical"
+    assert current["source_revision_id"] == args["expected_source_revision_id"]
+    assert [row["text"] for row in current["document"]["blocks"]] == [_INTRO, _REPLACEMENT, _TORQUE, *_COMPACT.values()]
+    checkpoint = source_job(runtime, current["job_id"])["checkpoint"]
+    proof = checkpoint[CHECKPOINT]["evidence"]
+    assert proof["prior_error_code"] == "REWRITE_UNCHANGED" and proof["paths"] == preview["paths"]
+    assert proof["archived_attempt"]["response_hash"] == attempt["response_hash"]
+    assert not checkpoint["workshop_quality"]["below_minimum"]
+    revision, saved, reply = _saved_publication(runtime, current["source_revision_id"])
+    assert revision["canonical_document"] == current["document"] and saved == attempt
+    assert [row["text"] for row in reply["replacements"]] == [_REPLACEMENT, _TORQUE, *_COMPACT.values()]
+    assert all_rows(runtime.repo)["canonical_article_rewrite_attempts"] == before["canonical_article_rewrite_attempts"]
+    assert result["new_model_dispatches"] == 0 and runtime.counters()["model"] == 0
+
+
+@pytest.mark.parametrize("change", ["swapped_side", "response_hash"])
+def test_recover_compact_sides_rejects_changed_side_or_evidence(runtime, change):
+    args = _compact_side_patch(runtime, swapped=change == "swapped_side")
+    if change == "response_hash":
+        preview = recover_held_patch(runtime.repo, runtime.article_id, **args)
+        args.update(apply=True, expected_repaired_hash=preview["repaired_document_hash"])
+        with runtime.repo.connect() as conn:
+            conn.execute("""UPDATE canonical_article_rewrite_attempts SET response_hash=repeat('0',64)
+                            WHERE source_fetch_job_id=%s""", (args["expected_job_id"],))
+    before = all_rows(runtime.repo)
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        recover_held_patch(runtime.repo, runtime.article_id, **args)
+    assert all_rows(runtime.repo) == before
     assert runtime.read_current()["content_origin"] == "source"
     assert runtime.counters()["model"] == 0
