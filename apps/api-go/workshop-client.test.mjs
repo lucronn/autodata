@@ -8341,6 +8341,40 @@ test('held Enter and Space activate a figure once across the change in focus to 
   assert.equal(opens, 3);
 });
 
+test('a moving pinch keeps the same diagram point under the two fingers', () => {
+  const stage = new ArticleMediaNode('div');
+  Object.assign(stage, {
+    clientWidth: 400, clientHeight: 400, scrollLeft: 200, scrollTop: 200,
+    getBoundingClientRect: () => ({ left: 20, top: 60 }),
+    setPointerCapture() {}, classList: { toggle() {} },
+    scrollBy(dx, dy) { this.scrollLeft += Math.round(dx); this.scrollTop += Math.round(dy); },
+  });
+  const sheet = {
+    style: { width: '800px', height: '800px' }, offsetLeft: 0, offsetTop: 0,
+    get offsetWidth() { return parseFloat(this.style.width); },
+    get offsetHeight() { return parseFloat(this.style.height); },
+  };
+  const context = {
+    stage, sheet, ready: true, ratio: 1, scale: 2, maxScale: 8, plus: {}, out: {}, fit: {}, document: {},
+    listen(node, type, handler) { node.addEventListener(type, handler); },
+  };
+  runInNewContext(
+    appSection('const pointers = new Map()', 'function select(position)', 'figure-viewer.mjs') +
+    appSection('function pinchPosition()', 'listen(stage, "dblclick"', 'figure-viewer.mjs'), context,
+  );
+  const point = (event, pointerId, x, y) =>
+    stage.dispatch(event, { pointerId, button: 0, clientX: x + 20, clientY: y + 60 });
+  point('pointerdown', 1, 120, 200);
+  point('pointerdown', 2, 280, 200);
+  point('pointermove', 2, 360, 200);
+  assert.deepEqual([context.scale, stage.scrollLeft, stage.scrollTop], [3, 360, 400]);
+  point('pointermove', 1, 200, 200);
+  assert.deepEqual([context.scale, stage.scrollLeft, stage.scrollTop], [2, 120, 200]);
+  stage.dispatch('pointerup', { pointerId: 2 });
+  for (let i = 1; i <= 100; i++) point('pointermove', 1, 200, 200 + i * 0.4);
+  assert.deepEqual([context.scale, stage.scrollLeft, stage.scrollTop], [2, 120, 160]);
+});
+
 test('inline figure links preview on hover, touch and keyboard after focus settles', () => {
   const target = '11111111-1111-4111-8111-111111111111';
   const pending = [];
