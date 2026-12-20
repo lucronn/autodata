@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from autodata_ingestion import procedure_rewrite_auto as auto
+from autodata_ingestion import procedure_rewrite_auto as auto, workshop_quality
 from autodata_ingestion.article_lifecycle import run_article_worker_once
 from autodata_ingestion.article_lifecycle_store import load_source_revision
 from autodata_ingestion.article_lifecycle_types import AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION
@@ -21,13 +21,13 @@ from test_source_revision_reprojection import all_rows
 
 OLD_VERSION = "full-prose-auto-prompt-v2"
 SOURCE = (
-    "An access marker appears just inside the enclosure near upper mounting seam.",
+    "An access marker is visible just inside the enclosure near its seam.",
     "Warning: Keep all bystanders clear of moving parts during service.",
     "30 seconds",
     "Remove the pump.",
 )
 DRAFT = (
-    "There is a visible access marker just inside the enclosure close to the upper mounting groove.",
+    "Just inside this enclosure, the marker for access is visible close to its groove.",
     "Warning: During service, keep everyone away from moving parts.",
     SOURCE[2],
     "Take off the pump.",
@@ -54,7 +54,7 @@ def test_correct_reply_keeps_literal_warning_and_restores_exact_spatial_referenc
         {"path": "/blocks/1/text", "code": "REWRITE_SAFETY_MUTATION"},
     ]
     assert validation.passed and validation.report["changed_prose_slots"] == ["/blocks/0/text", "/blocks/3/text"]
-    assert corrected["replacements"][0]["text"].endswith("near upper mounting seam.")
+    assert corrected["replacements"][0]["text"].endswith("near its seam.")
     assert corrected["replacements"][1]["text"] == SOURCE[1]
     assert corrected["replacements"][2:] == reply["replacements"][2:]
     assert reply == _reply()
@@ -101,13 +101,14 @@ def _seed_archived_reply(runtime, monkeypatch):
 
     render, validate = auto.render_auto, auto.validate_auto
     with monkeypatch.context() as historic:
-        historic.setattr(auto, "build_auto_prompt", lambda source, *, context, profile_version:
+        historic.setattr(auto, "build_auto_prompt", lambda source, *, context, profile_version, include_unique_tokens:
                          auto._build_auto_prompt_v2(source, context=context))
         historic.setattr(auto, "render_auto", lambda *args, prompt_version=None, **kwargs:
                          render(*args, prompt_version=prompt_version or OLD_VERSION, **kwargs))
         historic.setattr(auto, "validate_auto", lambda *args, prompt_version=None, **kwargs:
                          validate(*args, prompt_version=prompt_version or OLD_VERSION, **kwargs))
         historic.setattr(auto, "require_current_publication_checks", lambda *args, **kwargs: None)
+        historic.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
         run(job.job_id, SavedDraft())
     current = runtime.read_current()
     assert current["content_origin"] == "canonical", runtime.diagnostics()

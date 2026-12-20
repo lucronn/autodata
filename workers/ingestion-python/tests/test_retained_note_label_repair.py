@@ -1,5 +1,6 @@
 """Exact Banktwo archived-reply Note repair on isolated PostgreSQL."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
@@ -10,7 +11,7 @@ from uuid import uuid4
 from PIL import Image
 import pytest
 
-from autodata_ingestion import procedure_rewrite_auto as auto
+from autodata_ingestion import procedure_rewrite_auto as auto, workshop_quality
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, SOURCE_BOUND_REWRITE_PROFILE, digest_json,
 )
@@ -33,8 +34,16 @@ from test_source_bound_rewrite_worker import run_job
 from test_source_revision_reprojection import all_rows
 
 
-PARTS = ("filler cap", "panel", "shield", "sleeve", "retainer", "latch", "bracket")
+PARTS = ("cap", "panel", "shield", "sleeve", "retainer", "latch", "bracket")
 SOURCE_NOTE = {f"Note: Remove the {part}.": f"Take the {part} off." for part in PARTS}
+
+
+@contextmanager
+def historical_publication():
+    """Seed the pre-threshold archive, keeping real scores for subsequent repairs."""
+    with pytest.MonkeyPatch.context() as legacy:
+        legacy.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
+        yield
 
 
 class ArchivedNotes:
@@ -132,11 +141,12 @@ def test_retained_tool_label_replays_the_service_wording_archive_atomically(runt
         pytest.fail(repr((attempt["guard_version"], auto.failed_rewrite_passages(
             job["checkpoint"]["normalized_document"], attempt["response"], prompt_version=attempt["guard_version"],
         ))))
-    first = publish_source_bound_first_draft(
-        runtime.repo, runtime.article_id, expected_job_id=draft, expected_source_revision_id=source_id,
-        recovery_method=recovery.FIRST_DRAFT_RECOVERY_METHOD, expected_recovery_hash=plan.evidence["output_hash"],
-        actor="fixture", reason="Recover the authored procedure from the exact reply.",
-    )
+    with historical_publication():
+        first = publish_source_bound_first_draft(
+            runtime.repo, runtime.article_id, expected_job_id=draft, expected_source_revision_id=source_id,
+            recovery_method=recovery.FIRST_DRAFT_RECOVERY_METHOD, expected_recovery_hash=plan.evidence["output_hash"],
+            actor="fixture", reason="Recover the authored procedure from the exact reply.",
+        )
     binding = SimpleNamespace(source_revision_id=source_id)
     with runtime.repo.connect() as conn, conn.cursor() as cur:
         article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
@@ -151,12 +161,13 @@ def test_retained_tool_label_replays_the_service_wording_archive_atomically(runt
         job = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (first.job_id,)).fetchone()
         wording = _rebuild(cur, article, job, source_id, descriptor, first.published_revision_id,
                            old["rewrite_result_hash"], lock=False, repair=_SERVICE_WORDING, wording_edits=edits)
-    prior = repair_retained_service_wording(
-        runtime.repo, runtime.article_id, expected_job_id=first.job_id, expected_source_revision_id=source_id,
-        expected_descriptor_snapshot_id=descriptor, expected_published_revision_id=first.published_revision_id,
-        expected_published_hash=old["rewrite_result_hash"], expected_repaired_hash=digest_json(wording.document),
-        wording_edits=edits, actor="fixture", reason="Clarify the authored fill instruction.",
-    )
+    with historical_publication():
+        prior = repair_retained_service_wording(
+            runtime.repo, runtime.article_id, expected_job_id=first.job_id, expected_source_revision_id=source_id,
+            expected_descriptor_snapshot_id=descriptor, expected_published_revision_id=first.published_revision_id,
+            expected_published_hash=old["rewrite_result_hash"], expected_repaired_hash=digest_json(wording.document),
+            wording_edits=edits, actor="fixture", reason="Clarify the authored fill instruction.",
+        )
     visible = runtime.read_current()
     [tool_path] = [row["path"] for row in wording.reply["replacements"] if row["text"] == reworded_tool]
     proof = _read_tool_label_archive(runtime.repo, runtime.article_id, source_id, descriptor, prior,
@@ -180,11 +191,19 @@ def test_retained_tool_label_replays_the_service_wording_archive_atomically(runt
 
     with pytest.raises(ValueError, match="RETAINED_TOOL_LABEL_REPAIR_STALE"):
         repair_retained_tool_label(runtime.repo, runtime.article_id, **{**args, "expected_repaired_hash": "0" * 64})
-    with pytest.raises(RuntimeError, match="fixture interruption"):
-        repair_retained_tool_label(runtime.repo, runtime.article_id, hooks=interrupt, **args)
+    # The archived coolant instruction permits only fixed recasts with substantial
+    # overlap. A present-day label fix alone cannot qualify this article.
+    with pytest.raises(workshop_quality.QualityHold, match=workshop_quality.WORDING_LOW):
+        repair_retained_tool_label(runtime.repo, runtime.article_id, **args)
     assert all_rows(runtime.repo) == before
 
-    published = repair_retained_tool_label(runtime.repo, runtime.article_id, **args)
+    # Recreate the historical successor to exercise reads of that archive.
+    with historical_publication():
+        with pytest.raises(RuntimeError, match="fixture interruption"):
+            repair_retained_tool_label(runtime.repo, runtime.article_id, hooks=interrupt, **args)
+        assert all_rows(runtime.repo) == before
+
+        published = repair_retained_tool_label(runtime.repo, runtime.article_id, **args)
     current = runtime.read_current()
     assert current["canonical_revision_id"] == published and current["source_revision_id"] == source_id
     assert current["images"] == visible["images"] and current["document"] == restored.document
@@ -204,7 +223,7 @@ def test_retained_tool_label_replays_the_service_wording_archive_atomically(runt
 
 
 def seed_banktwo_correction_job(runtime, *, preserve_notes, first_draft=False):
-    def historical_prompt(document, *, context, profile_version=AUTOMATIC_REWRITE_PROFILE):
+    def historical_prompt(document, *, context, profile_version=AUTOMATIC_REWRITE_PROFILE, include_unique_tokens=False):
         if profile_version == AUTOMATIC_REWRITE_PROFILE:
             builder = auto._build_auto_prompt_v61 if preserve_notes else auto._build_auto_prompt_v60
             return builder(document, context=context)
@@ -240,7 +259,7 @@ def seed_archived_note_publication(runtime, *, additional=None):
     appended = "".join(f"<p>{text}</p>" for text in additional)
     raw = (
         f"<h2>Service procedure</h2><ol start='3'>{items}</ol>"
-        f"<img src='/fixture/figure' alt='Fixture component'><p>{notes[6]}</p><p>Remove the upper cover.</p>"
+        f"<img src='/fixture/figure' alt='Fixture component'><p>{notes[6]}</p><p>Remove the cover.</p>"
         f"{appended}"
     ).encode()
     seed_banktwo_figure(runtime, raw)
@@ -248,7 +267,8 @@ def seed_archived_note_publication(runtime, *, additional=None):
     assert run_job(runtime, correction_id, ArchivedNotes(additional))
     assert runtime.read_current()["processing_error_code"] == "REWRITE_UNCHANGED"
     published = recover(runtime, correction_id, source_id)
-    assert run_job(runtime, correction_id, None)
+    with historical_publication():
+        assert run_job(runtime, correction_id, None)
     assert runtime.read_current()["canonical_revision_id"] == published
     with runtime.repo.connect() as conn, conn.cursor() as cur:
         article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s", (runtime.article_id,)).fetchone()
@@ -282,7 +302,7 @@ def _state(runtime):
 def test_authored_procedure_repair_publishes_the_same_source_atomically(runtime, monkeypatch):
     from autodata_ingestion import authored_procedure_scope
 
-    original = "Panel Clip » Install — Panel Clip Service Procedure"
+    original = "Panel Clip » Install — Panel Clip Guide"
     draft = "Fit the panel clip."
     with monkeypatch.context() as historical_worker:
         historical_worker.setattr(authored_procedure_scope, "require_authored_procedure_scope", lambda *a, **kw: None)
@@ -299,7 +319,7 @@ def test_authored_procedure_repair_publishes_the_same_source_atomically(runtime,
     )
     assert validation.passed
     [path] = paths
-    assert _get({"blocks": proposal["blocks"][1:]}, path) == "Install the Panel Clip as described in Panel Clip Service Procedure."
+    assert _get({"blocks": proposal["blocks"][1:]}, path) == "Install the Panel Clip as described in Panel Clip Guide."
     pins.update(expected_repaired_hash=digest_json(proposal), reason="Restore the authored procedure referral.")
     before = _state(runtime)
     with pytest.raises(ValueError, match="^RETAINED_AUTHORED_PROCEDURE_REPAIR_STALE$"):
@@ -337,10 +357,11 @@ def test_short_action_repair_replays_the_archive_and_preserves_the_figure(runtim
         SHORT_ACTION_CHECKPOINT, _SHORT_ACTIONS, _rebuild, repair_retained_short_actions,
     )
 
-    original = "Start the engine and allow it to run until the fixture indicator goes off."
-    old = "Start the engine and let it run until the fixture indicator goes off."
+    original = "Start the engine and allow it to run until the indicator goes off."
+    old = "Start the engine and let it run until the indicator goes off."
     args, _, source, _, _ = seed_archived_note_publication(runtime, additional={original: old})
-    prior_id = repair_retained_note_labels(runtime.repo, runtime.article_id, **args)
+    with historical_publication():
+        prior_id = repair_retained_note_labels(runtime.repo, runtime.article_id, **args)
     with runtime.repo.connect() as conn, conn.cursor() as cur:
         article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
                               (runtime.article_id,)).fetchone()
@@ -352,7 +373,7 @@ def test_short_action_repair_replays_the_archive_and_preserves_the_figure(runtim
                         prior_id, prior["rewrite_result_hash"], lock=False, repair=_SHORT_ACTIONS)
     [path] = plan.evidence["restored_paths"]
     assert _get({"blocks": plan.document["blocks"][1:]}, path) == (
-        "Start the engine. Keep it running until the fixture indicator turns off."
+        "Start the engine. Keep it running until the indicator turns off."
     )
     args.update(
         expected_job_id=prior_job["source_fetch_job_id"], expected_published_revision_id=prior_id,
@@ -399,9 +420,9 @@ def test_retained_action_and_diagnostic_repairs_publish_same_source_atomically(r
 
     draft = "The bracket's clamp should be tightened."
     diagnostic = "Testing or monitoring reference voltage on the LIN bus can help identify which type of fault to inspect for."
-    diagnostic_draft = "Test or monitor the reference voltage on the LIN bus. The result can help determine which type of fault to inspect for."
-    diagnostic_revision = "Test or monitor the LIN bus reference voltage. This can help identify which type of fault to inspect for."
-    with monkeypatch.context() as archived_release:
+    diagnostic_draft = "Test or monitor the LIN bus reference voltage. The result can help determine which failure to check for."
+    diagnostic_revision = "Test or monitor the LIN bus reference voltage. This can help determine which fault to check for."
+    with monkeypatch.context() as archived_release, historical_publication():
         # Reproduce the published archive from before the current guard.
         archived_release.setattr(auto, "require_required_procedure_actions", lambda *_a, **_k: None)
         args, _, source, _, _ = seed_archived_note_publication(runtime, additional={
@@ -612,14 +633,15 @@ def test_retained_notes_rolls_back_candidate_job_and_publication(runtime, archiv
 
 
 def test_retained_rotation_removal_replays_exact_v61_archive_and_publishes_one_v64_leaf(runtime):
-    original = "Rotate the retaining sleeve clockwise and remove the guide plate."
-    replacement = "Turn the retaining sleeve in a clockwise direction and take the guide plate off."
+    original = "Rotate the sleeve clockwise and remove the plate."
+    replacement = "Turn the sleeve in a clockwise direction and take the plate off."
     figure = seed_banktwo_figure(runtime, (
         f"<h2>Service procedure</h2><ol start='3'><li>{original}</li></ol>"
-        "<img src='/fixture/figure' alt='Fixture component'><p>Note: Remove the upper cover.</p>"
+        "<img src='/fixture/figure' alt='Fixture component'><p>Note: Remove the cover.</p>"
     ).encode())
     job_id, source_id = seed_banktwo_correction_job(runtime, preserve_notes=True, first_draft=True)
-    assert run_job(runtime, job_id, SentenceReplies())
+    with historical_publication():
+        assert run_job(runtime, job_id, SentenceReplies())
     current = runtime.read_current()
     assert current["content_origin"] == "canonical", current["processing_error_code"]
     binding = SimpleNamespace(source_revision_id=source_id)
@@ -726,15 +748,16 @@ def test_retained_rotation_removal_replays_exact_v61_archive_and_publishes_one_v
 
 
 def test_spaced_rotation_republishes_a_held_reply_using_the_same_source_and_figure(runtime, monkeypatch):
-    original = "Rotate the retaining sleeve counter clockwise and remove the guide plate."
-    ambiguous = "Turn the retaining sleeve counter in a clockwise direction and take the guide plate off."
-    corrected = "Turn the retaining sleeve counterclockwise, then take off the guide plate."
+    original = "Rotate the sleeve counter clockwise and remove the plate."
+    ambiguous = "Turn the sleeve counter in a clockwise direction and take the plate off."
+    corrected = "Turn the sleeve counterclockwise, then take off the plate."
     figure = seed_banktwo_figure(runtime, (
         f"<h2>Service procedure</h2><ol><li>{original}</li></ol>"
-        "<img src='/fixture/figure' alt='Fixture component'><p>Note: Remove the upper cover.</p>"
+        "<img src='/fixture/figure' alt='Fixture component'><p>Note: Remove the cover.</p>"
     ).encode())
     old_job, source = seed_banktwo_correction_job(runtime, preserve_notes=True, first_draft=True)
-    assert run_job(runtime, old_job, SentenceReplies())
+    with historical_publication():
+        assert run_job(runtime, old_job, SentenceReplies())
     binding = SimpleNamespace(source_revision_id=source)
 
     def state():
@@ -757,7 +780,7 @@ def test_spaced_rotation_republishes_a_held_reply_using_the_same_source_and_figu
     [path] = [row["path"] for row in archived_reply["replacements"] if row["text"] == original and row["action"] == "retain"]
     expected = deepcopy(prior["canonical_document"])
     _set({"blocks": expected["blocks"][1:]}, path, ambiguous)
-    with monkeypatch.context() as historical:
+    with monkeypatch.context() as historical, historical_publication():
         historical.setattr(auto, "recast_spaced_rotation_removal", lambda text: None)
         repair_retained_rotation_removal(runtime.repo, runtime.article_id, **pins(article, prior, expected))
     article, ambiguous_revision, _ = state()
