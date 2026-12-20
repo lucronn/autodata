@@ -72,10 +72,16 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     control.disabled = disabled;
   }
 
-  function resize(value, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2) {
+  function sheetPoint(x, y) {
+    return {
+      x: (stage.scrollLeft + x - sheet.offsetLeft) / Math.max(1, sheet.offsetWidth),
+      y: (stage.scrollTop + y - sheet.offsetTop) / Math.max(1, sheet.offsetHeight),
+    };
+  }
+
+  function resize(value, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2, point) {
     if (!ready || !stage.clientWidth || !stage.clientHeight) return;
-    const x = (stage.scrollLeft + anchorX - sheet.offsetLeft) / Math.max(1, sheet.offsetWidth);
-    const y = (stage.scrollTop + anchorY - sheet.offsetTop) / Math.max(1, sheet.offsetHeight);
+    const { x, y } = point || sheetPoint(anchorX, anchorY);
     scale = Math.max(1, Math.min(maxScale, value));
     const width = Math.min(stage.clientWidth, stage.clientHeight * ratio) * scale;
     sheet.style.width = width + "px";
@@ -162,28 +168,40 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     if (!signal.aborted && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
     onClose();
   }
-  function distance() {
+  function pinchPosition() {
     const [a, b] = pointers.values();
-    return Math.hypot(a.x - b.x, a.y - b.y);
+    const rect = stage.getBoundingClientRect();
+    return {
+      x: (a.x + b.x) / 2 - rect.left,
+      y: (a.y + b.y) / 2 - rect.top,
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    };
   }
+  let pinch;
   listen(stage, "dragstart", event => event.preventDefault());
   listen(stage, "pointerdown", event => {
     if (event.button || !ready || pointers.size >= 2) return;
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     stage.setPointerCapture(event.pointerId);
+    if (pointers.size === 2) {
+      // Track the original drawing point under the moving midpoint throughout the gesture.
+      const { x, y, distance } = pinchPosition();
+      pinch = { point: sheetPoint(x, y), distance, scale };
+    }
   });
   listen(stage, "pointermove", event => {
     const point = pointers.get(event.pointerId);
     if (!point) return;
-    const before = pointers.size === 2 ? distance() : 0;
-    const dx = event.clientX - point.x, dy = event.clientY - point.y;
-    point.x = event.clientX;
-    point.y = event.clientY;
-    if (before) {
-      const [a, b] = pointers.values();
-      const rect = stage.getBoundingClientRect();
-      resize(scale * distance() / before, (a.x + b.x) / 2 - rect.left, (a.y + b.y) / 2 - rect.top);
+    if (pointers.size === 2) {
+      point.x = event.clientX;
+      point.y = event.clientY;
+      const { x, y, distance } = pinchPosition();
+      resize(pinch.scale * distance / pinch.distance, x, y, pinch.point);
     } else {
+      // Keep fractional movement for the next event on integer-scroll browsers.
+      const dx = Math.round(event.clientX - point.x), dy = Math.round(event.clientY - point.y);
+      point.x += dx;
+      point.y += dy;
       stage.scrollBy(-dx, -dy);
     }
   });
