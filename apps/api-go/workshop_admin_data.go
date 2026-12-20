@@ -113,7 +113,7 @@ const adminArticleJobOwnerSQL = `
     j.job_kind='article' AND a.membership_status='active' AND a.takedown_status='active'
     AND (a.current_job_id=j.source_fetch_job_id OR (
         (j.rewrite_profile_version='full-prose-auto-v4' OR (
-            j.rewrite_profile_version='full-prose-auto-v7'
+            j.rewrite_profile_version IN ('full-prose-auto-v7','full-prose-auto-v8')
             AND j.checkpoint->'source_bound_rewrite'->>'correction_job_id' IS NOT NULL
             AND j.checkpoint->'source_bound_rewrite'->>'correction_evidence_hash' ~ '^[a-f0-9]{64}$'
             AND jsonb_typeof(j.checkpoint #> '{source_bound_rewrite,publication_patch,targets}')='array'

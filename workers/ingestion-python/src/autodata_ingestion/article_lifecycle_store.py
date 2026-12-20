@@ -11,7 +11,8 @@ from .procedure_rewrite import resolve_rewrite_response, rewrite_provider
 from .openai_terra import OPENAI_MODEL
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
-    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_CORRECTION_PROFILE,
+    HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILES, PUBLISHED_REWRITE_PROFILES,
+    SOURCE_BOUND_CORRECTION_PROFILE,
     SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
     digest_json, transformation_key,
 )
@@ -707,7 +708,7 @@ def _require_staged_media_refresh_rights(cur, job, article):
 
 
 def _require_source_bound_rewrite_rights(cur, job, article):
-    if job["rewrite_profile_version"] in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE):
+    if job["rewrite_profile_version"] in HELD_REWRITE_PROFILES:
         from .held_rewrite import require_held_rewrite_rights
         return require_held_rewrite_rights(cur, job, article)
     if job["rewrite_profile_version"] in PUBLISHED_REWRITE_PROFILES:
@@ -809,7 +810,7 @@ def prepare_rewrite_attempt(repo, lease, document, *, context, model):
     from .procedure_rewrite import build_rewrite_prompt
     if lease.rewrite_profile_version == SOURCE_BOUND_CORRECTION_PROFILE:
         raise ValueError("SOURCE_BOUND_CORRECTION_DISPATCH_REQUIRED")
-    if lease.rewrite_profile_version in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE) and model != OPENAI_MODEL:
+    if lease.rewrite_profile_version in HELD_REWRITE_PROFILES and model != OPENAI_MODEL:
         raise ValueError("HELD_REWRITE_MODEL_INVALID")
     if lease.rewrite_profile_version in PUBLISHED_REWRITE_PROFILES and model != OPENAI_MODEL:
         raise ValueError("PUBLISHED_REWRITE_MODEL_INVALID")
@@ -1501,7 +1502,7 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
     profile = job["rewrite_profile_version"]
     if profile not in AUTOMATIC_REWRITE_PROFILES or candidate["rewrite_profile_version"] != profile:
         raise ValueError("automatic candidate profile binding mismatch")
-    if profile in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE) and candidate["model_metadata"].get("model") != OPENAI_MODEL:
+    if profile in HELD_REWRITE_PROFILES and candidate["model_metadata"].get("model") != OPENAI_MODEL:
         raise ValueError("HELD_REWRITE_MODEL_INVALID")
     if profile in PUBLISHED_REWRITE_PROFILES and candidate["model_metadata"].get("model") != OPENAI_MODEL:
         raise ValueError("PUBLISHED_REWRITE_MODEL_INVALID")
@@ -1840,7 +1841,7 @@ def _store_rewrite_result(repo,lease,result, *, structure_binding=None):
             from .procedure_rewrite_auto import _keeps_authored_note_labels, render_auto, validate_auto
             source = job["checkpoint"]["normalized_document"]
             response = recovered.response if recovered is not None else result.raw_response
-            if result.profile_version in (HELD_PATCH_PROFILE, *PUBLISHED_REWRITE_PROFILES):
+            if result.profile_version in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE, *PUBLISHED_REWRITE_PROFILES):
                 from .procedure_rewrite import rewrite_prompt_context
 
                 context = rewrite_prompt_context(result.profile_version, job["checkpoint"], None)

@@ -247,7 +247,8 @@ __all__ = [
 # are editable; the rest of the document is an immutable comparison baseline.
 from hashlib import sha256
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE, PUBLISHED_CORRECTION_PROFILE,
+    AUTOMATIC_REWRITE_PROFILES, HELD_EDIT_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
+    PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE,
     PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_REWRITE_PROFILE,
     SCOPED_HELD_FORMATS, SCOPED_PUBLISHED_FORMATS, RewriteResult, ValidationResult, digest_json,
 )
@@ -376,9 +377,11 @@ def validate_article_rewrite(source, candidate, *, profile_version):
 
 def rewrite_prompt_context(profile, checkpoint, vehicle):
     """Use the same bound inputs for dispatch and saved-draft validation."""
-    if profile == HELD_PATCH_PROFILE:
+    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE):
         marker = checkpoint.get("source_bound_rewrite")
         if not isinstance(marker, dict) or not isinstance(marker.get("patch"), dict):
+            raise ValueError("HELD_PATCH_INVALID")
+        if profile == HELD_EDIT_PROFILE and marker.get("draft_format") != HELD_PASSAGE_FORMAT:
             raise ValueError("HELD_PATCH_INVALID")
         if "draft_format" not in marker:
             return marker["patch"]
@@ -398,6 +401,8 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
     scoped = draft_format in SCOPED_PUBLISHED_FORMATS
     if "draft_format" in marker and not scoped and draft_format != "published-passages-v1":
         raise ValueError("PUBLISHED_REWRITE_STALE")
+    if profile == PUBLISHED_EDIT_PROFILE and draft_format != PUBLISHED_PASSAGE_FORMAT:
+        raise ValueError("PUBLISHED_REWRITE_STALE")
     if draft_format == PUBLISHED_PASSAGE_FORMAT:
         context["pooled"] = True
     if (scoped and "publication_patch" not in marker) or (profile == PUBLISHED_CORRECTION_PROFILE and not scoped):
@@ -415,7 +420,7 @@ def resolve_rewrite_response(source, response, profile, context):
     """Expand the exact prompt's ordinal replies for rendering and replay. Store raw replies separately."""
     from .held_draft import resolve_patch
 
-    if profile == HELD_PATCH_PROFILE:
+    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE):
         if context.get("publication_scope"):
             return resolve_patch(
                 source, response, context["patch"], publication_scope=True, pooled=context.get("pooled", False),

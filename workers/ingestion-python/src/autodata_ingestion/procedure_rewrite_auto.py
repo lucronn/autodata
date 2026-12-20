@@ -14,7 +14,8 @@ import re
 
 from . import procedure_rewrite_full as full
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE,
+    HELD_REWRITE_PROFILES, PUBLISHED_EDIT_PROFILE, PUBLISHED_REWRITE_PROFILE,
     PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
 )
@@ -2388,6 +2389,14 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
 
 
 def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
+    if profile_version in (PUBLISHED_EDIT_PROFILE, HELD_EDIT_PROFILE):
+        from .phrase_edit import build_edit_prompt
+
+        if profile_version == HELD_EDIT_PROFILE:
+            return build_edit_prompt(document, context["patch"], profile_version=profile_version)
+        return build_edit_prompt(
+            document, context["publication_patch"], profile_version=profile_version, labels=context["link_labels"],
+        )
     if profile_version == HELD_PATCH_PROFILE:
         from .held_draft import build_patch_prompt
 
@@ -2746,7 +2755,7 @@ def _build_auto_prompt_v65_with_technical_tokens(document, *, context):
 
 def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROFILE):
     """Identify the rules bound to the saved model attempt."""
-    if (profile_version in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE)
+    if (profile_version in HELD_REWRITE_PROFILES
             or profile_version in PUBLISHED_REWRITE_PROFILES and "publication_patch" in context):
         prompt = build_auto_prompt(document, context=context, profile_version=profile_version)
         if sha256(prompt.encode()).hexdigest() == prompt_hash:

@@ -100,6 +100,10 @@ def main(argv=None, *, repo=None, object_store=None):
                           help="preview or stage a new draft for an article below the wording minimum")
     drafting.add_argument("--correct-published-from", type=UUID, metavar="REJECTED_REPLACEMENT_JOB_ID",
                           help="correct overlapping or invalid passages from a rejected replacement draft")
+    drafting.add_argument("--edit-published-from", type=UUID, metavar="HELD_CORRECTION_JOB_ID",
+                          help="edit remaining repeated phrases in a verified held publication correction")
+    drafting.add_argument("--edit-held-from", type=UUID, metavar="HELD_PATCH_JOB_ID",
+                          help="edit remaining repeated phrases in a verified held source patch")
     drafting.add_argument("--recover-held-patch-from", type=UUID, metavar="FAILED_V6_JOB_ID",
                           help="restore omitted procedure references from the verified draft without a new request")
     drafting.add_argument("--rewrite-held-from", type=UUID, metavar="PRIOR_JOB_ID",
@@ -140,8 +144,8 @@ def main(argv=None, *, repo=None, object_store=None):
     note_repair = args.repair_retained_note_labels_from or args.repair_retained_conditional_note_from
     repair = args.repair_retained_procedure_from or note_repair
     correction_job = args.correct_from or args.correct_first_draft_from
-    publication_job = args.replace_published_from or args.correct_published_from
-    preview_job = publication_job or args.rewrite_held_from or args.recover_held_patch_from
+    publication_job = args.replace_published_from or args.correct_published_from or args.edit_published_from
+    preview_job = publication_job or args.rewrite_held_from or args.edit_held_from or args.recover_held_patch_from
     retained_job = (args.source_bound_from or correction_job or args.recover_first_draft_from or args.recover_from
                     or args.recover_staged_media_from or repair or preview_job)
     if preview_job and len(targets) != 1:
@@ -193,30 +197,36 @@ def main(argv=None, *, repo=None, object_store=None):
             )
             results = [{**target, **result, "action": "published" if args.apply else "would_recover"}]
         elif preview_job:
-            if args.rewrite_held_from:
-                from autodata_ingestion.held_rewrite import schedule_held_rewrite
+            try:
+                if args.rewrite_held_from or args.edit_held_from:
+                    from autodata_ingestion.held_rewrite import schedule_held_rewrite
 
-                job = schedule_held_rewrite(repo, article_id, apply=args.apply, **arguments)
-            else:
-                from autodata_ingestion.published_rewrite import schedule_published_rewrite
+                    job = schedule_held_rewrite(
+                        repo, article_id, apply=args.apply, edit=bool(args.edit_held_from), **arguments,
+                    )
+                else:
+                    from autodata_ingestion.published_rewrite import schedule_published_rewrite
 
-                try:
                     job = schedule_published_rewrite(
                         repo, article_id, expected_published_revision_id=args.expected_published_revision_id,
-                        apply=args.apply, correct=bool(args.correct_published_from), **arguments,
+                        apply=args.apply, correct=bool(args.correct_published_from),
+                        edit=bool(args.edit_published_from), **arguments,
                     )
-                except ValueError as error:
-                    if str(error) not in {
-                        "PUBLISHED_REWRITE_FIXED_WORDING", "PUBLISHED_REWRITE_SOURCE_CHANGED", "REWRITE_INPUT_LIMIT",
-                        "PUBLISHED_CORRECTION_UNAVAILABLE", "PUBLISHED_CORRECTION_NO_TARGETS",
-                    }:
-                        raise
-                    print(json.dumps({"status": "blocked", "code": str(error)}), file=sys.stderr)
-                    return 1
+            except ValueError as error:
+                if str(error) not in {
+                    "PUBLISHED_REWRITE_FIXED_WORDING", "PUBLISHED_REWRITE_SOURCE_CHANGED", "REWRITE_INPUT_LIMIT",
+                    "PUBLISHED_CORRECTION_UNAVAILABLE", "PUBLISHED_CORRECTION_NO_TARGETS",
+                    "HELD_REWRITE_FIXED_WORDING", "WORDING_EDIT_NO_TARGETS", "WORDING_EDIT_UNAVAILABLE",
+                }:
+                    raise
+                print(json.dumps({"status": "blocked", "code": str(error)}), file=sys.stderr)
+                return 1
             if job is None:
                 action = "would_rewrite" if args.rewrite_held_from else "would_replace"
                 if args.correct_published_from:
                     action = "would_correct"
+                if args.edit_published_from or args.edit_held_from:
+                    action = "would_edit"
                 results = [{**target, "action": action}]
             else:
                 results = [{**target, "job_id": str(job.job_id), "action": "scheduled" if job.created else "joined_existing"}]

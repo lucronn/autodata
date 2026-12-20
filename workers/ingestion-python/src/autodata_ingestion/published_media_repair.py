@@ -10,7 +10,7 @@ from .article_document import (
     has_only_list_ordinal_additions, has_only_table_span_additions, project_ordered_document,
 )
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE,
+    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, HELD_REWRITE_PROFILE, HELD_REWRITE_PROFILES,
     RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE,
     RETAINED_INTRODUCTION_REPAIR_PROFILE, RETAINED_OPTIONAL_OBSERVATION_REPAIR_PROFILE,
     RETAINED_ROTATION_REMOVAL_REPAIR_PROFILE,
@@ -240,7 +240,7 @@ def repair_published_media(
         supported_prompts = (
             _BOUND_AUTOMATIC_PROMPTS
             if ordinals or conditional_note or introduction_repair or bankone_structure is not None
-            or profile in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE) else _SUPPORTED_PROMPTS
+            or profile in HELD_REWRITE_PROFILES else _SUPPORTED_PROMPTS
         )
         if not isinstance(prompt_version, str) or prompt_version not in supported_prompts:
             raise ValueError("PUBLISHED_MEDIA_REPAIR_PROMPT_UNSUPPORTED")

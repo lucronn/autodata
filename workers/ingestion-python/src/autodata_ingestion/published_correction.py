@@ -4,7 +4,7 @@ from . import article_lifecycle_store as store
 from . import held_draft
 from . import procedure_rewrite_auto as auto
 from . import procedure_rewrite_full as full
-from .article_lifecycle_types import PUBLISHED_REWRITE_PROFILE, digest_json
+from .article_lifecycle_types import PUBLISHED_CORRECTION_PROFILE, PUBLISHED_REWRITE_PROFILE, digest_json
 from .authored_procedure_scope import require_authored_procedure_scope
 from .openai_terra import OPENAI_MODEL
 from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
@@ -39,7 +39,9 @@ def _verify_held_candidate(cur, prior, candidate, labels, response, version):
     if (prior["phase"] != "publishing" or candidate["status"] != "validated"
             or prior["checkpoint"].get("validation_hash") != candidate["validation_hash"]):
         raise ValueError(_UNAVAILABLE)
-    validation = store.automatic_candidate_validation(cur, prior, candidate)
+    validation = store.automatic_candidate_validation(
+        cur, prior, candidate, require_current=prior["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE,
+    )
     if not validation.passed or validation.report != candidate["validation_report"]:
         raise ValueError(_UNAVAILABLE)
     source, document = candidate["normalized_source_document"], candidate["canonical_document"]
@@ -75,6 +77,14 @@ def _verify_held_candidate(cur, prior, candidate, labels, response, version):
 
 def _verified_reply(cur, prior, row, candidate, attempt):
     checkpoint = prior["checkpoint"]
+    profile = prior["rewrite_profile_version"]
+    if profile == PUBLISHED_CORRECTION_PROFILE and (
+        prior["status"] != "needs_review" or prior["error_code"] != WORDING_LOW
+        or prior["phase"] != "publishing" or checkpoint.get("rewrite_error_code")
+        or prior["next_attempt_at"] is not None
+        or attempt["status"] != "succeeded" or attempt["error_code"] is not None
+    ):
+        raise ValueError(_UNAVAILABLE)
     source = row["normalized_source_document"]
     revision = candidate["canonical_article_revision_id"]
     metadata = candidate["model_metadata"]
@@ -90,7 +100,7 @@ def _verified_reply(cur, prior, row, candidate, attempt):
             or candidate["validation_hash"] != digest_json(candidate["validation_report"])
             or attempt["canonical_article_revision_id"] != revision
             or attempt["attempt_number"] != 1 or not 1 <= attempt["lease_token"] <= prior["lease_token"]
-            or attempt["profile_version"] != PUBLISHED_REWRITE_PROFILE
+            or attempt["profile_version"] != profile
             or attempt["model"] != OPENAI_MODEL or attempt["provider"] != "openai"
             or any(metadata.get(key) != attempt[key] for key in ("model", "provider", "profile_version", "prompt_hash"))
             or attempt["input_hash"] != row["normalized_source_hash"]
@@ -98,14 +108,14 @@ def _verified_reply(cur, prior, row, candidate, attempt):
             or attempt["completed_at"] < attempt["dispatched_at"] or not isinstance(attempt["response"], dict)
             or attempt["response_hash"] != digest_json(attempt["response"])):
         raise ValueError(_UNAVAILABLE)
-    context = rewrite_prompt_context(PUBLISHED_REWRITE_PROFILE, checkpoint, None)
+    context = rewrite_prompt_context(profile, checkpoint, None)
     version = auto._auto_prompt_version(
-        source, context=context, profile_version=PUBLISHED_REWRITE_PROFILE, prompt_hash=attempt["prompt_hash"],
+        source, context=context, profile_version=profile, prompt_hash=attempt["prompt_hash"],
     )
     if version is None:
         raise ValueError(_UNAVAILABLE)
     try:
-        response = resolve_rewrite_response(source, attempt["response"], PUBLISHED_REWRITE_PROFILE, context)
+        response = resolve_rewrite_response(source, attempt["response"], profile, context)
     except ValueError as error:
         if (not context.get("publication_scope") or prior["error_code"] != "REWRITE_UNCHANGED"
                 or str(error) != prior["error_code"]):
@@ -173,10 +183,16 @@ def correction_evidence(cur, prior, row, *, pooled=False):
     if len(rounds) != 1 or not candidate:
         raise ValueError(_UNAVAILABLE)
     response = _verified_reply(cur, prior, row, candidate, rounds[0])
+    if prior["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE:
+        from .phrase_edit import edit_plan
+
+        patch = edit_plan(cur, prior, response, rounds[0]["response"], labels=row["link_labels"])
+    else:
+        patch = _plan(row, response, pooled=pooled)
     return {
         "correction_evidence_hash": digest_json([
             prior["status"], prior["error_code"], prior["checkpoint"], store._correction_round_bindings(rounds),
             candidate["rewrite_result_hash"], candidate["validation_hash"],
         ]),
-        "publication_patch": _plan(row, response, pooled=pooled),
+        "publication_patch": patch,
     }
