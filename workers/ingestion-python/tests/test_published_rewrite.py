@@ -1,8 +1,10 @@
 """Replace an old Workshop publication only after its retained-source draft passes."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from io import BytesIO
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 from PIL import Image
@@ -10,13 +12,16 @@ import pytest
 
 from autodata_ingestion import workshop_quality
 from autodata_ingestion.article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, PUBLISHED_REWRITE_PROFILE,
+    AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, PUBLISHED_REWRITE_PROFILE, digest_json,
 )
+from autodata_ingestion.published_media_publication import _publication_evidence
 from autodata_ingestion.published_rewrite import schedule_published_rewrite
 from autodata_ingestion.source_job_persistence import claim_source_job, ensure_article_job, refresh_article_job
 from lifecycle_support import fresh_database, runtime, seed_snapshot
 from test_first_draft_recovery_worker import scope_fixture_article
+from test_source_bound_correction_worker import attempt_rows
 from test_source_bound_rewrite_worker import run_job
+from test_source_bound_sentence_worker import WorkerStopped, source_job, stop_after_candidate
 from test_source_revision_reprojection import all_rows
 
 
@@ -24,6 +29,8 @@ _SOURCE = "Remove the cover from the pump."
 _PUBLISHED = "Take off the cover from the pump."
 _REPLACEMENT = "Take the pump cover off."
 _TORQUE = "Tighten the bolts to 18 N·m."
+_INSPECTION = "Inspect the seal for cracks."
+_ACCEPTED = "Check for cracks in the seal."
 
 
 def _reply(prompt, text, torque=_TORQUE):
@@ -45,10 +52,19 @@ class HistoricalDraft:
     _model = "mercury-3"
 
     def complete_json(self, prompt):
-        return _reply(json.loads(prompt), _PUBLISHED)
+        slots = json.loads(prompt)["slots"]
+        reply = _reply({"slots": slots[:2]}, _PUBLISHED)
+        if len(slots) > 2:
+            [inspection] = slots[2:]
+            assert inspection["text"] == _INSPECTION
+            reply["replacements"].append({
+                "block_id": inspection["block_id"], "path": inspection["path"],
+                "action": "rewrite", "text": _ACCEPTED, "reason": "",
+            })
+        return reply
 
 
-def _terra(runtime, outcome="success"):
+def _terra(runtime, outcome="success", *, respond=None):
     def transport(request, timeout):
         payload = json.loads(request.data)
         assert payload["model"] == "gpt-6.1-terra"
@@ -57,9 +73,12 @@ def _terra(runtime, outcome="success"):
         runtime.model.calls += 1
         if outcome == "timeout":
             raise TimeoutError("fixture")
-        text = "The cover must be removed from the pump." if outcome == "overlap" else _REPLACEMENT
-        torque = _TORQUE.replace("18", "28") if outcome == "mutation" else _TORQUE
-        reply = _reply(prompt, text, torque)
+        if respond:
+            reply = respond(prompt)
+        else:
+            text = "The cover must be removed from the pump." if outcome == "overlap" else _REPLACEMENT
+            torque = _TORQUE.replace("18", "28") if outcome == "mutation" else _TORQUE
+            reply = _reply(prompt, text, torque)
         choice = {"finish_reason": "stop", "message": {"content": json.dumps(reply)}}
         return BytesIO(json.dumps({"choices": [choice]}).encode())
 
@@ -81,11 +100,12 @@ def _served(runtime):
         """, (runtime.article_id,)).fetchone()
 
 
-@pytest.fixture
-def published(runtime, monkeypatch):
+def _seed_publication(runtime, monkeypatch, *, with_inspection=False):
     scope_fixture_article(runtime)
     connector = runtime.servers["bankone"]
     html = f'<p>{_SOURCE}</p><img data-resource-ref="cover" alt="Pump cover"><p>{_TORQUE}</p>'
+    if with_inspection:
+        html += f"<p>{_INSPECTION}</p>"
     connector.body(html.encode(), "text/html", assets=["cover"])
     with Image.new("RGB", (64, 32), "blue") as image, BytesIO() as output:
         image.save(output, format="PNG")
@@ -102,8 +122,9 @@ def published(runtime, monkeypatch):
     assert original and original["content_origin"] == "canonical", runtime.diagnostics()
     assert _PUBLISHED in original["body"] and original["images"][0]["status"] == "available"
     score = original["quality"]
-    assert score["below_minimum"] and (score["new_phrases"], score["phrases"]) == (1, 4)
-    assert score["layout"] == ["summary", "reading", "diagram", "reading"]
+    assert score["below_minimum"]
+    assert (score["new_phrases"], score["phrases"]) == ((4, 7) if with_inspection else (1, 4))
+    assert score["layout"] == ["summary", "reading", "diagram", "reading"] + (["reading"] if with_inspection else [])
     runtime.reset_counters()
     return {
         "expected_job_id": first.job_id, "expected_source_revision_id": original["source_revision_id"],
@@ -112,8 +133,108 @@ def published(runtime, monkeypatch):
     }
 
 
+@pytest.fixture
+def published(runtime, monkeypatch):
+    return _seed_publication(runtime, monkeypatch)
+
+
 def _schedule(runtime, arguments):
     return schedule_published_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+
+
+@pytest.fixture
+def patch_job(runtime, monkeypatch):
+    arguments = _seed_publication(runtime, monkeypatch, with_inspection=True)
+    old = _served(runtime)
+    job = _schedule(runtime, arguments).job_id
+    patch = source_job(runtime, job)["checkpoint"]["source_bound_rewrite"]["publication_patch"]
+    assert patch["targets"] == ["/blocks/0/text"]
+    assert patch["draft"]["introduction"] == old["document"]["blocks"][0]["text"]
+    assert [row["text"] for row in patch["draft"]["replacements"]] == [_PUBLISHED, _TORQUE, _ACCEPTED]
+    return job, patch, old
+
+
+def test_published_patch_replays_only_the_overlapping_passage(runtime, patch_job):
+    job, patch, old = patch_job
+    raw = {"rewrites": [{"slot": 1, "candidates": [
+        "Install the cover on the pump.", _PUBLISHED, _REPLACEMENT,
+    ]}]}
+
+    def respond(prompt):
+        assert prompt["draft_hash"] == digest_json(patch)
+        assert prompt["response_shape"] == {"rewrites": [{"slot": 1, "candidates": ["string"] * 3}]}
+        [passage] = prompt["passages"]
+        assert (passage["slot"], passage["source"], passage["actions"]) == (1, _SOURCE, ["remove"])
+        assert "cover from the" in passage["avoid"]
+        encoded = json.dumps(prompt, ensure_ascii=False)
+        for text in (_TORQUE, _INSPECTION, _ACCEPTED, patch["draft"]["introduction"]):
+            assert text not in encoded
+        return raw
+
+    with pytest.raises(WorkerStopped):
+        run_job(runtime, job, _terra(runtime, respond=respond), hooks=stop_after_candidate)
+    [attempt] = attempt_rows(runtime, job)
+    assert attempt["response"] == raw and attempt["response_hash"] == digest_json(raw)
+    assert _served(runtime) == old
+
+    runtime.expire_lease(job)
+    assert run_job(runtime, job, None), runtime.diagnostics()
+    current = _served(runtime)
+    assert current["canonical_revision_id"] == attempt["canonical_article_revision_id"]
+    assert current["source_revision_id"] == old["source_revision_id"]
+    assert current["images"] == old["images"]
+    assert current["quality"]["new_phrases"] == current["quality"]["phrases"] == 6
+    expected = deepcopy(old["document"])
+    # The generated introduction ID is specific to the new rewrite profile.
+    expected["blocks"][0]["block_id"] = current["document"]["blocks"][0]["block_id"]
+    expected["blocks"][1]["text"] = _REPLACEMENT
+    assert current["document"] == expected
+
+    binding = SimpleNamespace(source_revision_id=old["source_revision_id"], context=SimpleNamespace(vehicle={}))
+    with runtime.repo.connect() as conn, conn.cursor() as cur:
+        article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
+                              (runtime.article_id,)).fetchone()
+        revision, _, _, saved, reply, _, _ = _publication_evidence(
+            cur, article, binding, fixture_mode=False, lock=False,
+        )
+    assert revision["canonical_document"] == expected and saved == attempt
+    resolved = deepcopy(patch["draft"])
+    resolved["replacements"][0]["text"] = _REPLACEMENT
+    assert reply == resolved
+    assert source_job(runtime, job)["checkpoint"]["source_bound_rewrite"]["publication_patch"] == patch
+    assert attempt_rows(runtime, job) == [attempt]
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
+
+
+@pytest.mark.parametrize("remove_patch", [False, True])
+def test_published_patch_rejects_changed_or_missing_draft_before_dispatch(runtime, patch_job, remove_patch):
+    job, _, old = patch_job
+    with runtime.repo.connect() as conn:
+        if remove_patch:
+            conn.execute("""UPDATE source_fetch_jobs
+                SET checkpoint=checkpoint #- '{source_bound_rewrite,publication_patch}'
+                WHERE source_fetch_job_id=%s""", (job,))
+        else:
+            conn.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(checkpoint,
+                '{source_bound_rewrite,publication_patch,draft,replacements,2,text}', '"Check for leaks in the seal."')
+                WHERE source_fetch_job_id=%s""", (job,))
+    assert run_job(runtime, job, _terra(runtime))
+    assert source_job(runtime, job)["error_code"] == "PUBLISHED_REWRITE_STALE"
+    assert not attempt_rows(runtime, job) and runtime.model.calls == 0
+    assert _served(runtime) == old
+
+
+def test_published_patch_rejects_an_unsolicited_introduction(runtime, patch_job):
+    job, _, old = patch_job
+    raw = {"introduction": "This article describes a pump.", "rewrites": [
+        {"slot": 1, "candidates": [_REPLACEMENT] * 3},
+    ]}
+    assert run_job(runtime, job, _terra(runtime, respond=lambda prompt: raw))
+    [attempt] = attempt_rows(runtime, job)
+    assert attempt["status"] == "failed" and attempt["response"] == raw
+    assert source_job(runtime, job)["error_code"] == "REWRITE_CORRECTION_RESPONSE_INVALID"
+    assert _served(runtime) == old
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
 
 
 def test_published_rewrite_swaps_only_after_validation(runtime, published):

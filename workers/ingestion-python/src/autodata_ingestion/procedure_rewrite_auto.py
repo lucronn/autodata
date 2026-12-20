@@ -2391,6 +2391,10 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
         from .held_draft import build_patch_prompt
 
         return build_patch_prompt(document, context)
+    if profile_version == PUBLISHED_REWRITE_PROFILE and "publication_patch" in context:
+        from .held_draft import build_patch_prompt
+
+        return build_patch_prompt(document, context["publication_patch"], published_labels=context["link_labels"])
     if profile_version == HELD_REWRITE_PROFILE:
         from .held_draft import build_held_prompt
 
@@ -2733,7 +2737,8 @@ def _build_auto_prompt_v65_with_technical_tokens(document, *, context):
 
 def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROFILE):
     """Identify the rules bound to the saved model attempt."""
-    if profile_version in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE):
+    if (profile_version in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE)
+            or profile_version == PUBLISHED_REWRITE_PROFILE and "publication_patch" in context):
         prompt = build_auto_prompt(document, context=context, profile_version=profile_version)
         if sha256(prompt.encode()).hexdigest() == prompt_hash:
             return json.loads(prompt)["prompt_version"]

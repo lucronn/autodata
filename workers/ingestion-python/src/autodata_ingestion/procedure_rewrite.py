@@ -384,7 +384,23 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
     marker = checkpoint.get("source_bound_rewrite")
     if not isinstance(marker, dict) or not isinstance(marker.get("link_labels"), dict):
         raise ValueError("PUBLISHED_REWRITE_LINK_INVALID")
-    return {"link_labels": marker["link_labels"]}
+    context = {"link_labels": marker["link_labels"]}
+    if "publication_patch" in marker:
+        if not isinstance(marker["publication_patch"], dict):
+            raise ValueError("PUBLISHED_REWRITE_STALE")
+        context["publication_patch"] = marker["publication_patch"]
+    return context
+
+
+def resolve_rewrite_response(source, response, profile, context):
+    """Expand the exact prompt's ordinal replies for rendering and replay. Store raw replies separately."""
+    from .held_draft import resolve_patch
+
+    if profile == HELD_PATCH_PROFILE:
+        return resolve_patch(source, response, context)
+    if profile == PUBLISHED_REWRITE_PROFILE and "publication_patch" in context:
+        return resolve_patch(source, response, context["publication_patch"], published_labels=context["link_labels"])
+    return response
 
 
 def build_rewrite_prompt(document, *, context, profile_version):
@@ -436,17 +452,14 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
         raw = client.complete_json(prompt)
         if len(json.dumps(raw, ensure_ascii=False).encode()) > 1024*1024:
             return result(source, error="REWRITE_RESPONSE_LIMIT")
+        response = raw
         try:
-            response = raw
-            if profile_version == HELD_PATCH_PROFILE:
-                from .held_draft import resolve_patch
-
-                response = resolve_patch(source, raw, context)
+            response = resolve_rewrite_response(source, raw, profile_version, context)
             candidate = render_full(source, response, **render_options)
         except ValueError as error:
             if profile_version in (SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
                 from .procedure_rewrite_auto import failed_rewrite_passages
-                if passages := failed_rewrite_passages(source, raw, prompt_version=render_options.get("prompt_version")):
+                if passages := failed_rewrite_passages(source, response, prompt_version=render_options.get("prompt_version")):
                     metadata["passage_errors"] = passages
             return result(source, raw=raw if isinstance(raw, dict) else {}, error=str(error))
         validation = validate_full(source, candidate, response=response, **render_options)

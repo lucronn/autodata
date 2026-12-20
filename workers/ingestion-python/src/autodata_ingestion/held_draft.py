@@ -1,15 +1,20 @@
-"""Draft and replay editable passages of a previously held Workshop article."""
+"""Draft and replay editable passages of held and previously published Workshop articles."""
 import json
 
 from . import procedure_rewrite_auto as auto
 from . import procedure_rewrite_full as full
 from . import workshop_quality as quality
-from .article_lifecycle_types import HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, digest_json
+from .article_lifecycle_types import HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, digest_json
 from .procedure_rewrite_correction import _MAX_REPLY_BYTES, _variants
 from .retained_inline_article_links import _exact_label
 
 
-def _plan(source):
+def _plan(source, published_labels=None):
+    if published_labels is not None:
+        return json.loads(auto._base_auto_prompt(
+            source, context={"link_labels": published_labels}, profile_version=PUBLISHED_REWRITE_PROFILE,
+            include_unique_tokens=True,
+        ))
     return json.loads(auto._encode_automatic_prompt(source, context={}, include_unique_tokens=True))
 
 
@@ -183,6 +188,34 @@ def patch_plan(source, prior_raw):
     return {"draft": draft, "targets": targets}
 
 
+def publication_patch_plan(source, publication, link_labels):
+    """Keep an existing introduction and the passages still valid under today's checks."""
+    blocks = publication["blocks"]
+    if (len(blocks) != len(source["blocks"]) + 1
+            or not blocks[0]["block_id"].startswith("full-prose:introduction:")):
+        return None
+    if any(old["block_id"] != current["block_id"] for old, current in zip(source["blocks"], blocks[1:])):
+        return None
+    introduction = blocks[0].get("text")
+    try:
+        auto.check_automatic_introduction(source, introduction)
+    except ValueError:
+        return None
+    plan = _plan(source, link_labels)
+    body = {"blocks": blocks[1:]}
+    options = {
+        slot["path"]: [full._get(body, slot["path"])] for slot in plan["slots"] if _editable(slot)
+    }
+    if len(options) < 2:
+        return None
+    draft, invalid = _select(source, plan, introduction, options, localize=True)
+    overlaps = quality.wording_correction_paths(source, draft["replacements"], retained_labels=link_labels)
+    targets = [path for path in options if path in invalid or path in overlaps]
+    if not targets or len(targets) == len(options):
+        return None
+    return {"draft": draft, "targets": targets}
+
+
 def _patch_rows(plan, patch):
     invalid = "HELD_PATCH_INVALID"
     if (not isinstance(patch, dict) or set(patch) != {"draft", "targets"}
@@ -208,8 +241,8 @@ def _patch_rows(plan, patch):
     return previous
 
 
-def build_patch_prompt(source, patch):
-    plan = _plan(source)
+def build_patch_prompt(source, patch, *, published_labels=None):
+    plan = _plan(source, published_labels)
     previous = _patch_rows(plan, patch)
     labels = plan.get("authored_link_labels_by_path", {})
     passages = _passages(plan, set(patch["targets"]))
@@ -218,7 +251,7 @@ def build_patch_prompt(source, patch):
         if original and draft:
             before, after, _ = quality._phrase_counts(original, draft)
             passage["avoid"] = sorted(" ".join(words) for words in before & after)
-    return json.dumps({
+    payload = {
         "profile_version": HELD_PATCH_PROFILE, "prompt_version": plan["prompt_version"],
         "draft_hash": digest_json(patch), "passages": passages,
         "response_shape": {"rewrites": [{"slot": 1, "candidates": ["string"] * 3}]},
@@ -244,12 +277,24 @@ def build_patch_prompt(source, patch):
             "Copy literals in order and with repetitions, titles once verbatim, quoted controls, leading Note: "
             "labels, and figure references with their punctuation. Add no numbers, formatting or markup.",
         ],
-    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    }
+    if published_labels is not None:
+        payload["profile_version"] = PUBLISHED_REWRITE_PROFILE
+        payload["rules"].extend([
+            "The article already has an introduction. Only return rewrites for the listed passages. "
+            "Use three distinct constructions, never the same phrasing with minor changes. Check that each "
+            "rewritten instruction still names the exact component and preserves each qualification. "
+            "Preserve all if, must, may, only, before and after conditions and the scope of every warning.",
+            "For short headings or labels, keep their function. Do not convert a part name to a command. "
+            "An existing control name, figure number, specification or procedure title always takes priority.",
+            auto._ACTION_GUIDANCE, auto._FIGURE_PUNCTUATION_RULE,
+        ])
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def resolve_patch(source, response, patch):
+def resolve_patch(source, response, patch, *, published_labels=None):
     """Keep proven rows and compare only requested alternatives with the previous wording."""
-    plan = _plan(source)
+    plan = _plan(source, published_labels)
     previous = _patch_rows(plan, patch)
     variants = _variants(response, [None] * len(patch["targets"]), 3)
     changes = dict(zip(patch["targets"], variants, strict=True))

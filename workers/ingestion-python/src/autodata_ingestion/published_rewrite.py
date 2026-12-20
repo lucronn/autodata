@@ -122,8 +122,8 @@ def _key(article, row, profile):
     )
 
 
-def _binding(article, row, generation):
-    return {
+def _binding(article, row, generation, *, use_passages):
+    marker = {
         "version": 1,
         "source_revision_id": str(article["current_source_revision_id"]),
         "source_observation_id": str(row["source_observation_id"]),
@@ -137,25 +137,42 @@ def _binding(article, row, generation):
         "prior_links_hash": digest_json([row["links"], row["inline"]]),
         "link_labels": row["link_labels"],
     }
+    if use_passages:
+        from .held_draft import publication_patch_plan
+
+        patch = publication_patch_plan(
+            row["normalized_source_document"], row["canonical_document"], row["link_labels"],
+        )
+        if patch is not None:
+            marker["draft_format"] = "published-passages-v1"
+            marker["publication_patch"] = patch
+    return marker
+
+
+def _matches_binding(article, row, job):
+    # Older reservations use the full article format for their entire lifetime.
+    marker = job["checkpoint"].get("source_bound_rewrite")
+    return isinstance(marker, dict) and marker == _binding(
+        article, row, job["request_generation"] - 1, use_passages="draft_format" in marker,
+    )
 
 
 def require_published_rewrite_rights(cur, job, article):
     """Recheck the original, its review and access before dispatch and publication."""
     row = _publication(cur, article)
-    binding = _binding(article, row, job["request_generation"] - 1)
-    checkpoint = job["checkpoint"]
     if (not transform_owner_matches(article, job)
-            or checkpoint.get("source_bound_rewrite") != binding
-            or checkpoint.get("normalized_hash") != binding["source_hash"]
+            or not _matches_binding(article, row, job)
+            or job["checkpoint"].get("normalized_hash") != row["normalized_source_hash"]
             or job["transformation_key"] != _key(article, row, PUBLISHED_REWRITE_PROFILE)):
         raise ValueError("PUBLISHED_REWRITE_STALE")
     return row
 
 
-def _check_replacement_input(cur, row):
+def _check_replacement_input(cur, article, row):
     """Check the current worker input before reserving the only replacement job."""
     from .procedure_normalize import normalize_captured_document
-    from .procedure_rewrite import build_rewrite_prompt
+    from .procedure_rewrite import build_rewrite_prompt, rewrite_prompt_context
+    from .procedure_rewrite_auto import _base_auto_prompt
     from .source_media_replay import _source_replay_row
 
     captured = _source_replay_row(cur, row["source_revision_id"])
@@ -164,13 +181,18 @@ def _check_replacement_input(cur, row):
             or normalize_captured_document(captured) != row["normalized_source_document"]):
         raise ValueError("PUBLISHED_REWRITE_SOURCE_CHANGED")
     source = row["normalized_source_document"]
-    prompt = build_rewrite_prompt(
+    plan = _base_auto_prompt(
         source, context={"link_labels": row["link_labels"]}, profile_version=PUBLISHED_REWRITE_PROFILE,
+        include_unique_tokens=True,
     )
+    if fixed_wording_below_minimum(source, json.loads(plan)["slots"], row["link_labels"]):
+        raise ValueError("PUBLISHED_REWRITE_FIXED_WORDING")
+    marker = _binding(article, row, article["request_generation"], use_passages=True)
+    context = rewrite_prompt_context(PUBLISHED_REWRITE_PROFILE, {"source_bound_rewrite": marker}, None)
+    prompt = build_rewrite_prompt(source, context=context, profile_version=PUBLISHED_REWRITE_PROFILE)
     if len(prompt.encode()) > 200 * 1024:
         raise ValueError("REWRITE_INPUT_LIMIT")
-    if fixed_wording_below_minimum(source, json.loads(prompt)["slots"], row["link_labels"]):
-        raise ValueError("PUBLISHED_REWRITE_FIXED_WORDING")
+    return marker
 
 
 def schedule_published_rewrite(
@@ -212,7 +234,7 @@ def schedule_published_rewrite(
                 if article["current_job_id"] != existing["source_fetch_job_id"] or row["transformation_key"] != key:
                     raise ValueError("PUBLISHED_REWRITE_STALE")
             elif (not transform_owner_matches(article, existing)
-                  or marker != _binding(article, row, existing["request_generation"] - 1)):
+                  or not _matches_binding(article, row, existing)):
                 raise ValueError("PUBLISHED_REWRITE_STALE")
             return _result(cur, article, existing)
         if prior_id != article["current_job_id"] or revision_id != article["current_canonical_revision_id"]:
@@ -225,12 +247,12 @@ def schedule_published_rewrite(
         if cur.execute("""SELECT 1 FROM source_fetch_jobs WHERE canonical_article_id=%s
                 AND job_kind='article' AND status=ANY(%s)""", (article_id, list(ACTIVE))).fetchone():
             raise ValueError("PUBLISHED_REWRITE_BUSY")
-        _check_replacement_input(cur, row)
+        marker = _check_replacement_input(cur, article, row)
         if not apply:
             return None
         generation = article["request_generation"]
         checkpoint = {
-            "source_bound_rewrite": _binding(article, row, generation),
+            "source_bound_rewrite": marker,
             "refresh_actor": actor, "refresh_reason": reason,
         }
         job = _insert_source_bound_job(

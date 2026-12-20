@@ -7,7 +7,9 @@ from uuid import uuid4
 import pytest
 
 from autodata_ingestion import held_draft, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
-from autodata_ingestion.article_lifecycle_types import HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE as PROFILE
+from autodata_ingestion.article_lifecycle_types import (
+    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE as PROFILE, PUBLISHED_REWRITE_PROFILE,
+)
 from autodata_ingestion.published_media_repair import repair_published_media
 from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
 from autodata_ingestion.workshop_quality import require_workshop_revision
@@ -203,3 +205,71 @@ def test_patch_rejects_out_of_sequence_targets_and_changes_to_protected_text():
     patch["draft"]["replacements"][1]["text"] = "Tighten the bolts to 32 Nm."
     with pytest.raises(ValueError, match="HELD_PATCH_INVALID"):
         held_draft.build_patch_prompt(source, patch)
+
+
+def _published_passages():
+    title = "Seal Replacement"
+    source = document(
+        "Before fitting the cover, consult Seal Replacement.", "Inspect the seal shown in figure 2.",
+        "Remove the cover from the pump.", "Tighten the bolts to 25 Nm.",
+    )
+    labels = {"/blocks/0/text": [title]}
+    old = deepcopy(source)
+    old["blocks"][0]["text"] = "Refer to a different article before installing the cover."
+    old["blocks"][1]["text"] = "Check the seal in Fig. 3."
+    old["blocks"][2]["text"] = "Take the cover off the pump."
+    old["blocks"].insert(0, {
+        "block_id": "full-prose:introduction:example", "type": "paragraph",
+        "text": "Pump cover removal includes a check for seal damage.",
+    })
+    patch = held_draft.publication_patch_plan(source, old, labels)
+    assert patch["targets"] == ["/blocks/0/text", "/blocks/1/text"]
+    marker = {"link_labels": labels, "publication_patch": patch}
+    context = rewrite.rewrite_prompt_context(PUBLISHED_REWRITE_PROFILE, {"source_bound_rewrite": marker}, None)
+    return source, old, context
+
+
+def test_published_passages_preserve_retained_titles_and_figure_numbers_and_replay():
+    source, old, context = _published_passages()
+    choices = _reply(
+        ["Refer to seal renewal before installing the cover.", "Refer to Seal Replacement before installing the cover.",
+         "Refer to Seal Replacement and Seal Replacement before fitting the cover."],
+        ["Check the seal in step 2.", "Check the seal in Fig. 3.", "Check the seal in Fig. 2."],
+    )
+    del choices["introduction"]
+    before = deepcopy((source, old, context, choices))
+    client = Draft(choices)
+    profile = PUBLISHED_REWRITE_PROFILE
+    result = rewrite.rewrite_ordered_document(source, context=context, profile_version=profile, client=client)
+    assert result.error_code is None and result.raw_response == choices and client.calls == 1
+    assert client.prompt["passages"][0]["titles"] == ["Seal Replacement"]
+    assert "25 Nm" not in json.dumps(client.prompt) and "different article" not in json.dumps(client.prompt)
+    assert [b["text"] for b in result.document["blocks"]] == [
+        old["blocks"][0]["text"], "Refer to Seal Replacement before installing the cover.",
+        "Check the seal in Fig. 2.", "Take the cover off the pump.", "Tighten the bolts to 25 Nm.",
+    ]
+    version = auto._auto_prompt_version(source, context=context, prompt_hash=result.prompt_hash, profile_version=profile)
+    assert version == client.prompt["prompt_version"]
+    expanded = rewrite.resolve_rewrite_response(source, choices, profile, context)
+    assert auto.render_auto(source, expanded, prompt_version=version, profile_version=profile) == result.document
+    legacy = {"link_labels": context["link_labels"]}
+    prompt = rewrite.build_rewrite_prompt(source, context=legacy, profile_version=profile)
+    assert auto._auto_prompt_version(
+        source, context=legacy, prompt_hash=result.prompt_hash, profile_version=profile,
+    ) is None
+    assert auto._auto_prompt_version(
+        source, context=context, prompt_hash=sha256(prompt.encode()).hexdigest(), profile_version=profile,
+    ) is None
+    assert (source, old, context, choices) == before
+
+
+def test_published_passages_fail_closed_on_missing_reply_or_modified_retained_structure():
+    source, old, context = _published_passages()
+    client = Draft({"rewrites": []})
+    result = rewrite.rewrite_ordered_document(
+        source, context=context, profile_version=PUBLISHED_REWRITE_PROFILE, client=client,
+    )
+    assert result.document == source and result.error_code == "REWRITE_CORRECTION_RESPONSE_INVALID"
+    old["blocks"][1], old["blocks"][2] = old["blocks"][2], old["blocks"][1]
+    assert held_draft.publication_patch_plan(source, old, context["link_labels"]) is None
+    assert held_draft.publication_patch_plan(source, source, context["link_labels"]) is None

@@ -24,11 +24,13 @@ from .article_lifecycle_store import (
     resolve_source_bound_correction,
 )
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, HELD_PATCH_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, ValidationResult,
+    AUTOMATIC_REWRITE_PROFILES, SOURCE_BOUND_CORRECTION_PROFILE, ValidationResult,
     digest_json, transformation_key,
 )
 from .procedure_normalize import normalize_procedure_article
-from .procedure_rewrite import build_rewrite_prompt, rewrite_prompt_context, validate_article_rewrite
+from .procedure_rewrite import (
+    build_rewrite_prompt, resolve_rewrite_response, rewrite_prompt_context, validate_article_rewrite,
+)
 from .procedure_rewrite_auto import (
     SOURCE_PRESERVING_METHOD,
     _auto_prompt_version,
@@ -296,11 +298,7 @@ def _publication_evidence_for_revision(cur, article, binding, revision_id, *, fi
             prompt_version = _auto_prompt_version(
                 source, context=context, prompt_hash=attempt["prompt_hash"], profile_version=profile,
             )
-            response = attempt["response"]
-            if profile == HELD_PATCH_PROFILE:
-                from .held_draft import resolve_patch
-
-                response = resolve_patch(source, response, context)
+            response = resolve_rewrite_response(source, attempt["response"], profile, context)
             if row["model_metadata"].get("transformation_method") in ARCHIVED_FIRST_DRAFT_RECOVERY_METHODS:
                 response = resolve_first_draft_recovery(cur, job, row, attempt, prompt_version=prompt_version).response
         else:

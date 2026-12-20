@@ -86,6 +86,12 @@ size and the wording required by the technical rules before reserving a new
 job. A blocked result reports `PUBLISHED_REWRITE_SOURCE_CHANGED`,
 `REWRITE_INPUT_LIMIT` or `PUBLISHED_REWRITE_FIXED_WORDING`. The last code means
 that even completely original prose in all free passages would miss 90%.
+When the published introduction and some editable passages still pass the
+current checks, Terra receives just the passages that repeat source wording
+or fail validation. It returns three alternatives for each passage. The
+worker checks the alternatives against the original, restores the retained
+passages and verifies the complete article. Other eligible articles and
+older reservations use the full article prompt.
 The current text, images and layout stay live until a validated draft passes
 the technical, wording and presentation checks in the publication transaction.
 
