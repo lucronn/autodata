@@ -49,7 +49,9 @@ def parked_job(repo, snapshot, *, provider="bankone", admitted=True, source_sha=
     ).job_id
     source = uuid4()
     fingerprint = digest_json(str(source))
-    normalized = document(source_body)
+    paragraphs = (source_body,) if isinstance(source_body, str) else source_body
+    normalized = document(*paragraphs)
+    source_body = "\n".join(paragraphs)
     marker = {"rollout_id": snapshot["rollout_id"], "source_sha": source_sha or snapshot["source_sha"],
               "cutoff": snapshot["cutoff"], "max_model_attempts": 1}
     checkpoint = {"new_article_rollout": marker, "awaiting_model_configuration": True,

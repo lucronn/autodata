@@ -749,12 +749,12 @@ def _require_source_bound_rewrite_rights(cur, job, article):
         if marker_version == 2 and ("correction_method" in marker or "first_draft_observation_id" in marker):
             from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
             from .procedure_rewrite_sentence_correction import (
-                SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD,
+                POOLED_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD,
             )
             method = marker.get("correction_method")
             if (method not in (*SENTENCE_CORRECTION_METHODS, ARCHIVED_FIRST_DRAFT_METHOD)
-                or (method in (STANDALONE_NOTE_CORRECTION_METHOD, ARCHIVED_FIRST_DRAFT_METHOD)
-                    and "first_draft_observation_id" not in marker)):
+                or (method in (STANDALONE_NOTE_CORRECTION_METHOD, ARCHIVED_FIRST_DRAFT_METHOD,
+                               POOLED_TERRA_SENTENCE_CORRECTION_METHOD) and "first_draft_observation_id" not in marker)):
                 raise ValueError("SOURCE_BOUND_REWRITE_BINDING_INVALID")
             try:
                 prior_id = UUID(marker["prior_job_id"])
@@ -870,10 +870,12 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
     from .procedure_rewrite_auto import _keeps_authored_note_labels
     from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
     from .procedure_rewrite_sentence_correction import (
-        MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHODS,
-        STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
+        MAX_SENTENCE_CORRECTION_CALLS, POOLED_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHOD,
+        SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+        TERRA_SENTENCE_CORRECTION_METHODS, first_draft_sentence_correction_method,
     )
     from .source_job_persistence import source_bound_correction_prior_attempt
+    from .workshop_quality import WORDING_LOW
 
     checkpoint = job["checkpoint"]
     binding = checkpoint.get("source_bound_rewrite")
@@ -965,15 +967,17 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         observation_id = observation[0]
     else:
+        if method == POOLED_TERRA_SENTENCE_CORRECTION_METHOD and prior["error_code"] != WORDING_LOW:
+            raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         attempt = source_bound_correction_prior_attempt(
-            cur, prior, first_draft=first_draft, allow_wording_hold=method == TERRA_SENTENCE_CORRECTION_METHOD,
+            cur, prior, first_draft=first_draft, allow_wording_hold=method in TERRA_SENTENCE_CORRECTION_METHODS,
         )
         observation_id = attempt.get("observation_id")
     if (binding.get("prior_attempt_id") != str(attempt["rewrite_attempt_id"])
         or binding.get("prior_response_hash") != attempt["response_hash"]
         or (first_draft and binding["first_draft_observation_id"] != str(observation_id))):
         raise ValueError(_CORRECTION_EVIDENCE_INVALID)
-    if (method == TERRA_SENTENCE_CORRECTION_METHOD
+    if (method in TERRA_SENTENCE_CORRECTION_METHODS
         and (attempt["model"] != OPENAI_MODEL or attempt["provider"] != "openai")):
         raise ValueError(_CORRECTION_EVIDENCE_INVALID)
     if (method == STANDALONE_NOTE_CORRECTION_METHOD
@@ -995,10 +999,10 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
 
 
 def _validate_correction_rounds(rounds, *, binding, model, token, input_hash, revision):
-    from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHOD
+    from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHODS
 
     if (len(rounds) > binding["model_call_budget"] or not isinstance(model, str) or not model.strip()
-        or (binding.get("correction_method") == TERRA_SENTENCE_CORRECTION_METHOD and model != OPENAI_MODEL)):
+        or (binding.get("correction_method") in TERRA_SENTENCE_CORRECTION_METHODS and model != OPENAI_MODEL)):
         raise ValueError(_CORRECTION_EVIDENCE_INVALID)
     for number, attempt in enumerate(rounds, 1):
         if (attempt["lease_token"] != token or attempt["attempt_number"] != number
@@ -1256,7 +1260,7 @@ def recover_source_bound_correction(repo, article_id, *, expected_job_id, expect
 def run_source_bound_correction(repo, lease, document, *, model_client, hooks=None):
     """Durably dispatch and validate a corrective chain inside one lease."""
     from .procedure_rewrite_correction import _CORRECTION_METHOD, correction_for_method
-    from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHOD
+    from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHODS
 
     input_hash = digest_json(document)
     model = getattr(model_client, "_model", OPENAI_MODEL)
@@ -1268,7 +1272,7 @@ def run_source_bound_correction(repo, lease, document, *, model_client, hooks=No
         binding, prior_attempt = _bound_correction_draft(cur, job, document)
         if binding["model_call_budget"] == 0:
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
-        if binding.get("correction_method") == TERRA_SENTENCE_CORRECTION_METHOD and model != OPENAI_MODEL:
+        if binding.get("correction_method") in TERRA_SENTENCE_CORRECTION_METHODS and model != OPENAI_MODEL:
             raise ValueError("MODEL_CONFIGURATION_INVALID")
         previous = prior_attempt["response"]
     attempts = []

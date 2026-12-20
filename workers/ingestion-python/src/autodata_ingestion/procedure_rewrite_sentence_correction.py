@@ -20,8 +20,10 @@ from .procedure_rewrite_recovery import _PART, _REFERENCE, _equivalent_wording, 
 SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v1"
 STANDALONE_NOTE_CORRECTION_METHOD = "source-bound-sentence-correction-v2"
 TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v3"
+POOLED_TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v4"
+TERRA_SENTENCE_CORRECTION_METHODS = (TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD)
 SENTENCE_CORRECTION_METHODS = (
-    SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+    SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD, *TERRA_SENTENCE_CORRECTION_METHODS,
 )
 _TERRA_WORDING_RULE = (
     "Rebuild each editable sentence so at least 90% of three-word phrases are new. "
@@ -174,7 +176,7 @@ def _remaining_passage_errors(source, slots, draft):
 
 def _correction_targets(source, slots, draft, method):
     failures = _remaining_passage_errors(source, slots, draft)
-    if method != TERRA_SENTENCE_CORRECTION_METHOD:
+    if method not in TERRA_SENTENCE_CORRECTION_METHODS:
         return failures
     rows = draft["replacements"]
     try:
@@ -205,6 +207,31 @@ def _rank_alternatives(slot, options, draft_row, rejection):
     return sorted(eligible, key=lambda text: quality.shared_phrase_count(original, text))
 
 
+def _apply_pooled_wording(source, draft, proposals):
+    """Score approved alternatives against the whole article, including untouched steps."""
+    from .held_draft import _editable, _plan, _select
+
+    plan = _plan(source)
+    rows = draft["replacements"]
+    options = {}
+    for index, slot in enumerate(plan["slots"]):
+        if _editable(slot):
+            original = rows[index]["text"]
+            options[slot["path"]] = [original, *(text for text in proposals.get(index, ()) if text)]
+    # The scoped selector validates a column at a time. Keep the incumbent
+    # available in every column where this step has no further alternative.
+    width = max(map(len, options.values()))
+    for choices in options.values():
+        choices.extend([choices[0]] * (width - len(choices)))
+    selected, _ = _select(
+        source, plan, draft["introduction"], options, publication_scope=True, pooled=True,
+    )
+    for index in proposals:
+        text = selected["replacements"][index]["text"]
+        if text != rows[index]["text"]:
+            rows[index].update(action="rewrite", text=text, reason="Distinct source-bound prose.")
+
+
 def _bound_wording(source, wording):
     return (wording is not None
             and _MARKER.findall(wording) == _MARKER.findall(source)
@@ -212,7 +239,7 @@ def _bound_wording(source, wording):
 
 
 def _request(payload, complete_json, exchanges, *, correction_method):
-    if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
+    if correction_method in TERRA_SENTENCE_CORRECTION_METHODS:
         payload["rules"].append(_TERRA_WORDING_RULE)
     shape = {"rewrites": [{"slot": "integer", "candidates": ["string"] * _ALTERNATIVES}]}
     if payload.get("revise_introduction"):
@@ -284,7 +311,10 @@ def _correct_passages(source, slots, draft, failures, complete_json, exchanges, 
         if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
             options = _rank_alternatives(slots[index], options, draft["replacements"][index], failures[index])
         proposals.append(options)
-    _apply_variants(source, slots, draft, indices, proposals)
+    if correction_method == POOLED_TERRA_SENTENCE_CORRECTION_METHOD:
+        _apply_pooled_wording(source, draft, dict(zip(indices, proposals, strict=True)))
+    else:
+        _apply_variants(source, slots, draft, indices, proposals)
 
 
 def _sentences(text):
@@ -447,11 +477,15 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
     variants = _statement_variants(reply, texts, literals)
     options = [_statement_options(text, rows) for text, rows in zip(texts, variants, strict=True)]
     recovery = {}
+    pooled = {}
     offset = 0
     for index, count in groups:
         original = slots[index]["text"]
         group = options[offset:offset + count]
-        if bounded := _combined_options(original, group):
+        bounded = _combined_options(original, group)
+        if bounded and correction_method == POOLED_TERRA_SENTENCE_CORRECTION_METHOD:
+            pooled[index] = bounded
+        elif bounded:
             if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
                 bounded = _rank_alternatives(slots[index], bounded, draft["replacements"][index], failures[index])
             _apply_variants(source, slots, draft, [index], [bounded])
@@ -464,6 +498,8 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
                     )
                     break
         offset += count
+    if pooled:
+        _apply_pooled_wording(source, draft, pooled)
     return recovery
 
 
@@ -495,7 +531,7 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
         source, previous, preserve_notes=preserve_notes,
         allow_blank_rewrites=correction_method == TERRA_SENTENCE_CORRECTION_METHOD,
         retain_standalone_notes=preserve_notes and correction_method in (
-            STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+            STANDALONE_NOTE_CORRECTION_METHOD, *TERRA_SENTENCE_CORRECTION_METHODS,
         ),
     )
     exchanges = []
@@ -632,7 +668,7 @@ def _recover_sentence_passages(source, previous, baseline, *, preserve_notes, er
         source, previous, preserve_notes=preserve_notes,
         allow_blank_rewrites=correction_method == TERRA_SENTENCE_CORRECTION_METHOD,
         retain_standalone_notes=preserve_notes and correction_method in (
-            STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+            STANDALONE_NOTE_CORRECTION_METHOD, *TERRA_SENTENCE_CORRECTION_METHODS,
         ),
     )
     draft = baseline.response
