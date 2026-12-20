@@ -1978,7 +1978,7 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
       size.hidden = true;
       size.textContent = "";
       if ("fullSize" in viewport.dataset) setFullSize(false);
-      if (g.current() && !useIssuedFigureURL(img) && (!event.isTrusted || !retryInterruptedFigure(g, img)))
+      if (g.current() && !useIssuedFigureURL(img) && (!event.isTrusted || !retryFailedFigure(g, img)))
         void renewMedia(g, img);
     });
     if (figures) figures.push({
@@ -2013,12 +2013,25 @@ function useIssuedFigureURL(img) {
   return true;
 }
 
-function retryInterruptedFigure(g, img) {
-  if (!img.isConnected || !img.src || img.dataset.transportRetried || img.dataset.replacement) return false;
+function retryFailedFigure(g, img) {
+  if (!img.isConnected || !img.src || img.dataset.rasterFallback) return false;
   const url = img.src;
   const timings = globalThis.performance?.getEntriesByName?.(url, "resource");
   if (!timings) return false;
   const transfer = timings.at(-1);
+  // A fresh article URL would negotiate the same SVG. Request the authorized
+  // raster once, even if the failed vector was already a renewed URL.
+  const vector = transfer?.contentType === "image/svg+xml" ||
+    transfer?.serverTiming?.some(metric => metric.name === "workshop-figure-svg");
+  if (vector && (transfer.responseStatus == null || transfer.responseStatus === 200) &&
+      localImageURL(url, location.origin)) {
+    img.dataset.rasterFallback = "1";
+    img.dataset.replacement = "1";
+    img.src = url + "?format=raster";
+    requestAnimationFrame(() => figureWatches.get(img)?.arm());
+    return true;
+  }
+  if (img.dataset.transportRetried || img.dataset.replacement) return false;
   // A gateway failure or short authorized response can retry the same URL.
   // For a successful response, use its expected size to detect a short body.
   if (transfer && transfer.responseStatus !== 0 && transfer.responseStatus !== 502) {
@@ -3481,7 +3494,7 @@ function recentMediaURLs(issuedAt, now) {
 function refreshPendingFigures(view, images, failed = null) {
   const now = Date.now();
   if (recentMediaURLs(view.imagesRefreshedAt, now)) return false;
-  const pending = view.figures.filter(({ img }) => "figurePending" in img.dataset &&
+  const pending = view.figures.filter(({ img }) => "figurePending" in img.dataset && !img.dataset.rasterFallback &&
     (!failed || img !== failed && !img.complete));
   if (!pending.length) return false;
   // Lazy figures may make their first request after the earlier signed URLs
@@ -4778,8 +4791,9 @@ async function printArticle() {
       await waitForPrintFigures(pending, g, signal);
     }
     if (!g.current() || deferred !== deferredArticleFigures || (!openDemo && !session.state.authenticated)) return;
-    if (deferred.figures.some(waiting)) {
-      message.textContent = "Some illustrations are still unavailable. Try printing again.";
+    // A failed request replaces its image with a visible placeholder.
+    if (deferred.figures.some(entry => !entry.img.isConnected || waiting(entry))) {
+      message.textContent = "Some illustrations are still unavailable. Refresh the article and try printing again.";
       message.hidden = false;
       return;
     }
