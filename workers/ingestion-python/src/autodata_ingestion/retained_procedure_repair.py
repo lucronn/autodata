@@ -13,6 +13,7 @@ from .article_document import project_ordered_document
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, ValidationResult, digest_json, transformation_key,
 )
+from .procedure_rewrite import rewrite_provider
 from .procedure_rewrite_auto import (
     _CLOSE_TO, _INLINE_WARNING, _include_cell_blocks, _require_changes, build_auto_prompt,
     render_auto, require_current_publication_checks, validate_auto,
@@ -114,7 +115,8 @@ def _rebuild(cur, article, binding, prior_revision_id, *, old_hash, prompt_versi
         expected_profile=AUTOMATIC_REWRITE_PROFILE,
     )
     if (prior["rewrite_result_hash"] != old_hash or prior["model_metadata"].get("transformation_method") is not None
-        or review is not None or decision != "UNREVIEWED" or attempt is None or attempt["provider"] != "inception"
+        or review is not None or decision != "UNREVIEWED" or attempt is None
+        or attempt["provider"] != rewrite_provider(attempt["model"])
         or attempt["dispatched_at"] is None or attempt["completed_at"] is None
         or attempt["dispatched_at"] > attempt["completed_at"]
         or attempt["error_code"] is not None or attempt["response"] != original):

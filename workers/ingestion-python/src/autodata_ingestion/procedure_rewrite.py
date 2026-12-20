@@ -38,15 +38,15 @@ def rewrite_steps_for_diy(
         return baseline, REWRITE_STATUS_SKIPPED
 
     try:
-        mercury = client or _configured_client()
+        model_client = client or configured_rewrite_client()
     except Exception:  # noqa: BLE001
         return baseline, REWRITE_STATUS_SKIPPED
-    if mercury is None:
+    if model_client is None:
         return baseline, REWRITE_STATUS_SKIPPED
 
     prompt = _build_prompt(baseline, vehicle=vehicle or {}, title=title)
     try:
-        payload = mercury.complete_json(prompt)
+        payload = model_client.complete_json(prompt)
     except Exception:  # noqa: BLE001
         return baseline, REWRITE_STATUS_FAILED
 
@@ -80,8 +80,8 @@ def rewrite_procedure_article(
         result["rewrite_status"] = REWRITE_STATUS_SKIPPED
         return result
     try:
-        mercury = client or _configured_client()
-        rewritten = rewrite_ordered_document(document, client=mercury, context=dict(vehicle or {}))
+        model_client = client or configured_rewrite_client()
+        rewritten = rewrite_ordered_document(document, client=model_client, context=dict(vehicle or {}))
     except Exception:
         result["rewrite_status"] = REWRITE_STATUS_FAILED
         return result
@@ -94,13 +94,19 @@ def rewrite_procedure_article(
     return result
 
 
-def _configured_client() -> Any | None:
-    api_key = os.getenv("INCEPTION_API_KEY", "").strip()
-    if not api_key:
-        return None
-    from .mercury2 import Mercury2Client
+def configured_rewrite_client():
+    from .openai_terra import OpenAITerraClient
 
-    return Mercury2Client.from_environment()
+    if not os.getenv("OPENAI_API_KEY", "").strip():
+        return None
+    return OpenAITerraClient.from_environment()
+
+
+def rewrite_provider(model: str) -> str:
+    """Resolve stored provenance independently of today's worker configuration."""
+    from .openai_terra import OPENAI_MODEL
+
+    return "openai" if model == OPENAI_MODEL else "inception"
 
 
 def _build_prompt(
@@ -389,7 +395,8 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
     source = deepcopy(document)
     prompt = build_rewrite_prompt(source, context=context, profile_version=profile_version)
     prompt_hash = sha256(prompt.encode()).hexdigest()
-    metadata = {"provider":"inception", "model":getattr(client, "_model", "mercury-2"),
+    model = getattr(client, "_model", "mercury-2")
+    metadata = {"provider":rewrite_provider(model), "model":model,
                 "profile_version": profile_version, "prompt_hash":prompt_hash}
     def result(candidate, changed=(), raw=None, error=None):
         return RewriteResult(candidate, tuple(changed), raw or {}, digest_json(source),

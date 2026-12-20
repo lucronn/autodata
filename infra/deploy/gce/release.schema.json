@@ -436,7 +436,7 @@
             "AUTODATA_S3_SECRET_KEY",
             "BANKONE_API_TOKEN",
             "BANKTWO_API_TOKEN",
-            "INCEPTION_API_KEY"
+            "OPENAI_API_KEY"
           ],
           "properties": {
             "AUTODATA_POSTGRES_PASSWORD": {
@@ -459,7 +459,7 @@
               "type": "string",
               "pattern": "^projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/secrets/[A-Za-z0-9_-]+/versions/[1-9][0-9]*$"
             },
-            "INCEPTION_API_KEY": {
+            "OPENAI_API_KEY": {
               "type": "string",
               "pattern": "^projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/secrets/[A-Za-z0-9_-]+/versions/[1-9][0-9]*$"
             }

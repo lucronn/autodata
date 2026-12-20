@@ -495,7 +495,7 @@ def _child(root_name,engine,provider,directory,monkeypatch):
                     server.body(json.dumps(body).encode(), "application/json", assets=["figure", "table-figure"])
             bridge=BrowserBridge(runtime)
             model=stack.enter_context(serve(bridge.model_handler()))
-            runtime.env['INCEPTION_API_BASE_URL']=model+'/v1';runtime.env['INCEPTION_API_TIMEOUT_SECONDS']='35'
+            runtime.env['AUTODATA_TEST_OPENAI_URL']=model+'/v1'
             for key,value in runtime.env.items():monkeypatch.setenv(key,value)
             ensure=stack.enter_context(serve(bridge.ensure_handler()))
             control=stack.enter_context(serve(bridge.control_handler(warm_snapshot=not google)))

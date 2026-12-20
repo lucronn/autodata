@@ -1,0 +1,187 @@
+"""Single-attempt OpenAI Terra transport for Workshop article rewrites."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from http.client import HTTPException
+from time import monotonic
+from typing import Any, Mapping, NoReturn
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
+
+from .mercury2 import JsonTransport, _decode_response_json, _safe_response_diagnostics
+
+OPENAI_MODEL = "gpt-6.1-terra"
+OPENAI_MAX_TOKENS = 32768
+OPENAI_API_TIMEOUT_SECONDS = 60
+_WIRE_LIMIT = 1024 * 1024
+
+
+def safe_response_diagnostics(values: Mapping[str, Any]) -> dict[str, str | int]:
+    """Use the existing checkpoint allowlist with the fixed Terra model."""
+    return {**_safe_response_diagnostics(values), "model": OPENAI_MODEL}
+
+
+class OpenAIResponseError(ValueError):
+    """Only an internal failure code and bounded counters cross the worker boundary."""
+
+    def __init__(self, code: str, diagnostics: Mapping[str, Any]):
+        if code not in {
+            "OPENAI_WIRE_LIMIT", "OPENAI_ENVELOPE_JSON_INVALID", "OPENAI_ENVELOPE_INVALID",
+            "OPENAI_OUTPUT_TRUNCATED", "OPENAI_FINISH_INVALID", "OPENAI_CONTENT_INVALID",
+            "OPENAI_CONTENT_JSON_INVALID", "OPENAI_CONTENT_NOT_OBJECT", "OPENAI_REFUSAL",
+        }:
+            raise ValueError("unsupported OpenAI response failure code")
+        self.code = code
+        self.diagnostics = safe_response_diagnostics(diagnostics)
+        super().__init__(code)
+
+
+def _insufficient_quota(error: HTTPError) -> bool:
+    # OpenAI uses 429 for both rate limiting and an exhausted account.
+    try:
+        payload = json.loads(error.read(8192))
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return False
+    detail = payload.get("error") if isinstance(payload, dict) else None
+    return isinstance(detail, dict) and "insufficient_quota" in (detail.get("code"), detail.get("type"))
+
+
+class OpenAITransportError(OSError):
+    def __init__(self, error: OSError | HTTPException, diagnostics: Mapping[str, Any]):
+        values = {**diagnostics, "stage": "transport"}
+        if isinstance(error, HTTPError):
+            values["http_status"] = error.code
+            with error:
+                exhausted = error.code == 429 and _insufficient_quota(error)
+            self.code = "OPENAI_INSUFFICIENT_QUOTA" if exhausted else "OPENAI_HTTP_ERROR"
+        elif isinstance(error.reason if isinstance(error, URLError) else error, TimeoutError):
+            self.code = "OPENAI_TIMEOUT"
+        else:
+            self.code = "OPENAI_CONNECTION_ERROR"
+        self.diagnostics = safe_response_diagnostics(values)
+        super().__init__(self.code)
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class OpenAITerraClient:
+    provider = "openai"
+    _model = OPENAI_MODEL
+    _endpoint = "https://api.openai.com/v1/chat/completions"
+
+    def __init__(self, *, api_key: str, transport: JsonTransport = urlopen) -> None:
+        self._api_key = api_key.strip()
+        if not self._api_key or not self._api_key.isascii() or not self._api_key.isprintable():
+            raise ValueError("OPENAI_API_KEY is required")
+        self._transport = transport
+
+    @classmethod
+    def from_environment(cls, *, transport: JsonTransport = urlopen) -> OpenAITerraClient:
+        api_key = os.getenv("OPENAI_API_KEY", "")
+        fixture_url = os.getenv("AUTODATA_TEST_OPENAI_URL", "")
+        if os.getenv("AUTODATA_LIFECYCLE_TEST") == "1":
+            port = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", fixture_url)
+            if api_key != "fixture-model" or not port or int(port[1]) > 65535:
+                raise ValueError("invalid OpenAI lifecycle fixture configuration")
+            if transport is urlopen:
+                transport = build_opener(ProxyHandler({}), _NoRedirects()).open
+            client = cls(api_key=api_key, transport=transport)
+            client._endpoint = fixture_url + "/chat/completions"
+            return client
+        if fixture_url or api_key.strip() == "fixture-model":
+            raise ValueError("OpenAI fixture requires AUTODATA_LIFECYCLE_TEST=1")
+        return cls(api_key=api_key, transport=transport)
+
+    def complete_json(self, prompt: str) -> dict[str, Any]:
+        if not prompt.strip() or len(prompt.encode()) > 200 * 1024:
+            raise ValueError("REWRITE_INPUT_LIMIT")
+        payload = {
+            "model": self._model,
+            "store": False,
+            "max_completion_tokens": OPENAI_MAX_TOKENS,
+            "reasoning_effort": "none",
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "developer", "content": "Return only valid JSON."},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        request = Request(
+            self._endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
+        started = monotonic()
+        diagnostics: dict[str, Any] = {"max_output_tokens": OPENAI_MAX_TOKENS}
+        failure = None
+        try:
+            with self._transport(request, timeout=OPENAI_API_TIMEOUT_SECONDS) as response:
+                diagnostics["http_status"] = getattr(response, "status", None)
+                raw = response.read(_WIRE_LIMIT + 1)
+        except (OSError, HTTPException) as error:
+            diagnostics["elapsed_ms"] = int((monotonic() - started) * 1000)
+            failure = OpenAITransportError(error, diagnostics)
+        # Don't chain exceptions containing the original URL, headers, or response.
+        if failure is not None:
+            raise failure
+
+        diagnostics["elapsed_ms"] = int((monotonic() - started) * 1000)
+        diagnostics["raw_bytes"] = len(raw)
+
+        def reject(code: str, stage: str) -> NoReturn:
+            raise OpenAIResponseError(code, {**diagnostics, "stage": stage})
+
+        def decode(value: bytes | str, code: str, stage: str) -> Any:
+            try:
+                data, positions = _decode_response_json(value)
+            except (ValueError, RecursionError):
+                positions = {}
+            if positions is not None:
+                diagnostics.update(positions)
+                reject(code, stage)
+            return data
+
+        if len(raw) > _WIRE_LIMIT:
+            reject("OPENAI_WIRE_LIMIT", "wire")
+        envelope = decode(raw, "OPENAI_ENVELOPE_JSON_INVALID", "envelope_json")
+        choices = envelope.get("choices") if isinstance(envelope, dict) else None
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            reject("OPENAI_ENVELOPE_INVALID", "envelope")
+        choice = choices[0]
+        finish = choice.get("finish_reason")
+        diagnostics["finish_reason"] = finish
+        usage = envelope.get("usage")
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                diagnostics[key] = usage.get(key)
+        if finish == "length":
+            reject("OPENAI_OUTPUT_TRUNCATED", "finish")
+        if finish != "stop":
+            reject("OPENAI_FINISH_INVALID", "finish")
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            reject("OPENAI_ENVELOPE_INVALID", "envelope")
+        if message.get("refusal"):
+            reject("OPENAI_REFUSAL", "content")
+        content = message.get("content")
+        if not isinstance(content, str):
+            reject("OPENAI_CONTENT_INVALID", "content")
+        diagnostics["content_bytes"] = len(content.encode(errors="replace"))
+        result = decode(content, "OPENAI_CONTENT_JSON_INVALID", "content_json")
+        if not isinstance(result, dict):
+            reject("OPENAI_CONTENT_NOT_OBJECT", "content")
+        # Reject nonfinite numbers and lone surrogates before saving a candidate.
+        try:
+            json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return result
+        reject("OPENAI_CONTENT_JSON_INVALID", "content_json")

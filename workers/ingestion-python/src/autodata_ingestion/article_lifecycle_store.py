@@ -7,6 +7,7 @@ import json
 from uuid import UUID, uuid4
 from .article_document import has_ordered_list_numbering, has_structured_list_items
 from .workshop_tool_evidence import index_tool_evidence
+from .procedure_rewrite import rewrite_provider
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
@@ -793,6 +794,11 @@ def save_normalized_input(repo, lease, normalized):
                     (Jsonb({"normalized_document":document,"normalized_hash":digest_json(document)}),lease.job_id))
 
 
+def _matches_rewrite_model(attempt, metadata):
+    return (attempt["model"] == metadata.get("model")
+            and attempt["provider"] == metadata.get("provider") == rewrite_provider(attempt["model"]))
+
+
 def prepare_rewrite_attempt(repo, lease, document, *, context, model):
     from .procedure_rewrite import build_rewrite_prompt
     if lease.rewrite_profile_version == SOURCE_BOUND_CORRECTION_PROFILE:
@@ -804,13 +810,20 @@ def prepare_rewrite_attempt(repo, lease, document, *, context, model):
         _require_source_bound_rewrite_rights(cur, job, article)
         if job["checkpoint"].get("normalized_hash")!=digest_json(document):
             raise ValueError("normalized input mismatch")
-        attempt=cur.execute("""INSERT INTO canonical_article_rewrite_attempts
+        binding = (lease.job_id, lease.token, job["retry_count"], rewrite_provider(model), model,
+                   lease.rewrite_profile_version, sha256(prompt.encode()).hexdigest(), digest_json(document))
+        attempt = cur.execute("""INSERT INTO canonical_article_rewrite_attempts
             (rewrite_attempt_id,source_fetch_job_id,lease_token,attempt_number,provider,model,profile_version,prompt_hash,input_hash,status)
-            VALUES (%s,%s,%s,%s,'inception',%s,%s,%s,%s,'prepared')
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'prepared')
             ON CONFLICT(source_fetch_job_id,lease_token,attempt_number) DO NOTHING RETURNING rewrite_attempt_id""",
-            (uuid4(),lease.job_id,lease.token,job["retry_count"],model,lease.rewrite_profile_version,sha256(prompt.encode()).hexdigest(),digest_json(document))).fetchone()
+            (uuid4(), *binding)).fetchone()
         if attempt is None:
-            attempt=cur.execute("SELECT rewrite_attempt_id FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s AND lease_token=%s AND attempt_number=%s",(lease.job_id,lease.token,job["retry_count"])).fetchone()
+            attempt = cur.execute("""SELECT rewrite_attempt_id FROM canonical_article_rewrite_attempts
+                WHERE source_fetch_job_id=%s AND lease_token=%s AND attempt_number=%s
+                  AND provider=%s AND model=%s AND profile_version=%s AND prompt_hash=%s AND input_hash=%s""",
+                binding).fetchone()
+            if attempt is None:
+                raise RewriteStorageError("storage_binding")
         return attempt["rewrite_attempt_id"]
 
 
@@ -970,7 +983,7 @@ def _validate_correction_rounds(rounds, *, limit, model, token, input_hash, revi
     for number, attempt in enumerate(rounds, 1):
         if (attempt["lease_token"] != token or attempt["attempt_number"] != number
             or attempt["profile_version"] != SOURCE_BOUND_CORRECTION_PROFILE
-            or attempt["provider"] != "inception" or attempt["model"] != model
+            or attempt["provider"] != rewrite_provider(model) or attempt["model"] != model
             or attempt["input_hash"] != input_hash
             or attempt["status"] != "succeeded" or attempt["error_code"] is not None
             or attempt["dispatched_at"] is None or attempt["completed_at"] is None
@@ -1014,7 +1027,7 @@ def resolve_source_bound_correction(cur, job, candidate, *, require_current=Fals
     rounds = cur.execute("""SELECT * FROM canonical_article_rewrite_attempts
         WHERE source_fetch_job_id=%s ORDER BY attempt_number,lease_token""", (job["source_fetch_job_id"],)).fetchall()
     if rounds:
-        if metadata.get("provider") != "inception":
+        if metadata.get("provider") != rounds[0]["provider"]:
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         _validate_correction_rounds(
             rounds, limit=binding["model_call_budget"], model=metadata.get("model"), token=token,
@@ -1082,7 +1095,7 @@ def _stage_correction_candidate(cur, job, document, result, *, model, token, att
     revision = uuid4()
     metadata = {
         "transformation_method": result.evidence["method"], "profile_version": SOURCE_BOUND_CORRECTION_PROFILE,
-        "provider": "inception" if attempts else "server", "model": model if attempts else _CORRECTION_SERVER,
+        "provider": rewrite_provider(model) if attempts else "server", "model": model if attempts else _CORRECTION_SERVER,
         "model_lease_token": token, "correction_evidence": result.evidence,
     }
     if recovery is not None:
@@ -1261,8 +1274,8 @@ def run_source_bound_correction(repo, lease, document, *, model_client, hooks=No
             cur.execute("""INSERT INTO canonical_article_rewrite_attempts
                 (rewrite_attempt_id,source_fetch_job_id,lease_token,attempt_number,provider,model,
                  profile_version,prompt_hash,input_hash,status,dispatched_at)
-                VALUES (%s,%s,%s,%s,'inception',%s,%s,%s,%s,'dispatched',clock_timestamp())""",
-                (attempt, lease.job_id, lease.token, number, model, SOURCE_BOUND_CORRECTION_PROFILE,
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'dispatched',clock_timestamp())""",
+                (attempt, lease.job_id, lease.token, number, rewrite_provider(model), model, SOURCE_BOUND_CORRECTION_PROFILE,
                  prompt_hash, input_hash))
         if hooks is not None:
             hooks("after_model_dispatch")
@@ -1422,8 +1435,7 @@ def resolve_first_draft_recovery(cur, job, candidate, attempt, *, prompt_version
         or attempt["profile_version"] != AUTOMATIC_REWRITE_PROFILE
         or attempt["canonical_article_revision_id"] != candidate["canonical_article_revision_id"]
         or attempt["status"] != "succeeded" or attempt["error_code"] is not None
-        or attempt["provider"] != "inception" or metadata.get("provider") != attempt["provider"]
-        or attempt["model"] != metadata.get("model")
+        or not _matches_rewrite_model(attempt, metadata)
         or attempt["dispatched_at"] is None or attempt["completed_at"] is None
         or attempt["dispatched_at"] > attempt["completed_at"]
         or not isinstance(attempt["response"], dict)
@@ -1550,7 +1562,7 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
         or attempt["response_hash"] != digest_json(attempt["response"])
         or attempt["input_hash"] != digest_json(source)
         or attempt["prompt_hash"] != candidate["model_metadata"].get("prompt_hash")
-        or attempt["model"] != candidate["model_metadata"].get("model")
+        or not _matches_rewrite_model(attempt, candidate["model_metadata"])
         or candidate["model_metadata"].get("profile_version") != profile):
         raise ValueError("automatic saved evidence binding mismatch")
     prompt_version = _auto_prompt_version(
@@ -1753,7 +1765,7 @@ def _store_rewrite_result(repo,lease,result, *, structure_binding=None):
         if (attempt["input_hash"]!=result.input_hash or attempt["prompt_hash"]!=result.prompt_hash
             or result.profile_version!=job["rewrite_profile_version"]
             or attempt["profile_version"]!=job["rewrite_profile_version"]
-            or result.model_metadata.get("model")!=attempt["model"]
+            or not _matches_rewrite_model(attempt, result.model_metadata)
             or result.model_metadata.get("profile_version")!=attempt["profile_version"]
             or result.model_metadata.get("prompt_hash")!=attempt["prompt_hash"]
             or result.output_hash!=digest_json(result.document)):
@@ -1772,8 +1784,7 @@ def _store_rewrite_result(repo,lease,result, *, structure_binding=None):
             source = job["checkpoint"]["normalized_document"]
             if (result.document != source or result.input_hash != digest_json(source)
                 or job["checkpoint"].get("normalized_hash") != result.input_hash
-                or attempt["dispatched_at"] is None or attempt["response"] is not None
-                or attempt["provider"] != "inception" or result.model_metadata.get("provider") != attempt["provider"]):
+                or attempt["dispatched_at"] is None or attempt["response"] is not None):
                 raise ValueError("FIRST_DRAFT_RECOVERY_BINDING_INVALID")
             captured = cur.execute("""SELECT captured_context->'vehicle' AS vehicle
                 FROM canonical_article_source_observations WHERE source_revision_id=%s AND canonical_article_id=%s
@@ -2020,7 +2031,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
         if (attempt is None or attempt["input_hash"]!=row["normalized_source_hash"]
             or attempt["response_hash"]!=digest_json(attempt["response"])
             or attempt["prompt_hash"]!=row["model_metadata"].get("prompt_hash")
-            or attempt["model"]!=row["model_metadata"].get("model")
+            or not _matches_rewrite_model(attempt, row["model_metadata"])
             or attempt["profile_version"]!=row["model_metadata"].get("profile_version")):
             raise ValueError("publication attempt binding failed")
     if job["rewrite_profile_version"] == "technical-prose-v2":
@@ -2069,7 +2080,10 @@ def record_rewrite_failure(repo,lease,*,code,ambiguous=False,failure=None):
         attempt=cur.fetchone()
         if failure is not None and attempt is not None:
             from .mercury2 import MercuryResponseError, MercuryTransportError, _safe_response_diagnostics
-            if isinstance(failure, (MercuryResponseError, MercuryTransportError)):
+            from .openai_terra import OpenAIResponseError, OpenAITransportError, safe_response_diagnostics
+            if isinstance(failure, (OpenAIResponseError, OpenAITransportError)):
+                diagnostics = safe_response_diagnostics(failure.diagnostics)
+            elif isinstance(failure, (MercuryResponseError, MercuryTransportError)):
                 diagnostics=_safe_response_diagnostics(failure.diagnostics)
             elif isinstance(failure,RewriteStorageError):
                 diagnostics={"stage":failure.diagnostics["stage"]}

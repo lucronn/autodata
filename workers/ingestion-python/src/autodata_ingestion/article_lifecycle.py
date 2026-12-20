@@ -27,6 +27,7 @@ from .procedure_rewrite import (rewrite_ordered_document, validate_article_rewri
                                 build_rewrite_prompt, editable_slots)
 from .source_connector_client import SourceConnectorError
 from .mercury2 import MercuryResponseError, MercuryTransportError
+from .openai_terra import OpenAIResponseError, OpenAITransportError
 from .workshop_quality import QualityHold
 
 
@@ -386,22 +387,31 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
             fail_source_job(repo,lease,code=code,retryable=error.retryable,retry_after_seconds=error.retry_after_seconds)
         except (TimeoutError,OSError) as error:
             # Timeout after dispatch cannot prove whether the upstream model ran.
-            failure = error if isinstance(error, MercuryTransportError) else None
+            failure = error if isinstance(error, (MercuryTransportError, OpenAITransportError)) else None
             status = failure.diagnostics.get("http_status") if failure is not None else getattr(error, "code", None)
             retryable=status not in (400,401,403,404)
             if lease.source_revision_id is None:
                 fail_source_job(repo,lease,code="SOURCE_TRANSPORT_FAILED",retryable=retryable)
-            elif failure is not None and failure.code == "MERCURY_HTTP_ERROR" and status == 402:
-                # A billing refusal is definitive. Preserve the dispatched attempt and
-                # provider diagnostics without spending the job's retry budget.
+            elif failure is not None and (status == 402 or failure.code == "OPENAI_INSUFFICIENT_QUOTA"):
                 store.record_rewrite_failure(repo, lease, code="MODEL_PAYMENT_REQUIRED", failure=failure)
                 fail_source_job(repo, lease, code="MODEL_PAYMENT_REQUIRED", retryable=False)
+            elif isinstance(failure, OpenAITransportError) and status in (400, 401, 403, 404, 422, 429):
+                # An explicit refusal is a known outcome. Distinguish temporary
+                # rate limits from a bad request and an unusable key or model.
+                if status == 429:
+                    code = "MODEL_RATE_LIMITED"
+                elif status in (401, 403, 404):
+                    code = "MODEL_ACCESS_DENIED"
+                else:
+                    code = "MODEL_CONFIGURATION_INVALID"
+                store.record_rewrite_failure(repo, lease, code=code, failure=failure)
+                fail_source_job(repo, lease, code=code, retryable=(status == 429))
             else:
                 store.record_rewrite_failure(repo, lease, code="MODEL_DELIVERY_AMBIGUOUS",
                                              ambiguous=True, failure=failure)
                 fail_source_job(repo,lease,code="MODEL_TRANSPORT_FAILED" if retryable else "MODEL_CONFIGURATION_INVALID",retryable=retryable)
-        except (MercuryResponseError,store.RewriteStorageError) as error:
-            code="REWRITE_RESPONSE_INVALID" if isinstance(error,MercuryResponseError) else error.code
+        except (MercuryResponseError, OpenAIResponseError, store.RewriteStorageError) as error:
+            code = error.code if isinstance(error, store.RewriteStorageError) else "REWRITE_RESPONSE_INVALID"
             store.record_rewrite_failure(repo,lease,code=code,failure=error)
             fail_source_job(repo,lease,code=code,retryable=False)
         except QualityHold as error:

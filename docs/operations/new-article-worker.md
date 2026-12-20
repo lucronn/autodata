@@ -7,6 +7,19 @@ source pin while the worker is stopped. Run its worker module with
 existing state directory and worker lock. The rollout ID, enablement, cutoff,
 provider scope, and spent reservations are preserved.
 
+## Workshop article rewrites
+
+The continuous worker and the exact-job CLI use OpenAI `gpt-6.1-terra`
+with JSON output, storage disabled, a 32,768-token completion limit and a
+60-second timeout. Set `OPENAI_API_KEY` in the root-only
+`/etc/autodata/new-article-runtime.env` and restart
+`autodata-new-article-worker.service` after a key change.
+Without the key, continuous capture keeps source articles readable and parks
+editable prose until the worker has credentials. OpenAI access and quota
+refusals pause both suppliers' rewrite requests for up to one hour.
+A later model response clears the pause. The worker records the provider and
+model for each attempt and verifies that evidence during publication.
+
 ## Re-author an unpublished retained article
 
 Run this with a reviewed article-worker revision that supports
@@ -23,6 +36,8 @@ admits pristine catalog requests independently.
 Verify the job and article state after the exact worker exits. Before
 returning a generic dispatcher to an older revision, finish any queued
 or in-flight v2 jobs with the compatible worker.
+
+## Historical rollout and verification
 
 Status: reviewed implementation merged; the first finite worker is disabled and stopped after two admissions, with both reservations retained. Bankone published automatically as UNREVIEWED; Banktwo failed once with readable source fallback. The [bounded live proof](../verification/2026-11-06-new-article-live-proof.md) does not establish two-bank publication or full-rewrite quality. The implementation gate is `docs/superpowers/plans/2026-11-06-new-article-worker.md`, record `docs/agents/records/2026-11-06-new-article-worker.json`; Issue https://github.com/lucronn/autodata/issues/186 and Project https://github.com/users/lucronn/projects/8 track the same work. Source base is merged PR350 `b3618fb6e68f1734ef029096748e30e655451a26` / tree `b686966c9bb4c01c7d35262c661f8645f9fb9f04`.
 
@@ -49,7 +64,7 @@ Tracking synchronized through [Issue186 comment6695221432](https://github.com/lu
 
 [PR352](https://github.com/lucronn/autodata/pull/352) implements the wrapper and service from synchronized gate `2a8525b36c990babffe4c83e9e4288a9f0c0137c`. The exact-base preflight returned `{"status":"synchronized","errors":[]}` before implementation. This is a code handoff; independent review/CI and a separate exact-source runtime dispatch still precede installation, initialization, enablement or start.
 
-The service template reads root-only `/etc/autodata/new-article-worker.conf` with `AUTODATA_NEW_ARTICLE_SOURCE` (immutable reviewed checkout root) and `AUTODATA_NEW_ARTICLE_SOURCE_SHA` (its approved full SHA). `/etc/autodata/new-article-runtime.env` supplies the privately reviewed DB/S3/provider/model configuration. Required model values are `INCEPTION_MODEL=mercury-3`, `INCEPTION_MAX_TOKENS=32768`, and `INCEPTION_API_TIMEOUT_SECONDS=60`, plus the existing private key/base URL; configuration mismatch stops before admission. The pinned image defaults to UID0. State directory and files must therefore be **root-owned** mode0700/0600; a corp-owned0700 directory is inaccessible with all capabilities dropped. Bind the whole state directory, so atomic replacements remain visible. Keep the source mount read-only.
+The service template reads root-only `/etc/autodata/new-article-worker.conf` with `AUTODATA_NEW_ARTICLE_SOURCE` (immutable reviewed checkout root) and `AUTODATA_NEW_ARTICLE_SOURCE_SHA` (its approved full SHA). `/etc/autodata/new-article-runtime.env` supplies the privately reviewed DB/S3/provider/model configuration. The original rollout used `INCEPTION_MODEL=mercury-3`, `INCEPTION_MAX_TOKENS=32768`, and `INCEPTION_API_TIMEOUT_SECONDS=60`, plus the existing private key/base URL; configuration mismatch stops before admission. The pinned image defaults to UID0. State directory and files must therefore be **root-owned** mode0700/0600; a corp-owned0700 directory is inaccessible with all capabilities dropped. Bind the whole state directory, so atomic replacements remain visible. Keep the source mount read-only.
 
 The module has only `--initialize`, `--enable`, `--disable` and default run controls; it accepts no runtime state-path, quota or cutoff override. A later approved operator manifest must use the same pinned image/source/environment/state mount for controls and service. Initialize once while no worker runs to capture DB cutoff and disabled state. Inspect the non-secret rollout scope, then separately authorize enable and explicit service start. There is no systemd Install target and `Restart=no`; disable/quota/expiry exit is terminal. SIGTERM is checked after blocking reads, under the reservation lock and before exact dispatch. A reservation spent before shutdown remains consumed even when no claim follows.
 

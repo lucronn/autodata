@@ -142,7 +142,7 @@ def serve_connector(provider):
 
 @contextmanager
 def serve_model():
-    """Mercury-compatible loopback server with deterministic conservative output."""
+    """Chat Completions loopback server with deterministic conservative output."""
     class ModelFixture:
         calls=0
         mode="valid"
@@ -188,7 +188,7 @@ def serve_model():
                     "replacements": [replacement(slot) for slot in slots],
                 }
             if fixture.mode=="unsafe" and response["replacements"]:response["replacements"][0]["text"]="Install an invented component."
-            raw=json.dumps({"choices":[{"message":{"content":json.dumps(response)}}]}).encode()
+            raw=json.dumps({"choices":[{"finish_reason":"stop","message":{"content":json.dumps(response)}}]}).encode()
             self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(raw)));self.end_headers()
             try:self.wfile.write(raw)
             except BrokenPipeError:pass

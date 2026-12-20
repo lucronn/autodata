@@ -264,6 +264,42 @@ def test_dispatch_interruption_cannot_repeat_calls_or_publish_a_partial_draft(ru
     assert runtime.read_current()["content_origin"] == "source"
 
 
+@pytest.mark.parametrize("draft_model, draft_provider", [
+    ("mercury-3", "inception"), ("gpt-6.1-terra", "openai"),
+])
+def test_terra_correction_preserves_prior_provider_and_binds_every_round(
+    runtime, retained_job, draft_model, draft_provider,
+):
+    _, source_id, prior = retained_job
+    draft = FixtureDraft(copy_source=True)
+    draft._model = draft_model
+    assert run_job(runtime, prior, draft)
+    [failed] = attempt_rows(runtime, prior)
+    assert (failed["provider"], failed["model"], failed["status"]) == (draft_provider, draft_model, "failed")
+
+    job = schedule_correction(runtime, prior, source_id, 3)
+    model = CorrectedSource()
+    model._model = "gpt-6.1-terra"
+    assert run_job(runtime, job.job_id, model)
+    current = runtime.read_current()
+    assert current["content_origin"] == "canonical"
+    assert attempt_rows(runtime, prior) == [failed]
+    attempts = attempt_rows(runtime, job.job_id)
+    assert {(row["provider"], row["model"]) for row in attempts} == {("openai", model._model)}
+
+    with runtime.repo.connect() as conn, conn.cursor() as cur:
+        saved = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (job.job_id,)).fetchone()
+        revision = cur.execute("SELECT * FROM canonical_article_revisions WHERE canonical_article_revision_id=%s",
+                               (current["canonical_revision_id"],)).fetchone()
+        metadata = revision["model_metadata"]
+        assert (metadata["provider"], metadata["model"]) == ("openai", model._model)
+        assert store.automatic_candidate_validation(cur, saved, revision).passed
+        cur.execute("UPDATE canonical_article_rewrite_attempts SET provider='inception' WHERE rewrite_attempt_id=%s",
+                    (attempts[0]["rewrite_attempt_id"],))
+        with pytest.raises(ValueError, match="REWRITE_CORRECTION_EVIDENCE_INVALID"):
+            store.automatic_candidate_validation(cur, saved, revision)
+
+
 def test_correction_checks_rights_again_before_first_model_call(runtime, retained_job, monkeypatch):
     _, source_id, prior = retained_job
     assert run_job(runtime, prior, FixtureDraft(copy_source=True))

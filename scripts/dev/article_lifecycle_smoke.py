@@ -25,7 +25,7 @@ REQUIRED = (
     "test_source_bound_sentence_recovery.py",
     "test_bankone_legacy_svg_refresh.py",
     "test_first_draft_recovery_worker.py",
-    "test_procedure_rewrite.py", "test_mercury2.py",
+    "test_procedure_rewrite.py", "test_mercury2.py", "test_openai_terra.py",
     "test_catalog_service.py", "test_http_service.py",
 )
 
@@ -60,7 +60,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if os.environ.get("AUTODATA_LIFECYCLE_TEST") != "1":
         parser.error("isolated lifecycle Compose runner required")
-    for name in ("BANKONE_BASE_URL", "BANKTWO_BASE_URL", "INCEPTION_API_BASE_URL", "INCEPTION_API_KEY"):
+    for name in ("BANKONE_BASE_URL", "BANKTWO_BASE_URL", "INCEPTION_API_BASE_URL", "INCEPTION_API_KEY",
+                 "OPENAI_API_KEY", "AUTODATA_TEST_OPENAI_URL"):
         if os.environ.get(name):
             parser.error("fixture runner must not inherit source/model configuration: " + name)
     identity = candidate_identity(args.candidate_sha)

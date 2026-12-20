@@ -11,11 +11,11 @@ const filters = {
   vehicles: { indexed: "With articles", empty: "Without articles", captured: "With source copies", failed: "Source issues" },
   articles: { indexed: "Title only", captured: "Source only", published: "Published",
     below_target: "Below 90%", unscored: "No editable wording" },
-  jobs: { attention: "Needs attention", active: "In progress", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped", history: "History" },
+  jobs: { attention: "Needs attention", active: "In progress", waiting_model: "Waiting for rewrite", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped", history: "History" },
 };
 const statuses = {
   ...filters.articles, ...filters.jobs, complete: "Complete", processing: "Processing",
-  waiting_model: "Waiting for rewrite", retry_scheduled: "Retry scheduled",
+  retry_scheduled: "Retry scheduled",
 };
 const number = n => Number(n).toLocaleString("en-US");
 const human = s => s ? s.slice(0, 1).toUpperCase() + s.slice(1).toLowerCase().replaceAll("_", " ") : "";
@@ -396,9 +396,12 @@ function sourceTable(data, full) {
 
 const jobReasons = {
   MODEL_TRANSPORT_FAILED: "Workshop received no usable reply from the rewrite service.",
-  MODEL_PAYMENT_REQUIRED: "Inception requires payment or additional quota (HTTP 402).",
+  MODEL_PAYMENT_REQUIRED: "The rewrite service rejected the request for billing or quota reasons.",
+  MODEL_ACCESS_DENIED: "The rewrite service denied model access.",
+  MODEL_RATE_LIMITED: "The rewrite request hit a rate limit.",
+  MODEL_NOT_CONFIGURED: "The rewrite service was unavailable.",
   REWRITE_FIGURE_REFERENCE_MUTATION: "The draft changed a figure reference.",
-  MODEL_CONFIGURATION_INVALID: "Check the rewrite service credentials and model settings.",
+  MODEL_CONFIGURATION_INVALID: "Check the rewrite request and model settings.",
   REWRITE_UNCHANGED: "The draft repeated the source wording.",
   REWRITE_WORDING_BELOW_90: "Fewer than 90% of editable phrases changed.",
   REWRITE_WORDING_UNSCORABLE: "No editable wording to score. Review the source.",
@@ -416,28 +419,28 @@ const jobReasons = {
 };
 
 function jobStatus(job) {
-  if (job.disposition === "waiting_model") return tag("waiting_model");
+  if (job.disposition === "waiting_model") return el("div", "job-status", tag("waiting_model"), sub("Queued for OpenAI GPT-6.1 Terra"));
   const archived = job.disposition === "history";
   const status = archived || job.disposition === "retry_scheduled" ? job.disposition : job.status;
   const detail = job.detail || "";
-  const reason = detail === "MERCURY_HTTP_ERROR HTTP 402"
-    ? jobReasons.MODEL_PAYMENT_REQUIRED
-    : [jobReasons[job.error] || human(job.error), detail.replace("MERCURY_HTTP_ERROR ", "")].filter(Boolean).join(" · ");
-  return el("div", "job-status", tag(status), sub(archived ? [human(job.status), reason].filter(Boolean).join(" · ") : reason));
+  let reason = jobReasons[job.error] || human(job.error);
+  if (detail === "MERCURY_HTTP_ERROR HTTP 402") reason = jobReasons.MODEL_PAYMENT_REQUIRED;
+  const diagnostic = detail.match(/HTTP \d{3}$/)?.[0] || human(detail.replace(/^(MERCURY|OPENAI)_/, ""));
+  const summary = [archived && human(job.status), reason, diagnostic].filter(Boolean).join(" · ");
+  return el("div", "job-status", tag(status), sub(job.rewrite_model), sub(summary));
 }
 
-function rewriteAlert(data) {
-  const billing = el("a", "", "Check Inception billing ↗");
-  billing.href = "https://platform.inceptionlabs.ai/dashboard/billing";
-  billing.target = "_blank";
-  billing.rel = "noopener noreferrer";
+function rewriteAlert(error) {
+  const denied = error === "MODEL_ACCESS_DENIED";
+  const account = el("a", "", denied ? "Check API keys ↗" : "Check billing ↗");
+  account.href = denied ? "https://platform.openai.com/api-keys" : "https://platform.openai.com/settings/organization/billing/overview";
+  account.target = "_blank";
+  account.rel = "noopener noreferrer";
   return el("aside", "rewrite-alert",
-    el("div", "", strong("Mercury rewrite requests failed"),
-      el("p", "", number(data.payment_required) + " of " + number(data.model_failures) +
-        " unresolved model requests returned HTTP 402. Check the account’s billing status and remaining quota. " +
-        "After a refusal, automatic rewrites wait up to an hour. Workshop continues to save new articles.")),
-    el("div", "stack",
-      link("View billing failures", "jobs", { status: "attention", q: "HTTP 402" }), billing),
+    el("div", "", strong(denied ? "OpenAI denied access to GPT-6.1 Terra" : "OpenAI rejected a rewrite for billing or quota reasons"),
+      el("p", "", (denied ? "Check the API key and project access to Terra." : "Check the OpenAI account’s billing status and remaining quota.") +
+        " Automatic rewrites pause for up to an hour. Workshop continues to save new articles.")),
+    el("div", "stack", link("View affected jobs", "jobs", { q: "OpenAI " + error }), account),
   );
 }
 
@@ -468,9 +471,11 @@ function overview(data) {
       metric("Published", data.published, "View articles →", "articles", { status: "published" }),
       metric("Jobs to review", data.attention, "Check queue →", "jobs", { status: "attention" }, data.attention ? "warn" : ""),
     ),
-    ...(data.payment_required > 0 ? [rewriteAlert(data)] : []),
+    ...(data.rewrite_alert ? [rewriteAlert(data.rewrite_alert)] : []),
     card("Source coverage", link("Manage sources →", "sources"), sourceTable(data, false)),
-    card("Recent jobs", link("All jobs →", "jobs"), jobsTable(data.recent, true)),
+    card("Recent jobs", el("div", "stack",
+      data.waiting_model > 0 ? link(number(data.waiting_model) + " waiting for Terra", "jobs", { status: "waiting_model" }) : null,
+      link("All jobs →", "jobs")), jobsTable(data.recent, true)),
   ];
 }
 

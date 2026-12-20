@@ -176,14 +176,14 @@ def _hooked_worker(repo,env,point,arrived,released):
     os.environ.clear();os.environ.update(env)
     from autodata_ingestion.worker import ArticleObjectStore
     from autodata_ingestion.source_connector_client import source_connector_registry
-    from autodata_ingestion.mercury2 import Mercury2Client
+    from autodata_ingestion.openai_terra import OpenAITerraClient
     from autodata_ingestion.article_lifecycle import run_article_worker_once
     objects=ArticleObjectStore(endpoint="minio:9000",access_key="fixture",secret_key="fixture",bucket=env["AUTODATA_SOURCE_BUCKET"])
     def hook(name):
         if name==point:
             arrived.set()
             if not released.wait(10):raise RuntimeError("fixture barrier timeout: "+point)
-    run_article_worker_once(repo,worker_id=uuid.uuid4(),registry=source_connector_registry(),object_store=objects,model_client=Mercury2Client.from_environment(),hooks=hook)
+    run_article_worker_once(repo,worker_id=uuid.uuid4(),registry=source_connector_registry(),object_store=objects,model_client=OpenAITerraClient.from_environment(),hooks=hook)
 
 
 class LifecycleRuntime:
@@ -220,7 +220,7 @@ class LifecycleRuntime:
             "AUTODATA_LIFECYCLE_TEST":"1","AUTODATA_DB_ADDRESS":"postgres:5432","AUTODATA_POSTGRES_DB":repo.database_name,
             "AUTODATA_POSTGRES_USER":"lifecycle_test","AUTODATA_POSTGRES_PASSWORD":"lifecycle_test_only",
             "AUTODATA_S3_ENDPOINT":"http://minio:9000","AUTODATA_S3_ACCESS_KEY":"fixture","AUTODATA_S3_SECRET_KEY":"fixture","AUTODATA_SOURCE_BUCKET":self.bucket,
-            "INCEPTION_API_KEY":"fixture-model","INCEPTION_API_BASE_URL":self.model.url,"INCEPTION_MODEL":"fixture-mercury","INCEPTION_API_TIMEOUT_SECONDS":"2"}
+            "OPENAI_API_KEY":"fixture-model","AUTODATA_TEST_OPENAI_URL":self.model.url}
         for provider,server in self.servers.items():
             self.env[provider.upper()+"_BASE_URL"]=server.url;self.env[provider.upper()+"_API_TOKEN"]=server.token
         self.reset_counters()
