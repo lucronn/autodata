@@ -80,6 +80,43 @@ def test_grayscale_labels_and_diagonal_pixel_contacts():
     _check_exact(image)
 
 
+def test_ingestion_traces_parallel_wires_with_a_crossing_on_a_non_square_sheet():
+    # More than 1,500 distinct rows cross 180 wires and their intervening
+    # spaces. A row scan alone exceeds 500,000 runs even for these simple paths.
+    image = Image.new("RGB", (1613, 1800), "white")
+    draw = ImageDraw.Draw(image)
+    for index in range(180):
+        x = 5 + 8 * index
+        draw.line((x, 10, x, 1790), fill=("red", "blue", "green")[index % 3], width=2)
+    draw.line((0, 0, 1612, 1799), fill="black")
+
+    output = BytesIO()
+    image.save(output, format="PNG")
+    diagram = render_diagram(output.getvalue())
+    assert diagram and diagram.kind == "trace"
+    assert (diagram.width, diagram.height) == image.size
+    assert _trace_matches(image, diagram.svg)
+    assert diagram.svg == trace_diagram(image)
+
+
+def test_column_scan_keeps_transparent_contours_and_the_same_run_budget(monkeypatch):
+    image = Image.new("RGBA", (129, 173))
+    draw = ImageDraw.Draw(image)
+    for x in range(0, image.width, 4):
+        draw.line((x, 0, x, 172), fill="blue")
+    draw.line((0, 0, 128, 172), fill="black")
+    draw.rectangle((28, 68, 38, 77), outline="red")
+    expected = _check_exact(image)
+
+    # Every column differs, with a single crossing splitting most into three runs.
+    monkeypatch.setattr(diagram_trace, "_MAX_RUNS", 430)
+    assert trace_diagram(image) == expected
+    image.putpixel((1, 0), (80, 20, 30, 0))
+    assert trace_diagram(image) == expected
+    monkeypatch.setattr(diagram_trace, "_MAX_RUNS", 128)
+    assert trace_diagram(image) is None
+
+
 def _checkerboard(side):
     row = b"\x00\xff" * (side // 2)
     return Image.frombytes("L", (side, side), (row + row[::-1]) * (side // 2))
