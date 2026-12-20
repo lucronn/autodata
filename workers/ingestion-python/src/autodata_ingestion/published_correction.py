@@ -25,7 +25,7 @@ def _verify_failed_candidate(prior, candidate, attempt):
 
 
 def _verify_failed_render(source, response, version, code):
-    if code not in ("REWRITE_SPEC_SCOPE_MUTATION", "REWRITE_QUALIFIER_MUTATION"):
+    if code not in ("REWRITE_SPEC_SCOPE_MUTATION", "REWRITE_QUALIFIER_MUTATION", "REWRITE_PROSE_TOO_SIMILAR"):
         raise ValueError(_UNAVAILABLE)
     try:
         auto.render_auto(source, response, prompt_version=version, profile_version=PUBLISHED_REWRITE_PROFILE)

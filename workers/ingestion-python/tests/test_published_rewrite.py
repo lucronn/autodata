@@ -291,6 +291,40 @@ def test_published_patch_rejects_an_unsolicited_introduction(runtime, patch_job)
     assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
 
 
+def test_correction_localizes_a_verified_near_copy_and_rechecks_the_replacement(runtime, published):
+    original = _served(runtime)
+    prior = _schedule(runtime, published).job_id
+    copied = "First, remove the cover from the pump."
+    client = _terra(runtime, respond=lambda prompt: _reply(prompt, copied))
+    assert run_job(runtime, prior, client)
+    assert source_job(runtime, prior)["error_code"] == "REWRITE_PROSE_TOO_SIMILAR"
+    assert _served(runtime) == original
+
+    arguments = {**published, "expected_job_id": prior, "correct": True}
+    before = all_rows(runtime.repo)
+    assert schedule_published_rewrite(runtime.repo, runtime.article_id, **arguments) is None
+    assert all_rows(runtime.repo) == before
+    correction = _schedule(runtime, arguments).job_id
+    assert _schedule(runtime, arguments).job_id == correction
+
+    def respond(prompt):
+        [passage] = prompt["passages"]
+        assert passage["source"] == _SOURCE
+        assert _TORQUE not in json.dumps(prompt, ensure_ascii=False)
+        return {"rewrites": [{"slot": 1, "candidates": [copied, _PUBLISHED, _REPLACEMENT]}]}
+
+    client = _terra(runtime, profile=PUBLISHED_CORRECTION_PROFILE, respond=respond)
+    assert run_job(runtime, correction, client)
+    current = _served(runtime)
+    assert current["document"]["blocks"][1]["text"] == _REPLACEMENT
+    assert current["document"]["blocks"][2:] == original["document"]["blocks"][2:]
+    assert not current["quality"]["below_minimum"]
+    revision, _, _ = _saved_publication(runtime, original["source_revision_id"])
+    assert revision["canonical_document"] == current["document"]
+    assert not run_job(runtime, correction, client)
+    assert runtime.model.calls == 2
+
+
 @pytest.fixture
 def correction_arguments(runtime, published):
     prior = _served(runtime)
