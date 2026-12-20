@@ -50,6 +50,7 @@ from .article_lifecycle_types import (
     PDF_NATIVE_DRAWING_LAYOUT,
     PDF_READING_LAYOUT,
     PDF_CAPTION_PAIR_LAYOUT,
+    PDF_CAPTION_ROW_LAYOUT,
     PDF_REPEAT_MARGIN_LAYOUT,
     PDF_SINGLE_LINE_FIGURE_LAYOUT,
     PDF_WIRING_DRAWING_LAYOUT,
@@ -504,6 +505,14 @@ def _source_body_preview(
     return document
 
 
+def _caption_layout(document):
+    if document.get("pdf_caption_rows") is True:
+        return PDF_CAPTION_ROW_LAYOUT
+    if document.get("pdf_caption_pairs") is True:
+        return PDF_CAPTION_PAIR_LAYOUT
+    return None
+
+
 def _figure_mark_layout(document):
     if document.get("pdf_marked_labels") is True:
         return PDF_MARKED_LABEL_LAYOUT
@@ -796,6 +805,9 @@ def capture_source_article(
                         keep_wordless_pdf_figures=keep_wordless_linked_pdf_figures,
                         keep_typed_pdf_layout=ref == typed_pdf_body_ref,
                         keep_pdf_reading_order=retain_pdf_reading_order(payload.content_sha256),
+                        keep_caption_rows=(
+                            payload.content_sha256 not in context.legacy_published_pdf_caption_row_roots
+                        ),
                         keep_caption_pairs=(
                             payload.content_sha256 not in context.legacy_published_pdf_caption_pair_roots
                         ),
@@ -945,6 +957,7 @@ def capture_source_article(
             keep_figure_marks=body_digest not in context.legacy_published_pdf_mark_roots,
             keep_marked_labels=body_digest not in context.legacy_published_pdf_marked_label_roots,
             keep_caption_pairs=body_digest not in context.legacy_published_pdf_caption_pair_roots,
+            keep_caption_rows=body_digest not in context.legacy_published_pdf_caption_row_roots,
             keep_html_table_captions=(
                 keep_html_table_captions and body.body["sha256"] != context.legacy_published_html_table_caption_body
             ),
@@ -1232,8 +1245,8 @@ def capture_source_article(
         manifest[0]["article_link_bindings"] = deepcopy(resources[0]["article_link_bindings"])
     if pdf_reading_layout:
         resources[0]["pdf_reading_layout"] = manifest[0]["pdf_reading_layout"] = PDF_READING_LAYOUT
-    if article.get("pdf_caption_pairs") is True:
-        resources[0]["pdf_caption_pair_layout"] = manifest[0]["pdf_caption_pair_layout"] = PDF_CAPTION_PAIR_LAYOUT
+    if layout := _caption_layout(article):
+        resources[0]["pdf_caption_pair_layout"] = manifest[0]["pdf_caption_pair_layout"] = layout
     if layout := _figure_mark_layout(article):
         resources[0]["pdf_figure_mark_layout"] = manifest[0]["pdf_figure_mark_layout"] = layout
     if layout := _native_drawing_layout(article):
@@ -1378,8 +1391,8 @@ def capture_source_article(
                 if adapted.get("pdf_reading_layout") is True:
                     pdf_reading_layout = True
                     resource["pdf_reading_layout"] = PDF_READING_LAYOUT
-                if adapted.get("pdf_caption_pairs") is True:
-                    resource["pdf_caption_pair_layout"] = PDF_CAPTION_PAIR_LAYOUT
+                if layout := _caption_layout(adapted):
+                    resource["pdf_caption_pair_layout"] = layout
                 if layout := _figure_mark_layout(adapted):
                     resource["pdf_figure_mark_layout"] = layout
                 if layout := _native_drawing_layout(adapted):

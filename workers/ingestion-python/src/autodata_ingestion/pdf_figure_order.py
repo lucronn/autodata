@@ -643,12 +643,21 @@ class _FigureSlot(NamedTuple):
     caption_pair: bool = False
 
 
+def _visual_rows(items):
+    """Group top edges within two points of the row's first edge, without drift."""
+    rows = []
+    for key, box in sorted(items, key=lambda entry: entry[1][1]):
+        if not rows or box[1] - row_top > 2:
+            row_top = box[1]
+            rows.append([])
+        rows[-1].append((key, box))
+    for row in rows:
+        row.sort(key=lambda entry: entry[1][0])
+    return rows
+
+
 def _paired_captions(lines, source, segments, figures):
-    """Match two captions across a row even when Poppler groups them by column."""
-    pictures = sorted(figures.items(), key=lambda item: item[1][0])
-    (_, left), (_, right) = pictures
-    if left[2] > right[0] or abs(left[1] - right[1]) > 2:
-        return None
+    """Match printed captions to rows of pictures, independently of PDF paint order."""
     labels, prose = [], []
     numbers = set()
     for text, box in lines:
@@ -657,32 +666,44 @@ def _paired_captions(lines, source, segments, figures):
             numbers.add(match[1].lower())
         else:
             prose.append((text, box))
-    if len(labels) != 2 or len(numbers) != 2 or abs(labels[0][1][1] - labels[1][1][1]) > 2:
+    if len(labels) != len(figures) or len(numbers) != len(labels):
+        return None
+
+    picture_rows = _visual_rows(figures.items())
+    label_rows = _visual_rows(labels)
+    if len(picture_rows) == len(figures) or len(picture_rows) != len(label_rows):
         return None
 
     captions = {}
-    labels.sort(key=lambda item: item[1][0])
-    top = min(left[1], right[1])
-    bottom = max(left[3], right[3])
-    above = labels[0][1][3] <= top
-    for (key, picture), (text, bounds) in zip(pictures, labels):
-        # The entire caption must fit under or over just its own picture.
-        x0, y0, x1, y1 = bounds
-        distance = picture[1] - y1 if above else y0 - picture[3]
-        if not (picture[0] <= x0 < x1 <= picture[2] and 0 <= distance <= 2 * (y1 - y0) and source.count(text) == 1):
+    bands = []
+    for pictures, labels in zip(picture_rows, label_rows):
+        if len(pictures) != len(labels):
             return None
-        index = source.index(text)
-        if segments[index].get("text") != text:
+        if any(left[2] > right[0] for (_, left), (_, right) in zip(pictures, pictures[1:])):
             return None
-        captions[key] = index
-        top, bottom = min(top, y0), max(bottom, y1)
+        top = min(box[1] for _, box in pictures)
+        bottom = max(box[3] for _, box in pictures)
+        above = labels[0][1][3] <= top
+        for (key, picture), (text, bounds) in zip(pictures, labels):
+            # The entire caption must fit under or over just its own picture.
+            x0, y0, x1, y1 = bounds
+            distance = picture[1] - y1 if above else y0 - picture[3]
+            if not (picture[0] <= x0 < x1 <= picture[2] and 0 <= distance <= 2 * (y1 - y0) and source.count(text) == 1):
+                return None
+            index = source.index(text)
+            if segments[index].get("text") != text:
+                return None
+            captions[key] = index
+            top, bottom = min(top, y0), max(bottom, y1)
+        if bands and top < bands[-1][1]:
+            return None
+        bands.append((top, bottom))
 
-    # Extract only these two source rows. Every other visible line must
-    # remain in source order, clear of the entire figure/caption band.
+    # Keep all prose in source order and clear of every figure/caption band.
     prose.sort(key=lambda item: item[1][1])
     rows = [i for i in range(len(source)) if i not in captions.values()]
     if ([source[i] for i in rows] != [line for line, _ in prose]
-            or any(box[1] < bottom and box[3] > top for _, box in prose)
+            or any(box[1] < bottom and box[3] > top for _, box in prose for top, bottom in bands)
             or any(a[1][3] > b[1][1] for a, b in zip(prose, prose[1:]))):
         return None
     return captions, prose, rows
@@ -736,7 +757,7 @@ def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
 ):
-    """Map measured diagrams to paragraph gaps, including same-row pairs."""
+    """Map measured diagrams to paragraph gaps, including rows of adjacent pictures."""
     if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
         return {}
     native = not keys
@@ -758,7 +779,7 @@ def measured_figure_slots(
         marked_labels = False
         source = text.splitlines()
         paired = None
-        if keep_caption_pairs and len(figures) == 2:
+        if keep_caption_pairs and len(figures) >= 2:
             paired = _paired_captions(lines, source, segments, figures)
         captions_by_key = {}
         try:
@@ -782,7 +803,7 @@ def measured_figure_slots(
 
         slots = {}
         captions = set()
-        # PDF transforms can put two pictures in one row fractions of a point apart.
+        # Use the verified row order even if picture tops differ by a fraction of a point.
         if paired:
             ordered = [(key, figures[key]) for key in captions_by_key]
         else:
