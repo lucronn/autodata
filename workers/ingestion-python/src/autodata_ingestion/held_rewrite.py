@@ -353,7 +353,7 @@ def schedule_held_rewrite(
         if cur.execute("""SELECT 1 FROM source_fetch_jobs WHERE canonical_article_id=%s
                 AND job_kind='article' AND status=ANY(%s)""", (article_id, list(ACTIVE))).fetchone():
             raise ValueError("HELD_REWRITE_BUSY")
-        if edit:
+        if edit or profile == HELD_REWRITE_PROFILE:
             from .procedure_rewrite import build_rewrite_prompt, rewrite_prompt_context
 
             context = rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)

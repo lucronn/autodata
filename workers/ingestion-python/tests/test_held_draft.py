@@ -12,11 +12,15 @@ from autodata_ingestion.article_lifecycle_types import (
     HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE as PROFILE, PUBLISHED_REWRITE_PROFILE,
 )
 from autodata_ingestion.authored_procedure_scope import require_authored_procedure_scope
+from autodata_ingestion.held_rewrite import schedule_held_rewrite
 from autodata_ingestion.published_media_repair import repair_published_media
 from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
 from autodata_ingestion.workshop_quality import assess_workshop_revision, require_workshop_revision
+from lifecycle_support import fresh_database, runtime
+from test_held_rewrite import _held
 from test_procedure_rewrite_full import Draft, document
 from test_published_media_repair import _fixture
+from test_source_revision_reprojection import all_rows
 
 
 def _reply(*choices):
@@ -31,6 +35,64 @@ def _run(source, response):
     result = rewrite.rewrite_ordered_document(source, client=client, context={}, profile_version=PROFILE)
     assert client.calls == 1
     return result, client.prompt
+
+
+def test_held_prompt_guides_only_editable_phrases_and_preserves_the_original_slots():
+    source = document(
+        "The panel displays “Service mode available” during diagnostics.",
+        "The switch labeled 'Ventilation override' controls the fan.",
+        "Inspect the seal. Inspect the seal.", "Seal Removal", "Removal",
+        "Tighten the bolts to 25 Nm.", "Remove the 2 clips holding the cable.",
+    )
+    before = deepcopy(source)
+    old = held_draft.build_held_prompt(source, phrase_guidance=False)
+    assert sha256(old.encode()).hexdigest() == "0fe9a8a667149af35976facf5c7364a425b0d4397a9d6bb267b94912502f0de3"
+    legacy = json.loads(old)
+    assert all("avoid" not in passage for passage in legacy["passages"])
+    current = held_draft.build_held_prompt(source)
+    assert current == rewrite.build_rewrite_prompt(source, context={}, profile_version=PROFILE)
+    guided = json.loads(current)
+    assert any("three distinct alternatives" in rule.lower() for rule in guided["rules"])
+    assert guided["response_shape"] == legacy["response_shape"]
+    assert [row.pop("avoid") for row in guided["passages"]] == [
+        ["displays during diagnostics", "panel displays during", "the panel displays"],
+        ["controls the fan", "labeled controls the", "switch labeled controls", "the switch labeled"],
+        ["inspect the seal", "seal inspect the", "the seal inspect"],
+        ["seal removal"], ["removal"],
+        ["holding the cable", "remove the holding", "the holding the"],
+    ]
+    assert guided["passages"] == legacy["passages"]
+    assert source == before
+    for saved in (old, current):
+        assert auto._auto_prompt_version(
+            source, context={}, prompt_hash=sha256(saved.encode()).hexdigest(), profile_version=PROFILE,
+        ) == legacy["prompt_version"]
+
+
+def test_large_held_prompt_drops_optional_guidance_before_the_utf8_limit(monkeypatch):
+    text = "Inspect the coupé’s door seals for signs of wear or damage."
+    source = document(*([text] * 725))
+    with monkeypatch.context() as expanded:
+        expanded.setattr(auto, "_MAX_PROMPT_BYTES", 400 * 1024)
+        guided = held_draft.build_held_prompt(source)
+    assert len(guided) < 200 * 1024 < len(guided.encode())
+    prompt = held_draft.build_held_prompt(source)
+    assert prompt == held_draft.build_held_prompt(source, phrase_guidance=False)
+    assert len(prompt.encode()) <= 200 * 1024
+    assert len(json.loads(prompt)["passages"]) == len(source["blocks"])
+    assert auto._auto_prompt_version(
+        source, context={}, prompt_hash=sha256(prompt.encode()).hexdigest(), profile_version=PROFILE,
+    ) == json.loads(prompt)["prompt_version"]
+
+
+def test_new_held_draft_rejects_oversize_before_reservation(runtime, monkeypatch):
+    arguments = _held(runtime, kind="second")
+    before = all_rows(runtime.repo)
+    monkeypatch.setattr(held_draft, "build_held_prompt", lambda *args, **kwargs: "é" * (101 * 1024))
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="^REWRITE_INPUT_LIMIT$"):
+            schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=apply)
+        assert all_rows(runtime.repo) == before
 
 
 def test_held_response_compares_valid_alternatives_and_replays_only_the_bound_choice():
@@ -87,6 +149,7 @@ def test_link_labels_figures_and_mandatory_steps_survive_candidate_selection():
     )
     result, prompt = _run(source, raw)
     assert prompt["passages"][0]["titles"] == [title]
+    assert prompt["passages"][0]["avoid"] == ["before fitting the", "fitting the cover", "the cover consult"]
     assert "b" * 64 not in json.dumps(prompt)
     assert result.error_code is None
     assert [block["text"] for block in result.document["blocks"][1:]] == [
@@ -186,9 +249,16 @@ def test_fixed_component_rows_follow_the_saved_ordinal_and_patch_prompts(compone
     second = "Remove the bolts and the fluid pump screen and return tube."
     source = document(first, second, "Inspect the pump seal for cracks.")
     raw = _reply(["Check the pump seal for cracks."] * 3)
-    prompt = held_draft.build_held_prompt(source, component_actions=components, pump_actions=pumps)
-    if components and not pumps:
-        assert sha256(prompt.encode()).hexdigest() == "6a3a54bc4f33f6f888a1fb91bd8564bc36ac695e92ccd19df400d251796114c7"
+    prompt = held_draft.build_held_prompt(
+        source, component_actions=components, pump_actions=pumps, phrase_guidance=False,
+    )
+    historical = {
+        "full-prose-auto-prompt-v67": "4e3bfc59e68dadeda6905ea386710e036e7c84cd8111e0967da3b798ea71b5dc",
+        "full-prose-auto-prompt-v72": "6a3a54bc4f33f6f888a1fb91bd8564bc36ac695e92ccd19df400d251796114c7",
+        "full-prose-auto-prompt-v76": "57e421b0a7254e2f5a08ef431b49d512ef4ca7b9add1852f65820c7e73d5efe8",
+    }
+    assert sha256(prompt.encode()).hexdigest() == historical[guard]
+    assert all("avoid" not in row for row in json.loads(prompt)["passages"])
     version = auto._auto_prompt_version(
         source, context={}, prompt_hash=sha256(prompt.encode()).hexdigest(), profile_version=PROFILE,
     )
@@ -197,6 +267,14 @@ def test_fixed_component_rows_follow_the_saved_ordinal_and_patch_prompts(compone
     candidate = auto.render_auto(source, raw, **options)
     assert auto.validate_auto(source, candidate, response=raw, **options).passed
     assert candidate["blocks"][1]["text"] == recast(first)
+    if pumps:
+        current = held_draft.build_held_prompt(source)
+        [passage] = json.loads(current)["passages"]
+        assert passage["source"] == source["blocks"][2]["text"] and passage["avoid"]
+        assert auto._auto_prompt_version(
+            source, context={}, prompt_hash=sha256(current.encode()).hexdigest(), profile_version=PROFILE,
+        ) == guard
+        assert _run(source, raw)[0].document == candidate
     patch = held_draft.patch_plan(source, raw, prompt_version=version)
     assert patch["targets"] == ["/blocks/2/text"]
     choices = {"rewrites": [{"slot": 1, "candidates": ["Check for cracks in the seal of the pump."] * 3}]}
