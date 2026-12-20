@@ -47,11 +47,16 @@ def _editable_words(original, draft, labels):
     return _words(original), _words(draft)
 
 
-def _wording(source, restored):
+def _wording(source, restored, retained_labels):
     # Derive protected safety and label paths from the source alone. A model
     # cannot opt out of comparison by declaring its own retentions.
     prompt = json.loads(auto._encode_automatic_prompt(source, context={}))
     labels = prompt.get("authored_link_labels_by_path", {})
+    # Some older publications gained links after source capture. These
+    # labels have been checked against both revisions by _bind_links.
+    if retained_labels:
+        for path, titles in retained_labels.items():
+            labels[path] = list(dict.fromkeys([*labels.get(path, []), *titles]))
     originals, drafts = Counter(), Counter()
     total = 0
     for slot in prompt["slots"]:
@@ -94,7 +99,7 @@ def _layout(block):
     }.get(kind, "")
 
 
-def assess_workshop_revision(source, candidate, revision_id):
+def assess_workshop_revision(source, candidate, revision_id, *, retained_labels=None):
     blocks = candidate["blocks"]
     original = source["blocks"]
     # Full-prose profiles prepend a server-owned summary. Legacy technical
@@ -106,7 +111,7 @@ def assess_workshop_revision(source, candidate, revision_id):
         for left, right in zip(original, body)
     ):
         raise ValueError("REWRITE_PROTECTED_MUTATION")
-    changed, phrases = _wording(source, {"blocks": body})
+    changed, phrases = _wording(source, {"blocks": body}, retained_labels)
     roles = [_layout(block) for block in body]
     formatted = sum(bool(role) for role in roles)
     return {
@@ -118,8 +123,8 @@ def assess_workshop_revision(source, candidate, revision_id):
     }
 
 
-def require_workshop_revision(source, candidate, revision_id):
-    report = assess_workshop_revision(source, candidate, revision_id)
+def require_workshop_revision(source, candidate, revision_id, *, retained_labels=None):
+    report = assess_workshop_revision(source, candidate, revision_id, retained_labels=retained_labels)
     # Apply the current reference policy to new publications, including
     # recovered drafts. Historical score backfills stay read-only assessments.
     auto.require_preserved_figure_references(source, candidate["blocks"][-report["blocks"]:])
