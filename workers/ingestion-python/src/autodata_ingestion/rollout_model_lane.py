@@ -1,5 +1,6 @@
 """Claim one stored-source rewrite or correction for the serialized model worker."""
 
+from datetime import timedelta
 from uuid import UUID
 
 from psycopg.rows import dict_row
@@ -18,6 +19,7 @@ from .source_job_persistence import (
 
 
 MAX_MODEL_DISPATCHES_PER_WINDOW = 10
+PAYMENT_REFUSAL_COOLDOWN = timedelta(hours=1)
 _CORRECTION_ACTOR = "workshop-automatic-sentence-correction"
 _CORRECTION_ERRORS = ["REWRITE_UNCHANGED", "REWRITE_PROSE_TOO_SIMILAR", "REWRITE_TECHNICAL_MUTATION"]
 
@@ -187,10 +189,27 @@ def claim_rollout_model_job(repo, snapshot, *, worker_id, on_budget_wait=None):
                   AND COALESCE(prior.checkpoint,j.checkpoint)->'new_article_rollout'->>'rollout_id'=%(rollout_id)s
                   AND COALESCE(prior.checkpoint,j.checkpoint)->'new_article_rollout'->>'cutoff'=%(cutoff)s
                 ORDER BY t.dispatched_at DESC LIMIT %(limit)s
+            ), billing AS (
+                -- Both article suppliers share one Inception account. A newer
+                -- response clears the pause even if the draft failed validation.
+                SELECT error_code, completed_at
+                FROM canonical_article_rewrite_attempts
+                WHERE provider='inception' AND dispatched_at IS NOT NULL
+                  AND completed_at>statement_timestamp()-%(cooldown)s
+                  AND (error_code='MODEL_PAYMENT_REQUIRED' OR response_hash IS NOT NULL)
+                ORDER BY completed_at DESC, dispatched_at DESC LIMIT 1
             )
-            SELECT count(*) AS used, MIN(dispatched_at)+%(window)s-clock_timestamp() AS remaining
+            SELECT count(*) AS used, MIN(dispatched_at)+%(window)s-clock_timestamp() AS remaining,
+                   (SELECT completed_at+%(cooldown)s-clock_timestamp()
+                    FROM billing WHERE error_code='MODEL_PAYMENT_REQUIRED') AS payment_wait
             FROM recent
-            """, {**args, "limit": MAX_MODEL_DISPATCHES_PER_WINDOW}).fetchone()
+            """, {**args, "limit": MAX_MODEL_DISPATCHES_PER_WINDOW,
+                  "cooldown": PAYMENT_REFUSAL_COOLDOWN}).fetchone()
+        if budget["payment_wait"] and budget["payment_wait"] > timedelta(0):
+            if on_budget_wait is not None:
+                on_budget_wait(budget["payment_wait"].total_seconds())
+            # Finalize saved corrections, keeping unspent jobs on their source.
+            return _claim_automatic_correction(repo, args, worker_id=worker_id, model_budget_available=False)
         used = budget["used"]
         correction_budget_available = used + MAX_SENTENCE_CORRECTION_CALLS <= MAX_MODEL_DISPATCHES_PER_WINDOW
         if not correction_budget_available and on_budget_wait is not None:

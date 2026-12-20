@@ -66,6 +66,12 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
   let scale = 1, maxScale = 8, ratio = 1;
   let restore, ready = false;
   const pointers = new Map();
+  function setDisabled(control, disabled) {
+    // Disabling the focused button would send subsequent keys outside the dialog.
+    if (disabled && control === document.activeElement) dismiss.focus({ preventScroll: true });
+    control.disabled = disabled;
+  }
+
   function resize(value, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2) {
     if (!ready || !stage.clientWidth || !stage.clientHeight) return;
     const x = (stage.scrollLeft + anchorX - sheet.offsetLeft) / Math.max(1, sheet.offsetWidth);
@@ -77,8 +83,8 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     stage.scrollLeft = sheet.offsetLeft + x * sheet.offsetWidth - anchorX;
     stage.scrollTop = sheet.offsetTop + y * sheet.offsetHeight - anchorY;
     stage.classList.toggle("magnified", scale > 1);
-    out.disabled = scale <= 1;
-    plus.disabled = scale >= maxScale;
+    setDisabled(out, scale <= 1);
+    setDisabled(plus, scale >= maxScale);
     fit.textContent = scale === 1 ? "Fit" : Math.round(scale * 100) + "%";
   }
 
@@ -93,10 +99,10 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     const img = viewport.querySelector("img");
     title.textContent = figure.querySelector("figcaption")?.textContent || img?.alt || "Illustration";
     counter.textContent = (index + 1) + " / " + figures.length;
-    previous.disabled = index === 0;
-    next.disabled = index === figures.length - 1;
+    setDisabled(previous, index === 0);
+    setDisabled(next, index === figures.length - 1);
     ready = false;
-    print.disabled = plus.disabled = out.disabled = fit.disabled = true;
+    for (const control of [print, plus, out, fit]) setDisabled(control, true);
     sheet.hidden = true;
     message.hidden = false;
     message.textContent = "Loading illustration…";
@@ -152,8 +158,8 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     restore?.();
     dialog.close();
     dialog.remove();
-    onClose();
     if (!signal.aborted && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
+    onClose();
   }
   function distance() {
     const [a, b] = pointers.values();

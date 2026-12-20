@@ -39,6 +39,22 @@ def test_wiring_trace_preserves_connections_and_refuses_a_changed_conductor():
         assert not _same_ink(original, missing_junction)
 
 
+@pytest.mark.parametrize("format_name", ["GIF", "PNG"])
+def test_indexed_wiring_proof_ignores_file_metadata_but_checks_every_pixel(format_name):
+    output = BytesIO()
+    with Image.open(BytesIO(wiring())) as image:
+        image.convert("P", palette=Image.Palette.ADAPTIVE).save(output, format=format_name, dpi=(100, 100))
+    result = render_diagram(output.getvalue())
+    assert result and result.kind == "trace"
+    with Image.open(BytesIO(output.getvalue())) as original:
+        assert original.info and _trace_matches(original, result.svg)
+        changed = original.convert("RGBA")
+        changed.putpixel((0, 0), (254, 255, 255, 255))
+        assert not _trace_matches(changed, result.svg)
+        changed.putpixel((0, 0), (255, 255, 255, 0))
+        assert not _trace_matches(changed, result.svg)
+
+
 def test_geometry_keeps_long_wire_labels_over_their_terminals():
     svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="640" height="260">
        <rect width="640" height="260" fill="white"/>

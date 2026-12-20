@@ -7968,6 +7968,82 @@ test('returning to a repeated article reference restores only its matching, auth
   assert.deepEqual(scrolls, [890]);
 });
 
+test('inline figure links preview on hover, touch and keyboard after focus settles', () => {
+  const target = '11111111-1111-4111-8111-111111111111';
+  const pending = [];
+  const h = articleMediaHarness({
+    session: { state: { authenticated: true, mode: 'firebase', csrf: 'fixture' } },
+    scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+    requestAnimationFrame(callback) { pending.push(callback); },
+  });
+  const calls = [];
+  h.context.showLinkedFigurePreview = (link, id, number, generation, modal) => calls.push([id, number, modal]);
+  const article = mediaArticle([{
+    type: 'paragraph', text: 'Inspect Figure 8 before removing the cover.',
+    article_links: [{ label: 'Figure 8', target_article_id: target }],
+  }], [], { id: routeArticle });
+  const [link] = mediaDescendants(h.render(article), 'a');
+  link.dispatch('pointerenter', { pointerType: 'mouse' });
+  link.dispatch('click', { button: 0, pointerType: 'touch', preventDefault() {} });
+  assert.deepEqual(calls, [[target, '8', false], [target, '8', true]]);
+  link.matches = selector => selector === ':focus-visible';
+  h.context.document.activeElement = link;
+  link.dispatch('focus');
+  assert.equal(calls.length, 2);
+  pending.pop()();
+  assert.deepEqual(calls[2], [target, '8', false]);
+  link.dispatch('focus');
+  h.context.document.activeElement = null;
+  pending.pop()();
+  assert.equal(calls.length, 3);
+});
+
+test('complete diagram pages identify each sheet in its figure caption and image description', () => {
+  const title = 'Rear lighting circuit';
+  const heading = { type: 'heading', text: title };
+  const marker = text => ({ type: 'paragraph', text });
+  const image = id => ({ type: 'image', asset_id: id, status: 'available', alt: 'Article illustration' });
+  const images = ['front', 'rear'].map(id => ({ id, url: mediaURL(id), alt: 'Article illustration' }));
+  const blocks = [heading, marker('Page 1 of 2'), image('front'), marker('Page 2 of 2'), image('rear')];
+  const captions = root => mediaDescendants(root, 'figcaption').map(node => node.textContent);
+  for (const content_origin of ['source', 'canonical']) {
+    const article = mediaArticle(blocks, images, { title, content_origin });
+    const before = structuredClone(article);
+    const shown = articleMediaHarness().render(article);
+    assert.deepEqual(mediaTags(shown), ['figure', 'figure']);
+    assert.deepEqual(mediaIDs(shown), ['front', 'rear']);
+    assert.deepEqual(captions(shown), ['Diagram sheet 1 of 2', 'Diagram sheet 2 of 2']);
+    assert.deepEqual(mediaDescendants(shown, 'img').map(node => node.alt), captions(shown));
+    assert.deepEqual(article, before);
+  }
+  const single = [heading, marker('Page 1 of 1'), { ...image('rear'), alt: 'Service illustration' }];
+  assert.deepEqual(captions(articleMediaHarness().content(mediaArticle(single, images, { title }))), [title]);
+  const titled = [heading, marker('Page 1 of 2'), { ...image('front'), caption: 'Front harness' },
+    marker('Page 2 of 2'), { ...image('rear'), alt: 'Ground location' }];
+  const manifest = [images[0], { ...images[1], caption: 'Rear harness' }];
+  const shown = articleMediaHarness().content(mediaArticle(titled, manifest, { title }));
+  assert.deepEqual(captions(shown), ['Front harness', 'Rear harness']);
+  assert.equal(mediaDescendants(shown, 'img')[1].alt, 'Ground location');
+});
+
+test('page footers, mixed procedures and partial diagrams do not relabel illustrations', () => {
+  const heading = { type: 'heading', text: 'Equipment with a trailer connector' };
+  const marker = { type: 'paragraph', text: 'Page 1 of 1' };
+  const image = { type: 'image', status: 'available', image_id: 'sheet', alt: 'Service illustration' };
+  const linked = { ...marker, article_links: [{ label: marker.text, target_article_id: routeArticle }] };
+  const first = { ...marker, text: 'Page 1 of 2' };
+  const render = blocks => articlePresentation(mediaArticle(blocks)).documentBlocks;
+  assert.deepEqual(render([heading, marker, image]), [heading, image]);
+  assert.deepEqual(render([linked, image]), [linked, image]);
+  assert.deepEqual(render([image, marker]), [image]);
+  assert.deepEqual(render([first, image]), [image]);
+  assert.deepEqual(render([first, image, first, image]), [image, image]);
+  const missing = { ...image, status: 'unavailable' };
+  assert.deepEqual(render([first, image, { ...marker, text: 'Page 2 of 2' }, missing]), [image, missing]);
+  const warning = { type: 'paragraph', text: 'Disconnect the battery.' };
+  assert.deepEqual(render([marker, image, warning]), [image, warning]);
+});
+
 test('diagram keys collapse exact repeats while preserving different meanings and any mixed prose', () => {
   const image = { type: 'image', asset_id: 'sheet', status: 'available' };
   const labels = ['(G1) Front Ground', '(K2) Relay', '(G1) Front Ground', '(G1) Rear Ground']

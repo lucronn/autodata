@@ -1681,8 +1681,10 @@ def capture_source_article(
             index_paths = diagram_index_paths(body_payload, doc, context.descriptor)
         reference_only = bool(index_paths)
         if images:
-            from .banktwo_diagram_legend import is_diagram_legend
-            reference_only = is_diagram_legend(body_payload, doc, context.descriptor)
+            from .banktwo_diagram_legend import is_diagram_legend, is_numbered_diagram
+            reference_only = is_diagram_legend(body_payload, doc, context.descriptor) or is_numbered_diagram(
+                body_payload, doc, context.descriptor, manifest, authored_images,
+            )
     if linked_decimal_preserved or (step_parser is not None and step_parser.preserved):
         new_structure = True
         for record in (resources[0], provenance[0], manifest[0]):
