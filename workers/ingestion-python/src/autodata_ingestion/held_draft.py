@@ -296,14 +296,18 @@ def build_patch_prompt(
             "An existing control name, figure number, specification or procedure title always takes priority.",
             auto._ACTION_GUIDANCE, auto._FIGURE_PUNCTUATION_RULE,
         ])
-        if publication_scope:
+    if publication_scope:
+        payload["rules"].append(
+            "Preserve every source condition and procedure referral. Follow any scope hint even when "
+            "that requires repeating words on the avoid list."
+        )
+        if published_labels is None:
             payload["rules"].append(
-                "Preserve every source condition and procedure referral. Follow any scope hint even when "
-                "that requires repeating words on the avoid list."
+                "Use only the directions given in each passage. Rear alone does not specify left or right."
             )
-            for passage in passages:
-                if hint := authored_procedure_hint(passage["source"]):
-                    passage["scope"] = hint
+        for passage in passages:
+            if hint := authored_procedure_hint(passage["source"]):
+                passage["scope"] = hint
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 

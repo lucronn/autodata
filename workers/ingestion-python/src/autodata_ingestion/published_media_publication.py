@@ -159,6 +159,7 @@ def _publication_evidence_for_revision(cur, article, binding, revision_id, *, fi
     from .retained_required_action_repair import (
         METHOD as REQUIRED_ACTION_METHOD, PROFILE as REQUIRED_ACTION_PROFILE, resolve_retained_required_action_repair,
     )
+    from .retained_held_patch import METHOD as PATCH_METHOD, PROFILE as PATCH_PROFILE, resolve_held_patch_recovery
     from .staged_media_reply_recovery import METHOD as STAGED_MEDIA_REPLY_RECOVERY_METHOD
 
     article_id = article["canonical_article_id"]
@@ -177,6 +178,7 @@ def _publication_evidence_for_revision(cur, article, binding, revision_id, *, fi
 
     profile = row["rewrite_profile_version"]
     repaired = {
+        PATCH_PROFILE: (PATCH_METHOD, resolve_held_patch_recovery),
         NOTE_LABEL_REPAIR_PROFILE: (NOTE_LABEL_REPAIR_METHOD, resolve_retained_note_label_repair),
         REQUIRED_ACTION_PROFILE: (REQUIRED_ACTION_METHOD, resolve_retained_required_action_repair),
         CONDITIONAL_PROFILE: (CONDITIONAL_METHOD, resolve_retained_conditional_note_repair),

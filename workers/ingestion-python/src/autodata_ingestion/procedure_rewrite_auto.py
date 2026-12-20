@@ -2391,6 +2391,8 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
     if profile_version == HELD_PATCH_PROFILE:
         from .held_draft import build_patch_prompt
 
+        if context.get("publication_scope"):
+            return build_patch_prompt(document, context["patch"], publication_scope=True)
         return build_patch_prompt(document, context)
     if profile_version in PUBLISHED_REWRITE_PROFILES and "publication_patch" in context:
         from .held_draft import build_patch_prompt

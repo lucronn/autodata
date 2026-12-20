@@ -273,6 +273,7 @@ def test_held_patch_reuses_proven_rows_and_resumes_only_by_exact_id(runtime, kin
     job = source_job(runtime, job_id)
     assert job["rewrite_profile_version"] == HELD_PATCH_PROFILE and job["max_attempts"] == 1
     marker = job["checkpoint"]["source_bound_rewrite"]
+    assert marker["draft_format"] == "held-passages-v2"
     assert marker["prior_attempt_id"] == str(attempt["rewrite_attempt_id"])
     assert marker["prior_response_hash"] == attempt["response_hash"]
     assert marker["prior_candidate_revision_id"] == str(attempt["canonical_article_revision_id"])
