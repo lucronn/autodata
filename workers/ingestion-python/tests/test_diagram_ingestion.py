@@ -8,7 +8,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from autodata_ingestion import diagram_ingestion as ingestion
-from autodata_ingestion.diagram_render import _same_ink, _trace_matches, render_diagram
+from autodata_ingestion.diagram_render import Diagram, _same_ink, _trace_matches, render_diagram
 from autodata_ingestion.svg_rasterization import rasterize_svg
 
 
@@ -216,6 +216,47 @@ def test_embedded_pdf_figure_enrichment_rechecks_permissions_and_reuses_metadata
     assert run() == 0
     update.assert_called_once()
     assert len(objects.blobs) == 2
+
+
+def test_compacting_old_traces_rechecks_input_and_skips_identical_or_larger_output(monkeypatch):
+    objects = MemoryObjects(wiring())
+    trace = render_diagram(objects.blobs[objects.key])
+    old = trace.svg.replace(b"</svg>", b" " * 8192 + b"</svg>")
+    prior = {"version": 1, "kind": "trace", "width": 300, "height": 160, "sha256": sha256(old).hexdigest()}
+    key = ingestion._key(prior["sha256"])
+    objects.blobs[key] = old
+    state = {objects.digest: {"vector": prior, "media_type": "image/png"}}
+    repo = MagicMock()
+    update = repo.connect.return_value.__enter__.return_value.execute
+    update.return_value.rowcount = 1
+    concurrent = True
+
+    def eligible(conn, digests, *, lock=False):
+        if lock and concurrent:
+            return {objects.digest: {**state[objects.digest], "vector": None}}
+        return state
+
+    monkeypatch.setattr(ingestion, "_eligible", eligible)
+
+    def run():
+        return ingestion.enrich_diagrams(repo, objects, [objects.image], [objects.asset],
+                                         stopped=lambda: False, compact_traces=True)
+
+    assert run() == 0
+    concurrent = False
+    objects.blobs[key] = b"corrupt"
+    assert run() == 0
+    objects.blobs[key] = old
+    update.assert_not_called()
+    assert run() == 1
+    metadata, _, _, previous, _ = update.call_args.args[1]
+    assert previous.obj == prior
+    assert metadata.obj["sha256"] == sha256(trace.svg).hexdigest()
+    assert objects.blobs[key] == old
+    state[objects.digest]["vector"] = metadata.obj
+    assert run() == 0
+    assert not ingestion._smaller_trace(objects, metadata.obj, Diagram("trace", 300, 160, old))
+    update.assert_called_once()
 
 
 def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_pointer(monkeypatch):
