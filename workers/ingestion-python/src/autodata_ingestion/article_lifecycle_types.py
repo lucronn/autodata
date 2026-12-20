@@ -75,6 +75,7 @@ PDF_LEGACY_FIGURE_LAYOUT = "legacy-pdf-figures-v1"
 PDF_READING_LAYOUT = "pdf-reading-order-v1"
 PDF_CAPTION_PAIR_LAYOUT = "pdf-caption-pair-v1"
 PDF_CAPTION_ROW_LAYOUT = "pdf-caption-pair-v2"
+PDF_WRAPPED_CAPTION_LAYOUT = "pdf-caption-pair-v3"
 PDF_NATIVE_DRAWING_LAYOUT = "pdf-native-drawing-v1"
 PDF_WIRING_DRAWING_LAYOUT = "pdf-native-drawing-v2"
 PDF_AXIS_WIRING_LAYOUT = "pdf-native-drawing-v3"
@@ -255,6 +256,7 @@ class SourceArticleContext:
     legacy_published_pdf_marked_label_roots: frozenset[str] = frozenset()
     legacy_published_pdf_caption_pair_roots: frozenset[str] = frozenset()
     legacy_published_pdf_caption_row_roots: frozenset[str] = frozenset()
+    legacy_published_pdf_wrapped_caption_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
