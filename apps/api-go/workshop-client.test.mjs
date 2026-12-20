@@ -5396,6 +5396,43 @@ test('Enter flushes a pending typed Workshop search exactly once', async () => {
   await new Promise(setImmediate);
 });
 
+test('IME edits cancel unfinished searches and commit once even when the final input is composing', async () => {
+  const result = indexResponse('completed', { complete: true, items: [{ id: 'pump', title: 'Pump' }] });
+  const old = deferredAuthOperation();
+  const h = articleIndexHarness([result, () => old.promise, result]);
+  await h.load();
+  const search = h.$('search');
+  let timer;
+  h.context.setTimeout = callback => { timer = callback; return 1; };
+  h.context.clearTimeout = () => { timer = null; };
+  search.value = 'unfinished';
+  search.events.input({ inputType: 'insertText' });
+  assert.ok(timer);
+  search.events.compositionstart();
+  assert.equal(timer, null);
+  for (const value of ['p', 'pu', 'pump']) {
+    search.value = value;
+    search.events.input({ inputType: 'insertCompositionText', isComposing: true });
+    assert.equal(timer, null);
+  }
+  assert.equal(h.requests.length, 1);
+  search.events.compositionend({ type: 'compositionend' });
+  search.events.input({ inputType: 'insertText' });
+  assert.equal(h.requests.length, 2);
+  search.events.compositionstart();
+  assert.equal(h.requests[1].signal.aborted, true);
+  search.value = 'pump cover';
+  search.events.compositionend({ type: 'compositionend' });
+  await new Promise(setImmediate);
+  old.resolve(indexResponse('completed', { complete: true, items: [] }));
+  await new Promise(setImmediate);
+  assert.equal(h.$('articles').firstElementChild.firstElementChild.dataset.articleId, 'pump');
+  search.events.compositionstart();
+  search.events.compositionend({ type: 'compositionend' });
+  assert.equal(h.requests.length, 3, 'canceling composition keeps the settled result');
+  assert.match(h.requests[2].path, /q=pump\+cover/);
+});
+
 test('unchanged trimmed search text keeps in-flight and visible off-page results', async () => {
   const remote = deferredAuthOperation();
   const hit = { id: 'second-page', title: 'Oil pump' };
@@ -5919,6 +5956,57 @@ test('complete saved search uses its scoped response and loads the full index on
   ]);
   assert.equal(h.context.indexLoaded, true);
   assert.equal(h.$('articles').children[0].children.length, 2);
+});
+
+test('a saved demo search and the return from its reader load only scoped, readable matches until cleared', async () => {
+  const configuration = { id: routeConfiguration, region: 'US' };
+  const match = { id: routeArticle, title: 'Relay test', category: 'electrical', availability: 'available' };
+  const missing = { ...match, id: routeOrder, availability: 'unavailable' };
+  const result = { ...indexResponse('completed', { complete: true, items: [missing, match] }), configuration };
+  const h = articleIndexHarness([result, result, result], { openDemo: true });
+  const { context, $, navigation } = h;
+  Object.assign(context, {
+    vehicle: configuration, validScope, sessionRequest: null, articleCategory: 'electrical',
+    location: new URL('https://cars.example/workshop?demo=1&q=relay&category=electrical&region=US&configuration=' + configuration.id),
+  });
+  runInNewContext(appSection('async function selectVehicle(', 'function hasSettledPartialSearch('), context);
+  $('search').value = 'relay';
+  await context.selectVehicle(navigation.next(), '', { savedLink: true, quoteMode: 'skip' });
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].path, '/v1/catalog/vehicles/' + configuration.id + '/articles?q=relay&region=US&demo=1');
+  assert.equal(context.indexLoaded, false);
+  assert.equal($('articles').firstElementChild.children.length, 1);
+  const link = new URL(context.articleIndexLink(match.id).href, context.location);
+  for (const key of ['demo', 'q', 'category', 'region', 'configuration'])
+    assert.equal(link.searchParams.get(key), context.location.searchParams.get(key));
+  context.clearProtected();
+  context.access = 'owned';
+  await context.showReturnedArticleIndex(null, match.id);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].path, h.requests[0].path);
+  assert.equal(context.document.activeElement, context.articleIndexLink(match.id));
+  $('search').value = '';
+  $('search').events.input();
+  await new Promise(setImmediate);
+  assert.equal(h.requests.length, 3);
+  assert.equal(h.requests[2].path, '/v1/catalog/vehicles/' + configuration.id + '/articles?region=US&demo=1');
+});
+
+test('refreshing demo search rejects results for another vehicle or region', async () => {
+  for (const configuration of [{ id: 'B', region: 'CA' }, { id: 'C', region: 'US' }]) {
+    const item = { id: 'other', title: 'Relay', availability: 'available' };
+    const h = articleIndexHarness([
+      indexResponse('completed', { complete: true, items: [{ ...item, id: 'current', title: 'Pump' }] }),
+      { ...indexResponse('completed', { complete: true, items: [item] }), configuration },
+    ], { openDemo: true });
+    await h.load();
+    h.$('search').value = 'relay';
+    h.$('search').events.input({ inputType: 'insertFromPaste' });
+    await new Promise(setImmediate);
+    assert.equal(h.context.searchItems, null);
+    assert.equal(h.context.searchError, true);
+    assert.equal(h.context.articleIndexLink(item.id), undefined);
+  }
 });
 
 test('saved search only shows results from a current exact-scope response', async () => {
