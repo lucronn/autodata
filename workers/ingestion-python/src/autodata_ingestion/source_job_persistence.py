@@ -18,7 +18,7 @@ from .article_lifecycle_types import (
     RETAINED_SERVICE_WORDING_REPAIR_PROFILE,
     RETAINED_SHORT_ACTION_REPAIR_PROFILE, RETAINED_SPACED_ROTATION_REPAIR_PROFILE,
     RETAINED_TOOL_LABEL_REPAIR_PROFILE,
-    SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
+    PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
     EnsureResult, JobLease, digest_json, transformation_key,
 )
 
@@ -34,6 +34,7 @@ class ProfileRefreshRequired(ValueError):
 ACTIVE = ("pending", "processing", "failed")
 ARTICLE_JOB_CHANNEL = "autodata_article_job"
 _OPERATOR_REWRITE_PROFILES = (
+    PUBLISHED_REWRITE_PROFILE,
     SOURCE_BOUND_CORRECTION_PROFILE, RETAINED_NOTE_LABEL_REPAIR_PROFILE, RETAINED_REQUIRED_ACTION_REPAIR_PROFILE,
     RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE, RETAINED_ROTATION_REMOVAL_REPAIR_PROFILE,
     RETAINED_SPACED_ROTATION_REPAIR_PROFILE, RETAINED_PROCEDURE_CONDITION_REPAIR_PROFILE,
@@ -69,6 +70,35 @@ def transform_source_matches(article, job):
         and article["current_canonical_revision_id"]
         and candidate and candidate != article["current_source_revision_id"]
         and job["checkpoint"][STAGED_MEDIA_REFRESH] == staged_media_refresh_binding(article, candidate)
+    )
+
+
+def transform_owner_matches(article, job):
+    """A replacement reserves the generation while its predecessor serves readers."""
+    if (not transform_source_matches(article, job)
+            or article["request_generation"] != job["request_generation"]
+            or article["target_normalization_version"] != job["normalization_version"]):
+        return False
+    if job["rewrite_profile_version"] != PUBLISHED_REWRITE_PROFILE:
+        return (article["current_job_id"] == job["source_fetch_job_id"]
+                and article["target_rewrite_profile_version"] == job["rewrite_profile_version"])
+    checkpoint = job["checkpoint"]
+    marker = checkpoint.get("source_bound_rewrite")
+    return (
+        isinstance(marker, dict) and marker.get("version") == 1
+        and job["job_kind"] == "article" and job["max_attempts"] == 1
+        and "new_article_rollout" not in checkpoint and STAGED_MEDIA_REFRESH not in checkpoint
+        and article["canonical_article_id"] == job["canonical_article_id"]
+        and article["provider_slug"] == job["provider_slug"]
+        and article["vehicle_id"] == job["canonical_vehicle_id"]
+        and article["source_vehicle_ref"] == job["source_vehicle_ref"]
+        and article["source_article_ref"] == job["source_article_ref"]
+        and job["source_revision_id"] is not None
+        and marker.get("source_revision_id") == str(job["source_revision_id"])
+        and marker.get("prior_generation") == job["request_generation"] - 1
+        and marker.get("prior_job_id") == str(article["current_job_id"])
+        and marker.get("prior_canonical_revision_id") == str(article["current_canonical_revision_id"])
+        and marker.get("prior_rewrite_profile") == article["target_rewrite_profile_version"]
     )
 
 
@@ -189,6 +219,10 @@ def refresh_article_job(
         ).fetchone()
         if article is None:
             raise KeyError("canonical article not found")
+        if cur.execute("""SELECT 1 FROM source_fetch_jobs WHERE canonical_article_id=%s
+                AND job_kind='article' AND rewrite_profile_version=%s AND status=ANY(%s)""",
+                (canonical_article_id, PUBLISHED_REWRITE_PROFILE, list(ACTIVE))).fetchone():
+            raise ValueError("PUBLISHED_REWRITE_BUSY")
         checkpoint = {"refresh_actor": actor, "refresh_reason": reason}
         if expected_published_revision_id is not None:
             if (article["provider_slug"] != "bankone"
@@ -829,17 +863,9 @@ def _schedule_source_bound_job(
             raise ValueError("SOURCE_BOUND_REWRITE_ALREADY_SCHEDULED")
         checkpoint = {"source_bound_rewrite": {**binding, "prior_generation": generation}}
         generation += 1
-        job = cur.execute("""
-            INSERT INTO source_fetch_jobs(source_fetch_job_id,provider_slug,canonical_vehicle_id,source_vehicle_ref,
-                source_article_ref,source_version,connector_name,idempotency_key,status,job_kind,canonical_article_id,
-                request_generation,normalization_version,rewrite_profile_version,source_revision_id,
-                transformation_key,phase,max_attempts,checkpoint)
-            VALUES (%s,%s,%s,%s,%s,'lifecycle-v1',%s,%s,'pending','article',%s,%s,%s,%s,%s,%s,'normalizing',1,%s)
-            RETURNING *
-            """, (uuid4(), article["provider_slug"], article["vehicle_id"], article["source_vehicle_ref"],
-                  article["source_article_ref"], article["provider_slug"], f"article:{canonical_article_id}:{generation}",
-                  canonical_article_id, generation, NORMALIZATION_VERSION, next_profile,
-                  expected_source_revision_id, key, Jsonb(checkpoint))).fetchone()
+        job = _insert_source_bound_job(
+            cur, article, expected_source_revision_id, key, generation, next_profile, checkpoint,
+        )
         cur.execute("""
             UPDATE canonical_articles SET current_job_id=%s,request_generation=%s,
                 target_rewrite_profile_version=%s,updated_at=clock_timestamp()
@@ -855,6 +881,21 @@ def _schedule_source_bound_job(
             return _result(cur, article, completed, True)
         cur.execute("SELECT pg_notify(%s, '')", (ARTICLE_JOB_CHANNEL,))
         return _result(cur, article, job, True)
+
+
+def _insert_source_bound_job(cur, article, expected_source_revision_id, key, generation, next_profile, checkpoint):
+    canonical_article_id = article["canonical_article_id"]
+    return cur.execute("""
+        INSERT INTO source_fetch_jobs(source_fetch_job_id,provider_slug,canonical_vehicle_id,source_vehicle_ref,
+            source_article_ref,source_version,connector_name,idempotency_key,status,job_kind,canonical_article_id,
+            request_generation,normalization_version,rewrite_profile_version,source_revision_id,
+            transformation_key,phase,max_attempts,checkpoint)
+        VALUES (%s,%s,%s,%s,%s,'lifecycle-v1',%s,%s,'pending','article',%s,%s,%s,%s,%s,%s,'normalizing',1,%s)
+        RETURNING *
+        """, (uuid4(), article["provider_slug"], article["vehicle_id"], article["source_vehicle_ref"],
+              article["source_article_ref"], article["provider_slug"], f"article:{canonical_article_id}:{generation}",
+              canonical_article_id, generation, NORMALIZATION_VERSION, next_profile,
+              expected_source_revision_id, key, Jsonb(checkpoint))).fetchone()
 
 
 def _mark_delivery_ambiguous(cur, job):
@@ -878,9 +919,20 @@ _CORRECTION_JOB_BINDING_SQL = f"""(
     AND jsonb_typeof(j.checkpoint->'source_bound_rewrite'->'model_call_budget')='number'
 )"""
 
-_EXPLICIT_CORRECTION_SQL = f"""(
-    j.rewrite_profile_version IS DISTINCT FROM '{SOURCE_BOUND_CORRECTION_PROFILE}'
-    OR (%s::boolean AND {_CORRECTION_JOB_BINDING_SQL})
+_PUBLISHED_JOB_BINDING_SQL = f"""(
+    j.job_kind='article' AND j.rewrite_profile_version='{PUBLISHED_REWRITE_PROFILE}'
+    AND j.max_attempts=1 AND j.source_revision_id IS NOT NULL AND j.transformation_key IS NOT NULL
+    AND NOT (j.checkpoint ? 'new_article_rollout' OR j.checkpoint ? '{STAGED_MEDIA_REFRESH}')
+    AND j.checkpoint @> '{{"source_bound_rewrite":{{"version":1}}}}'::jsonb
+    AND j.checkpoint->'source_bound_rewrite'->>'source_revision_id'=j.source_revision_id::text
+    AND j.checkpoint->'source_bound_rewrite'->>'prior_job_id' IS NOT NULL
+    AND j.checkpoint->'source_bound_rewrite'->>'prior_canonical_revision_id' IS NOT NULL
+)"""
+
+_EXPLICIT_OPERATOR_SQL = f"""(
+    (j.rewrite_profile_version IS DISTINCT FROM '{SOURCE_BOUND_CORRECTION_PROFILE}'
+     AND j.rewrite_profile_version IS DISTINCT FROM '{PUBLISHED_REWRITE_PROFILE}')
+    OR (%s::boolean AND ({_CORRECTION_JOB_BINDING_SQL} OR {_PUBLISHED_JOB_BINDING_SQL}))
 )"""
 
 _SOURCE_BOUND_EXACT_JOB_SQL = f"""COALESCE((
@@ -889,14 +941,21 @@ _SOURCE_BOUND_EXACT_JOB_SQL = f"""COALESCE((
     AND j.checkpoint->'source_bound_rewrite'->>'source_revision_id'=j.source_revision_id::text
     AND ((j.rewrite_profile_version='{SOURCE_BOUND_REWRITE_PROFILE}'
           AND j.checkpoint @> '{{"source_bound_rewrite":{{"version":1}}}}'::jsonb)
-         OR {_CORRECTION_JOB_BINDING_SQL})
+         OR {_CORRECTION_JOB_BINDING_SQL} OR {_PUBLISHED_JOB_BINDING_SQL})
 ), false)"""
 
-_SOURCE_BOUND_CURRENT_OWNER_SQL = """a.canonical_article_id=j.canonical_article_id
-    AND a.current_job_id=j.source_fetch_job_id AND a.request_generation=j.request_generation
-    AND a.current_source_revision_id=j.source_revision_id
-    AND a.target_rewrite_profile_version=j.rewrite_profile_version
-    AND a.target_normalization_version=j.normalization_version"""
+_TRANSFORM_OWNER_SQL = f"""a.canonical_article_id=j.canonical_article_id
+    AND a.request_generation=j.request_generation AND a.target_normalization_version=j.normalization_version
+    AND ((j.rewrite_profile_version<>'{PUBLISHED_REWRITE_PROFILE}' AND a.current_job_id=j.source_fetch_job_id
+          AND a.target_rewrite_profile_version=j.rewrite_profile_version)
+        OR ({_PUBLISHED_JOB_BINDING_SQL}
+          AND j.checkpoint->'source_bound_rewrite'->>'prior_generation'=(a.request_generation-1)::text
+          AND j.checkpoint->'source_bound_rewrite'->>'prior_job_id'=a.current_job_id::text
+          AND j.checkpoint->'source_bound_rewrite'->>'prior_canonical_revision_id'=a.current_canonical_revision_id::text
+          AND j.checkpoint->'source_bound_rewrite'->>'prior_rewrite_profile'=a.target_rewrite_profile_version))"""
+
+_SOURCE_BOUND_CURRENT_OWNER_SQL = f"""{_TRANSFORM_OWNER_SQL}
+    AND a.current_source_revision_id=j.source_revision_id"""
 
 
 def _source_bound_no_delivery_sql(*, include_expired_prepared=False):
@@ -936,7 +995,7 @@ def _claim_source_bound_predispatch_resume(cur, worker_id, job_id):
         ON {_SOURCE_BOUND_CURRENT_OWNER_SQL}
         WHERE (%s::uuid IS NULL OR j.source_fetch_job_id=%s)
           AND j.status='processing' AND j.lease_expires_at<clock_timestamp()
-          AND {_EXPLICIT_CORRECTION_SQL}
+          AND {_EXPLICIT_OPERATOR_SQL}
           AND {_SOURCE_BOUND_NO_DELIVERY_EXPIRY_SQL}
         ORDER BY j.created_at,j.source_fetch_job_id FOR UPDATE OF j SKIP LOCKED LIMIT 1""",
         (job_id, job_id, job_id is not None)).fetchone()
@@ -995,7 +1054,7 @@ def _claim_automatic_resume(cur, worker_id, job_id=None):
     job = cur.execute(f"""SELECT j.* FROM source_fetch_jobs j
         JOIN canonical_article_revisions r ON r.transformation_key=j.transformation_key
         WHERE j.job_kind='article' AND NOT (j.checkpoint ? 'bankone_exact_recovery') AND j.rewrite_profile_version=ANY(%s) AND (%s::uuid IS NULL OR j.source_fetch_job_id=%s)
-          AND {_EXPLICIT_CORRECTION_SQL}
+          AND {_EXPLICIT_OPERATOR_SQL}
           AND (EXISTS (SELECT 1 FROM canonical_article_rewrite_attempts a WHERE a.canonical_article_revision_id=r.canonical_article_revision_id AND a.status='succeeded')
             OR r.model_metadata->>'transformation_method'='source-preserving-zero-slot-v1'
             OR (j.rewrite_profile_version='{SOURCE_BOUND_CORRECTION_PROFILE}'
@@ -1013,11 +1072,7 @@ def _claim_automatic_resume(cur, worker_id, job_id=None):
     article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s FOR UPDATE", (job["canonical_article_id"],)).fetchone()
     candidate = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s FOR UPDATE", (job["transformation_key"],)).fetchone()
     try:
-        if (article is None or article["current_job_id"] != job["source_fetch_job_id"]
-            or article["request_generation"] != job["request_generation"]
-            or not transform_source_matches(article, job)
-            or article["target_rewrite_profile_version"] != job["rewrite_profile_version"]
-            or article["target_normalization_version"] != job["normalization_version"]):
+        if not transform_owner_matches(article, job):
             raise ValueError("automatic publication owner changed")
         automatic_candidate_validation(cur,job,candidate)
     except ValueError:
@@ -1052,31 +1107,26 @@ def park_automatic_for_model(repo, lease):
 def _claim_model_configuration_resume(cur, worker_id, job_id):
     """Configuration waits dispatched nothing and consume no additional attempt."""
     job = cur.execute(f"""SELECT j.* FROM source_fetch_jobs j JOIN canonical_articles a
-        ON a.canonical_article_id=j.canonical_article_id
+        ON {_TRANSFORM_OWNER_SQL}
         WHERE j.job_kind='article' AND NOT (j.checkpoint ? 'bankone_exact_recovery') AND j.rewrite_profile_version=ANY(%s)
           AND (%s::uuid IS NULL OR j.source_fetch_job_id=%s)
           AND NOT (j.checkpoint ? 'new_article_rollout')
-          AND {_EXPLICIT_CORRECTION_SQL}
+          AND {_EXPLICIT_OPERATOR_SQL}
           AND j.status IN ('failed','dead_letter') AND j.error_code='MODEL_NOT_CONFIGURED'
           AND j.source_revision_id IS NOT NULL AND j.checkpoint ? 'normalized_document' AND j.checkpoint ? 'normalized_hash'
-          AND a.current_job_id=j.source_fetch_job_id AND a.request_generation=j.request_generation
           AND (a.current_source_revision_id=j.source_revision_id OR (
             j.checkpoint ? '{STAGED_MEDIA_REFRESH}'
             AND j.checkpoint->'{STAGED_MEDIA_REFRESH}'->>'source_revision_id'=j.source_revision_id::text
             AND j.checkpoint->'{STAGED_MEDIA_REFRESH}'->>'prior_source_revision_id'=a.current_source_revision_id::text
             AND j.checkpoint->'{STAGED_MEDIA_REFRESH}'->>'prior_canonical_revision_id'=a.current_canonical_revision_id::text
           ))
-          AND a.target_rewrite_profile_version=j.rewrite_profile_version AND a.target_normalization_version=j.normalization_version
           AND {_MODEL_CONFIGURATION_NO_ATTEMPT_SQL}
         ORDER BY j.created_at,j.source_fetch_job_id FOR UPDATE OF j SKIP LOCKED LIMIT 1""",
         (list(AUTOMATIC_REWRITE_PROFILES), job_id, job_id, job_id is not None)).fetchone()
     if job is None:
         return None
     article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s FOR UPDATE", (job["canonical_article_id"],)).fetchone()
-    if (article["current_job_id"] != job["source_fetch_job_id"] or article["request_generation"] != job["request_generation"]
-        or not transform_source_matches(article, job)
-        or article["target_rewrite_profile_version"] != job["rewrite_profile_version"]
-        or article["target_normalization_version"] != job["normalization_version"]):
+    if not transform_owner_matches(article, job):
         return None
     row = cur.execute("""UPDATE source_fetch_jobs SET status='processing',phase='rewriting',lease_token=lease_token+1,
         lease_owner=%s,lease_expires_at=clock_timestamp()+interval '90 seconds',heartbeat_at=clock_timestamp(),
@@ -1251,7 +1301,7 @@ def _finalize_exhausted_source_jobs(cur, job_id):
           AND NOT (checkpoint @> '{{"source_only_reprojection":true}}'::jsonb)
           AND NOT (rewrite_profile_version='full-prose-review-v1' AND checkpoint ? 'content_review')
           AND status='processing' AND retry_count>=max_attempts AND lease_expires_at<clock_timestamp()
-          AND {_EXPLICIT_CORRECTION_SQL}
+          AND {_EXPLICIT_OPERATOR_SQL}
           AND NOT ({_SOURCE_BOUND_NO_DELIVERY_EXPIRY_SQL}
               AND EXISTS (SELECT 1 FROM canonical_articles a WHERE {_SOURCE_BOUND_CURRENT_OWNER_SQL}))
         FOR UPDATE OF j SKIP LOCKED)
@@ -1288,7 +1338,7 @@ def claim_source_job(repo, *, worker_id, model_ready=True, job_id=None):
         AND (%s::uuid IS NULL OR source_fetch_job_id=%s)
         AND NOT (rewrite_profile_version=ANY(%s) AND COALESCE(error_code,'')='MODEL_NOT_CONFIGURED')
         AND (%s::uuid IS NOT NULL OR NOT (j.checkpoint ? 'new_article_rollout'))
-        AND {_EXPLICIT_CORRECTION_SQL}
+        AND {_EXPLICIT_OPERATOR_SQL}
         AND NOT (checkpoint @> '{{"source_only_reprojection":true}}'::jsonb)
         AND NOT (rewrite_profile_version='full-prose-review-v1' AND checkpoint ? 'content_review') AND retry_count<max_attempts AND
         ((status IN ('pending','failed') AND COALESCE(next_attempt_at,'-infinity'::timestamptz)<=clock_timestamp()) OR (status='processing' AND lease_expires_at<clock_timestamp()))

@@ -96,6 +96,8 @@ def main(argv=None, *, repo=None, object_store=None):
     parser.add_argument("--reason", required=True)
     parser.add_argument("--apply", action="store_true")
     drafting = parser.add_mutually_exclusive_group()
+    drafting.add_argument("--replace-published-from", type=UUID, metavar="PUBLISHED_JOB_ID",
+                          help="preview or stage a new draft for an article below the wording minimum")
     drafting.add_argument("--source-bound-from", type=UUID, metavar="PRIOR_JOB_ID",
                           help="schedule one new draft from the selected article's retained source")
     drafting.add_argument("--correct-from", type=UUID, metavar="FAILED_V2_JOB_ID",
@@ -115,7 +117,7 @@ def main(argv=None, *, repo=None, object_store=None):
     drafting.add_argument("--repair-retained-conditional-note-from", type=UUID, metavar="PUBLISHED_V3_JOB_ID",
                           help="reword a supported retained observation and preserve its exact warning")
     parser.add_argument("--expected-published-revision-id", type=UUID,
-                        help="bind archived-reply replay to the exact served canonical revision")
+                        help="bind the operation to the exact served canonical revision")
     parser.add_argument("--expected-published-hash", metavar="SHA256")
     parser.add_argument("--expected-repaired-hash", metavar="SHA256")
     parser.add_argument("--expected-descriptor-snapshot-id", type=UUID,
@@ -133,8 +135,10 @@ def main(argv=None, *, repo=None, object_store=None):
     repair = args.repair_retained_procedure_from or note_repair
     correction_job = args.correct_from or args.correct_first_draft_from
     retained_job = (args.source_bound_from or correction_job or args.recover_first_draft_from or args.recover_from
-                    or args.recover_staged_media_from or repair)
-    if retained_job is not None and (len(targets) != 1 or not args.apply):
+                    or args.recover_staged_media_from or repair or args.replace_published_from)
+    if args.replace_published_from and len(targets) != 1:
+        parser.error("--replace-published-from requires one selected article")
+    if retained_job and not args.replace_published_from and (len(targets) != 1 or not args.apply):
         parser.error("retained-source drafting requires one selected article and --apply")
     if args.correct_from is not None and (
         args.model_call_budget is None or not 1 <= args.model_call_budget <= MAX_CORRECTION_CALLS
@@ -153,8 +157,8 @@ def main(argv=None, *, repo=None, object_store=None):
             parser.error("first-draft publication requires --first-draft-recovery-method and --expected-first-draft-recovery-hash")
     elif args.first_draft_recovery_method or args.expected_first_draft_recovery_hash:
         parser.error("first-draft recovery options require --recover-first-draft-from")
-    if bool(args.recover_staged_media_from or repair) != bool(args.expected_published_revision_id):
-        parser.error("archived-reply publication requires --expected-published-revision-id")
+    if bool(args.recover_staged_media_from or repair or args.replace_published_from) != bool(args.expected_published_revision_id):
+        parser.error("publication changes require --expected-published-revision-id")
     if repair and not (args.expected_published_hash and args.expected_repaired_hash):
         parser.error("retained publication repairs require both document hashes")
     if not repair and (args.expected_published_hash or args.expected_repaired_hash):
@@ -171,7 +175,18 @@ def main(argv=None, *, repo=None, object_store=None):
             actor=args.actor, reason=args.reason,
         )
         article_id = UUID(target["canonical_article_id"])
-        if note_repair is not None:
+        if args.replace_published_from:
+            from autodata_ingestion.published_rewrite import schedule_published_rewrite
+
+            job = schedule_published_rewrite(
+                repo, article_id, expected_published_revision_id=args.expected_published_revision_id,
+                apply=args.apply, **arguments,
+            )
+            if job is None:
+                results = [{**target, "action": "would_replace"}]
+            else:
+                results = [{**target, "job_id": str(job.job_id), "action": "scheduled" if job.created else "joined_existing"}]
+        elif note_repair is not None:
             operator = (repair_retained_note_labels if args.repair_retained_note_labels_from is not None
                         else repair_retained_conditional_note)
             revision = operator(

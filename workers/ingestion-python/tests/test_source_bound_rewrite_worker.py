@@ -21,10 +21,10 @@ class FixtureDraft:
     _model = "fixture-mercury"
     passages = {
         "ordinary": ("Remove the pump.", "Take off the pump."),
-        "drain-subject": ("Drain the fixture reservoir.", "Let the fixture reservoir drain."),
+        "drain-subject": ("Drain the reservoir.", "Let the reservoir drain."),
         "rotation-removal": (
-            "Rotate the retaining sleeve clockwise and remove the guide plate.",
-            "Turn the retaining sleeve in a clockwise direction and take the guide plate off.",
+            "Rotate the sleeve clockwise and remove the plate.",
+            "Turn the sleeve in a clockwise direction and take the plate off.",
         ),
     }
 

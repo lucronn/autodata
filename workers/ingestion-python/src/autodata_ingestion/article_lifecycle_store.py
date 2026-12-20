@@ -8,14 +8,15 @@ from uuid import UUID, uuid4
 from .article_document import has_ordered_list_numbering, has_structured_list_items
 from .workshop_tool_evidence import index_tool_evidence
 from .procedure_rewrite import rewrite_provider
+from .openai_terra import OPENAI_MODEL
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
-    SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
+    PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
     digest_json, transformation_key,
 )
 from .source_job_persistence import (
     REQUIRE_POSITIONED_SVG_REFRESH, STAGED_MEDIA_REFRESH, LeaseLost, lock_live_lease,
-    staged_media_refresh_binding, transform_source_matches,
+    staged_media_refresh_binding, transform_owner_matches, transform_source_matches,
 )
 
 from psycopg.errors import DataError
@@ -635,12 +636,9 @@ def load_source_revision(repo, source_revision_id):
 def _lock_transform(cur, lease):
     job = lock_live_lease(cur, lease)
     article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s FOR UPDATE", (job["canonical_article_id"],)).fetchone()
-    if (article is None or article["current_job_id"] != lease.job_id
-        or article["request_generation"] != job["request_generation"]
-        or not transform_source_matches(article, job)
-        or article["target_normalization_version"] != job["normalization_version"]
-        or article["target_rewrite_profile_version"] != job["rewrite_profile_version"]
-        or job["rewrite_profile_version"] != lease.rewrite_profile_version):
+    if (job["source_fetch_job_id"] != lease.job_id
+        or job["rewrite_profile_version"] != lease.rewrite_profile_version
+        or not transform_owner_matches(article, job)):
         raise LeaseLost("transformation generation/source changed")
     return job, article
 
@@ -708,6 +706,9 @@ def _require_staged_media_refresh_rights(cur, job, article):
 
 
 def _require_source_bound_rewrite_rights(cur, job, article):
+    if job["rewrite_profile_version"] == PUBLISHED_REWRITE_PROFILE:
+        from .published_rewrite import require_published_rewrite_rights
+        return require_published_rewrite_rights(cur, job, article)
     observation_id = job["checkpoint"].get("rollout_model_observation_id")
     if observation_id is not None:
         from .source_job_persistence import source_bound_rewrite_source_allowed
@@ -803,6 +804,8 @@ def prepare_rewrite_attempt(repo, lease, document, *, context, model):
     from .procedure_rewrite import build_rewrite_prompt
     if lease.rewrite_profile_version == SOURCE_BOUND_CORRECTION_PROFILE:
         raise ValueError("SOURCE_BOUND_CORRECTION_DISPATCH_REQUIRED")
+    if lease.rewrite_profile_version == PUBLISHED_REWRITE_PROFILE and model != OPENAI_MODEL:
+        raise ValueError("PUBLISHED_REWRITE_MODEL_INVALID")
     prompt=build_rewrite_prompt(document,context=context,profile_version=lease.rewrite_profile_version)
     if len(prompt.encode())>200*1024: raise ValueError("REWRITE_INPUT_LIMIT")
     with repo.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -1471,12 +1474,15 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
     """Rebuild automatic source, prompt and output from immutable saved evidence."""
     from .article_lifecycle_types import digest_json
     from .procedure_rewrite_auto import _auto_prompt_version, require_current_publication_checks, validate_auto
+    from .procedure_rewrite import rewrite_prompt_context
     from .procedure_normalize import normalize_procedure_article
     if candidate is None:
         raise ValueError("automatic candidate binding missing")
     profile = job["rewrite_profile_version"]
     if profile not in AUTOMATIC_REWRITE_PROFILES or candidate["rewrite_profile_version"] != profile:
         raise ValueError("automatic candidate profile binding mismatch")
+    if profile == PUBLISHED_REWRITE_PROFILE and candidate["model_metadata"].get("model") != OPENAI_MODEL:
+        raise ValueError("PUBLISHED_REWRITE_MODEL_INVALID")
     from .retained_banktwo_notice_reply import (
         BANKONE_DEFINITION_METHOD, BANKONE_LIST_BOUNDARY_METHOD, BANKTWO_LIST_START_METHOD, BANKTWO_NOTICE_METHOD,
     )
@@ -1565,8 +1571,9 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
         or not _matches_rewrite_model(attempt, candidate["model_metadata"])
         or candidate["model_metadata"].get("profile_version") != profile):
         raise ValueError("automatic saved evidence binding mismatch")
+    prompt_context = rewrite_prompt_context(profile, job["checkpoint"], context["vehicle"])
     prompt_version = _auto_prompt_version(
-        source, context=context["vehicle"], prompt_hash=attempt["prompt_hash"], profile_version=profile,
+        source, context=prompt_context, prompt_hash=attempt["prompt_hash"], profile_version=profile,
     )
     if prompt_version is None:
         raise ValueError("automatic saved prompt binding mismatch")
@@ -1950,7 +1957,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
         if published: return published["canonical_article_revision_id"]
         raise LeaseLost("completed publication no longer current")
     job,article=_lock_transform(cur,lease)
-    _require_source_bound_rewrite_rights(cur, job, article)
+    prior_publication = _require_source_bound_rewrite_rights(cur, job, article)
     row=cur.execute("SELECT * FROM canonical_article_revisions WHERE canonical_article_revision_id=%s FOR UPDATE",(revision_id,)).fetchone()
     if row is None: raise ValueError("missing candidate")
     projection=project_ordered_document(row["canonical_document"])
@@ -2057,10 +2064,14 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
 
     quality = require_workshop_revision(row["normalized_source_document"], row["canonical_document"], revision_id)
     cur.execute("UPDATE canonical_article_revisions SET status='published',published_at=clock_timestamp() WHERE canonical_article_revision_id=%s",(revision_id,))
+    if profile == PUBLISHED_REWRITE_PROFILE:
+        from .published_rewrite import transfer_published_links
+        transfer_published_links(cur, prior_publication, row)
     if hooks is not None:hooks("inside_publication")
     cur.execute("""UPDATE canonical_articles SET current_source_revision_id=%s,
-        current_canonical_revision_id=%s,updated_at=clock_timestamp() WHERE canonical_article_id=%s""",
-        (job["source_revision_id"], revision_id, lease.canonical_article_id))
+        current_canonical_revision_id=%s,current_job_id=%s,target_rewrite_profile_version=%s,
+        updated_at=clock_timestamp() WHERE canonical_article_id=%s""",
+        (job["source_revision_id"], revision_id, lease.job_id, profile, lease.canonical_article_id))
     cur.execute("""UPDATE source_fetch_jobs SET status='completed',phase='completed',retryable=false,
         checkpoint=checkpoint||%s,error_code=NULL,next_attempt_at=NULL,lease_owner=NULL,
         lease_expires_at=NULL,heartbeat_at=NULL,updated_at=clock_timestamp() WHERE source_fetch_job_id=%s""",

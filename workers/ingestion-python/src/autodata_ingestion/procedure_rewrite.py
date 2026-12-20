@@ -246,7 +246,7 @@ __all__ = [
 # are editable; the rest of the document is an immutable comparison baseline.
 from hashlib import sha256
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, SOURCE_BOUND_REWRITE_PROFILE, RewriteResult, ValidationResult, digest_json,
+    AUTOMATIC_REWRITE_PROFILES, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, RewriteResult, ValidationResult, digest_json,
 )
 
 _PROFILE = "technical-prose-v1"
@@ -371,6 +371,16 @@ def validate_article_rewrite(source, candidate, *, profile_version):
     return ValidationResult(not errors, tuple(sorted(set(errors))), report)
 
 
+def rewrite_prompt_context(profile, checkpoint, vehicle):
+    """Replay the same protected titles on dispatch and saved-draft validation."""
+    if profile != PUBLISHED_REWRITE_PROFILE:
+        return vehicle
+    marker = checkpoint.get("source_bound_rewrite")
+    if not isinstance(marker, dict) or not isinstance(marker.get("link_labels"), dict):
+        raise ValueError("PUBLISHED_REWRITE_LINK_INVALID")
+    return {"link_labels": marker["link_labels"]}
+
+
 def build_rewrite_prompt(document, *, context, profile_version):
     if profile_version in AUTOMATIC_REWRITE_PROFILES:
         from .procedure_rewrite_auto import build_auto_prompt
@@ -423,7 +433,7 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
         try:
             candidate = render_full(source, raw, **render_options)
         except ValueError as error:
-            if profile_version == SOURCE_BOUND_REWRITE_PROFILE:
+            if profile_version in (SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
                 from .procedure_rewrite_auto import failed_rewrite_passages
                 if passages := failed_rewrite_passages(source, raw, prompt_version=render_options.get("prompt_version")):
                     metadata["passage_errors"] = passages
