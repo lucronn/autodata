@@ -25,7 +25,9 @@ def _check_exact(image):
     assert 1 <= len(root) <= diagram_trace._MAX_COLORS
     for path in root:
         assert path.tag == "{http://www.w3.org/2000/svg}path"
-        assert set(path.attrib) == {"fill", "fill-rule", "d"}
+        if "fill-opacity" in path.attrib:
+            assert re.fullmatch(r"0\.\d{8}", path.get("fill-opacity"))
+        assert set(path.attrib) - {"fill-opacity"} == {"fill", "fill-rule", "d"}
         assert re.fullmatch("#[a-f0-9]{6}", path.get("fill"))
         assert path.get("fill-rule") == "evenodd"
         assert re.fullmatch(r"(M\d+ \d+H\d+(V\d+H\d+)+Z)+", path.get("d"))
@@ -157,7 +159,7 @@ def test_multicolor_contours_share_the_exact_edge_and_byte_budgets(monkeypatch, 
     assert trace_diagram(image) is None
 
 
-def test_binary_alpha_keeps_transparent_holes_clear():
+def test_fractional_alpha_must_preserve_the_straight_color_channels():
     image = Image.new("RGBA", (96, 48))
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, 95, 47), outline="blue")
@@ -165,6 +167,15 @@ def test_binary_alpha_keeps_transparent_holes_clear():
     _check_exact(image)
     image.putpixel((44, 17), (1, 2, 3, 128))
     assert trace_diagram(image) is None
+
+
+@pytest.mark.parametrize("background", ["white", (255, 255, 255, 204)])
+def test_translucent_ink_uses_its_own_pixels_even_without_clear_holes(background):
+    image = Image.new("RGBA", (96, 48), background)
+    ImageDraw.Draw(image).line((2, 16, 94, 16), fill=(0, 0, 255, 73))
+    svg = _check_exact(image)
+    assert b'fill-opacity=' in svg
+    assert _trace_matches(image, svg)
 
 
 def test_invisible_colors_do_not_split_the_background_or_consume_run_budget(monkeypatch):
@@ -180,16 +191,63 @@ def test_invisible_colors_do_not_split_the_background_or_consume_run_budget(monk
     monkeypatch.setattr(diagram_trace, "_MAX_RUNS", 10)
     assert trace_diagram(noisy) == expected
     assert noisy.getpixel((1, 0)) == (1, 32, 0, 0)
-    noisy.putpixel((10, 1), (0, 0, 255, 128))
+    noisy.putpixel((10, 1), (0, 0, 254, 128))
     assert trace_diagram(noisy) is None
 
 
 def test_exact_trace_palette_limit_matches_the_api_path_budget():
-    image = Image.new("RGB", (64, 64), "white")
-    for i in range(1023):
-        image.putpixel((i % 64, i // 64), (i // 256, i % 256, 0))
-    assert _check_exact(image).count(b"<path ") == 1024
-    image.putpixel((63, 15), (3, 255, 0))
+    image = Image.new("RGB", (128, 96), "white")
+    for i in range(8191):
+        image.putpixel((i % 128, i // 128), (i // 256, i % 256, 0))
+    assert _check_exact(image).count(b"<path ") == 8192
+    # Same palette and geometry, but the dominant background drops below 25%.
+    assert trace_diagram(image.crop((0, 0, 128, 80))) is None
+    image.putpixel((127, 63), (31, 255, 0))
+    assert trace_diagram(image) is None
+
+
+@pytest.mark.parametrize("transparent", [False, True])
+def test_antialiased_harness_preserves_labels_pins_and_wires(transparent):
+    colors = ("#2032ef", "#9d322c", "#ac6707", "#216752", "#47126a", "#8a5c1a", "#0798ca", "#ef2034",
+              "#071b20", "#132a3f", "#c91c56", "#9de161", "#b01bf1", "#235d90", "#ff0e6a", "#5f042c")
+    if transparent:
+        colors = ("blue", "red", "black")
+    image = Image.new("RGBA" if transparent else "RGB", (640, 40 * len(colors) + 12), 0 if transparent else "white")
+    draw = ImageDraw.Draw(image)
+    for x in (6, 521):
+        draw.rectangle((x, 5, x + 112, image.height - 6), outline="black", width=2)
+    for pin, color in enumerate(colors, 1):
+        y = pin * 40 - 14
+        draw.text((16, y), f"A-{pin:02}", font_size=24, anchor="lm", fill=color)
+        draw.text((624, y), f"B-{pin:02}", font_size=24, anchor="rm", fill=color)
+        for x in (96, 543):
+            draw.ellipse((x - 8, y - 8, x + 8, y + 8), outline=color, width=2)
+        draw.line((104, y, 535, y), fill=color, width=2)
+
+    output = BytesIO()
+    image.save(output, format="PNG")
+    diagram = render_diagram(output.getvalue())
+    assert diagram and diagram.kind == "trace"
+    assert diagram.svg == _check_exact(image)
+    if transparent:
+        assert b"fill-opacity=" in diagram.svg
+    else:
+        assert diagram.svg.count(b"<path ") > 1024
+        assert b"fill-opacity=" not in diagram.svg
+    image.putpixel((314, 26), (0, 0, 0, 0) if transparent else (255, 255, 255))
+    assert not _trace_matches(image, diagram.svg)
+
+
+def test_trace_proof_preserves_all_alpha_levels_and_rejects_low_opacity_color_changes():
+    image = Image.new("RGBA", (256, 4))
+    for alpha in range(1, 256):
+        image.putpixel((alpha, 1), (255, 0, 0, alpha))
+    svg = _check_exact(image)
+    assert svg.count(b"fill-opacity=") == 254
+    assert _trace_matches(image, svg)
+    assert not _trace_matches(image, svg.replace(b"0.00392157", b"0.00784314"))
+    image.putpixel((1, 1), (254, 0, 0, 1))
+    assert not _trace_matches(image, svg)
     assert trace_diagram(image) is None
 
 

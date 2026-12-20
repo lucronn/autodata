@@ -63,12 +63,15 @@ def _trace_matches(image, svg):
     from defusedxml.ElementTree import fromstring
     from PIL import Image
 
+    from .diagram_trace import _clear_hidden_rgb
+
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, *image.size)
     context = cairo.Context(surface)
     context.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
     for path in fromstring(svg):
         color = bytes.fromhex(path.attrib["fill"][1:])
-        context.set_source_rgb(*(value / 255 for value in color))
+        opacity = float(path.get("fill-opacity", "1"))
+        context.set_source_rgba(*(value / 255 for value in color), opacity)
         for contour in path.attrib["d"].rstrip("Z").split("Z"):
             start, *segments = contour[1:].split("H")
             x, y = map(int, start.split())
@@ -83,11 +86,13 @@ def _trace_matches(image, svg):
             context.close_path()
         context.fill()
     surface.flush()
-    mode = "BGRA" if sys.byteorder == "little" else "ARGB"
-    rendered = Image.frombytes("RGBA", image.size, bytes(surface.get_data()), "raw", mode)
-    # Normalize invisible RGB in transparent entries.
-    expected = image.convert("RGBA").convert("RGBa").convert("RGBA")
-    return _same_pixels(rendered, expected)
+    mode = "BGRa" if sys.byteorder == "little" else "aRGB"
+    rendered = Image.frombytes("RGBa", image.size, bytes(surface.get_data()), "raw", mode)
+    # Compare straight RGBA, so even a one-channel change at low opacity
+    # cannot disappear when the source is rounded to premultiplied bytes.
+    expected = image.convert("RGBA")
+    _clear_hidden_rgb(expected)
+    return _same_pixels(rendered.convert("RGBA"), expected)
 
 
 def _same_ink(image, proof):

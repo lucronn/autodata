@@ -54,9 +54,30 @@ func TestCatalogDiagramTracePaletteLimit(t *testing.T) {
 	d := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16}
 	const root = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16" viewBox="0 0 24 16">`
 	const path = `<path fill="#112233" fill-rule="evenodd" d="M0 0H24V16H0Z"/>`
-	atLimit := root + strings.Repeat(path, 1024)
+	atLimit := root + strings.Repeat(path, 8192)
 	if !validCatalogDiagram([]byte(atLimit+"</svg>"), d) || validCatalogDiagram([]byte(atLimit+path+"</svg>"), d) {
-		t.Fatal("trace validator must accept up to 1024 color paths")
+		t.Fatal("trace validator must accept up to 8192 color paths")
+	}
+}
+
+func TestCatalogDiagramTraceOpacity(t *testing.T) {
+	d := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16}
+	accepts := func(attr string) bool {
+		svg := strings.Replace(testTraceSVG, "<path ", "<path "+attr+" ", 1)
+		return validCatalogDiagram([]byte(svg), d)
+	}
+	for _, opacity := range []string{"0.00392157", "0.50196078", "0.99607843"} {
+		if !accepts(`fill-opacity="` + opacity + `"`) {
+			t.Errorf("rejected trace opacity %q", opacity)
+		}
+	}
+	for _, attr := range []string{
+		`fill-opacity="0.00000000"`, `fill-opacity="1.00000000"`, `fill-opacity="0.50000000"`,
+		`fill-opacity="0.50196078" onload="x"`, `opacity="0.50196078"`, `fill-opacity="url(#a)"`,
+	} {
+		if accepts(attr) {
+			t.Errorf("accepted unsupported trace attribute %q", attr)
+		}
 	}
 }
 
