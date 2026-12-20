@@ -131,6 +131,22 @@ def test_standalone_authored_note_is_retained_without_exempting_prose(profile, m
     assert result.document["blocks"][1]["text"] == marker
     assert result.document["blocks"][2]["text"] == "Check the cover for damage."
 
+    saved = json.loads(prompt)["prompt_version"]
+    auto.require_current_publication_checks(source, result.document, saved_prompt_version=saved)
+    # Spelling out an existing boundary triggers the supplemental spatial
+    # check. The exact label must survive, and the direction must still match.
+    scoped = document(marker, "Inspect the inside of the cover for damage.")
+    assert json.loads(auto.build_auto_prompt(scoped, context={}, profile_version=profile))["prompt_version"] == saved
+    tampered = deepcopy(result.document)
+    tampered["blocks"][2]["text"] = "Check the inner surface of the cover for damage."
+    auto.require_current_publication_checks(scoped, tampered, saved_prompt_version=saved)
+    tampered["blocks"][2]["text"] = "Check the outer surface of the cover for damage."
+    with pytest.raises(ValueError, match="REWRITE_DIRECTION_MUTATION"):
+        auto.require_current_publication_checks(scoped, tampered, saved_prompt_version=saved)
+    tampered["blocks"][1]["text"] = "Remove the cover."
+    with pytest.raises(ValueError, match="REWRITE_NOTE_LABEL_MUTATION"):
+        auto.require_current_publication_checks(scoped, tampered, saved_prompt_version=saved)
+
     payload["replacements"][0].update(action="rewrite", text=f"{marker} Remove the cover.", reason="")
     result = rewrite.rewrite_ordered_document(source, client=Draft(payload), context={}, profile_version=profile)
     assert result.error_code == "REWRITE_NOTE_LABEL_MUTATION"

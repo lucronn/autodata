@@ -98,6 +98,8 @@ def main(argv=None, *, repo=None, object_store=None):
     drafting = parser.add_mutually_exclusive_group()
     drafting.add_argument("--replace-published-from", type=UUID, metavar="PUBLISHED_JOB_ID",
                           help="preview or stage a new draft for an article below the wording minimum")
+    drafting.add_argument("--correct-published-from", type=UUID, metavar="REJECTED_REPLACEMENT_JOB_ID",
+                          help="correct overlapping or invalid passages from a rejected replacement draft")
     drafting.add_argument("--rewrite-held-from", type=UUID, metavar="PRIOR_JOB_ID",
                           help="preview or stage a fresh Terra draft for a held unpublished article")
     drafting.add_argument("--source-bound-from", type=UUID, metavar="PRIOR_JOB_ID",
@@ -136,7 +138,8 @@ def main(argv=None, *, repo=None, object_store=None):
     note_repair = args.repair_retained_note_labels_from or args.repair_retained_conditional_note_from
     repair = args.repair_retained_procedure_from or note_repair
     correction_job = args.correct_from or args.correct_first_draft_from
-    preview_job = args.replace_published_from or args.rewrite_held_from
+    publication_job = args.replace_published_from or args.correct_published_from
+    preview_job = publication_job or args.rewrite_held_from
     retained_job = (args.source_bound_from or correction_job or args.recover_first_draft_from or args.recover_from
                     or args.recover_staged_media_from or repair or preview_job)
     if preview_job and len(targets) != 1:
@@ -160,7 +163,7 @@ def main(argv=None, *, repo=None, object_store=None):
             parser.error("first-draft publication requires --first-draft-recovery-method and --expected-first-draft-recovery-hash")
     elif args.first_draft_recovery_method or args.expected_first_draft_recovery_hash:
         parser.error("first-draft recovery options require --recover-first-draft-from")
-    if bool(args.recover_staged_media_from or repair or args.replace_published_from) != bool(args.expected_published_revision_id):
+    if bool(args.recover_staged_media_from or repair or publication_job) != bool(args.expected_published_revision_id):
         parser.error("publication changes require --expected-published-revision-id")
     if repair and not (args.expected_published_hash and args.expected_repaired_hash):
         parser.error("retained publication repairs require both document hashes")
@@ -189,17 +192,21 @@ def main(argv=None, *, repo=None, object_store=None):
                 try:
                     job = schedule_published_rewrite(
                         repo, article_id, expected_published_revision_id=args.expected_published_revision_id,
-                        apply=args.apply, **arguments,
+                        apply=args.apply, correct=bool(args.correct_published_from), **arguments,
                     )
                 except ValueError as error:
                     if str(error) not in {
                         "PUBLISHED_REWRITE_FIXED_WORDING", "PUBLISHED_REWRITE_SOURCE_CHANGED", "REWRITE_INPUT_LIMIT",
+                        "PUBLISHED_CORRECTION_UNAVAILABLE", "PUBLISHED_CORRECTION_NO_TARGETS",
                     }:
                         raise
                     print(json.dumps({"status": "blocked", "code": str(error)}), file=sys.stderr)
                     return 1
             if job is None:
-                results = [{**target, "action": "would_rewrite" if args.rewrite_held_from else "would_replace"}]
+                action = "would_rewrite" if args.rewrite_held_from else "would_replace"
+                if args.correct_published_from:
+                    action = "would_correct"
+                results = [{**target, "action": action}]
             else:
                 results = [{**target, "job_id": str(job.job_id), "action": "scheduled" if job.created else "joined_existing"}]
         elif note_repair is not None:

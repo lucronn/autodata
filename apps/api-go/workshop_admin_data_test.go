@@ -192,7 +192,13 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
                     jsonb_build_object('source_bound_rewrite',
                         '{"version":1,"source_revision_id":"20","prior_generation":2,"prior_job_id":"10",
                           "prior_canonical_revision_id":"30","prior_rewrite_profile":"original",
-                          "source_observation_id":"observation"}'::jsonb || $5::jsonb)
+                          "source_observation_id":"observation"}'::jsonb
+                        || CASE WHEN $9::boolean THEN jsonb_build_object(
+                            'correction_job_id', '9', 'correction_evidence_hash', repeat('a',64),
+                            'draft_format', 'published-passages-v2',
+                            'publication_patch', '{"targets":["/blocks/0/text"]}'::jsonb
+                        ) ELSE '{}'::jsonb END
+                        || $5::jsonb)
                     || $6::jsonb)
             ) fixture(source_fetch_job_id,status,request_generation,source_revision_id,rewrite_profile_version,
                       canonical_vehicle_id,provider_slug,checkpoint)
@@ -204,25 +210,26 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
         JOIN (SELECT *, ` + adminAttentionSQL + ` AS attention FROM jobs) staged ON staged.id=11
         WHERE published.id=10`
 	const v4 = "full-prose-auto-v4"
+	const v7 = "full-prose-auto-v7"
 	type scenario struct {
 		status                                   string
 		generation, source                       int
 		profile, marker, checkpoint, disposition string
 		attention                                bool
 	}
-	check := func(tc scenario, vehicle int, provider string) {
+	check := func(tc scenario, vehicle int, provider string, withCorrection bool) {
 		t.Helper()
 		var published, staged string
 		var articleID int
 		var compare, attention bool
 		err := pool.QueryRow(context.Background(), query, tc.status, tc.generation, tc.source, tc.profile,
-			tc.marker, tc.checkpoint, vehicle, provider).Scan(&published, &articleID, &staged, &compare, &attention)
+			tc.marker, tc.checkpoint, vehicle, provider, withCorrection).Scan(&published, &articleID, &staged, &compare, &attention)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if published != "current" || articleID != 1 || staged != tc.disposition || compare != (tc.disposition != "history") || attention != tc.attention {
-			t.Errorf("%+v vehicle=%d provider=%s: published=%s article=%d staged=%s compare=%t attention=%t",
-				tc, vehicle, provider, published, articleID, staged, compare, attention)
+			t.Errorf("%+v vehicle=%d provider=%s correction=%t: published=%s article=%d staged=%s compare=%t attention=%t",
+				tc, vehicle, provider, withCorrection, published, articleID, staged, compare, attention)
 		}
 	}
 	for _, tc := range []scenario{
@@ -246,11 +253,37 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
 		{"failed", 3, 20, v4, "{}", `{"new_article_rollout":{}}`, "history", false},
 		{"failed", 3, 20, v4, "{}", `{"source_bound_rewrite":null}`, "history", false},
 	} {
-		check(tc, 1, "bankone")
+		check(tc, 1, "bankone", false)
+		if tc.profile == v4 {
+			// Both staged profiles must match the same live publication and generation.
+			tc.profile = v7
+			check(tc, 1, "bankone", true)
+		}
 	}
-	mismatch := scenario{"failed", 3, 20, v4, "{}", "{}", "history", false}
-	check(mismatch, 2, "bankone")
-	check(mismatch, 1, "banktwo")
+	for _, profile := range []string{v4, v7} {
+		mismatch := scenario{"failed", 3, 20, profile, "{}", "{}", "history", false}
+		check(mismatch, 2, "bankone", profile == v7)
+		check(mismatch, 1, "banktwo", profile == v7)
+	}
+
+	// A correction needs its own evidence. A held-draft profile cannot take
+	// ownership of a published article by supplying those fields.
+	invalid := scenario{"needs_review", 3, 20, v7, "{}", "{}", "history", false}
+	check(invalid, 1, "bankone", false)
+	for _, marker := range []string{
+		`{"correction_job_id":null}`,
+		`{"correction_evidence_hash":null}`,
+		`{"correction_evidence_hash":"a1b2"}`,
+		`{"correction_evidence_hash":"` + strings.Repeat("g", 64) + `"}`,
+		`{"publication_patch":null}`,
+		`{"publication_patch":{}}`,
+		`{"publication_patch":{"targets":"/blocks/0/text"}}`,
+	} {
+		invalid.marker = marker
+		check(invalid, 1, "bankone", true)
+	}
+	invalid.profile, invalid.marker = "full-prose-auto-v6", "{}"
+	check(invalid, 1, "bankone", true)
 }
 
 func TestWorkshopAdminRewriteAlert(t *testing.T) {

@@ -19,7 +19,8 @@ from .article_lifecycle_types import (
     RETAINED_SERVICE_WORDING_REPAIR_PROFILE,
     RETAINED_SHORT_ACTION_REPAIR_PROFILE, RETAINED_SPACED_ROTATION_REPAIR_PROFILE,
     RETAINED_TOOL_LABEL_REPAIR_PROFILE,
-    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
     EnsureResult, JobLease, digest_json, transformation_key,
 )
@@ -36,7 +37,7 @@ class ProfileRefreshRequired(ValueError):
 ACTIVE = ("pending", "processing", "failed")
 ARTICLE_JOB_CHANNEL = "autodata_article_job"
 _OPERATOR_REWRITE_PROFILES = (
-    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, *PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_CORRECTION_PROFILE, RETAINED_NOTE_LABEL_REPAIR_PROFILE, RETAINED_REQUIRED_ACTION_REPAIR_PROFILE,
     RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE, RETAINED_ROTATION_REMOVAL_REPAIR_PROFILE,
     RETAINED_SPACED_ROTATION_REPAIR_PROFILE, RETAINED_PROCEDURE_CONDITION_REPAIR_PROFILE,
@@ -81,7 +82,7 @@ def transform_owner_matches(article, job):
             or article["request_generation"] != job["request_generation"]
             or article["target_normalization_version"] != job["normalization_version"]):
         return False
-    if job["rewrite_profile_version"] != PUBLISHED_REWRITE_PROFILE:
+    if job["rewrite_profile_version"] not in PUBLISHED_REWRITE_PROFILES:
         return (article["current_job_id"] == job["source_fetch_job_id"]
                 and article["target_rewrite_profile_version"] == job["rewrite_profile_version"])
     checkpoint = job["checkpoint"]
@@ -224,7 +225,7 @@ def refresh_article_job(
         reserved = cur.execute("""SELECT rewrite_profile_version FROM source_fetch_jobs
                 WHERE canonical_article_id=%s AND job_kind='article'
                 AND rewrite_profile_version=ANY(%s) AND status=ANY(%s)""",
-                (canonical_article_id, [PUBLISHED_REWRITE_PROFILE, HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE],
+                (canonical_article_id, [*PUBLISHED_REWRITE_PROFILES, HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE],
                  list(ACTIVE))).fetchone()
         if reserved:
             if reserved["rewrite_profile_version"] in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE):
@@ -935,7 +936,14 @@ _CORRECTION_JOB_BINDING_SQL = f"""(
 )"""
 
 _PUBLISHED_JOB_BINDING_SQL = f"""(
-    j.job_kind='article' AND j.rewrite_profile_version='{PUBLISHED_REWRITE_PROFILE}'
+    j.job_kind='article' AND (
+        j.rewrite_profile_version='{PUBLISHED_REWRITE_PROFILE}' OR (
+            j.rewrite_profile_version='{PUBLISHED_CORRECTION_PROFILE}'
+            AND j.checkpoint->'source_bound_rewrite'->>'correction_job_id' IS NOT NULL
+            AND j.checkpoint->'source_bound_rewrite'->>'correction_evidence_hash' ~ '^[a-f0-9]{{64}}$'
+            AND jsonb_typeof(j.checkpoint #> '{{source_bound_rewrite,publication_patch,targets}}')='array'
+        )
+    )
     AND j.max_attempts=1 AND j.source_revision_id IS NOT NULL AND j.transformation_key IS NOT NULL
     AND NOT (j.checkpoint ? 'new_article_rollout' OR j.checkpoint ? '{STAGED_MEDIA_REFRESH}')
     AND j.checkpoint @> '{{"source_bound_rewrite":{{"version":1}}}}'::jsonb
@@ -967,6 +975,7 @@ _HELD_JOB_BINDING_SQL = f"""(
 _EXPLICIT_OPERATOR_SQL = f"""(
     (j.rewrite_profile_version IS DISTINCT FROM '{SOURCE_BOUND_CORRECTION_PROFILE}'
      AND j.rewrite_profile_version IS DISTINCT FROM '{PUBLISHED_REWRITE_PROFILE}'
+     AND j.rewrite_profile_version IS DISTINCT FROM '{PUBLISHED_CORRECTION_PROFILE}'
      AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_REWRITE_PROFILE}'
      AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_PATCH_PROFILE}')
     OR (%s::boolean AND ({_CORRECTION_JOB_BINDING_SQL} OR {_PUBLISHED_JOB_BINDING_SQL} OR {_HELD_JOB_BINDING_SQL}))
@@ -983,7 +992,8 @@ _SOURCE_BOUND_EXACT_JOB_SQL = f"""COALESCE((
 
 _TRANSFORM_OWNER_SQL = f"""a.canonical_article_id=j.canonical_article_id
     AND a.request_generation=j.request_generation AND a.target_normalization_version=j.normalization_version
-    AND ((j.rewrite_profile_version<>'{PUBLISHED_REWRITE_PROFILE}' AND a.current_job_id=j.source_fetch_job_id
+    AND ((j.rewrite_profile_version NOT IN ('{PUBLISHED_REWRITE_PROFILE}','{PUBLISHED_CORRECTION_PROFILE}')
+          AND a.current_job_id=j.source_fetch_job_id
           AND a.target_rewrite_profile_version=j.rewrite_profile_version)
         OR ({_PUBLISHED_JOB_BINDING_SQL}
           AND j.checkpoint->'source_bound_rewrite'->>'prior_generation'=(a.request_generation-1)::text

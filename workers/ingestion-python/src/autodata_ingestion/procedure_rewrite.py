@@ -246,7 +246,8 @@ __all__ = [
 # are editable; the rest of the document is an immutable comparison baseline.
 from hashlib import sha256
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, HELD_PATCH_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
+    AUTOMATIC_REWRITE_PROFILES, HELD_PATCH_PROFILE, PUBLISHED_CORRECTION_PROFILE,
+    PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_REWRITE_PROFILE,
     RewriteResult, ValidationResult, digest_json,
 )
 
@@ -379,12 +380,17 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
         if not isinstance(marker, dict) or not isinstance(marker.get("patch"), dict):
             raise ValueError("HELD_PATCH_INVALID")
         return marker["patch"]
-    if profile != PUBLISHED_REWRITE_PROFILE:
+    if profile not in PUBLISHED_REWRITE_PROFILES:
         return vehicle
     marker = checkpoint.get("source_bound_rewrite")
     if not isinstance(marker, dict) or not isinstance(marker.get("link_labels"), dict):
         raise ValueError("PUBLISHED_REWRITE_LINK_INVALID")
     context = {"link_labels": marker["link_labels"]}
+    scoped = marker.get("draft_format") == PUBLISHED_PASSAGE_FORMAT
+    if (scoped and "publication_patch" not in marker) or (profile == PUBLISHED_CORRECTION_PROFILE and not scoped):
+        raise ValueError("PUBLISHED_REWRITE_STALE")
+    if scoped:
+        context["publication_scope"] = True
     if "publication_patch" in marker:
         if not isinstance(marker["publication_patch"], dict):
             raise ValueError("PUBLISHED_REWRITE_STALE")
@@ -398,8 +404,11 @@ def resolve_rewrite_response(source, response, profile, context):
 
     if profile == HELD_PATCH_PROFILE:
         return resolve_patch(source, response, context)
-    if profile == PUBLISHED_REWRITE_PROFILE and "publication_patch" in context:
-        return resolve_patch(source, response, context["publication_patch"], published_labels=context["link_labels"])
+    if profile in PUBLISHED_REWRITE_PROFILES and "publication_patch" in context:
+        return resolve_patch(
+            source, response, context["publication_patch"], published_labels=context["link_labels"],
+            publication_scope=context.get("publication_scope", False),
+        )
     return response
 
 
@@ -457,7 +466,7 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
             response = resolve_rewrite_response(source, raw, profile_version, context)
             candidate = render_full(source, response, **render_options)
         except ValueError as error:
-            if profile_version in (SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
+            if profile_version in (SOURCE_BOUND_REWRITE_PROFILE, *PUBLISHED_REWRITE_PROFILES):
                 from .procedure_rewrite_auto import failed_rewrite_passages
                 if passages := failed_rewrite_passages(source, response, prompt_version=render_options.get("prompt_version")):
                     metadata["passage_errors"] = passages

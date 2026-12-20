@@ -11,7 +11,7 @@ from .procedure_rewrite import resolve_rewrite_response, rewrite_provider
 from .openai_terra import OPENAI_MODEL
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
-    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE,
+    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_CORRECTION_PROFILE,
     SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
     digest_json, transformation_key,
 )
@@ -710,7 +710,7 @@ def _require_source_bound_rewrite_rights(cur, job, article):
     if job["rewrite_profile_version"] in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE):
         from .held_rewrite import require_held_rewrite_rights
         return require_held_rewrite_rights(cur, job, article)
-    if job["rewrite_profile_version"] == PUBLISHED_REWRITE_PROFILE:
+    if job["rewrite_profile_version"] in PUBLISHED_REWRITE_PROFILES:
         from .published_rewrite import require_published_rewrite_rights
         return require_published_rewrite_rights(cur, job, article)
     observation_id = job["checkpoint"].get("rollout_model_observation_id")
@@ -811,7 +811,7 @@ def prepare_rewrite_attempt(repo, lease, document, *, context, model):
         raise ValueError("SOURCE_BOUND_CORRECTION_DISPATCH_REQUIRED")
     if lease.rewrite_profile_version in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE) and model != OPENAI_MODEL:
         raise ValueError("HELD_REWRITE_MODEL_INVALID")
-    if lease.rewrite_profile_version == PUBLISHED_REWRITE_PROFILE and model != OPENAI_MODEL:
+    if lease.rewrite_profile_version in PUBLISHED_REWRITE_PROFILES and model != OPENAI_MODEL:
         raise ValueError("PUBLISHED_REWRITE_MODEL_INVALID")
     prompt=build_rewrite_prompt(document,context=context,profile_version=lease.rewrite_profile_version)
     if len(prompt.encode())>200*1024: raise ValueError("REWRITE_INPUT_LIMIT")
@@ -1501,7 +1501,7 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
         raise ValueError("automatic candidate profile binding mismatch")
     if profile in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE) and candidate["model_metadata"].get("model") != OPENAI_MODEL:
         raise ValueError("HELD_REWRITE_MODEL_INVALID")
-    if profile == PUBLISHED_REWRITE_PROFILE and candidate["model_metadata"].get("model") != OPENAI_MODEL:
+    if profile in PUBLISHED_REWRITE_PROFILES and candidate["model_metadata"].get("model") != OPENAI_MODEL:
         raise ValueError("PUBLISHED_REWRITE_MODEL_INVALID")
     from .retained_banktwo_notice_reply import (
         BANKONE_DEFINITION_METHOD, BANKONE_LIST_BOUNDARY_METHOD, BANKTWO_LIST_START_METHOD, BANKTWO_NOTICE_METHOD,
@@ -1838,7 +1838,7 @@ def _store_rewrite_result(repo,lease,result, *, structure_binding=None):
             from .procedure_rewrite_auto import _keeps_authored_note_labels, render_auto, validate_auto
             source = job["checkpoint"]["normalized_document"]
             response = recovered.response if recovered is not None else result.raw_response
-            if result.profile_version in (HELD_PATCH_PROFILE, PUBLISHED_REWRITE_PROFILE):
+            if result.profile_version in (HELD_PATCH_PROFILE, *PUBLISHED_REWRITE_PROFILES):
                 from .procedure_rewrite import rewrite_prompt_context
 
                 context = rewrite_prompt_context(result.profile_version, job["checkpoint"], None)
@@ -2084,10 +2084,10 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
 
     quality = require_workshop_revision(
         row["normalized_source_document"], row["canonical_document"], revision_id,
-        retained_labels=prior_publication["link_labels"] if profile == PUBLISHED_REWRITE_PROFILE else None,
+        retained_labels=prior_publication["link_labels"] if profile in PUBLISHED_REWRITE_PROFILES else None,
     )
     cur.execute("UPDATE canonical_article_revisions SET status='published',published_at=clock_timestamp() WHERE canonical_article_revision_id=%s",(revision_id,))
-    if profile == PUBLISHED_REWRITE_PROFILE:
+    if profile in PUBLISHED_REWRITE_PROFILES:
         from .published_rewrite import transfer_published_links
         transfer_published_links(cur, prior_publication, row)
     if hooks is not None:hooks("inside_publication")

@@ -13,7 +13,7 @@ from .source_job_persistence import (claim_source_job, heartbeat_source_job, loc
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILES, ArticleKey, BANKONE_DEFINITION_HEADING_LAYOUT, BANKONE_HTML_FLOW_LAYOUT,
     BANKONE_LIST_BOUNDARY_LAYOUT, BANKTWO_DOTTED_LIST_START_LAYOUT, BANKTWO_LIST_NOTICE_LAYOUT, HTML_DOCUMENT_LINK_LAYOUT,
-    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, HTML_INLINE_ARTICLE_LINK_LAYOUT, PUBLISHED_REWRITE_PROFILE,
+    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, HTML_INLINE_ARTICLE_LINK_LAYOUT, PUBLISHED_REWRITE_PROFILES,
     HTML_FIGURE_CAPTION_LAYOUT, HTML_FLOW_FIGURE_CAPTION_LAYOUT,
     HTML_MULTILINE_FIGURE_CAPTION_LAYOUT, HTML_SECTION_TITLE_LAYOUT, HTML_TABLE_CAPTION_LAYOUT,
     HTML_TABLE_CELL_HEADER_LAYOUT,
@@ -270,7 +270,7 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
             profile = lease.rewrite_profile_version
             automatic = profile in AUTOMATIC_REWRITE_PROFILES
             correction = profile == SOURCE_BOUND_CORRECTION_PROFILE
-            operator_only = correction or profile in (PUBLISHED_REWRITE_PROFILE, HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE)
+            operator_only = correction or profile in (*PUBLISHED_REWRITE_PROFILES, HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE)
             bound = lease.checkpoint.get("source_bound_rewrite")
             if (operator_only or "source_bound_rewrite" in lease.checkpoint) and (
                 (not operator_only and profile != SOURCE_BOUND_REWRITE_PROFILE)
