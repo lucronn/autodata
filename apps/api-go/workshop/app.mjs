@@ -393,7 +393,7 @@ async function operation(work, retry = null) {
     }
   }
 }
-function updateURL({ article = "", replace = false, library = false, previousArticle = "" } = {}) {
+function updateURL({ article = "", replace = false, library = false, previousArticle = "", indexRow = null } = {}) {
   const p = new URLSearchParams();
   if (openDemo) p.set('demo', '1');
   for (const name of names) if ($(name).value) p.set(name, $(name).value);
@@ -413,7 +413,13 @@ function updateURL({ article = "", replace = false, library = false, previousArt
     p.set("order", currentOrder);
   const url = `${location.pathname}${p.size ? `?${p}` : ""}`;
   if (url !== location.pathname + location.search) {
-    const state = previousArticle ? { workshopRelatedFrom: previousArticle } : null;
+    const state = previousArticle || indexRow ? {} : null;
+    if (previousArticle) state.workshopRelatedFrom = previousArticle;
+    if (indexRow) {
+      // A related article may itself link elsewhere. Keep the original index row
+      // separate from the immediate parent used by Previous article.
+      state.workshopIndexRow = { articleID: indexRow.articleID, marker: indexRow.marker, readerURL: url };
+    }
     history[replace ? "replaceState" : "pushState"](state, "", url);
   }
 }
@@ -3527,7 +3533,10 @@ function openArticle(id, indexLink = null, { refreshOnly = false, preferRetained
     if (marker)
       history.replaceState({ ...history.state, workshopArticleIndex: { marker, indexURL, articleID: id } }, "");
   }
-  updateURL({ article: id, previousArticle });
+  let indexRow = previousArticle && readerIndexRow();
+  if (indexOrigin || (previousArticle && !indexRow))
+    indexRow = { articleID: indexOrigin ? id : previousArticle, marker: articleIndexHistorySession?.marker };
+  updateURL({ article: id, previousArticle, indexRow });
   if (indexURL !== location.href) {
     articleIndexOrigin = indexOrigin && { ...indexOrigin, readerURL: location.href };
   }
@@ -4731,6 +4740,16 @@ function restoreArticleReference(id) {
   else link.scrollIntoView({ block: "center", behavior: "instant" });
   return true;
 }
+function readerIndexRow() {
+  const row = globalThis.history?.state?.workshopIndexRow;
+  if (!row || !uuid(row.articleID) || row.readerURL !== location.pathname + location.search) return null;
+  const params = new URLSearchParams(location.search);
+  if (params.get("configuration") !== vehicle?.id || params.get("region") !== vehicle?.region ||
+      (params.get("q") || "") !== $("search").value || (params.get("category") || "") !== articleCategory) return null;
+  if (!openDemo && (!session.state.authenticated ||
+      articleIndexHistorySession && articleIndexHistorySession.csrf !== session.state.csrf)) return null;
+  return row;
+}
 function returnToArticleIndex() {
   const origin = articleIndexOrigin;
   if (origin?.returning) return;
@@ -4742,11 +4761,17 @@ function returnToArticleIndex() {
     return;
   }
   articleIndexOrigin = null;
-  const focusArticle = savedArticlePosition()?.articleID;
-  const previous = globalThis.history?.state?.workshopRelatedFrom;
-  const link = previous && canReturnToRelatedArticle(currentArticle?.id) ? articleIndexLink(previous) : null;
+  const state = globalThis.history?.state;
+  const row = readerIndexRow();
+  const previous = state?.workshopRelatedFrom;
+  const focusArticle = state?.workshopIndexRow ? row?.articleID : savedArticlePosition()?.articleID ||
+    (previous && canReturnToRelatedArticle(currentArticle?.id) ? previous : "");
+  // After a page reload the UUID only identifies a row in a newly authorized
+  // index. Request a specific server page only within the original session.
+  const indexAnchor = row?.marker && row.marker === articleIndexHistorySession?.marker ? focusArticle : "";
+  const link = articleIndexLink(focusArticle);
   updateURL({ replace: true });
-  return fromKnownReader ? restoreRoute() : showReturnedArticleIndex(link, focusArticle);
+  return fromKnownReader ? restoreRoute() : showReturnedArticleIndex(link, focusArticle, indexAnchor);
 }
 function canReuseArticleIndex(origin) {
   return access === "owned" && viewGeneration === origin.generation &&
@@ -4779,7 +4804,7 @@ function restoreHistoryEntry() {
     indexAnchor: sameIndex && origin.paged && uuid(origin.articleID) ? origin.articleID : savedAnchor,
   });
 }
-function showReturnedArticleIndex(indexLink = null, focusArticle = "") {
+function showReturnedArticleIndex(indexLink = null, focusArticle = "", indexAnchor = "") {
   navigation.clear();
   clearReader();
   $("completion-status").textContent = "";
@@ -4787,7 +4812,7 @@ function showReturnedArticleIndex(indexLink = null, focusArticle = "") {
   const refreshIndex = () => operation(
     (g) => loadArticles(g, "", {
       focusOnShow: needsIndex && !focusArticle, focusArticle,
-      indexAnchor: !openDemo && !trimArticleSearch($("search").value) ? focusArticle : "",
+      indexAnchor: !openDemo && !trimArticleSearch($("search").value) ? indexAnchor : "",
       offset: indexPage?.offset ?? null,
     }), refreshIndex,
   );

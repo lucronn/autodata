@@ -5563,6 +5563,86 @@ test('Back to articles from a linked reader refocuses its parent row within the 
   }
 });
 
+test('Back to articles keeps the filtered index row across nested readers, history and reloads', async () => {
+  const root = { id: routeArticle, title: 'Disc pads', category: 'brakes', availability: 'available' };
+  const child = { id: routeOrder, title: 'Wheel', category: 'wheels', availability: 'available' };
+  const other = { ...root, id: '44444444-4444-4444-8444-444444444444', title: 'Disc inspection' };
+  const leaf = '55555555-5555-4555-8555-555555555555';
+  const index = items => ({
+    ...indexResponse('completed', { complete: true, items }),
+    configuration: { id: scope.configuration_id, region: scope.region },
+  });
+  for (const change of ['cached', 'previous', 'reload', 'paged', 'paged reload', 'removed', 'category', 'query', 'vehicle', 'session']) {
+    const fresh = index(change === 'removed' ? [other] : [other, root, child]);
+    const h = articleIndexHarness([index([root, other, child]), fresh], { openDemo: change === 'reload' });
+    const { context, $ } = h;
+    context.names = [];
+    context.location = new URL('https://cars.example/workshop');
+    context.vehicle = fresh.configuration;
+    context.session.state = { authenticated: !context.openDemo, csrf: 'fixture-current' };
+    context.crypto = { randomUUID: () => 'tab-key' };
+    context.history = {
+      state: null,
+      replaceState(state, _, path) {
+        this.state = state;
+        if (path) context.location = new URL(path, context.location);
+      },
+      pushState(state, _, path) { this.replaceState(state, _, path); },
+    };
+    runInNewContext(
+      appSection('function updateURL(', 'function rememberOrderRoute(') +
+      appSection('function openArticle(', 'function recentMediaURLs(') +
+      appSection('function canReturnToRelatedArticle(', 'async function loadArticleView('),
+      context,
+    );
+    const paged = change.startsWith('paged');
+    if (!paged) $('search').value = 'disc';
+    context.articleCategory = 'brakes';
+    context.updateURL();
+    if (paged) await h.load();
+    else await context.loadSavedSearch(h.navigation.next(), 'disc');
+    const row = context.articleIndexLink(root.id);
+    row.events.click({ button: 0, preventDefault() {} });
+    context.currentArticle = root;
+    context.openArticle(child.id, null, { referenceTitle: child.title });
+    context.currentArticle = child;
+    const previous = { url: context.location, state: context.history.state };
+    context.openArticle(leaf, null, { referenceTitle: 'Lifting' });
+    context.currentArticle = { id: leaf };
+    assert.equal(context.history.state.workshopRelatedFrom, child.id, change);
+    assert.equal(JSON.stringify(context.history.state).includes('fixture-current'), false);
+
+    if (change === 'previous') {
+      context.location = previous.url;
+      context.history.state = previous.state;
+      context.currentArticle = child;
+    }
+    if (paged || ['previous', 'reload', 'removed'].includes(change)) {
+      context.clearProtected();
+      context.access = 'owned';
+      if (change.endsWith('reload')) context.articleIndexHistorySession = null;
+    }
+    if (change === 'category') context.articleCategory = '';
+    if (change === 'query') $('search').value = 'disc pads';
+    if (change === 'vehicle') context.vehicle = { ...context.vehicle, region: 'CA' };
+    if (change === 'session') context.session.state.csrf = 'new-session';
+    await $('back').events.click();
+    await new Promise(setImmediate);
+    if (paged || ['cached', 'previous', 'reload'].includes(change)) {
+      assert.equal(context.document.activeElement?.parentElement?.dataset.articleId, root.id, change);
+      if (paged) {
+        const params = new URL(h.requests.at(-1).path, context.location).searchParams;
+        assert.equal(params.get('anchor'), change === 'paged' ? root.id : null, change);
+      } else assert.equal(context.location.searchParams.get('q'), 'disc');
+      assert.equal(context.location.searchParams.get('category'), 'brakes');
+      if (change === 'cached') {
+        assert.equal(context.document.activeElement, row);
+        assert.equal(h.requests.length, 1);
+      }
+    } else assert.equal(context.document.activeElement, $('catalog-title'), change);
+  }
+});
+
 test('Back reuses exact readiness from the first readable source or publication', async t => {
   for (const origin of ['source', 'canonical']) {
     await t.test(origin, async () => {
