@@ -311,10 +311,19 @@ def _store_captured_source(cur, lease, captured):
         cur, lease.canonical_article_id, lease.job_id, job["request_generation"], captured,
         verify_existing=source_only and projection == "source-projection-v3",
     )
-    if source_only or captured.image_only:
+    reference_only = (
+        captured.reference_only and context.key.provider == "banktwo" and not source_only
+        and article["current_canonical_revision_id"] is None
+        and job["rewrite_profile_version"] == AUTOMATIC_REWRITE_PROFILE
+    )
+    if source_only or captured.image_only or reference_only:
         status = "needs_review" if source_only else "completed"
         error_code = "SOURCE_ONLY_REPROJECTION" if source_only else None
         marker = {"image_only_source": True} if captured.image_only else {}
+        if reference_only:
+            marker["reference_only_source"] = True
+            if captured.diagram_index_paths and article["current_source_revision_id"] is None:
+                marker["diagram_index_paths"] = list(captured.diagram_index_paths)
         cur.execute("""UPDATE source_fetch_jobs SET source_revision_id=%s,transformation_key=NULL,
             status=%s,phase='completed',error_code=%s,retryable=false,last_error=NULL,
             next_attempt_at=NULL,lease_owner=NULL,lease_expires_at=NULL,heartbeat_at=NULL,

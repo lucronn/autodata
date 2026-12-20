@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -423,6 +424,72 @@ def dispatch_next(repo, state, *, worker_id, registry, object_store, model_clien
         object_store=object_store, model_client=model_client, hooks=hooks, stop=stop)
 
 
+# Only the capture that just finished under a continuous admission may
+# resolve its small set of supplier-authored diagram references.
+_DIAGRAM_INDEX_ELIGIBLE = """
+    a.canonical_article_id=j.canonical_article_id AND a.current_job_id=j.source_fetch_job_id
+    AND j.source_fetch_job_id=%(job_id)s AND j.provider_slug='banktwo' AND j.job_kind='article'
+    AND j.request_generation=0 AND a.request_generation=0 AND j.status='completed'
+    AND j.source_revision_id=a.current_source_revision_id AND a.current_canonical_revision_id IS NULL
+    AND a.membership_status='active' AND a.takedown_status='active' AND a.vehicle_configuration_id IS NOT NULL
+    AND a.descriptor->>'category'='Diagrams' AND j.checkpoint ? 'new_article_rollout'
+    AND j.checkpoint @> '{"reference_only_source": true}' AND j.checkpoint ? 'diagram_index_paths'
+    AND NOT EXISTS (
+        SELECT 1 FROM banktwo_authored_article_referrals r WHERE r.target_article_id=a.canonical_article_id
+    )
+    AND (NOT (j.checkpoint ? 'paid_source_reserved_at') OR """ + _PAID_SOURCE_SCOPE + """)
+    AND """ + _SOURCE_COOLDOWN.replace("%(now)s", "statement_timestamp()")
+
+
+def _register_diagram_index(repo, job_id, connector, object_store, stop):
+    from psycopg.types.json import Jsonb
+    from .banktwo_authored_article_links import MAX_DIAGRAM_CHILDREN
+    from .banktwo_authored_article_registry import register_banktwo_authored_articles
+    from .source_connector_client import SourceConnectorError
+
+    with repo.connect() as conn:
+        # Spend this admission once, including when a lookup times out.
+        row = conn.execute("""UPDATE source_fetch_jobs j
+            SET checkpoint=j.checkpoint || '{"diagram_registration":{"status":"started"}}'::jsonb,
+                updated_at=clock_timestamp()
+            FROM canonical_articles a WHERE """ + _DIAGRAM_INDEX_ELIGIBLE + """
+            AND NOT (j.checkpoint ? 'diagram_registration')
+            RETURNING j.canonical_article_id, j.source_revision_id, j.checkpoint->'diagram_index_paths' AS paths
+        """, {"job_id": job_id}).fetchone()
+    if not row:
+        return
+    paths = row["paths"]
+    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_DIAGRAM_CHILDREN or len(set(paths)) != len(paths):
+        raise ValueError("BANKTWO_DIAGRAM_INDEX_INVALID")
+
+    deadline = monotonic() + 15
+    registered = 0
+    status = "complete"
+    for path in paths:
+        remaining = deadline - monotonic()
+        if remaining <= 0 or (stop is not None and stop.is_set()):
+            status = "stopped"
+            break
+        try:
+            targets = register_banktwo_authored_articles(
+                repo, row["canonical_article_id"], row["source_revision_id"], path_digests=[path],
+                connector=connector, object_store=object_store, deadline_seconds=remaining, diagram_index=True,
+            )
+            registered += len(targets)
+        except SourceConnectorError as error:
+            status = "rate_limited" if error.code == "RATE_LIMITED" else "lookup_failed"
+            if error.status != 404:
+                break
+        except (OSError, ValueError, DatabaseError):
+            status = "lookup_failed"
+            break
+    with repo.connect() as conn:
+        audit = {"diagram_registration": {"status": status, "registered": registered}}
+        conn.execute("""UPDATE source_fetch_jobs SET checkpoint=checkpoint || %s, updated_at=clock_timestamp()
+            WHERE source_fetch_job_id=%s AND source_revision_id=%s""",
+            (Jsonb(audit), job_id, row["source_revision_id"]))
+
+
 class _CooldownConnector:
     """Remember a provider's 429 even when only an optional resource failed."""
 
@@ -433,9 +500,20 @@ class _CooldownConnector:
         self._job_id = job_id
 
     def read_resource(self, resource_ref, *, timeout):
+        return self._read(self._connector.read_resource, resource_ref, timeout=timeout)
+
+    def resolve_authored_guid_article(self, *args, **kwargs):
+        with self._repo.connect() as conn:
+            allowed = conn.execute("""SELECT 1 FROM source_fetch_jobs j, canonical_articles a WHERE """
+                                   + _DIAGRAM_INDEX_ELIGIBLE, {"job_id": self._job_id}).fetchone()
+        if not allowed:
+            raise ValueError("BANKTWO_DIAGRAM_INDEX_UNAVAILABLE")
+        return self._read(self._connector.resolve_authored_guid_article, *args, **kwargs)
+
+    def _read(self, operation, *args, **kwargs):
         from .source_connector_client import SourceConnectorError
         try:
-            return self._connector.read_resource(resource_ref, timeout=timeout)
+            return operation(*args, **kwargs)
         except SourceConnectorError as error:
             if error.code == "RATE_LIMITED":
                 delay = min(900, max(1, error.retry_after_seconds or 60))
@@ -474,8 +552,15 @@ def _dispatch_reserved_job(repo, state, job_id, *, worker_id, registry, object_s
         return False
     if snapshot['schema'] == 2 and provider in registry:
         registry = {provider: _CooldownConnector(registry[provider], repo, job_id)}
-    return run_article_worker_once(repo, worker_id=worker_id, registry=registry,
+    claimed = run_article_worker_once(repo, worker_id=worker_id, registry=registry,
         object_store=object_store, model_client=model_client, hooks=hooks, job_id=job_id, model_slot=model_slot)
+    if claimed and snapshot["schema"] == 2 and provider == "banktwo" and provider in registry:
+        try:
+            _register_diagram_index(repo, job_id, registry[provider], object_store, stop)
+        except Exception as error:
+            # A failed optional discovery must not retry a completed source or stop the supplier lane.
+            logging.getLogger(__name__).warning("Diagram index registration skipped (%s)", type(error).__name__)
+    return claimed
 
 
 def configured_model():

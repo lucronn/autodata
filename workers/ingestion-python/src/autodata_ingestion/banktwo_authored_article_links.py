@@ -84,6 +84,81 @@ def banktwo_authored_guid_paths(html):
     return list(paths)
 
 
+_RESOURCE_PATH = re.compile(r"/v1/content/carids/([0-9]{1,20})/resource")
+_CATALOG_PATH = re.compile(
+    r"/api/v1/content/carids/([0-9]{1,20})/(?:articles/[0-9]{1,20}|components/(?:[A-Za-z0-9_-]{1,160}/){1,8}[A-Za-z0-9_-]{1,160})"
+)
+_DIAGRAM_FIGURE = re.compile(r"Figure ([1-9][0-9]{0,3}):\s*(\S.*)", re.I)
+_DOCUMENT_ID = re.compile(r"Document ID:\s*[0-9]{1,20}", re.I)
+MAX_DIAGRAM_CHILDREN = 4
+
+
+def _catalog_car_id(locator):
+    """Only catalog roots can expand. A GUID child can never become a root."""
+    parsed = urlsplit(locator)
+    if parsed.fragment:
+        return None
+    wrapper = _RESOURCE_PATH.fullmatch(parsed.path)
+    if wrapper:
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        if set(query) != {"path"} or len(query["path"]) != 1:
+            return None
+        path = query["path"][0]
+    elif not parsed.query:
+        path = parsed.path
+    else:
+        return None
+    match = _CATALOG_PATH.fullmatch(path)
+    if match and (not wrapper or wrapper[1] == match[1]):
+        return match[1]
+    return None
+
+
+def diagram_index_paths(resource, document, descriptor):
+    """Prove a one-to-one map from visible figure paragraphs to same-car GUIDs."""
+    if (descriptor.get("category") != "Diagrams" or resource.media_type != "application/hal+json"
+            or resource.metadata.get("source_provider") != "banktwo" or resource.metadata.get("kind") != "article"):
+        return ()
+    blocks = document["blocks"]
+    if not blocks or any(block["type"] != "paragraph" or block.get("images") for block in blocks):
+        return ()
+    labels = [block["text"] for block in blocks]
+    if _DOCUMENT_ID.fullmatch(labels[0]):
+        labels = labels[1:]
+    if not 1 <= len(labels) <= MAX_DIAGRAM_CHILDREN:
+        return ()
+    try:
+        car_id = _catalog_car_id(resource.source_uri)
+        payload = json.loads(resource.payload)
+        article = payload["_embedded"]["data"]["article"]
+        if (not car_id or str(payload["car"]["id"]) != car_id or not isinstance(article, dict)
+                or article.get("steps") or article.get("blocks")):
+            return ()
+        markup = _BanktwoMarkup(banktwo_article_markup(resource.payload, resource.media_type))
+    except (KeyError, TypeError, ValueError):
+        return ()
+
+    anchors = [node for node in markup.elements if node.tag == "a" and not node.hidden]
+    if len(anchors) != len(labels):
+        return ()
+    numbers = set()
+    paths = []
+    for anchor, text in zip(anchors, labels, strict=True):
+        span = anchor.parent
+        while span.tag in _INLINE_TAGS:
+            span = span.parent
+        match = _DIAGRAM_FIGURE.fullmatch(text)
+        label = markup.label(anchor)
+        if (not match or match[1] in numbers or not anchor.reference
+                or not anchor.reference.startswith(f"/api/v1/content/carids/{car_id}/guid/")
+                or span.tag != "p" or markup.label(span) != text or label not in (text, match[2])
+                or not _exact_label(text, label) or len(label.encode()) > 384):
+            return ()
+        numbers.add(match[1])
+        paths.append(_digest(anchor.reference))
+    return tuple(paths) if len(set(paths)) == len(paths) else ()
+
+
 def preserve_guid_index(resource, document, title):
     """Keep exact labels when the entire bound GUID document is a link index."""
     blocks = document["blocks"]

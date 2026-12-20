@@ -605,6 +605,24 @@ function serviceScheduleBlocks(blocks) {
   return canOmitLegend && expanded ? resolved.filter(block => block !== legend) : resolved;
 }
 
+// A circuit sheet may repeat the same code at several points. Present each
+// distinct key once, retaining the authored order and any differing meanings.
+function diagramKey(blocks) {
+  const [image] = blocks;
+  if (image?.type !== 'image' || image.status !== 'available' || blocks.length < 4) return blocks;
+  const rows = [];
+  const seen = new Set();
+  for (const block of blocks.slice(1)) {
+    if (!plainParagraph(block)) return blocks;
+    const label = /^\(([A-Z0-9_/-]{1,32})\) ([A-Z0-9][a-zA-Z0-9_/-]*(?: [A-Z0-9][a-zA-Z0-9_/-]*){0,5})$/.exec(block.text);
+    if (!label) return blocks;
+    if (!seen.has(block.text)) rows.push([label[1], label[2]]);
+    seen.add(block.text);
+  }
+  return [image, { type: 'table', caption: 'Diagram key', columns: ['Code', 'Description'], rows,
+    [workshopRole]: 'grid' }];
+}
+
 export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
   const document = workshopBlocks(article.document);
@@ -619,7 +637,7 @@ export function articlePresentation(article) {
   const body = String(article.body || '');
   return {
     steps: usable ? steps : [],
-    documentBlocks: article.service_schedule ? serviceScheduleBlocks(documentBlocks) : documentBlocks,
+    documentBlocks: article.service_schedule ? serviceScheduleBlocks(documentBlocks) : diagramKey(documentBlocks),
     body,
     introBlocks: !document.length && usable ? readerBlocks(legacyIntroductionBlocks(body, steps), article.title) : [],
     blocks: document.length || usable ? [] : readerBlocks(legacyArticleBlocks(body), article.title),

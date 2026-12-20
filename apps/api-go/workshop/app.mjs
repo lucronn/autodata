@@ -1885,6 +1885,17 @@ function illustrationLabel(text) {
   return text.replace(/^(?:\d{2}|\d{4}) GMT\d{3}\s+(?=\S)/, "");
 }
 
+function positionDrawing(drawing, layout) {
+  if (!layout) return drawing;
+  const placement = element("div", undefined, "positioned-figure");
+  placement.style.setProperty("--figure-width", `${layout.width}px`);
+  placement.style.setProperty("--figure-ratio", String(layout.width / layout.height));
+  placement.style.aspectRatio = `${layout.width} / ${layout.height}`;
+  placement.append(drawing);
+  appendFigureLabels(placement, layout, true);
+  return placement;
+}
+
 function addImage(parent, image, reference, g, figures = null, useAltCaption = false) {
   const { figure_layout: layout } = reference || {};
   const caption = reference?.caption || image?.caption;
@@ -1970,15 +1981,7 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
       img, url, digest: /^[a-f0-9]{64}$/.test(image.content_sha256) ? image.content_sha256 : null,
     });
     else img.src = url;
-    if (layout) {
-      const placement = element("div", undefined, "positioned-figure");
-      placement.style.setProperty("--figure-width", `${layout.width}px`);
-      placement.style.setProperty("--figure-ratio", String(layout.width / layout.height));
-      placement.style.aspectRatio = `${layout.width} / ${layout.height}`;
-      placement.append(img);
-      appendFigureLabels(placement, layout, true);
-      viewport.append(placement);
-    } else viewport.append(img);
+    viewport.append(positionDrawing(img, layout));
     figure.append(size, viewport);
   } else {
     const missingID = missing ? imageReferenceID(reference) : "";
@@ -2213,7 +2216,7 @@ function articleHeadingOutline(blocks, base) {
   }
   return { base, offset: base - lowest };
 }
-function articleReferenceLink(text, target, g) {
+function articleReferenceLink(text, target, g, figure = "") {
   if (!uuid(target) || (!openDemo && !session.state.authenticated)) return null;
   const selected = scope();
   if (!validScope(selected)) return null;
@@ -2226,15 +2229,23 @@ function articleReferenceLink(text, target, g) {
   const link = element("a", text);
   link.href = url.pathname + url.search;
   link.dataset.articleTarget = target;
-  link.addEventListener("click", (event) => {
-    if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    if (g.current() && sameScope(selected, scope()) &&
-        (openDemo || session.state.authenticated && session.state.csrf === csrf)) {
-      if (currentArticle?.id !== target) rememberArticlePosition(currentArticle?.id, link);
-      openArticle(target, null, { referenceTitle: typeof text === "string" ? text : "" });
-    }
-  });
+  const current = () => g.current() && link.isConnected && sameScope(selected, scope()) &&
+    (openDemo || session.state.authenticated && session.state.csrf === csrf);
+  const navigate = () => {
+    if (!current()) return;
+    if (currentArticle?.id !== target) rememberArticlePosition(currentArticle?.id, link);
+    openArticle(target, null, { referenceTitle: typeof text === "string" ? text : "" });
+  };
+  // Only the protected reader and demo have a read-only article GET.
+  const readOnly = () => openDemo || session.state.mode === "firebase" && csrf;
+  if (figure && readOnly()) {
+    const canPreview = () => current() && readOnly() && !$("reader").hidden &&
+      currentArticle && currentArticle.id !== target;
+    bindReaderLink(link, navigate, modal => {
+      if (canPreview()) void showLinkedFigurePreview(link, target, figure, g, modal, navigate, canPreview);
+      else if (modal) navigate();
+    });
+  } else bindReaderLink(link, navigate);
   return link;
 }
 
@@ -2326,7 +2337,9 @@ function linkFigureReferences(content, g) {
       const link = element("a", target.shortLabel || match[0], "figure-reference");
       link.href = "#" + target.figure.id;
       target.links.push(link);
-      bindFigurePreview(link, target, g);
+      bindReaderLink(link, () => {
+        if (g.current()) jumpToFigure(target.figure);
+      }, modal => showFigurePreview(link, target, g, modal));
       parts.push(node.data.slice(start, match.index), link);
       start = match.index + match[0].length;
     }
@@ -2334,24 +2347,25 @@ function linkFigureReferences(content, g) {
   }
 }
 
-function bindFigurePreview(link, target, g) {
-  const preview = () => {
-    if (activeFigurePreview?.link !== link) showFigurePreview(link, target, g, false);
-  };
-  link.addEventListener("pointerenter", event => {
-    if (event.pointerType === "mouse") preview();
-  });
-  link.addEventListener("focus", () => {
-    if (link.matches(":focus-visible")) preview();
-  });
+function bindReaderLink(link, navigate, showPreview = null) {
+  if (showPreview) {
+    const preview = () => {
+      if (activeFigurePreview?.link !== link) showPreview(false);
+    };
+    link.addEventListener("pointerenter", event => {
+      if (event.pointerType === "mouse") preview();
+    });
+    link.addEventListener("focus", () => {
+      if (link.matches(":focus-visible")) preview();
+    });
+  }
   link.addEventListener("click", event => {
     if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    if (!g.current()) return;
-    const touch = event.pointerType ? event.pointerType === "touch" :
-      event.detail > 0 && matchMedia("(hover: none)").matches;
-    if (touch) showFigurePreview(link, target, g, true);
-    else jumpToFigure(target.figure);
+    const touch = showPreview && (event.pointerType ? event.pointerType === "touch" :
+      event.detail > 0 && matchMedia("(hover: none)").matches);
+    if (touch) showPreview(true);
+    else navigate();
   });
 }
 
@@ -2400,30 +2414,26 @@ function inspectFigure(first, returnTo, g) {
   });
 }
 
-function showFigurePreview(link, { figure, img, caption }, g, modal) {
-  if (!g.current() || !img.isConnected) return;
+function createFigurePreview(link, title, g, modal, navigate, expand = null) {
   activeFigurePreview?.close();
   const box = element(modal ? "dialog" : "div", undefined, "figure-preview");
   const header = element("div", undefined, "figure-preview-header");
-  const title = figureLabel(caption?.textContent) ? caption.textContent : link.textContent;
   header.append(element("span", title));
   const body = element("button", pendingSourceImageText, "figure-preview-body");
   body.type = "button";
-  body.setAttribute("aria-label", "Expand illustration");
-  body.setAttribute("aria-haspopup", "dialog");
+  body.setAttribute("aria-label", expand ? "Expand illustration" : "Open diagram");
+  if (expand) body.setAttribute("aria-haspopup", "dialog");
   if (!modal) body.tabIndex = -1;
-  body.addEventListener("click", () => inspectFigure(figure, link, g));
+  body.addEventListener("click", expand || navigate);
   box.append(header, body);
   const controller = new AbortController();
   const { signal } = controller;
-  const stopWatching = watchVisibleFigure(img);
   const close = () => {
     if (signal.aborted) return;
     controller.abort();
     if (box.open) box.close();
     box.remove();
     activeFigurePreview = null;
-    stopWatching();
   };
   activeFigurePreview = { link, close };
   g.signal.addEventListener("abort", close, { signal });
@@ -2436,9 +2446,9 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
     dismiss.setAttribute("aria-label", "Close preview");
     dismiss.addEventListener("click", close);
     header.append(dismiss);
-    const jump = element("button", "View in article", "figure-preview-jump");
+    const jump = element("button", expand ? "View in article" : "Open diagram", "figure-preview-jump");
     jump.type = "button";
-    jump.addEventListener("click", () => jumpToFigure(figure));
+    jump.addEventListener("click", navigate);
     box.append(jump);
     box.setAttribute("aria-label", title);
     box.addEventListener("click", event => {
@@ -2471,6 +2481,15 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
       if (event.key === "Escape") close();
     }, { signal });
   }
+  return { body, signal };
+}
+
+function showFigurePreview(link, { figure, img, caption }, g, modal) {
+  if (!g.current() || !img.isConnected) return;
+  const title = figureLabel(caption?.textContent) ? caption.textContent : link.textContent;
+  const { body, signal } = createFigurePreview(link, title, g, modal,
+    () => jumpToFigure(figure), () => inspectFigure(figure, link, g));
+  signal.addEventListener("abort", watchVisibleFigure(img), { once: true });
   const draw = () => body.replaceChildren(previewDrawing(img));
   if (img.complete && img.naturalWidth) draw();
   else {
@@ -2479,6 +2498,63 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
       body.textContent = unavailableImageText;
       body.disabled = true;
     }, { signal });
+  }
+}
+
+// An authored diagram link identifies the child article. Only display an
+// image placed by that document, never an arbitrary image from its manifest.
+function linkedDiagram(article, number) {
+  if (!Array.isArray(article?.document?.blocks) || article.source_body_preview || !hasRetainedArticleRevision(article))
+    return null;
+  const images = indexRenderableImages(imageMap(article));
+  const placements = article.document.blocks.filter(block => block?.type === "image");
+  const matches = [];
+  for (const ref of placements) {
+    const image = images.get(imageReferenceID(ref));
+    const labels = [ref.caption, ref.alt, image?.caption, image?.alt]
+      .filter(value => typeof value === "string").map(value => figureLabel(value)).filter(Boolean);
+    if (labels.length ? labels.every(label => label === number) : placements.length === 1)
+      matches.push({ ref, image });
+  }
+  if (matches.length !== 1 || matches[0].ref.status === "unavailable") return null;
+  const { ref, image } = matches[0];
+  const url = localImageURL(image?.url, location.origin, { authMode: session.state.mode });
+  return url ? { url, layout: ref.figure_layout } : null;
+}
+
+async function showLinkedFigurePreview(link, target, number, g, modal, navigate, current) {
+  const { body, signal } = createFigurePreview(link, link.textContent, g, modal, navigate);
+  try {
+    // Skip incidental pointer passes and clicks that navigate right away.
+    if (!modal) await delay(160, signal);
+    if (signal.aborted || !current()) return;
+    const headers = openDemo
+      ? { ...structuredArticleHeaders, Prefer: "workshop-demo-fitment" } : structuredArticleHeaders;
+    const response = await requestArticleJSON(articleRequestPath(target), { headers, signal, timeout: 5000 });
+    if (signal.aborted || !current()) return;
+    const { article, configuration } = response.data;
+    const drawing = response.status === 200 && article?.id === target &&
+      configuration?.id === vehicle.id && configuration.region === vehicle.region && linkedDiagram(article, number);
+    if (!drawing) {
+      body.textContent = unavailableImageText;
+      return;
+    }
+    const img = element("img");
+    img.alt = link.textContent;
+    img.referrerPolicy = "no-referrer";
+    const cancel = () => img.removeAttribute("src");
+    signal.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(cancel, figureLoadTimeout);
+    try {
+      img.src = drawing.url;
+      await img.decode();
+      if (!signal.aborted && current()) body.replaceChildren(positionDrawing(previewDrawing(img), drawing.layout));
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+    }
+  } catch {
+    if (!signal.aborted && current()) body.textContent = unavailableImageText;
   }
 }
 
@@ -2512,15 +2588,24 @@ function measuredText(tag, text) {
 
 function articleLinkText(value, tag, g) {
   const text = readerText(value.text);
-  if (value.type === "link") {
-    const link = articleReferenceLink(text, value.target_article_id, g);
+  const links = Array.isArray(value.article_links) ? value.article_links : [];
+  if (value.type !== "link" && !links.length) return measuredText(tag, text);
+  const number = tag === "p" && figureLabel(text, true);
+  const only = number && links.length === 1 ? links[0] : null;
+  // In some indexes only the description after “Figure 2:” was linked.
+  const label = only?.label;
+  const diagram = typeof label === "string" && label && text.endsWith(label) &&
+    (text === label || /^[.:]$/.test(text.slice(0, -label.length).replace(figureMention, "").trim()));
+  if (value.type === "link" || diagram) {
+    const target = value.type === "link" ? value.target_article_id : only.target_article_id;
+    const link = articleReferenceLink(text, target, g, number);
     if (!link) return element(tag, text);
     const wrapper = element(tag);
+    if (number) wrapper.dataset.layout = "reference";
     wrapper.append(link);
     return wrapper;
   }
-  if (!Array.isArray(value.article_links)) return measuredText(tag, text);
-  const matches = value.article_links.flatMap(reference => {
+  const matches = links.flatMap(reference => {
     const label = reference?.label;
     if (typeof label !== "string" || !label) return [];
     const start = text.indexOf(label);
