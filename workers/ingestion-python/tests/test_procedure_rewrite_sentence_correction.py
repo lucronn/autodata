@@ -115,6 +115,56 @@ def test_terra_repairs_only_overlapping_prose_and_replays_the_best_valid_choice(
     ) == corrected
 
 
+def test_terra_replaces_a_blank_only_with_verified_prose():
+    source = document("Install the shield.", "Remove the cover.", "Tighten the bolts to 25 Nm.")
+    previous = response("", "Take the cover off.", "Tighten the bolts to 25 Nm.")
+    saved = deepcopy(previous)
+    attempts = []
+
+    def complete(prompt):
+        [passage] = json.loads(prompt)["passages"]
+        assert passage["source"] == "Install the shield."
+        reply = {"rewrites": [{"slot": 1, "candidates": options}]}
+        attempts.append({"prompt_hash": sha256(prompt.encode()).hexdigest(), "response": reply,
+                         "response_hash": digest_json(reply)})
+        return reply
+
+    method = TERRA_SENTENCE_CORRECTION_METHOD
+    options = ["Install the shield.", "Remove the shield.", "Fit the shield."]
+    result = correct_sentence_draft(source, previous, complete_json=complete, model_call_budget=1,
+                                    correction_method=method)
+    assert result.document["blocks"][1]["text"] == "Fit the shield."
+    assert result.response["replacements"][1] == previous["replacements"][1]
+    assert result.evidence["prior_response_hash"] == digest_json(saved)
+    assert replay_retained_correction(
+        source, previous, model_call_budget=1, evidence=result.evidence, attempts=attempts, method=method,
+    ) == result
+    options = ["Remove the shield.", "Install the shield.", "Fit the shield to 10 Nm."]
+    rejected = correct_sentence_draft(source, previous, complete_json=complete, model_call_budget=1,
+                                      correction_method=method)
+    assert rejected.document is None and rejected.error_code
+    assert previous == saved
+
+
+@pytest.mark.parametrize("change", [
+    {"path": "/blocks/2/text"}, {"block_id": "p2"}, {"action": "retain"}, {"text": None},
+])
+def test_terra_blank_correction_requires_exact_editable_row(change):
+    previous = response(" ")
+    previous["replacements"][0].update(change)
+    with pytest.raises(ValueError, match="REWRITE_CORRECTION_PRIOR_INVALID"):
+        correct_sentence_draft(document("Install the shield."), previous, complete_json=pytest.fail,
+                               model_call_budget=1, correction_method=TERRA_SENTENCE_CORRECTION_METHOD)
+
+
+def test_protected_or_legacy_blanks_remain_invalid():
+    for method, text in [(SENTENCE_CORRECTION_METHOD, "Install the shield."),
+                         (TERRA_SENTENCE_CORRECTION_METHOD, "Tighten the bolts to 25 Nm.")]:
+        with pytest.raises(ValueError, match="REWRITE_CORRECTION_PRIOR_INVALID"):
+            correct_sentence_draft(document(text), response(""), complete_json=pytest.fail,
+                                   model_call_budget=1, correction_method=method)
+
+
 def test_terra_keeps_figure_target_when_selecting_less_similar_wording():
     source = document("Inspect the seal shown in Figure 7.")
     previous = response("Examine the seal in step 7.")

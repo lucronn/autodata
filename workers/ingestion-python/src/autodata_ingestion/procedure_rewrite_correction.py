@@ -46,7 +46,8 @@ def _introduction(source, previous):
     raise ValueError("REWRITE_CORRECTION_INTRODUCTION_INVALID")
 
 
-def _initial_draft(source, previous, *, preserve_notes=False, retain_standalone_notes=False):
+def _initial_draft(source, previous, *, preserve_notes=False, retain_standalone_notes=False,
+                   allow_blank_rewrites=False):
     if not full._source_valid(source):
         raise ValueError("REWRITE_DOCUMENT_INVALID")
     if (not isinstance(previous, dict) or set(previous) != {"introduction", "replacements"}
@@ -67,8 +68,15 @@ def _initial_draft(source, previous, *, preserve_notes=False, retain_standalone_
         if (not isinstance(row, dict) or set(row) != {"block_id", "path", "action", "text", "reason"}
                 or not all(isinstance(value, str) for value in row.values())
                 or row["block_id"] != slot["block_id"] or row["path"] != slot["path"]
-                or row["action"] not in {"rewrite", "retain"} or not row["text"].strip()):
+                or row["action"] not in {"rewrite", "retain"}):
             raise ValueError("REWRITE_CORRECTION_PRIOR_INVALID")
+        if not row["text"].strip():
+            if (not allow_blank_rewrites or row["action"] != "rewrite"
+                    or slot["required_action"] != "rewrite" or "required_text" in slot):
+                raise ValueError("REWRITE_CORRECTION_PRIOR_INVALID")
+            # A blank has no usable prose. Score the source in its place so other
+            # overlapping passages are still found. It must earn a valid rewrite.
+            row.update(action="retain", text=slot["text"])
         if slot["required_action"] == "retain":
             row.update(action="retain", text=slot["text"], reason="Preserve the protected source passage.")
     draft["introduction"] = _introduction(source, previous["introduction"])

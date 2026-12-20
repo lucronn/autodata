@@ -489,7 +489,12 @@ def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False):
             or not observed["captured_at"] <= attempt["dispatched_at"] <= attempt["completed_at"]):
             raise ValueError(rejected)
         try:
-            _initial_draft(source, response, preserve_notes=_keeps_authored_note_labels(guard_version))
+            terra = attempt["model"] == OPENAI_MODEL and attempt["provider"] == "openai"
+            preserve_notes = _keeps_authored_note_labels(guard_version)
+            _initial_draft(
+                source, response, preserve_notes=preserve_notes, retain_standalone_notes=terra and preserve_notes,
+                allow_blank_rewrites=terra,
+            )
         except ValueError:
             raise ValueError(rejected) from None
         return {**attempt, "guard_version": guard_version, "observation_id": observed["source_observation_id"]}

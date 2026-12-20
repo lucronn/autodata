@@ -434,6 +434,7 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
         raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
     version, slots, draft = _initial_draft(
         source, previous, preserve_notes=preserve_notes,
+        allow_blank_rewrites=correction_method == TERRA_SENTENCE_CORRECTION_METHOD,
         retain_standalone_notes=preserve_notes and correction_method in (
             STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
         ),
@@ -570,6 +571,7 @@ def _recover_sentence_passages(source, previous, baseline, *, preserve_notes, er
 
     version, slots, _ = _initial_draft(
         source, previous, preserve_notes=preserve_notes,
+        allow_blank_rewrites=correction_method == TERRA_SENTENCE_CORRECTION_METHOD,
         retain_standalone_notes=preserve_notes and correction_method in (
             STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
         ),
