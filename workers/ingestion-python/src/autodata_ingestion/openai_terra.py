@@ -189,7 +189,7 @@ class OpenAITerraClient:
             raise ValueError("OpenAI fixture requires AUTODATA_LIFECYCLE_TEST=1")
         return cls(api_key=api_key, transport=transport, timeout_seconds=timeout_seconds)
 
-    def complete_json(self, prompt: str) -> dict[str, Any]:
+    def complete_json(self, prompt: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         if not prompt.strip() or len(prompt.encode()) > 200 * 1024:
             raise ValueError("REWRITE_INPUT_LIMIT")
         payload = {
@@ -213,7 +213,8 @@ class OpenAITerraClient:
         diagnostics: dict[str, Any] = {"max_output_tokens": OPENAI_MAX_TOKENS}
         failure = None
         try:
-            with self._transport(request, timeout=self._timeout_seconds) as response:
+            timeout = self._timeout_seconds if timeout_seconds is None else timeout_seconds
+            with self._transport(request, timeout=timeout) as response:
                 diagnostics["http_status"] = getattr(response, "status", None)
                 raw = response.read(_WIRE_LIMIT + 1)
         except (OSError, HTTPException) as error:

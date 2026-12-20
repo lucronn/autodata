@@ -247,9 +247,9 @@ __all__ = [
 # are editable; the rest of the document is an immutable comparison baseline.
 from hashlib import sha256
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, HELD_EDIT_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
-    PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE,
-    PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_REWRITE_PROFILE,
+    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, HELD_EDIT_PROFILE, HELD_PASSAGE_FORMAT,
+    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE,
+    PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_REWRITE_PROFILE,
     SCOPED_HELD_FORMATS, SCOPED_PUBLISHED_FORMATS, RewriteResult, ValidationResult, digest_json,
 )
 
@@ -464,14 +464,15 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
     from .article_document import validate_ordered_document
     source = deepcopy(document)
     prompt = build_rewrite_prompt(source, context=context, profile_version=profile_version)
-    prompt_hash = sha256(prompt.encode()).hexdigest()
+    prompt_bytes = prompt.encode()
+    prompt_hash = sha256(prompt_bytes).hexdigest()
     model = getattr(client, "_model", OPENAI_MODEL)
     metadata = {"provider":rewrite_provider(model), "model":model,
                 "profile_version": profile_version, "prompt_hash":prompt_hash}
     def result(candidate, changed=(), raw=None, error=None):
         return RewriteResult(candidate, tuple(changed), raw or {}, digest_json(source),
             digest_json(candidate), prompt_hash, metadata, profile_version, error)
-    if len(prompt.encode()) > 200*1024:
+    if len(prompt_bytes) > 200*1024:
         return result(source, error="REWRITE_INPUT_LIMIT")
     if profile_version == "full-prose-review-v1" or profile_version in AUTOMATIC_REWRITE_PROFILES:
         from .procedure_rewrite_full import render_full, validate_full, _source_valid
@@ -487,7 +488,15 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
             return result(source, error="REWRITE_DOCUMENT_INVALID")
         if client is None:
             return result(source, error="MODEL_NOT_CONFIGURED")
-        raw = client.complete_json(prompt)
+        # A long illustrated draft can take longer than a correction round.
+        # It makes a single request, so it can use both rounds' shutdown budget.
+        if (len(prompt_bytes) >= 100 * 1024
+                and profile_version in (AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
+                                        HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE)
+                and isinstance(client, OpenAITerraClient) and client._timeout_seconds == REWRITE_TIMEOUT_SECONDS):
+            raw = client.complete_json(prompt, timeout_seconds=2 * REWRITE_TIMEOUT_SECONDS)
+        else:
+            raw = client.complete_json(prompt)
         if len(json.dumps(raw, ensure_ascii=False).encode()) > 1024*1024:
             return result(source, error="REWRITE_RESPONSE_LIMIT")
         response = raw

@@ -127,6 +127,49 @@ def test_both_article_worker_entrypoints_use_terra(monkeypatch):
         assert transport.call_args.kwargs['timeout'] == 120
 
 
+def test_long_terra_draft_uses_a_single_request_within_the_worker_stop_budget(monkeypatch):
+    from unittest.mock import Mock
+
+    from autodata_ingestion import procedure_rewrite as rewrite
+    from autodata_ingestion.article_lifecycle_types import (
+        AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
+        SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
+    )
+    from autodata_ingestion.openai_terra import OpenAITerraClient, OpenAITransportError
+    from test_procedure_rewrite_full import document
+
+    monkeypatch.setattr(os, "environ", {"OPENAI_API_KEY": "fixture"})
+    model = worker.configured_model()
+    transport = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(model, "_transport", transport)
+    source = document("Inspect the seal for cracks.")
+
+    def request(size, profile=SOURCE_BOUND_REWRITE_PROFILE, client=model):
+        transport.reset_mock()
+        prompt = json.dumps({"prompt_version": "full-prose-auto-prompt-v55", "text": "coupé"}, ensure_ascii=False)
+        prompt += " " * (size - len(prompt.encode()))
+        monkeypatch.setattr(rewrite, "build_rewrite_prompt", lambda *a, **kw: prompt)
+        return rewrite.rewrite_ordered_document(source, client=client, context={}, profile_version=profile)
+
+    for profile in (AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
+        with pytest.raises(OpenAITransportError, match="OPENAI_TIMEOUT"):
+            request(100 * 1024, profile)
+        transport.assert_called_once()
+        assert transport.call_args.kwargs["timeout"] == 240
+    with pytest.raises(OpenAITransportError):
+        request(100 * 1024 - 1)
+    transport.assert_called_once()
+    assert transport.call_args.kwargs["timeout"] == 120
+    with pytest.raises(OpenAITransportError):
+        request(200 * 1024, SOURCE_BOUND_CORRECTION_PROFILE)
+    assert transport.call_args.kwargs["timeout"] == 120
+    with pytest.raises(OpenAITransportError):
+        request(100 * 1024, client=OpenAITerraClient(api_key="fixture", transport=transport))
+    assert transport.call_args.kwargs["timeout"] == 60
+    assert request(200 * 1024 + 1).error_code == "REWRITE_INPUT_LIMIT"
+    transport.assert_not_called()
+
+
 @pytest.mark.parametrize('env', [{}, {'OPENAI_API_KEY': '  '},
     {'INCEPTION_API_KEY': 'fixture', 'INCEPTION_MODEL': 'mercury-3',
      'INCEPTION_MAX_TOKENS': '32768', 'INCEPTION_API_TIMEOUT_SECONDS': '60'}])
