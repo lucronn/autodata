@@ -10,6 +10,7 @@ import pytest
 from autodata_ingestion import article_lifecycle_store as store
 from autodata_ingestion import procedure_rewrite_auto as auto
 from autodata_ingestion import procedure_rewrite_recovery as recovery
+from autodata_ingestion.article_document import project_ordered_document
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, SOURCE_BOUND_CORRECTION_PROFILE, digest_json,
 )
@@ -34,9 +35,11 @@ from autodata_ingestion.source_job_persistence import (
     ensure_article_job, publish_source_bound_first_draft, read_bankone_archive_structure,
     source_bound_correction_prior_attempt,
 )
+from autodata_ingestion.workshop_quality import QualityHold, WORDING_LOW
 from lifecycle_support import fresh_database, runtime, seed_configuration
 from test_source_bound_correction_worker import attempt_rows
 from test_source_bound_rewrite_worker import run_job
+from test_source_revision_reprojection import all_rows
 
 
 COVER = "Remove the upper cover."
@@ -46,7 +49,8 @@ TORQUE = "Tighten the bolts to 18 N·m."
 class EchoedDraft:
     _model = "fixture-auto"
 
-    def __init__(self, variant="exact"):
+    def __init__(self, variant="exact", *, instruction=COVER):
+        self.instruction = instruction
         self.variant = variant
         self.responses = []
 
@@ -54,7 +58,9 @@ class EchoedDraft:
         request = json.loads(prompt)
         assert request["profile_version"] == AUTOMATIC_REWRITE_PROFILE
         slots = request["slots"]
-        assert [(slot["text"], slot["required_action"]) for slot in slots] == [(COVER, "rewrite"), (TORQUE, "retain")]
+        assert [(slot["text"], slot["required_action"]) for slot in slots] == [
+            (self.instruction, "rewrite"), (TORQUE, "retain"),
+        ]
         rows = [{
             "block_id": slot["block_id"], "path": slot["path"], "text": slot["text"],
             "action": slot["required_action"], "reason": "Preserve the exact specification." if slot["text"] == TORQUE else "",
@@ -95,8 +101,10 @@ def queue_article(runtime, *, figure=False, instruction=COVER, procedure_html=No
 
 
 def test_echoed_draft_reuses_one_delivery_and_preserves_retained_media(runtime):
-    job_id = queue_article(runtime, figure=True)
-    model = EchoedDraft()
+    # This short command can be faithfully recast without repeating any trigram.
+    instruction = "Remove the cover."
+    job_id = queue_article(runtime, figure=True, instruction=instruction)
+    model = EchoedDraft(instruction=instruction)
     source_at_dispatch = []
 
     class WorkerStopped(Exception):
@@ -106,7 +114,7 @@ def test_echoed_draft_reuses_one_delivery_and_preserves_retained_media(runtime):
         if phase == "after_model_dispatch":
             source = runtime.read_current()
             assert source["content_origin"] == "source" and source["availability"] == "available"
-            assert COVER in source["body"] and TORQUE in source["body"]
+            assert instruction in source["body"] and TORQUE in source["body"]
             assert source["images"][0]["status"] == "available"
             [sent] = attempt_rows(runtime, job_id)
             assert sent["status"] == "dispatched" and sent["response"] is None
@@ -120,7 +128,7 @@ def test_echoed_draft_reuses_one_delivery_and_preserves_retained_media(runtime):
     [source] = source_at_dispatch
     [archived] = attempt_rows(runtime, job_id)
     [raw] = model.responses
-    assert raw["replacements"][0]["text"] == COVER
+    assert raw["replacements"][0]["text"] == instruction
     assert archived["status"] == "succeeded" and archived["response"] == raw
     assert archived["response_hash"] == digest_json(raw)
     assert runtime.read_current()["content_origin"] == "source"
@@ -134,7 +142,7 @@ def test_echoed_draft_reuses_one_delivery_and_preserves_retained_media(runtime):
     assert current["content_origin"] == "canonical"
     assert current["canonical_revision_id"] == archived["canonical_article_revision_id"]
     assert current["source_revision_id"] == source["source_revision_id"]
-    assert "The upper cover must be removed." in current["body"] and TORQUE in current["body"]
+    assert "The cover must be removed." in current["body"] and TORQUE in current["body"]
     assert [block["start"] for block in current["document"]["blocks"] if block["type"] == "ordered_list"] == [3]
     assert current["images"] == [{**image, "source_order": image["source_order"] + 1} for image in source["images"]]
     assert attempt_rows(runtime, job_id) == [archived]
@@ -155,7 +163,7 @@ def test_echoed_draft_reuses_one_delivery_and_preserves_retained_media(runtime):
     evidence = revision["model_metadata"]["first_draft_recovery"]
     assert evidence["raw_response_hash"] == archived["response_hash"]
     assert evidence["guard_version"] == version
-    assert effective["replacements"][0]["text"] == "The upper cover must be removed."
+    assert effective["replacements"][0]["text"] == "The cover must be removed."
     assert effective["replacements"][1] == raw["replacements"][1]
 
 
@@ -177,8 +185,9 @@ def scope_fixture_article(runtime):
 
 def test_publish_archived_first_draft_is_atomic_and_reuses_the_figure(runtime, monkeypatch):
     scope_fixture_article(runtime)
-    prior_id = queue_article(runtime, figure=True)
-    model = EchoedDraft()
+    instruction = "Remove the cover."
+    prior_id = queue_article(runtime, figure=True, instruction=instruction)
+    model = EchoedDraft(instruction=instruction)
     # Reproduce an older worker that stored the error and the model reply.
     with monkeypatch.context() as old_worker:
         old_worker.setattr(recovery, "recover_first_draft", lambda *_args, **_kwargs: None)
@@ -236,7 +245,7 @@ def test_publish_archived_first_draft_is_atomic_and_reuses_the_figure(runtime, m
     assert current["canonical_revision_id"] == published.published_revision_id == joined.published_revision_id
     assert current["source_revision_id"] == source["source_revision_id"]
     assert current["content_origin"] == "canonical"
-    assert "The upper cover must be removed." in current["body"] and TORQUE in current["body"]
+    assert "The cover must be removed." in current["body"] and TORQUE in current["body"]
     assert [block["start"] for block in current["document"]["blocks"] if block["type"] == "ordered_list"] == [3]
     assert current["images"] == [{**image, "source_order": image["source_order"] + 1} for image in source["images"]]
     assert attempt_rows(runtime, published.job_id) == [] and attempt_rows(runtime, prior_id) == [archived]
@@ -289,7 +298,7 @@ def test_archive_recovers_single_use_labels_without_another_model_dispatch(runti
             return {"introduction": "This article covers the 18 N·m specification.", "replacements": replacements}
 
     with monkeypatch.context() as old_worker:
-        old_worker.setattr(auto, "_encode_automatic_prompt", lambda document, *, context:
+        old_worker.setattr(auto, "build_auto_prompt", lambda document, *, context, profile_version, include_unique_tokens:
             auto._encode_prompt_with_technical_tokens(auto._auto_prompt_payload_v67(document, context=context),
                                                        retain_standalone_notes=True))
         assert run_job(runtime, prior_id, OldDraft(), registry=runtime.registry)
@@ -330,23 +339,54 @@ def test_archive_recovers_single_use_labels_without_another_model_dispatch(runti
     assert effective == candidate.response and guard == auto.SINGLE_USE_PARTS_PROMPT_VERSION
 
 
+def held_first_draft(cur, job_id, current, attempt):
+    """Replay the validated repair while the below-threshold article stays on its source."""
+    assert current["content_origin"] == "source" and current["canonical_revision_id"] is None
+    assert current["processing_state"] == "needs_review" and current["processing_error_code"] == WORDING_LOW
+    job = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (job_id,)).fetchone()
+    revision = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s",
+                           (job["transformation_key"],)).fetchone()
+    assert job["status"] == "needs_review" and not job["retryable"]
+    assert revision["status"] == "validated" and revision["published_at"] is None
+    assert revision["source_revision_id"] == current["source_revision_id"]
+    assert revision["canonical_article_revision_id"] == attempt["canonical_article_revision_id"]
+    quality = job["checkpoint"]["workshop_quality"]
+    assert quality["revision_id"] == str(revision["canonical_article_revision_id"])
+    assert 0 <= 10 * quality["new_phrases"] < 9 * quality["phrases"]
+    assert cur.execute("SELECT 1 FROM publication_events").fetchone() is None
+    assert store.automatic_candidate_validation(cur, job, revision, require_current=True).passed
+    evidence = revision["model_metadata"]["first_draft_recovery"]
+    recovered = store.resolve_first_draft_recovery(
+        cur, job, revision, attempt, prompt_version=evidence["guard_version"],
+    )
+    return job, revision, recovered.response
+
+
+def assert_archived_wording_hold(runtime, source, checked, arguments):
+    """The archive-only publication transaction must roll back on each quality hold."""
+    before = all_rows(runtime.repo)
+    for _ in range(2):
+        with pytest.raises(QualityHold, match=WORDING_LOW) as caught:
+            publish_source_bound_first_draft(runtime.repo, runtime.article_id, object_store=runtime.objects, **arguments)
+        quality = caught.value.report
+        assert 0 <= 10 * quality["new_phrases"] < 9 * quality["phrases"]
+        assert runtime.read_current() == source
+        assert all_rows(runtime.repo) == before
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 0}
+    candidate = project_ordered_document(checked.document)
+    assert [image["content_sha256"] for image in candidate["images"]] == [
+        image["content_sha256"] for image in source["images"]
+    ]
+    return candidate["body"]
+
+
 def assert_automatic_bankone_recovery(runtime, job_id, model, *, method, proof_kinds):
     current = runtime.read_current()
-    assert current["content_origin"] == "canonical"
     assert current["source_revision_id"] == model.original["source_revision_id"]
-    assert [image["content_sha256"] for image in current["images"]] == [
-        image["content_sha256"] for image in model.original["images"]
-    ]
-    binding = store.load_source_revision(runtime.repo, current["source_revision_id"])
+    assert current["images"] == model.original["images"]
+    [attempt] = attempt_rows(runtime, job_id)
     with runtime.repo.connect() as conn, conn.cursor() as cur:
-        article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
-                              (runtime.article_id,)).fetchone()
-        job = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (job_id,)).fetchone()
-        revision, _, _, attempt, effective, _, _ = _publication_evidence(
-            cur, article, binding, fixture_mode=True, lock=False,
-        )
-        assert job["status"] == "completed"
-        assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 1
+        job, revision, effective = held_first_draft(cur, job_id, current, attempt)
         metadata = revision["model_metadata"]
         assert metadata["transformation_method"] == method
         assert metadata["first_draft_recovery"]["raw_response_hash"] == digest_json(model.raw)
@@ -359,6 +399,7 @@ def assert_automatic_bankone_recovery(runtime, job_id, model, *, method, proof_k
             store.automatic_candidate_validation(cur, job, invalid)
     assert attempt_rows(runtime, job_id) == [attempt]
     assert attempt["response"] == model.raw and effective != model.raw
+    return revision["canonical_body"]
 
 
 @pytest.mark.parametrize("automatic", [False, True])
@@ -394,10 +435,10 @@ def test_bankone_archive_requires_verified_body_and_retains_authored_alternative
             patch.setattr(store, "_read_automatic_bankone_structure", lambda *_: None)
         assert run_job(runtime, prior_id, model, registry=runtime.registry)
     if automatic:
-        assert_automatic_bankone_recovery(
+        candidate_body = assert_automatic_bankone_recovery(
             runtime, prior_id, model, method=BANKONE_STRUCTURAL_RECOVERY_METHOD, proof_kinds={"alternatives"},
         )
-        assert "follow the applicable removal option" in runtime.read_current()["body"]
+        assert "follow the applicable removal option" in candidate_body
         return
     source = runtime.read_current()
     assert source["content_origin"] == "source" and source["availability"] == "available"
@@ -428,21 +469,13 @@ def test_bankone_archive_requires_verified_body_and_retains_authored_alternative
     with pytest.raises(ValueError, match="FIRST_DRAFT_ARCHIVE_STRUCTURE_MISMATCH"):
         publish_source_bound_first_draft(runtime.repo, runtime.article_id, object_store=WrongBody(), **arguments)
     assert runtime.read_current() == source
-    published = publish_source_bound_first_draft(runtime.repo, runtime.article_id, object_store=runtime.objects, **arguments)
-    joined = publish_source_bound_first_draft(runtime.repo, runtime.article_id, object_store=runtime.objects, **arguments)
-    assert published.created and not joined.created and published.published_revision_id == joined.published_revision_id
-    current = runtime.read_current()
-    assert current["canonical_revision_id"] == published.published_revision_id
-    assert current["source_revision_id"] == source_id and current["content_origin"] == "canonical"
-    assert "follow the applicable removal option" in current["body"]
-    assert current["images"] == [{**image, "source_order": image["source_order"]+1} for image in source["images"]]
-    assert not attempt_rows(runtime, published.job_id)
-    assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 1}
+    candidate_body = assert_archived_wording_hold(runtime, source, checked, arguments)
+    assert "follow the applicable removal option" in candidate_body
 
 
 @pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize("referenced", [False, True])
-def test_bankone_linked_archive_publishes_from_the_exact_retained_body(runtime, monkeypatch, automatic, referenced):
+def test_bankone_linked_archive_replays_from_the_exact_retained_body(runtime, monkeypatch, automatic, referenced):
     scope_fixture_article(runtime)
     prior_id = queue_article(runtime, figure=True)
     body = (
@@ -529,21 +562,13 @@ def test_bankone_linked_archive_publishes_from_the_exact_retained_body(runtime, 
             runtime.repo, runtime.article_id, object_store=runtime.objects,
             **{**arguments, "recovery_method": BANKONE_STRUCTURAL_RECOVERY_METHOD},
         )
-    published = publish_source_bound_first_draft(runtime.repo, runtime.article_id, object_store=runtime.objects, **arguments)
-    retry = publish_source_bound_first_draft(runtime.repo, runtime.article_id, object_store=runtime.objects, **arguments)
-    assert published.created and not retry.created and retry.published_revision_id == published.published_revision_id
-    projection = runtime.read_current()
-    assert projection["canonical_revision_id"] == published.published_revision_id
-    assert projection["source_revision_id"] == source_id and projection["content_origin"] == "canonical"
+    candidate_body = assert_archived_wording_hold(runtime, current, checked, arguments)
     if referenced:
-        assert "The hinge bracket must be installed. See Hinge Bracket Installation for the procedure." in projection["body"]
-        assert "The fixture reservoir must be filled. See Reservoir Filling Instructions for the procedure." in projection["body"]
+        assert "The hinge bracket must be installed. See Hinge Bracket Installation for the procedure." in candidate_body
+        assert "The fixture reservoir must be filled. See Reservoir Filling Instructions for the procedure." in candidate_body
     else:
         for action in ("Remove", "Install"):
-            assert f"{action} the component identified by (7) as described in Fixture Filter Replacement." in projection["body"]
-    assert projection["images"] == [{**image, "source_order": image["source_order"]+1} for image in current["images"]]
-    assert not attempt_rows(runtime, published.job_id)
-    assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 1}
+            assert f"{action} the component identified by (7) as described in Fixture Filter Replacement." in candidate_body
 
 
 @pytest.mark.parametrize(("variant", "error_code"), (
@@ -570,6 +595,13 @@ def test_echoed_draft_does_not_relax_other_rewrite_guards(runtime, variant, erro
 
 
 @pytest.mark.parametrize(("instruction", "bad_wording", "introduction", "expected", "method"), [
+    (
+        COVER,
+        COVER,
+        "This article describes service information.",
+        "The upper cover must be removed.",
+        FIRST_DRAFT_RECOVERY_METHOD,
+    ),
     (
         "Install the guide plate. For additional information, refer to Section 410-07C .",
         "Put the guide plate in place. See Section 510-07C.",
@@ -657,20 +689,13 @@ def test_worker_replays_recovery_with_its_original_response_and_media(
     model = ChangedReference()
     assert run_job(runtime, job_id, model, registry=runtime.registry)
     current = runtime.read_current()
-    assert current["content_origin"] == "canonical"
-    assert expected in current["body"]
+    assert instruction in current["body"] and TORQUE in current["body"]
     assert current["images"][0]["status"] == "available"
-
     [archived] = attempt_rows(runtime, job_id)
-    binding = store.load_source_revision(runtime.repo, current["source_revision_id"])
     with runtime.repo.connect() as conn, conn.cursor() as cur:
-        article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
-                              (runtime.article_id,)).fetchone()
-        revision, _, _, attempt, effective, _, _ = _publication_evidence(
-            cur, article, binding, fixture_mode=True, lock=False,
-        )
-        assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 1
-    assert attempt == archived and archived["response"] == model.raw
+        _, revision, effective = held_first_draft(cur, job_id, current, archived)
+    assert expected in revision["canonical_body"]
+    assert archived["response"] == model.raw
     assert revision["model_metadata"]["transformation_method"] == method
     evidence = revision["model_metadata"]["first_draft_recovery"]
     assert evidence["raw_response_hash"] == digest_json(model.raw)

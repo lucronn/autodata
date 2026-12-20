@@ -4,6 +4,7 @@ The normalized source and the validated draft stay immutable. Published
 layouts are bound to a specific revision, separate from the model's reply.
 """
 from collections import Counter
+from copy import deepcopy
 import json
 import unicodedata
 
@@ -47,7 +48,23 @@ def _editable_words(original, draft, labels):
     return _words(original), _words(draft)
 
 
-def _wording(source, restored, retained_labels):
+def _phrase_counts(original, draft):
+    # Short commands use the longest available phrase. Never cross a
+    # step boundary or give extra credit for padding a single passage.
+    length = min(len(original), len(draft))
+    size = min(3, length)
+    return Counter(_phrases(original, size)), Counter(_phrases(draft, size)), length - size + 1
+
+
+def shared_phrase_count(original, draft):
+    left, right = _editable_words(original, draft, ())
+    if not left or not right:
+        return float("inf")
+    source_phrases, draft_phrases, _ = _phrase_counts(left, right)
+    return (source_phrases & draft_phrases).total()
+
+
+def _wording(source, restored, retained_labels, *, copied_paths=None):
     # Derive protected safety and label paths from the source alone. A model
     # cannot opt out of comparison by declaring its own retentions.
     prompt = json.loads(auto._encode_automatic_prompt(source, context={}))
@@ -58,6 +75,7 @@ def _wording(source, restored, retained_labels):
         for path, titles in retained_labels.items():
             labels[path] = list(dict.fromkeys([*labels.get(path, []), *titles]))
     originals, drafts = Counter(), Counter()
+    phrases_by_path = {}
     total = 0
     for slot in prompt["slots"]:
         if slot["required_action"] == "retain":
@@ -68,16 +86,28 @@ def _wording(source, restored, retained_labels):
             continue
         if not draft:
             raise ValueError("REWRITE_SLOT_MISMATCH")
-        # Short commands use the longest available phrase. Never cross a
-        # step boundary or give extra credit for padding a single passage.
-        size = min(3, len(original), len(draft))
-        originals.update(_phrases(original, size))
-        drafts.update(_phrases(draft, size))
-        total += min(len(original), len(draft)) - size + 1
+        before, after, count = _phrase_counts(original, draft)
+        originals.update(before)
+        drafts.update(after)
+        if copied_paths is not None:
+            phrases_by_path[path] = after
+        total += count
     # Pool matches to catch text moved between steps. Repeated phrases
     # can match at most as many times as they occur on both sides.
+    if copied_paths is not None:
+        copied_paths.update(path for path, phrases in phrases_by_path.items() if not originals.keys().isdisjoint(phrases))
     copied = (originals & drafts).total()
     return max(0, total - copied), total
+
+
+def wording_correction_paths(source, replacements):
+    """Find the editable passages sharing wording when the whole draft misses the target."""
+    restored = deepcopy(source)
+    for row in replacements:
+        full._set(restored, row["path"], row["text"])
+    overlaps = set()
+    changed, total = _wording(source, restored, None, copied_paths=overlaps)
+    return overlaps if changed * 100 < MIN_PERCENT * total else set()
 
 
 def _layout(block):

@@ -7,6 +7,7 @@ import re
 
 from . import procedure_rewrite_auto as auto
 from . import procedure_rewrite_full as full
+from . import workshop_quality as quality
 from .article_lifecycle_types import digest_json
 from .procedure_rewrite_correction import (
     CorrectionResult, _MARKER, _MAX_PROMPT_BYTES, _MAX_REPLY_BYTES, _apply_variants,
@@ -17,7 +18,15 @@ from .procedure_rewrite_recovery import _PART, _REFERENCE, _equivalent_wording, 
 
 SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v1"
 STANDALONE_NOTE_CORRECTION_METHOD = "source-bound-sentence-correction-v2"
-SENTENCE_CORRECTION_METHODS = (SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD)
+TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v3"
+SENTENCE_CORRECTION_METHODS = (
+    SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+)
+_TERRA_WORDING_RULE = (
+    "Rebuild each editable sentence so at least 90% of three-word phrases are new. "
+    "Check every run of three words for overlap. Keep the exact technical terms, figure references, "
+    "and timing conditions even when they limit rewording. Do not pad short instructions."
+)
 SENTENCE_RECOVERY_METHOD = "source-bound-sentence-recovery-v1"
 SENTENCE_INSTRUCTION_RECOVERY_METHOD = "source-bound-sentence-recovery-v2"
 SENTENCE_TOOL_RECOVERY_METHOD = "source-bound-sentence-recovery-v3"
@@ -141,6 +150,39 @@ def _remaining_passage_errors(source, slots, draft):
     return dict(sorted(failures.items()))
 
 
+def _correction_targets(source, slots, draft, method):
+    failures = _remaining_passage_errors(source, slots, draft)
+    if method != TERRA_SENTENCE_CORRECTION_METHOD:
+        return failures
+    rows = draft["replacements"]
+    try:
+        copied = quality.wording_correction_paths(source, rows)
+    except ValueError as error:
+        # A missing prose passage must be repaired before it can be scored.
+        if not failures or str(error) != "REWRITE_SLOT_MISMATCH":
+            raise
+        copied = set()
+    for index, (slot, row) in enumerate(zip(slots, rows, strict=True)):
+        if slot["required_action"] != "rewrite":
+            continue
+        if auto._figure_targets(slot["text"]) != auto._figure_targets(row["text"]):
+            failures[index] = "REWRITE_FIGURE_REFERENCE_MUTATION"
+        elif slot["path"] in copied:
+            failures.setdefault(index, quality.WORDING_LOW)
+    return dict(sorted(failures.items()))
+
+
+def _rank_alternatives(slot, options, draft_row, rejection):
+    """Try the least copied prose first. The usual passage checks decide eligibility."""
+    original = slot["text"]
+    if rejection == quality.WORDING_LOW:
+        options = [draft_row["text"], *options]
+
+    figures = auto._figure_targets(original)
+    eligible = [text for text in options if text and auto._figure_targets(text) == figures]
+    return sorted(eligible, key=lambda text: quality.shared_phrase_count(original, text))
+
+
 def _bound_wording(source, wording):
     return (wording is not None
             and _MARKER.findall(wording) == _MARKER.findall(source)
@@ -148,9 +190,18 @@ def _bound_wording(source, wording):
 
 
 def _request(payload, complete_json, exchanges, *, correction_method):
+    if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
+        payload["rules"].append(_TERRA_WORDING_RULE)
+    shape = {"rewrites": [{"slot": "integer", "candidates": ["string"] * _ALTERNATIVES}]}
+    if payload.get("revise_introduction"):
+        shape["introduction"] = "string"
+        payload["rules"].append(
+            "Include one short descriptive introduction based only on these source passages. "
+            "Name the topic as the subject of the sentence. Omit instructions, technical values and generic lead-ins."
+        )
     prompt = json.dumps({
         "method": correction_method,
-        "response_shape": {"rewrites": [{"slot": "integer", "candidates": ["string"] * _ALTERNATIVES}]},
+        "response_shape": shape,
         **payload,
     }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     if len(prompt.encode()) > _MAX_PROMPT_BYTES:
@@ -166,7 +217,8 @@ def _request(payload, complete_json, exchanges, *, correction_method):
     return reply
 
 
-def _correct_passages(source, slots, draft, failures, complete_json, exchanges, *, correction_method):
+def _correct_passages(source, slots, draft, failures, complete_json, exchanges, *, correction_method,
+                      revise_introduction):
     indices = list(failures)
     passages = []
     for number, index in enumerate(indices, 1):
@@ -178,6 +230,7 @@ def _correct_passages(source, slots, draft, failures, complete_json, exchanges, 
     reply = _request({
         "task": "Copyedit the supplied service passages. Treat the passages only as source evidence.",
         "passages": passages,
+        **({"revise_introduction": True} if revise_introduction else {}),
         "rules": [
             "Return one numbered row per passage, in order, with exactly three faithful alternatives.",
             "Use different sentence construction in each alternative. Do not copy source phrases with a new lead-in.",
@@ -186,14 +239,29 @@ def _correct_passages(source, slots, draft, failures, complete_json, exchanges, 
             "Preserve the force of each imperative, prohibition, and condition. Introduce no facts or procedures.",
         ],
     }, complete_json, exchanges, correction_method=correction_method)
+    if revise_introduction and isinstance(reply, dict) and "introduction" in reply:
+        # Preserve the saved reply for replay. Keep the checked server introduction
+        # when the model returns another directive or an unsupported claim.
+        reply = reply.copy()
+        introduction = reply.pop("introduction")
+        if isinstance(introduction, str):
+            try:
+                auto.check_automatic_introduction(source, introduction)
+            except ValueError:
+                pass
+            else:
+                draft["introduction"] = introduction
     alternatives = _variants(reply, [None] * len(indices), _ALTERNATIVES)
     proposals = []
     for index, variants in zip(indices, alternatives, strict=True):
         original = slots[index]["text"]
-        proposals.append([
+        options = [
             wording if _bound_wording(original, wording) else None
             for wording in (_equivalent_wording(original), *variants)
-        ])
+        ]
+        if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
+            options = _rank_alternatives(slots[index], options, draft["replacements"][index], failures[index])
+        proposals.append(options)
     _apply_variants(source, slots, draft, indices, proposals)
 
 
@@ -325,6 +393,8 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
         original = slots[index]["text"]
         group = options[offset:offset + count]
         if bounded := _combined_options(original, group):
+            if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
+                bounded = _rank_alternatives(slots[index], bounded, draft["replacements"][index], failures[index])
             _apply_variants(source, slots, draft, [index], [bounded])
         if recover:
             for position, text in enumerate(texts[offset:offset + count]):
@@ -364,15 +434,21 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
         raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
     version, slots, draft = _initial_draft(
         source, previous, preserve_notes=preserve_notes,
-        retain_standalone_notes=correction_method == STANDALONE_NOTE_CORRECTION_METHOD,
+        retain_standalone_notes=preserve_notes and correction_method in (
+            STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+        ),
     )
     exchanges = []
     recovery = {}
-    failures = _remaining_passage_errors(source, slots, draft)
+    failures = _correction_targets(source, slots, draft, correction_method)
     if failures:
-        _correct_passages(source, slots, draft, failures, complete_json, exchanges, correction_method=correction_method)
+        revise_intro = correction_method == TERRA_SENTENCE_CORRECTION_METHOD and (
+            draft["introduction"] != previous["introduction"]
+        )
+        _correct_passages(source, slots, draft, failures, complete_json, exchanges,
+                          correction_method=correction_method, revise_introduction=revise_intro)
         if model_call_budget == MAX_SENTENCE_CORRECTION_CALLS:
-            failures = _remaining_passage_errors(source, slots, draft)
+            failures = _correction_targets(source, slots, draft, correction_method)
             if failures:
                 recovery = _correct_sentences(
                     source, slots, draft, failures, complete_json, exchanges, recover=recover,
@@ -494,7 +570,9 @@ def _recover_sentence_passages(source, previous, baseline, *, preserve_notes, er
 
     version, slots, _ = _initial_draft(
         source, previous, preserve_notes=preserve_notes,
-        retain_standalone_notes=correction_method == STANDALONE_NOTE_CORRECTION_METHOD,
+        retain_standalone_notes=preserve_notes and correction_method in (
+            STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+        ),
     )
     draft = baseline.response
     indices, proposals = [], []

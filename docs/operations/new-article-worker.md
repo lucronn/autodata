@@ -37,6 +37,21 @@ Verify the job and article state after the exact worker exits. Before
 returning a generic dispatcher to an older revision, finish any queued
 or in-flight v2 jobs with the compatible worker.
 
+## Correct a rejected Terra draft
+
+For a retained Terra reply that failed validation, select the same article and
+source revision in `automatic_article_refresh.py`. Use
+`--correct-first-draft-from FAILED_V1_JOB_ID` for an original draft or
+`--correct-from FAILED_V2_JOB_ID --by-sentence` for a source-bound draft.
+Supply `--model-call-budget 1` for one passage pass or `--model-call-budget 2`
+to allow a second pass on unresolved sentences. Apply the selection and run
+`scripts/dev/article_worker.py --job-id NEW_JOB_ID` with the returned ID.
+
+The correction targets validation errors and any repeated phrases that put
+the article below 90%. It can also replace a rejected introduction in the same
+request. Publication replays the saved replies and verifies the complete
+article, including figure references and both quality thresholds.
+
 ## Replace a published article below the wording minimum
 
 Use `scripts/dev/automatic_article_refresh.py` with `--actor`, `--reason` and

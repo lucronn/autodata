@@ -12,7 +12,7 @@ from autodata_ingestion.procedure_rewrite_correction import correction_recovery_
 from autodata_ingestion.procedure_rewrite_sentence_correction import (
     MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
     SENTENCE_RECOVERY_METHOD, SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
-    STANDALONE_NOTE_CORRECTION_METHOD, first_draft_sentence_correction_method,
+    STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
     _instruction_equivalent, _service_procedure_equivalent, _statement_options,
     _tool_installation_equivalent, correct_sentence_draft, recover_numbered_sentence_instructions,
     recover_sentence_correction,
@@ -71,6 +71,64 @@ def test_compact_round_keeps_valid_v2_prose_and_binds_exchanges():
         "model_call_budget": 2, "exchanges": replies.exchanges, "draft_hash": digest_json(result.response),
     }
     assert result.evidence["guard_version"]
+
+
+def test_terra_repairs_only_overlapping_prose_and_replays_the_best_valid_choice():
+    from autodata_ingestion.workshop_quality import WORDING_LOW, require_workshop_revision
+
+    source = document("Inspect the seal for cracks.", "Remove the cover.", "Tighten the bolts to 25 Nm.")
+    previous = response("Check the seal for cracks.", "Take the cover off.", "Tighten the bolts to 25 Nm.",
+                        introduction="Check the seal for cracks.")
+    saved = deepcopy(previous)
+    attempts = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        assert request["method"] == TERRA_SENTENCE_CORRECTION_METHOD
+        assert any("90%" in rule for rule in request["rules"])
+        [passage] = request["passages"]
+        assert passage["source"] == "Inspect the seal for cracks."
+        assert passage["rejection"] == WORDING_LOW
+        assert "introduction" in request["response_shape"]
+        reply = {
+            "introduction": "Seal inspection helps identify cracks.",
+            "rewrites": [{"slot": 1, "candidates": [
+                "Check the seal for cracks.", "Remove the seal.", "Check for cracks in the seal.",
+            ]}],
+        }
+        attempts.append({"prompt_hash": sha256(prompt.encode()).hexdigest(), "response": reply,
+                         "response_hash": digest_json(reply)})
+        return reply
+
+    method = TERRA_SENTENCE_CORRECTION_METHOD
+    corrected = correct_sentence_draft(source, previous, complete_json=complete, model_call_budget=2,
+                                       correction_method=method)
+    assert len(attempts) == 1 and previous == saved
+    assert corrected.error_code is None
+    assert corrected.response["introduction"] == "Seal inspection helps identify cracks."
+    assert corrected.document["blocks"][1]["text"] == "Check for cracks in the seal."
+    assert corrected.response["replacements"][1] == previous["replacements"][1]
+    assert corrected.document["blocks"][3]["text"] == "Tighten the bolts to 25 Nm."
+    require_workshop_revision(source, corrected.document, "fixture")
+    assert replay_retained_correction(
+        source, previous, model_call_budget=2, evidence=corrected.evidence, attempts=attempts, method=method,
+    ) == corrected
+
+
+def test_terra_keeps_figure_target_when_selecting_less_similar_wording():
+    source = document("Inspect the seal shown in Figure 7.")
+    previous = response("Examine the seal in step 7.")
+
+    def complete(prompt):
+        assert json.loads(prompt)["passages"][0]["rejection"] == "REWRITE_FIGURE_REFERENCE_MUTATION"
+        return {"rewrites": [{"slot": 1, "candidates": [
+            "Examine the seal in step 7.", "Check the seal shown in Figure 7.", "Check the seal in Fig. 7.",
+        ]}]}
+
+    result = correct_sentence_draft(source, previous, complete_json=complete, model_call_budget=1,
+                                    correction_method=TERRA_SENTENCE_CORRECTION_METHOD)
+    assert result.error_code is None
+    assert result.document["blocks"][1]["text"] == "Check the seal in Fig. 7."
 
 
 def test_first_draft_correction_preserves_standalone_note_and_replays_its_exchange():

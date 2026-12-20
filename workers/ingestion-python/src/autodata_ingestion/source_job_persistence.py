@@ -5,6 +5,7 @@ import re
 from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from .openai_terra import OPENAI_MODEL
 from .procedure_rewrite import rewrite_provider
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS,
@@ -786,10 +787,10 @@ def _schedule_source_bound_job(
             if by_sentence:
                 from .article_lifecycle_store import _require_source_bound_rewrite_rights
                 from .procedure_rewrite_sentence_correction import (
-                    SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
+                    SENTENCE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+                    first_draft_sentence_correction_method,
                 )
                 _require_source_bound_rewrite_rights(cur, prior, article)
-                binding["correction_method"] = SENTENCE_CORRECTION_METHOD
             if archived_recovery is not None:
                 from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
 
@@ -803,9 +804,14 @@ def _schedule_source_bound_job(
                     raise ValueError("FIRST_DRAFT_ARCHIVE_RECOVERY_MISMATCH")
             else:
                 attempt = source_bound_correction_prior_attempt(cur, prior, first_draft=first_draft)
-                if first_draft and by_sentence and archived_recovery is None:
-                    binding["correction_method"] = first_draft_sentence_correction_method(
+                if by_sentence and archived_recovery is None:
+                    legacy_method = first_draft_sentence_correction_method(
                         prior["checkpoint"]["normalized_document"], attempt["guard_version"],
+                    ) if first_draft else SENTENCE_CORRECTION_METHOD
+                    binding["correction_method"] = (
+                        TERRA_SENTENCE_CORRECTION_METHOD
+                        if attempt["model"] == OPENAI_MODEL and attempt["provider"] == "openai"
+                        else legacy_method
                     )
             binding.update(
                 version=2, prior_attempt_id=str(attempt["rewrite_attempt_id"]),
@@ -832,9 +838,12 @@ def _schedule_source_bound_job(
             prior_binding = current["checkpoint"].get("source_bound_rewrite") if current else None
             expected_binding = {**binding, "prior_generation": generation - 1}
             matches_binding = prior_binding == expected_binding
-            if first_draft and by_sentence and archived_recovery is None:
-                # A correction admitted before this worker release keeps its dispatch and replay method.
-                matches_binding |= prior_binding == {**expected_binding, "correction_method": SENTENCE_CORRECTION_METHOD}
+            if by_sentence and archived_recovery is None:
+                # An existing correction keeps its original dispatch and replay method.
+                matches_binding |= any(
+                    prior_binding == {**expected_binding, "correction_method": method}
+                    for method in {SENTENCE_CORRECTION_METHOD, legacy_method}
+                )
             if (current and current["transformation_key"] == key
                 and current["canonical_article_id"] == canonical_article_id
                 and current["normalization_version"] == NORMALIZATION_VERSION
@@ -1050,7 +1059,7 @@ def _claim_automatic_resume(cur, worker_id, job_id=None):
     """Saved successful auto output consumes publication leases, not model attempts."""
     from .article_lifecycle_store import automatic_candidate_validation
     from .procedure_rewrite_correction import _CORRECTION_METHOD
-    from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD
+    from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHODS
     job = cur.execute(f"""SELECT j.* FROM source_fetch_jobs j
         JOIN canonical_article_revisions r ON r.transformation_key=j.transformation_key
         WHERE j.job_kind='article' AND NOT (j.checkpoint ? 'bankone_exact_recovery') AND j.rewrite_profile_version=ANY(%s) AND (%s::uuid IS NULL OR j.source_fetch_job_id=%s)
@@ -1058,15 +1067,15 @@ def _claim_automatic_resume(cur, worker_id, job_id=None):
           AND (EXISTS (SELECT 1 FROM canonical_article_rewrite_attempts a WHERE a.canonical_article_revision_id=r.canonical_article_revision_id AND a.status='succeeded')
             OR r.model_metadata->>'transformation_method'='source-preserving-zero-slot-v1'
             OR (j.rewrite_profile_version='{SOURCE_BOUND_CORRECTION_PROFILE}'
-                AND r.model_metadata->>'transformation_method' IN
-                    ('{_CORRECTION_METHOD}','{SENTENCE_CORRECTION_METHOD}','{STANDALONE_NOTE_CORRECTION_METHOD}')
+                AND r.model_metadata->>'transformation_method'=ANY(%s)
                 AND r.model_metadata->'correction_evidence'->'exchanges'='[]'::jsonb))
           AND r.status IN ('building','validated') AND j.checkpoint->>'rewrite_error_code' IS NULL
           AND j.checkpoint->>'candidate_revision_id'=r.canonical_article_revision_id::text
           AND ((j.status='pending' AND COALESCE(j.next_attempt_at,'-infinity'::timestamptz)<=clock_timestamp())
             OR (j.status='processing' AND j.lease_expires_at<clock_timestamp()))
         ORDER BY j.created_at,j.source_fetch_job_id FOR UPDATE OF j SKIP LOCKED LIMIT 1""",
-        (list(AUTOMATIC_REWRITE_PROFILES), job_id, job_id, job_id is not None)).fetchone()
+        (list(AUTOMATIC_REWRITE_PROFILES), job_id, job_id, job_id is not None,
+         [_CORRECTION_METHOD, *SENTENCE_CORRECTION_METHODS])).fetchone()
     if job is None:
         return None
     article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s FOR UPDATE", (job["canonical_article_id"],)).fetchone()

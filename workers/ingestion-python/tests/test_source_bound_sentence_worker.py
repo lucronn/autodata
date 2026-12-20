@@ -10,12 +10,14 @@ from autodata_ingestion import article_lifecycle_store as store
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json,
 )
+from autodata_ingestion.openai_terra import OPENAI_MODEL
+from autodata_ingestion.procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHOD
 from autodata_ingestion.published_media_publication import _publication_evidence
 from autodata_ingestion.procedure_rewrite_auto import build_auto_prompt
 from autodata_ingestion.source_job_persistence import schedule_source_bound_correction
 from lifecycle_support import fresh_database, runtime, seed_snapshot
 from test_source_bound_correction_worker import CopiedSource, InvalidIntroduction, attempt_rows, retained_media
-from test_source_bound_rewrite_worker import failed_first_draft, retained_job, run_job
+from test_source_bound_rewrite_worker import FixtureDraft, failed_first_draft, retained_job, run_job
 
 
 SENTENCE_METHOD = "source-bound-sentence-correction-v1"
@@ -23,6 +25,7 @@ SENTENCE_METHOD = "source-bound-sentence-correction-v1"
 
 class SentenceReplies:
     _model = "fixture-sentence-correction"
+    method = SENTENCE_METHOD
 
     def __init__(self, *, defer_install=False):
         self.defer_install = defer_install
@@ -31,7 +34,7 @@ class SentenceReplies:
 
     def complete_json(self, prompt):
         request = json.loads(prompt)
-        assert request["method"] == SENTENCE_METHOD
+        assert request["method"] == self.method
         self.prompts.append(prompt)
         if "passages" in request:
             entries = request["passages"]
@@ -210,13 +213,70 @@ def test_sentence_correction_replays_saved_rounds_without_refetch(runtime, reque
         assert not retried.created and retried.job_id == job.job_id
 
 
-def test_sentence_candidate_without_model_calls_can_resume_after_commit(runtime, retained_job):
+class TerraReplies(SentenceReplies):
+    _model = OPENAI_MODEL
+    method = TERRA_SENTENCE_CORRECTION_METHOD
+
+
+@pytest.mark.parametrize("first_draft", (False, True))
+def test_terra_correction_binds_prior_attempt_and_resumes_publication(runtime, request, monkeypatch, first_draft):
+    if first_draft:
+        monkeypatch.setattr(FixtureDraft, "_model", OPENAI_MODEL)
+        prior_id, source_id = request.getfixturevalue("failed_first_draft")
+    else:
+        _, source_id, prior_id = request.getfixturevalue("retained_job")
+        copied = CopiedSource()
+        copied._model = OPENAI_MODEL
+        assert run_job(runtime, prior_id, copied)
+    [original] = attempt_rows(runtime, prior_id)
+    assert (original["provider"], original["model"], original["status"]) == ("openai", OPENAI_MODEL, "failed")
+    job = schedule(runtime, prior_id, source_id, first_draft=first_draft)
+    binding = source_job(runtime, job.job_id)["checkpoint"]["source_bound_rewrite"]
+    assert binding["correction_method"] == TERRA_SENTENCE_CORRECTION_METHOD
+    assert binding["prior_attempt_id"] == str(original["rewrite_attempt_id"])
+    assert binding["model_call_budget"] == 2
+    assert not schedule(runtime, prior_id, source_id, first_draft=first_draft).created
+
+    model = TerraReplies()
+    with pytest.raises(WorkerStopped):
+        run_job(runtime, job.job_id, model, hooks=stop_after_candidate)
+    archived = attempt_rows(runtime, job.job_id)
+    assert len(archived) == len(model.prompts) == 1
+    assert (archived[0]["provider"], archived[0]["model"]) == ("openai", OPENAI_MODEL)
+    runtime.expire_lease(job.job_id)
+    assert run_job(runtime, job.job_id, None)
+    current = runtime.read_current()
+    assert current["content_origin"] == "canonical" and current["source_revision_id"] == source_id
+    assert "Tighten the bolts to 18 N·m." in current["body"]
+    assert attempt_rows(runtime, prior_id) == [original]
+    assert attempt_rows(runtime, job.job_id) == archived
+
+
+def test_terra_method_rejects_an_older_provider_draft_before_dispatch(runtime, pump_draft):
+    _, prior_id, source = pump_draft
+    job = schedule(runtime, prior_id, source["source_revision_id"])
+    with runtime.repo.connect() as conn:
+        conn.execute("""UPDATE source_fetch_jobs
+            SET checkpoint=jsonb_set(checkpoint,'{source_bound_rewrite,correction_method}',to_jsonb(%s::text))
+            WHERE source_fetch_job_id=%s""", (TERRA_SENTENCE_CORRECTION_METHOD, job.job_id))
+    model = TerraReplies()
+    assert run_job(runtime, job.job_id, model)
+    assert model.prompts == [] and attempt_rows(runtime, job.job_id) == []
+    assert runtime.read_current()["processing_error_code"] == "REWRITE_CORRECTION_EVIDENCE_INVALID"
+
+
+@pytest.mark.parametrize("model_type", (SentenceReplies, TerraReplies))
+def test_sentence_candidate_without_model_calls_can_resume_after_commit(runtime, retained_job, model_type):
     _, source_id, prior_id = retained_job
-    assert run_job(runtime, prior_id, InvalidIntroduction())
+    draft = InvalidIntroduction()
+    if model_type == TerraReplies:
+        draft._model = OPENAI_MODEL
+    assert run_job(runtime, prior_id, draft)
     assert runtime.read_current()["processing_error_code"] == "REWRITE_TECHNICAL_MUTATION"
     job = schedule(runtime, prior_id, source_id, budget=1)
+    assert source_job(runtime, job.job_id)["checkpoint"]["source_bound_rewrite"]["correction_method"] == model_type.method
     runtime.reset_counters()
-    model = SentenceReplies()
+    model = model_type()
     with pytest.raises(WorkerStopped):
         run_job(runtime, job.job_id, model, hooks=stop_after_candidate)
     assert runtime.read_current()["content_origin"] == "source"
