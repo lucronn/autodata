@@ -9,7 +9,8 @@ import (
 
 // An explicit instruction may name a listed procedure without a provider
 // link. Only consider complete titles, never a prefix of ordinary prose.
-var catalogTitleCue = regexp.MustCompile(`(?i)\b(?:refer to|see(?: also)?|consult|as described in)\s+(?:the\s+)?([^.!?\r\n]{3,384})(?:[.!?](?:\s|$)|$)`)
+// A period between digits belongs to the title, as in an engine size of 2.0L.
+var catalogTitleCue = regexp.MustCompile(`(?i)\b(?:refer to|see(?: also)?|consult|as described in)\s+(?:the\s+)?((?:[0-9]\.[0-9]|[^.!?\r\n]){3,384})(?:[.!?](?:\s|$)|$)`)
 
 type catalogTitleResolver func([]string) (map[string]string, []byte)
 

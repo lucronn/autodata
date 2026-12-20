@@ -45,6 +45,37 @@ func TestCatalogTitleMentionsFollowExactSourceLocations(t *testing.T) {
 	}
 }
 
+func TestCatalogTitleMentionsPreserveDecimalEngineSizes(t *testing.T) {
+	const target = "11111111-1111-4111-8111-111111111111"
+	const source = `{"blocks":[
+		{"type":"paragraph","block_id":"a","text":"Refer to Timing Belt Removal (2.0L). Check the cover."},
+		{"type":"paragraph","block_id":"b","text":"See Timing Belt Removal 2.0L. See Idler Adjustment."},
+		{"type":"paragraph","block_id":"c","text":"Consult Timing Belt Removal 2.5L."},
+		{"type":"paragraph","block_id":"d","text":"See Timing Belt Removal 2.0L before proceeding."},
+		{"type":"paragraph","block_id":"e","text":"See Timing Belt Removal.2.0L."}
+	]}`
+	raw := strings.Replace(source, "2.5L", "2.0L", 1)
+	doc := projectCatalogDocument([]byte(raw), catalogArticleLinkProjection{
+		titles: func(names []string) (map[string]string, []byte) {
+			want := []string{
+				"timing belt removal (2.0l)", "timing belt removal 2.0l", "idler adjustment",
+				"timing belt removal 2.0l", "timing belt removal 2.0l before proceeding",
+			}
+			if !slices.Equal(names, want) {
+				t.Fatalf("unexpected title candidates: %v", names)
+			}
+			return map[string]string{"timing belt removal (2.0l)": target, "timing belt removal 2.0l": target}, []byte(source)
+		},
+	})
+	assertRetainedPublicLinks(t, doc, target, 2, 2)
+	for i, label := range []string{"Timing Belt Removal (2.0L)", "Timing Belt Removal 2.0L"} {
+		links := doc.Blocks[i].ArticleLinks
+		if len(links) != 1 || links[0].Label != label {
+			t.Fatalf("incorrect referral for %q: %v", label, links)
+		}
+	}
+}
+
 func TestCatalogTitleMentionsDoNotReplaceAuthoredOrAmbiguousLinks(t *testing.T) {
 	const target = "11111111-1111-4111-8111-111111111111"
 	const source = `{"blocks":[
@@ -90,10 +121,17 @@ func TestCatalogTitleMentionsRespectAuthoredLookupBudget(t *testing.T) {
 func TestPostgresPaidCatalogExactTitleReferrals(t *testing.T) {
 	f := paidSetup(t)
 	f.grant(0, f.configuration, "US")
-	article := f.seedAuthoredLinkArticle(f.configuration, f.provider, "", "fixture:title-procedure")
-	_ = f.seedAuthoredLinkArticle(f.adjacent, f.provider, "", "fixture:other-scope")
+	seed := func(configuration, ref, title string) string {
+		id := f.seedAuthoredLinkArticle(configuration, f.provider, "", ref)
+		f.exec(`UPDATE canonical_articles SET title=$1 WHERE canonical_article_id=$2::uuid`, title, id)
+		return id
+	}
+	const title = "Timing Belt Removal (2.0L)"
+	article := seed(f.configuration, "fixture:title-procedure", title)
+	seed(f.adjacent, "fixture:other-scope", title)
+	seed(f.configuration, "fixture:other-engine", "Timing Belt Removal (2.5L)")
 	f.seedAuthoredLinkSource(f.article, `{"schema_version":1,"blocks":[
-		{"type":"paragraph","block_id":"ref","text":"See Linked fixture procedure."}]}`)
+		{"type":"paragraph","block_id":"ref","text":"Refer to Timing Belt Removal (2.0L)."}]}`)
 	read := func(count int) {
 		t.Helper()
 		var response CatalogArticleResponse
@@ -107,6 +145,6 @@ func TestPostgresPaidCatalogExactTitleReferrals(t *testing.T) {
 	f.exec(`UPDATE canonical_articles SET takedown_status='takedown' WHERE canonical_article_id=$1::uuid`, article)
 	read(0)
 	f.exec(`UPDATE canonical_articles SET takedown_status='active' WHERE canonical_article_id=$1::uuid`, article)
-	_ = f.seedAuthoredLinkArticle(f.configuration, f.provider, "", "fixture:ambiguous-title")
+	seed(f.configuration, "fixture:ambiguous-title", title)
 	read(0)
 }

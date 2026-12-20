@@ -510,6 +510,34 @@ test('local exact title matching trims and folds the whole literal title', () =>
   assert.deepEqual(filterArticles([extended, component, exact, spacing], ` ${query} `), [exact]);
 });
 
+test('copied component headings use exact scoped lookup across the eight-word cutoff', () => {
+  for (const [component, title] of [
+    ['Water Pump', 'Parts and Labor'],
+    ['Left Rear Wheel Speed', 'Specifications Quick Reference'],
+    ['Right Rear Wheel Speed Sensor', 'Specifications Quick Reference'],
+    ['Pump · Rear (A+B)', 'Procedures (Service and Repair)'],
+  ]) {
+    const article = { id: 'exact', component, title, availability: 'available' };
+    const other = { ...article, id: 'other', component: component + ' Cover' };
+    const label = displayArticleTitle(title, component);
+    const query = label.toLowerCase();
+    assert.deepEqual(articleSearchParams(' ' + query + ' '), { title: query });
+    assert.deepEqual(filterArticles([other, article], query), [article]);
+    assert.deepEqual(prioritizeReadableTitle([other, article], query), [article, other]);
+    assert.deepEqual(filterArticles([other, article], title), [other, article]);
+  }
+});
+
+test('unrelated middle dots stay literal in keyword and exact title searches', () => {
+  const short = 'Pump · Installation';
+  const long = 'Pump · Installation after replacing the front cover and seal';
+  const items = [{ title: 'Installation', component: 'Pump' }, { title: short }, { title: long }];
+  assert.deepEqual(articleSearchParams(short), { q: short });
+  assert.deepEqual(filterArticles(items, short), items.slice(1));
+  assert.deepEqual(filterArticles(items, long), [items[2]]);
+  assert.deepEqual(filterArticles([{ title: 'Pump · Index' }], 'Pump · Index'), [{ title: 'Pump · Index' }]);
+});
+
 const scope = { configuration_id: '11111111-1111-4111-8111-111111111111', region: 'US' };
 const orderID = '22222222-2222-4222-8222-222222222222';
 const quote = { version: 'v1', ...scope, product_key: 'workshop-configuration-v1', configuration_label: '2005 Toyota / 2.4L / US', amount_minor: 2000, currency: 'USD', purchase_terms_version: 'workshop-v1', purchasable: true };
@@ -6293,6 +6321,28 @@ test('generic reference headings identify the same component in the index, searc
     assert.equal(displayArticleTitle('Parts and Labor', component), 'Parts and Labor');
   assert.equal(displayArticleTitle('Replace the seal', 'Water Pump'), 'Replace the seal');
   assert.equal(displayArticleTitle('10000 Miles', 'Engine'), '10,000 miles');
+});
+
+test('pasting the visible index heading keeps the same component before and after search resolves', async () => {
+  const items = ['Water Pump Cover', 'Water Pump'].map((component, index) => ({
+    id: String(index), title: 'Parts and Labor', component, availability: 'available',
+  }));
+  const response = deferredAuthOperation();
+  const h = articleIndexHarness([
+    indexResponse('completed', { complete: true, items }),
+    () => response.promise,
+  ]);
+  await h.load();
+  const list = h.$('articles').firstElementChild;
+  const copied = list.children[1].firstElementChild.children[0].textContent;
+  h.$('search').value = copied;
+  h.$('search').events.input();
+  assert.deepEqual(list.children.map(row => row.dataset.articleId), [items[1].id]);
+  assert.deepEqual(Object.fromEntries(new URL(h.requests[1].path, 'https://cars.example').searchParams),
+    { title: copied, region: 'US' });
+  response.resolve(indexResponse('completed', { complete: true, items: [items[1]] }));
+  await new Promise(setImmediate);
+  assert.deepEqual(list.children.map(row => row.dataset.articleId), [items[1].id]);
 });
 
 test('the index and search distinguish authored service schedules with a shared title', async () => {
