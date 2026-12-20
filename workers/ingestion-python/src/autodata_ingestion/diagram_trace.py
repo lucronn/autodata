@@ -12,7 +12,7 @@ _MAX_SIDE = 8_192
 _MAX_PIXELS = 16_000_000
 # Antialiased pin labels can add a full ramp per wire color. The API
 # accepts one trace path per color up to diagramMaxTracePaths.
-_MAX_COLORS = 1024
+_MAX_COLORS = 8_192
 _MAX_RUNS = 500_000
 _MAX_SPANS = 99_000
 _MAX_BYTES = 4 * 1024 * 1024
@@ -57,14 +57,21 @@ def _path(vertices):
     return "".join(commands)
 
 
+def _clear_hidden_rgb(image):
+    # Clear only fully transparent pixels. Premultiplication here would
+    # merge distinct visible colors before their contours are measured.
+    image.paste((0, 0, 0, 0), mask=image.getchannel("A").point([255] + [0] * 255))
+
+
 def _band(image, start, end, *, transparent, columns=False):
     # Transpose only a narrow strip, never a second full-size sheet.
     if columns:
         band = image.crop((start, 0, end, image.height)).transpose(Image.Transpose.TRANSPOSE)
     else:
         band = image.crop((0, start, image.width, end))
-    # Premultiplying normalizes invisible RGB and preserves opaque colors.
-    return band.convert("RGBa") if transparent else band
+    if transparent:
+        _clear_hidden_rgb(band)
+    return band
 
 
 def _palette(image):
@@ -192,7 +199,11 @@ def trace_diagram(image: Image.Image) -> bytes | None:
         return None
     rgba = image if image.mode == "RGBA" else image.convert("RGBA")
     colors = _palette(rgba)
-    if not colors or len(colors) < 2 or any(color[3] not in (0, 255) for _, color in colors):
+    if not colors or len(colors) < 2:
+        return None
+    # Cairo stores premultiplied 8-bit channels. Keep a translucent pixel
+    # only when every channel survives that conversion without rounding.
+    if any(channel * color[3] % 255 for _, color in colors if 0 < color[3] < 255 for channel in color[:3]):
         return None
     count, dominant = max(colors)
     if count * 4 < width * height:
@@ -216,7 +227,8 @@ def trace_diagram(image: Image.Image) -> bytes | None:
         path = _path(vertices)
         if not path:
             return None
-        parts.append(f'<path fill="#{color[:3].hex()}" fill-rule="evenodd" d="{path}"/>')
+        opacity = f' fill-opacity="{color[3] / 255:.8f}"' if color[3] < 255 else ""
+        parts.append(f'<path fill="#{color[:3].hex()}"{opacity} fill-rule="evenodd" d="{path}"/>')
     parts.append("</svg>")
     svg = "".join(parts).encode("ascii")
     return svg if len(svg) <= _MAX_BYTES else None

@@ -13,7 +13,7 @@ const (
 	diagramSVG           = "http://www.w3.org/2000/svg"
 	diagramXLink         = "http://www.w3.org/1999/xlink"
 	diagramMaxBytes      = 4 << 20
-	diagramMaxTracePaths = 1024 // One path per color in diagram_trace.py.
+	diagramMaxTracePaths = 8192 // One path per color in diagram_trace.py.
 )
 
 var (
@@ -24,6 +24,16 @@ var (
 	diagramDashes = regexp.MustCompile(`^[0-9eE+., -]+$`)
 	diagramPath   = regexp.MustCompile(`^\s*[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9+.,\s-]+$`)
 )
+
+// Traces use exactly one eight-decimal representation of each nonzero
+// partial alpha byte. Opaque paths omit fill-opacity.
+var diagramTraceOpacities = func() map[string]bool {
+	levels := make(map[string]bool, 254)
+	for alpha := 1; alpha < 255; alpha++ {
+		levels[strconv.FormatFloat(float64(alpha)/255, 'f', 8, 64)] = true
+	}
+	return levels
+}()
 
 // Restrict derivatives to the static shape vocabulary emitted by the trace
 // and geometry exporters. The only references are uses of defined glyphs.
@@ -69,6 +79,12 @@ func validCatalogDiagram(body []byte, diagram catalogDiagram) bool {
 					return false
 				}
 			case diagram.Kind == "trace":
+				if opacity, ok := attrs["fill-opacity"]; ok {
+					if !diagramTraceOpacities[opacity] {
+						return false
+					}
+					delete(attrs, "fill-opacity")
+				}
 				if name != "path" || depth != 1 || elements > diagramMaxTracePaths+1 || len(attrs) != 3 ||
 					attrs["fill-rule"] != "evenodd" || !strings.HasPrefix(attrs["fill"], "#") ||
 					!diagramColor.MatchString(attrs["fill"]) || !diagramPath.MatchString(attrs["d"]) {
