@@ -48,9 +48,21 @@ def _passages(plan, targets=None):
     return passages
 
 
-def build_held_prompt(source, *, component_actions=True, pump_actions=True):
+def _guided_passage(passage):
+    original = passage["source"]
+    words, _ = quality._editable_words(original, original, passage.get("titles", ()))
+    # Focus on the short instructions and labels most likely to be copied.
+    # Avoid tripling the size of long paragraphs with overlapping examples.
+    phrases = quality._phrases(words, min(3, len(words))) if words else ()
+    guided = {**passage, "avoid": sorted({" ".join(phrase) for phrase in phrases})[:12]}
+    if hint := authored_procedure_hint(original):
+        guided["scope"] = hint
+    return guided
+
+
+def build_held_prompt(source, *, component_actions=True, pump_actions=True, phrase_guidance=True):
     plan = _plan(source, component_actions=component_actions, pump_actions=pump_actions)
-    return json.dumps({
+    payload = {
         "profile_version": HELD_REWRITE_PROFILE, "prompt_version": plan["prompt_version"],
         "passages": _passages(plan),
         "rules": [
@@ -77,7 +89,24 @@ def build_held_prompt(source, *, component_actions=True, pump_actions=True):
             auto._TERRA_DRAFT_CHECK,
         ],
         "response_shape": {"introduction": "string", "rewrites": [{"slot": 1, "candidates": ["string"] * 3}]},
-    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    }
+    if phrase_guidance:
+        guided = {
+            **payload,
+            "passages": [_guided_passage(passage) for passage in payload["passages"]],
+            "rules": [*payload["rules"],
+                "Give three distinct alternatives for every slot, even short labels. Check each against "
+                "the avoid list and all other runs of three source words. Change the construction, not "
+                "just punctuation. Vary the subject, describe which part belongs to which assembly, or "
+                "recast the words around a fixed value. Keep labels as labels. Never pad a passage. "
+                "Literals, exact technical terms, actions, qualifications and scope always take priority "
+                "over avoiding repeated words.",
+            ],
+        }
+        prompt = json.dumps(guided, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if len(prompt.encode()) <= auto._MAX_PROMPT_BYTES:
+            return prompt
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _row(slot, text):

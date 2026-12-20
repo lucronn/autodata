@@ -2868,13 +2868,16 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
         if profile_version == HELD_REWRITE_PROFILE:
             from .held_draft import build_held_prompt
 
+            # Earlier ordinal drafts share the same rendering guards but were
+            # sent without phrase hints. Reconstruct the exact saved slot order.
+            versions = [{}]
             if json.loads(prompt)["prompt_version"] in _PUMP_ACTION_BASES:
-                previous = build_held_prompt(document, pump_actions=False)
+                versions.append({"pump_actions": False})
+            versions.append({"component_actions": False})
+            for options in versions:
+                previous = build_held_prompt(document, phrase_guidance=False, **options)
                 if sha256(previous.encode()).hexdigest() == prompt_hash:
                     return json.loads(previous)["prompt_version"]
-            previous = build_held_prompt(document, component_actions=False)
-            if sha256(previous.encode()).hexdigest() == prompt_hash:
-                return json.loads(previous)["prompt_version"]
         return None
     if profile_version not in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
         return None
