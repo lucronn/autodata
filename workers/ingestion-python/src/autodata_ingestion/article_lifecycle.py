@@ -1,4 +1,5 @@
 """Durable article worker. SQL phases, leases and saved results are authority."""
+import logging
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from threading import Event, Thread
@@ -297,6 +298,13 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
                     # under the same lease without fetching or writing media again.
                     store.store_captured_source(repo,lease,captured)
                 _hook(hooks,"after_source_commit")
+                if captured.source_images:
+                    try:
+                        from .diagram_ingestion import enrich_diagrams
+                        enrich_diagrams(repo, object_store, captured.source_images, captured.resource_provenance,
+                                        stopped=lost.is_set)
+                    except Exception as error:
+                        logging.getLogger(__name__).warning("Workshop diagram pass skipped (%s)", type(error).__name__)
                 # Refresh inspection can have completed by reusing an existing
                 # publication or exhausted transformation without owning its key.
                 with repo.connect() as conn:

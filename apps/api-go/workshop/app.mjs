@@ -1700,6 +1700,11 @@ function renderArticles({ keepFocus = true } = {}) {
   $("article-list-heading").hidden = items.length === 0;
 }
 
+function articleIndexLink(id) {
+  if (!id) return null;
+  return Array.from($("articles").firstElementChild?.children || [])
+    .find((item) => item.dataset.articleId === id)?.firstElementChild;
+}
 function focusArticleIndex(id) {
   const query = trimArticleSearch($("search").value);
   if (id && (!indexPage || query)) {
@@ -1710,9 +1715,7 @@ function focusArticleIndex(id) {
       renderArticles({ keepFocus: false });
     }
   }
-  const row = id && Array.from($("articles").firstElementChild?.children || [])
-    .find((item) => item.dataset.articleId === id);
-  const link = row?.firstElementChild;
+  const link = articleIndexLink(id);
   const target = link || $("catalog-title");
   target.focus({ preventScroll: Boolean(link) });
   link?.scrollIntoView({ behavior: "instant", block: "nearest" });
@@ -2222,12 +2225,15 @@ function articleReferenceLink(text, target, g) {
   if (openDemo) url.searchParams.set("demo", "1");
   const link = element("a", text);
   link.href = url.pathname + url.search;
+  link.dataset.articleTarget = target;
   link.addEventListener("click", (event) => {
     if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     if (g.current() && sameScope(selected, scope()) &&
-        (openDemo || session.state.authenticated && session.state.csrf === csrf))
+        (openDemo || session.state.authenticated && session.state.csrf === csrf)) {
+      if (currentArticle?.id !== target) rememberArticlePosition(currentArticle?.id, link);
       openArticle(target, null, { referenceTitle: typeof text === "string" ? text : "" });
+    }
   });
   return link;
 }
@@ -3069,6 +3075,7 @@ async function loadArticleView(id, g, order, {
         if (controller.signal.aborted) return;
         controller.abort();
         if (!g.current() || document.activeElement !== heading) return;
+        if (restoreArticleReference(id)) return;
         if (heading.getBoundingClientRect().bottom > 0)
           $("reader").scrollIntoView({ behavior: "instant", block: "start" });
       });
@@ -3304,19 +3311,17 @@ function openArticle(id, indexLink = null, { refreshOnly = false, preferRetained
   const indexedArticle = indexLink && (searchItems?.find((item) => item.id === id) ||
     articles.find((item) => item.id === id));
   const indexOrigin = indexLink && sameVehicle && !params.has("article") && !params.has("order") &&
-    access === "owned" && session.state.authenticated && session.state.csrf
+    access === "owned" && (openDemo || session.state.authenticated && session.state.csrf)
     ? { indexURL, indexLink, articleID: id, configuration: scope(), csrf: session.state.csrf,
         paged: Boolean(indexPage && !params.has("q")) }
     : null;
+  if (indexOrigin && !indexOrigin.paged) rememberArticlePosition(id);
   if (indexOrigin?.paged && uuid(id)) {
     // Keep only a navigation hint for this tab's current session. The index
     // request still revalidates the grant and locates the article's current page.
-    const marker = articleIndexHistorySession?.csrf === indexOrigin.csrf ? articleIndexHistorySession.marker
-      : globalThis.crypto?.randomUUID?.();
-    if (marker) {
-      articleIndexHistorySession = { marker, csrf: indexOrigin.csrf };
+    const marker = articleNavigationSession()?.marker;
+    if (marker)
       history.replaceState({ ...history.state, workshopArticleIndex: { marker, indexURL, articleID: id } }, "");
-    }
   }
   updateURL({ article: id, previousArticle });
   if (indexURL !== location.href) {
@@ -4473,6 +4478,55 @@ function rememberIndexArticleReadiness(response, g) {
       canonical_revision_id: article.canonical_revision_id,
     } : null;
 }
+// Keep return positions in this tab only. History gets an opaque key, never
+// the link text, body, destination or session credential.
+function articleNavigationSession() {
+  const csrf = openDemo ? "" : session.state.csrf;
+  if (!openDemo && (!session.state.authenticated || !csrf)) return null;
+  if (articleIndexHistorySession?.csrf !== csrf) {
+    const marker = globalThis.crypto?.randomUUID?.();
+    if (!marker) return null;
+    articleIndexHistorySession = { marker, csrf, positions: new Map() };
+  }
+  return articleIndexHistorySession;
+}
+function rememberArticlePosition(articleID, link = null) {
+  if (!uuid(articleID)) return;
+  const positions = articleNavigationSession()?.positions;
+  if (!positions) return;
+  const position = { articleID, url: location.href, configuration: scope() };
+  if (link) {
+    const links = $("article-content").querySelectorAll("a[data-article-target]");
+    const index = Array.from(links).indexOf(link);
+    if (index < 0) return;
+    position.reference = { index, target: link.dataset.articleTarget, revision: renderedRevision,
+      top: link.getBoundingClientRect().top };
+  }
+  const key = crypto.randomUUID();
+  if (positions.size >= 32) positions.delete(positions.keys().next().value);
+  positions.set(key, position);
+  history.replaceState({ ...history.state, workshopPosition: key }, "");
+}
+function savedArticlePosition() {
+  const position = articleIndexHistorySession?.positions.get(history.state?.workshopPosition);
+  if (!position || position.url !== location.href || position.configuration.configuration_id !== vehicle?.id ||
+      position.configuration.region !== vehicle?.region) return null;
+  if (!openDemo && (!session.state.authenticated || session.state.csrf !== articleIndexHistorySession.csrf)) return null;
+  return position;
+}
+function restoreArticleReference(id) {
+  const position = savedArticlePosition();
+  const ref = position?.reference;
+  if (!ref || position.articleID !== id || ref.revision !== renderedRevision) return false;
+  const link = $("article-content").querySelectorAll("a[data-article-target]")[ref.index];
+  if (link?.dataset.articleTarget !== ref.target) return false;
+  link.focus({ preventScroll: true });
+  const rect = link.getBoundingClientRect();
+  if (ref.top > 0 && ref.top + rect.height <= window.innerHeight)
+    window.scrollBy({ top: rect.top - ref.top, behavior: "instant" });
+  else link.scrollIntoView({ block: "center", behavior: "instant" });
+  return true;
+}
 function returnToArticleIndex() {
   const origin = articleIndexOrigin;
   if (origin?.returning) return;
@@ -4484,12 +4538,16 @@ function returnToArticleIndex() {
     return;
   }
   articleIndexOrigin = null;
+  const focusArticle = savedArticlePosition()?.articleID;
+  const previous = globalThis.history?.state?.workshopRelatedFrom;
+  const link = previous && canReturnToRelatedArticle(currentArticle?.id) ? articleIndexLink(previous) : null;
   updateURL({ replace: true });
-  return fromKnownReader ? restoreRoute() : showReturnedArticleIndex();
+  return fromKnownReader ? restoreRoute() : showReturnedArticleIndex(link, focusArticle);
 }
 function canReuseArticleIndex(origin) {
-  return access === "owned" && viewGeneration === origin.generation && session.state.authenticated &&
-    session.state.csrf === origin.csrf && vehicle?.id === origin.configuration.configuration_id &&
+  return access === "owned" && viewGeneration === origin.generation &&
+    (openDemo || session.state.authenticated && session.state.csrf === origin.csrf) &&
+    vehicle?.id === origin.configuration.configuration_id &&
     vehicle?.region === origin.configuration.region;
 }
 function restoreHistoryEntry() {
@@ -4510,18 +4568,24 @@ function restoreHistoryEntry() {
   const savedAnchor = savedIndex?.indexURL === location.href && uuid(savedIndex.articleID) &&
     session.state.authenticated && articleIndexHistorySession && articleIndexHistorySession.csrf === session.state.csrf &&
     articleIndexHistorySession.marker === savedIndex.marker ? savedIndex.articleID : "";
+  const position = savedArticlePosition();
+  const savedRow = position && !position.reference ? position.articleID : "";
   return restoreRoute(null, {
-    focusArticle: sameIndex ? origin.articleID : savedAnchor,
+    focusArticle: sameIndex ? origin.articleID : savedAnchor || savedRow,
     indexAnchor: sameIndex && origin.paged && uuid(origin.articleID) ? origin.articleID : savedAnchor,
   });
 }
-function showReturnedArticleIndex(indexLink = null) {
+function showReturnedArticleIndex(indexLink = null, focusArticle = "") {
   navigation.clear();
   clearReader();
   $("completion-status").textContent = "";
   const needsIndex = !articles.length && !indexComplete && !searchItems;
   const refreshIndex = () => operation(
-    (g) => loadArticles(g, "", { focusOnShow: needsIndex, offset: indexPage?.offset ?? null }), refreshIndex,
+    (g) => loadArticles(g, "", {
+      focusOnShow: needsIndex && !focusArticle, focusArticle,
+      indexAnchor: !openDemo && !trimArticleSearch($("search").value) ? focusArticle : "",
+      offset: indexPage?.offset ?? null,
+    }), refreshIndex,
   );
   if (needsIndex) return refreshIndex();
   show("catalog");

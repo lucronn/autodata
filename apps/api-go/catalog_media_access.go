@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -324,6 +325,9 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	}
 	store, narrow := s.catalog.(paidCatalogImageViewStore)
 	articleProjection := ref.Projection == "article"
+	if articleProjection {
+		w.Header().Add("Vary", "Accept, Accept-Encoding")
+	}
 	var view CatalogArticleView
 	var sourceImages []CatalogImage
 	if narrow {
@@ -372,7 +376,17 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	}
 	readCtx, readCancel := context.WithTimeout(ctx, 4*time.Second)
 	defer readCancel()
-	body, contentType, err := s.catalogImageReader.ReadImage(readCtx, ref.ObjectKey)
+	// Only a negotiated article image can reuse a rendering. Source review
+	// and direct byte requests must read the pinned object on every request.
+	var image cachedCatalogImage
+	var cache *catalogImageCache
+	if articleProjection && acceptsCatalogDiagram(r.Header) {
+		cache = s.catalogImageCache
+		image = s.readCatalogDiagram(readCtx, ref.ObjectKey)
+	}
+	if image.body == nil {
+		image, err = cache.read(readCtx, s.catalogImageReader, ref.ObjectKey, catalogDiagram{})
+	}
 	if err != nil {
 		if errors.Is(err, ErrCatalogNotFound) || os.IsNotExist(err) || minio.ToErrorResponse(err).Code == "NoSuchKey" {
 			s.writePaidCatalogError(w, r, ErrCatalogNotFound)
@@ -381,16 +395,17 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 		}
 		return
 	}
-	contentType = strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
-	if len(body) == 0 || len(body) > catalogImageMaxBytes || !validCatalogImageMedia(body, contentType) {
-		s.writePaidCatalogError(w, r, ErrCatalogNotFound)
-		return
+	body := image.body
+	if image.gzip != nil && r.Header.Get("Range") == "" && acceptsWorkshopGzip(r.Header.Values("Accept-Encoding")) {
+		body = image.gzip
+		w.Header().Set("Content-Encoding", "gzip")
 	}
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Content-Type", image.media)
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Add("Server-Timing", fmt.Sprintf("workshop-figure-size;desc=\"%d\"", len(body)))
+	w.Header().Add("Server-Timing", fmt.Sprintf("workshop-figure-size;desc=\"%d\"", len(image.body)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }

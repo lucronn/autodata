@@ -1,0 +1,117 @@
+"""Attach verified, optional vector renderings to committed Workshop source images."""
+
+from hashlib import sha256
+import logging
+from time import monotonic
+
+from psycopg.types.json import Jsonb
+
+from .article_lifecycle_types import RETAINED_MEDIA_REPLAY_MAX_BYTES
+from .diagram_render import MAX_VECTOR_BYTES, render_diagram
+from .source_media_replay import _key
+from .svg_rasterization import MAX_INPUT_BYTES
+
+_log = logging.getLogger(__name__)
+_RASTER_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
+
+
+def _eligible(conn, digests, *, lock=False):
+    query = """
+        SELECT a.content_sha256 AS digest, a.object_key, a.media_type,
+               a.metadata ? 'diagram_vector' AS complete
+        FROM source_artifacts a
+        JOIN source_snapshots s USING (source_snapshot_id, content_sha256, object_key)
+        WHERE a.content_sha256 = ANY(%s::bpchar[]) AND a.extraction_status <> 'quarantined'
+          AND s.takedown_status='active' AND jsonb_typeof(a.metadata)='object'
+          AND NOT EXISTS (
+              SELECT 1 FROM source_review_items q
+              WHERE q.item_kind='quarantine' AND q.status<>'approved'
+                AND q.source_snapshot_ids ? s.source_snapshot_id::text
+          )
+        ORDER BY a.content_sha256
+    """
+    if lock:
+        query += " FOR UPDATE OF a FOR SHARE OF s"
+    rows = conn.execute(query, (list(digests),)).fetchall()
+    return {row["digest"]: row for row in rows if row["object_key"] == _key(row["digest"])}
+
+
+def _read(objects, digest, limit):
+    data = objects.get_replay_asset(_key(digest), max_bytes=limit)
+    if sha256(data).hexdigest() != digest:
+        raise ValueError("DIAGRAM_DIGEST_MISMATCH")
+    return data
+
+
+def _publish(repo, objects, inputs, digest, diagram):
+    # Object keys are immutable. A retry can safely reuse bytes uploaded before
+    # an interrupted transaction. Only expose the pointer after read-back.
+    vector = sha256(diagram.svg).hexdigest()
+    objects.put_object(_key(vector), diagram.svg, "image/svg+xml")
+    _read(objects, vector, MAX_VECTOR_BYTES)
+    metadata = {"version": 1, "sha256": vector, "kind": diagram.kind,
+                "width": diagram.width, "height": diagram.height}
+    with repo.connect() as conn:
+        if _eligible(conn, inputs, lock=True) != inputs:
+            return False
+        result = conn.execute("""
+            UPDATE source_artifacts
+            SET metadata=jsonb_set(metadata, '{diagram_vector}', %s)
+            WHERE content_sha256=%s AND object_key=%s AND NOT metadata ? 'diagram_vector'
+              AND (NOT metadata ? 'raster_dimensions' OR metadata->'raster_dimensions'=%s)
+        """, (Jsonb(metadata), digest, _key(digest),
+              Jsonb({"width": diagram.width, "height": diagram.height})))
+        return result.rowcount == 1
+
+
+def _derivative(objects, approved, resource, deadline):
+    digest = resource["sha256"]
+    parent = resource.get("derived_from_sha256")
+    if digest not in approved or approved[digest]["complete"]:
+        return None
+    if approved[digest]["media_type"] != resource["media_type"]:
+        return None
+    inputs = {digest: approved[digest]}
+    svg = b""
+    if parent:
+        if parent not in approved or approved[parent]["media_type"] != "image/svg+xml":
+            return None
+        inputs[parent] = approved[parent]
+        svg = _read(objects, parent, MAX_INPUT_BYTES)
+    raster = _read(objects, digest, RETAINED_MEDIA_REPLAY_MAX_BYTES)
+    diagram = render_diagram(raster, svg, timeout=deadline - monotonic())
+    return (inputs, diagram) if diagram else None
+
+
+def enrich_diagrams(repo, objects, images, provenance, *, stopped, budget=12.0):
+    """Run after committing the readable source. A missing vector never blocks publication."""
+    if not images or not callable(getattr(objects, "get_replay_asset", None)):
+        return 0
+    deadline = monotonic() + budget
+    visible = {item["content_sha256"] for item in images if item.get("status") == "available"
+               and item.get("content_sha256") and item.get("storage_key") == _key(item["content_sha256"])}
+    assets = {
+        r["sha256"]: r for r in provenance
+        if r.get("role") in {"asset", "embedded_asset"} and r.get("media_type") in _RASTER_TYPES
+        and r.get("sha256") in visible and r.get("object_key") == _key(r["sha256"])
+    }
+    if not assets:
+        return 0
+    parents = {a["derived_from_sha256"] for a in assets.values() if a.get("derived_from_sha256")}
+    originals = {r["sha256"] for r in provenance if r.get("role") == "asset_original"
+                 and r.get("media_type") == "image/svg+xml" and r.get("object_key") == _key(r["sha256"])}
+    with repo.connect() as conn:
+        approved = _eligible(conn, assets.keys() | (parents & originals))
+    count = 0
+    # Prefer genuine geometry and lossless diagrams when an article also contains photos.
+    for digest, asset in sorted(assets.items(), key=lambda pair: pair[1]["media_type"] == "image/jpeg"):
+        if stopped() or monotonic() >= deadline:
+            break
+        try:
+            result = _derivative(objects, approved, asset, deadline)
+            if result and not stopped():
+                inputs, diagram = result
+                count += _publish(repo, objects, inputs, digest, diagram)
+        except Exception as error:
+            _log.warning("Workshop diagram skipped (%s)", type(error).__name__)
+    return count

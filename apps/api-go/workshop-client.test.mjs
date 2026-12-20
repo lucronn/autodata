@@ -32,6 +32,7 @@ function runInNewContext(code, context) {
   context.deferredArticleFigures ??= null;
   context.paidOrder ??= null;
   context.articleIndexOrigin ??= null;
+  context.articleIndexHistorySession ??= null;
   context.articlePage ??= 0;
   context.articleCategory ??= '';
   context.articleCategories ??= [];
@@ -5470,14 +5471,14 @@ test('returning to an interrupted partial index reuses the rows and resumes the 
   assert.equal(h.statuses.at(-1).text, 'Article index ready.');
 });
 
-async function openedIndexHistory(responses, { next = false, onRestore } = {}) {
+async function openedIndexHistory(responses, { next = false, onRestore, openDemo = false } = {}) {
   const article = { id: 'first', title: 'First procedure' };
-  const h = articleIndexHarness(responses ?? [indexResponse('completed', { complete: true, items: [article] })]);
+  const h = articleIndexHarness(responses ?? [indexResponse('completed', { complete: true, items: [article] })], { openDemo });
   const indexURL = `https://cars.example/workshop?configuration=${scope.configuration_id}&region=${scope.region}`;
   h.context.location.href = indexURL;
   h.context.vehicle = { id: scope.configuration_id, region: scope.region };
   h.context.scope = () => ({ configuration_id: h.context.vehicle.id, region: h.context.vehicle.region });
-  h.context.session.state = { authenticated: true, csrf: 'fixture-current' };
+  h.context.session.state = openDemo ? { authenticated: false } : { authenticated: true, csrf: 'fixture-current' };
   const routes = [], back = [], restores = [];
   h.context.updateURL = ({ article = '', replace = false } = {}) => {
     routes.push({ article, replace });
@@ -5518,6 +5519,41 @@ test('in-app Back traverses the original index entry once and focuses its articl
   assert.equal(h.link.scrollOptions?.block, 'center');
   assert.deepEqual(h.restores, []);
   assert.equal(h.requests.length, 1);
+});
+
+test('a reloaded index can refocus the original row after related navigation in demo and paid readers', async () => {
+  const row = { id: routeArticle, title: 'Private index label', availability: 'available' };
+  for (const openDemo of [true, false]) {
+    const responses = [indexResponse('completed', { complete: true, items: [row] })];
+    const h = await openedIndexHistory(responses, { openDemo });
+    assert.deepEqual(Object.keys(h.context.history.state), ['workshopPosition']);
+    h.context.clearProtected();
+    await h.returnToIndex();
+    assert.deepEqual(h.restores, [{ focusArticle: row.id }]);
+    if (!openDemo) {
+      h.context.session.state.csrf = 'next-session';
+      await h.returnToIndex();
+      assert.deepEqual(h.restores.at(-1), { focusArticle: '' });
+    }
+  }
+});
+
+test('Back to articles from a linked reader refocuses its parent row within the current vehicle only', async () => {
+  const row = { id: routeArticle, title: 'Original procedure', availability: 'available' };
+  const target = '11111111-1111-4111-8111-111111111111';
+  for (const region of ['US', 'CA']) {
+    const h = articleIndexHarness([indexResponse('completed', { complete: true, items: [row] })], { openDemo: true });
+    await h.load();
+    h.context.vehicle = { id: routeConfiguration, region: 'US' };
+    h.context.location = new URL('https://cars.example/workshop?demo=1&configuration=' +
+      routeConfiguration + '&region=' + region + '&article=' + target);
+    h.context.history = { state: { workshopRelatedFrom: routeArticle } };
+    h.context.currentArticle = { id: target };
+    runInNewContext(appSection('function canReturnToRelatedArticle(', 'async function loadArticleView('), h.context);
+    h.$('back').events.click();
+    assert.equal(h.context.document.activeElement,
+      region === 'US' ? h.context.articleIndexLink(row.id) : h.$('catalog-title'));
+  }
 });
 
 test('Back reuses exact readiness from the first readable source or publication', async t => {
@@ -7434,6 +7470,8 @@ class ArticleMediaNode {
   dispatch(name, event = {}) { for (const handler of this.handlers.get(name) || []) handler(event); }
   dispatchEvent(event) { this.dispatch(event.type, event); }
   querySelectorAll(selector) {
+    if (selector === 'a[data-article-target]')
+      return mediaDescendants(this, 'a').filter(link => link.dataset.articleTarget);
     if (selector === ':scope > h3.article-heading')
       return this.children.filter(node => node.tagName === 'h3' && node.className === 'article-heading');
     if (selector === '[data-pending-source-image]')
@@ -7883,6 +7921,51 @@ test('authored article links use the protected reader even when the target is of
   back.dispatch('click');
   back.dispatch('click');
   assert.equal(traversals, 1);
+});
+
+test('returning to a repeated article reference restores only its matching, authorized rendered occurrence', () => {
+  const target = '11111111-1111-4111-8111-111111111111';
+  const source = mediaArticle([
+    { type: 'link', text: 'Cover removal', target_article_id: target },
+    { type: 'paragraph', text: 'See Cover removal.', article_links: [{ label: 'Cover removal', target_article_id: target }] },
+  ], [], { id: routeArticle, view_revision: 'v1' });
+  const location = new URL('https://cars.example/workshop?configuration=' + routeConfiguration + '&region=US&article=' + routeArticle);
+  const h = articleMediaHarness({
+    location, vehicle: { id: routeConfiguration, region: 'US' },
+    session: { state: { authenticated: true, csrf: 'fixture-current' } },
+    scope: () => ({ configuration_id: h.context.vehicle.id, region: h.context.vehicle.region }),
+    crypto: { randomUUID: () => 'entry-key' },
+    history: { state: { workshopArticleReadable: true }, replaceState(state) { this.state = state; } },
+    openArticle(id) { assert.equal(id, target); },
+  });
+  const clicked = mediaDescendants(h.render(source), 'a')[1];
+  clicked.getBoundingClientRect = () => ({ top: 310 });
+  clicked.dispatch('click', { button: 0, preventDefault() {} });
+  assert.deepEqual({ ...h.context.history.state }, { workshopArticleReadable: true, workshopPosition: 'entry-key' });
+  h.context.resetReaderContent();
+  const [first, restored] = mediaDescendants(h.render(source), 'a');
+  assert.notEqual(restored, clicked);
+  restored.getBoundingClientRect = () => ({ top: 1200, height: 22 });
+  const scrolls = [];
+  h.context.window.innerHeight = 800;
+  h.context.window.scrollBy = options => scrolls.push(options.top);
+  assert.equal(h.context.restoreArticleReference(routeArticle), true);
+  assert.equal(restored.focusCalls, 1);
+  assert.equal(first.focusCalls, undefined);
+  assert.deepEqual(scrolls, [890]);
+
+  for (const [object, key, replacement] of [
+    [h.context, 'renderedRevision', 'v2'], [h.context.vehicle, 'region', 'CA'],
+    [h.context.session.state, 'csrf', 'another-session'], [h.context.session.state, 'authenticated', false],
+    [restored.dataset, 'articleTarget', routeArticle], [location, 'search', '?region=US'],
+  ]) {
+    const previous = object[key];
+    object[key] = replacement;
+    assert.equal(h.context.restoreArticleReference(routeArticle), false, key);
+    object[key] = previous;
+  }
+  assert.equal(restored.focusCalls, 1);
+  assert.deepEqual(scrolls, [890]);
 });
 
 test('an authored link is inert after its vehicle or session changes', () => {
