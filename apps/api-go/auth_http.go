@@ -92,7 +92,7 @@ func (s *customerAuthService) currentSession(w http.ResponseWriter, r *http.Requ
 				}
 			}
 		} else if s.config.Mode == "firebase" && firstIndex != nil && catalogReadPreferenceRequested(r, workshopSessionIndexPreference) {
-			if query, ok := commerceQuery(r, "configuration_id", "region", "anchor", "offset"); ok && commerceScopeValid(query.Get("configuration_id"), query.Get("region")) {
+			if query, ok := commerceQuery(r, "configuration_id", "region", "anchor", "offset", "category"); ok && commerceScopeValid(query.Get("configuration_id"), query.Get("region")) {
 				if page, valid := parseCatalogIndexPageRequest(query); valid {
 					if index, ready := firstIndex(r.Context(), session.principal(), query.Get("configuration_id"), query.Get("region"), page); ready {
 						result["workshop_article_index"] = index

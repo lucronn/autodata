@@ -23,8 +23,9 @@ type CatalogArticleIndexPage struct {
 }
 
 type catalogIndexPageRequest struct {
-	offset string
-	anchor string
+	offset   string
+	anchor   string
+	category string
 }
 
 // Keep the authored descriptor order within each group.
@@ -41,19 +42,30 @@ func readableArticlesFirst(items []CatalogArticle) {
 	})
 }
 
+func validCatalogCategoryFilter(filters url.Values) bool {
+	values, present := filters["category"]
+	return !present || len(values) == 1 && len(values[0]) <= 64 && catalogArticleCategoryPattern.MatchString(values[0])
+}
+
 func parseCatalogIndexPageRequest(filters url.Values) (catalogIndexPageRequest, bool) {
+	if !validCatalogCategoryFilter(filters) {
+		return catalogIndexPageRequest{}, false
+	}
+	page := catalogIndexPageRequest{category: filters.Get("category")}
 	offsets, anchors := filters["offset"], filters["anchor"]
 	switch len(offsets) + len(anchors) {
 	case 0:
-		return catalogIndexPageRequest{}, true
+		return page, true
 	case 1:
 		if filters.Has("q") || filters.Has("title") {
 			return catalogIndexPageRequest{}, false
 		}
 		if len(anchors) == 1 {
-			return catalogIndexPageRequest{anchor: anchors[0]}, commerceUUID(anchors[0])
+			page.anchor = anchors[0]
+			return page, commerceUUID(page.anchor)
 		}
-		return catalogIndexPageRequest{offset: offsets[0]}, catalogIndexOffsetPattern.MatchString(offsets[0])
+		page.offset = offsets[0]
+		return page, catalogIndexOffsetPattern.MatchString(page.offset)
 	default:
 		return catalogIndexPageRequest{}, false
 	}

@@ -66,6 +66,7 @@ type CatalogArticlesResponse struct {
 	Version       string                   `json:"version"`
 	Items         []CatalogArticle         `json:"items"`
 	Categories    []CatalogArticleCategory `json:"categories"`
+	Category      string                   `json:"category,omitempty"`
 	Complete      bool                     `json:"complete"`
 	Hydrating     bool                     `json:"hydrating"`
 	Progress      *CatalogArticleProgress  `json:"progress,omitempty"`
@@ -350,7 +351,7 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 		return
 	}
 	category := filters.Get("category")
-	if filters.Has("category") && (len(filters["category"]) != 1 || len(category) > 64 || !catalogArticleCategoryPattern.MatchString(category)) {
+	if !validCatalogCategoryFilter(filters) {
 		writeAPIError(response, request, http.StatusUnprocessableEntity, "INVALID_REQUEST", "article category is invalid", false)
 		return
 	}
