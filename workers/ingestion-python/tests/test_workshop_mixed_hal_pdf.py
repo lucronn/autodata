@@ -9,6 +9,7 @@ from PIL import Image
 import pytest
 
 from autodata_ingestion import source_article_capture as capture_module
+from autodata_ingestion import workshop_quality
 from autodata_ingestion.article_lifecycle import run_article_worker_once
 from autodata_ingestion.procedure_rewrite_auto import PROFILE as AUTO_PROFILE
 from autodata_ingestion.source_job_persistence import refresh_article_job
@@ -289,10 +290,17 @@ def test_mixed_hal_refresh_keeps_original_rows_and_reuses_the_corrected_revision
         assert view["content_origin"] == "canonical", runtime.diagnostics()
         return view
 
+    # The historical revision predated both PDF placement and the layout gate.
     with monkeypatch.context() as old:
         old.setattr(capture_module, "capture_source_article", old_projection)
+        old.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
         previous = refresh()
     prior_source, prior_canonical = rows(previous)
+    with pytest.raises(workshop_quality.QualityHold, match=workshop_quality.LAYOUT_LOW):
+        workshop_quality.require_workshop_revision(
+            prior_canonical["normalized_source_document"], prior_canonical["canonical_document"],
+            previous["canonical_revision_id"],
+        )
     assert _LAYOUT[0] not in prior_source["resource_manifest"][0]
     assert _INSPECTION not in prior_source["source_body"]
     assert all(image["status"] != "available" for image in previous["images"])
@@ -303,6 +311,13 @@ def test_mixed_hal_refresh_keeps_original_rows_and_reuses_the_corrected_revision
     assert corrected["canonical_revision_id"] != previous["canonical_revision_id"]
     assert source["body_source_snapshot_id"] == prior_source["body_source_snapshot_id"]
     assert source["resource_manifest"][0][_LAYOUT[0]] == _LAYOUT[1]
+    [document] = [item for item in source["resource_manifest"] if item["role"] == "document_asset"]
+    assert document["opaque_ref"] == _REF and document["sha256"] == sha256(pdf).hexdigest()
+    quality = workshop_quality.require_workshop_revision(
+        canonical["normalized_source_document"], canonical["canonical_document"], corrected["canonical_revision_id"],
+    )
+    assert not quality["below_minimum"]
+    assert quality["layout"] == ["summary", "reading", "reading", "diagram", "reading"]
     assert _outline(source["source_document"]["blocks"]) == [
         ("paragraph", _OPENING), *_PDF_CONTENT, ("paragraph", _CLOSING),
     ]

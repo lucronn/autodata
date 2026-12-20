@@ -195,7 +195,9 @@ def schedule_published_rewrite(
             return _result(cur, article, existing)
         if prior_id != article["current_job_id"] or revision_id != article["current_canonical_revision_id"]:
             raise ValueError("PUBLISHED_REWRITE_STALE")
-        report = assess_workshop_revision(row["normalized_source_document"], row["canonical_document"], revision_id)
+        report = assess_workshop_revision(
+            row["normalized_source_document"], row["canonical_document"], revision_id, retained_labels=row["link_labels"],
+        )
         if 100 * report["new_phrases"] >= report["minimum"] * report["phrases"]:
             raise ValueError("PUBLISHED_REWRITE_NOT_REQUIRED")
         if cur.execute("""SELECT 1 FROM source_fetch_jobs WHERE canonical_article_id=%s

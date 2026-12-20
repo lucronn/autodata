@@ -508,8 +508,8 @@ def test_wordless_linked_pdf_refresh_preserves_pinned_source(runtime, monkeypatc
     monkeypatch.setattr(source_adapters, "extract_scanned_pdf_text", no_text)
     draft = FixtureDraft(paraphrases={
         **_PARAPHRASES,
-        "Inspect the harness connector.": "Check the harness connector.",
-        "Seat the terminal in the connector.": "Fit the terminal into the connector.",
+        "Inspect the harness connector.": "Check the connector on the harness.",
+        "Seat the terminal in the connector.": "Fit the terminal fully into the connector.",
     })
 
     def refresh():
@@ -558,14 +558,23 @@ def test_wordless_linked_pdf_refresh_preserves_pinned_source(runtime, monkeypatc
         ("paragraph", "Seat the terminal in the connector."),
     ]
     assert _layout(corrected["document"])[2:5] == [
-        ("paragraph", "Check the harness connector."), ("image", None),
-        ("paragraph", "Fit the terminal into the connector."),
+        ("paragraph", "Check the connector on the harness."), ("image", None),
+        ("paragraph", "Fit the terminal fully into the connector."),
     ]
     [image] = corrected["images"]
     with Image.open(BytesIO(runtime.objects.get_object(image["storage_key"], max_bytes=1_048_576))) as stored:
         assert stored.size == figure.size and stored.convert("RGB").tobytes() == figure.tobytes()
     assert refresh()["canonical_revision_id"] == corrected["canonical_revision_id"]
     assert len(draft.requests) == 2
+
+
+def _page_paraphrases():
+    paraphrases = dict(_PARAPHRASES)
+    for page in (1, 2, 3):
+        paraphrases[f"Inspect the seal on page {page}."] = f"Check the illustrated seal (page {page})."
+        paraphrases[f"Check the seal on page {page}."] = f"Inspect the pictured seal (page {page})."
+        paraphrases[f"Clean the flange on page {page}."] = f"Wipe the illustrated flange clean (page {page})."
+    return paraphrases
 
 
 def test_linked_pdf_repeated_layout_survives_same_byte_refresh_and_changed_pdf(runtime):
@@ -576,13 +585,8 @@ def test_linked_pdf_repeated_layout_survives_same_byte_refresh_and_changed_pdf(r
         f'<p>Remove the pump.</p><iframe src="{_PDF_LOCATOR}"></iframe>'.encode(),
         assets=[_PDF_REF], asset_bindings=[{"source_url": _PDF_LOCATOR, "resource_ref": _PDF_REF}],
     )
-    paraphrases = {"Remove the pump.": "Take off the pump."}
-    for page in (1, 2):
-        paraphrases[f"Inspect the seal on page {page}."] = f"Check the seal on page {page}."
-        paraphrases[f"Check the seal on page {page}."] = f"Inspect the seal on page {page}."
-        paraphrases[f"Clean the flange on page {page}."] = f"Wipe the flange clean on page {page}."
     introduction = "This procedure covers pump removal, seal inspection, and flange cleaning."
-    draft = FixtureDraft(paraphrases=paraphrases, introduction=introduction)
+    draft = FixtureDraft(paraphrases=_page_paraphrases(), introduction=introduction)
 
     def refresh():
         job = refresh_article_job(
@@ -621,8 +625,11 @@ def test_linked_pdf_repeated_layout_survives_same_byte_refresh_and_changed_pdf(r
         assert {image["storage_key"].rsplit("/", 1)[-1] for image in current["images"]} == {embedded["sha256"]}
         expected = [("paragraph", introduction), ("paragraph", "Take off the pump.")]
         for page in (1, 2):
-            inspect = f"{'Inspect' if changed else 'Check'} the seal on page {page}."
-            expected += [("paragraph", inspect), ("image", None), ("paragraph", f"Wipe the flange clean on page {page}.")]
+            inspection = "Inspect the pictured seal" if changed else "Check the illustrated seal"
+            expected += [
+                ("paragraph", f"{inspection} (page {page})."), ("image", None),
+                ("paragraph", f"Wipe the illustrated flange clean (page {page})."),
+            ]
         assert _layout(current["document"]) == expected
 
         assert len(draft.requests) == 1 + int(changed)
@@ -652,12 +659,9 @@ def test_v10_promotion_preserves_an_unchanged_sibling_pdf_across_refreshes(runti
     original_pdf, _ = _pdf_with_fixture_figure(trailing_text="Install the replacement.")
     connector.body(sibling_pdf, "application/pdf", ref=sibling_ref, kind="binary")
     connector.body(original_pdf, "application/pdf", ref=_PDF_REF, kind="binary")
-    paraphrases = dict(_PARAPHRASES)
-    for page in (1, 2, 3):
-        paraphrases[f"Inspect the seal on page {page}."] = f"Check the seal on page {page}."
-        paraphrases[f"Check the seal on page {page}."] = f"Inspect the seal on page {page}."
-        paraphrases[f"Clean the flange on page {page}."] = f"Wipe the flange clean on page {page}."
-    draft = FixtureDraft(paraphrases=paraphrases, introduction="This guide covers pump removal and seal inspection.")
+    draft = FixtureDraft(
+        paraphrases=_page_paraphrases(), introduction="This guide covers pump removal and seal inspection.",
+    )
 
     def refresh():
         job = refresh_article_job(

@@ -2062,7 +2062,10 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
         require_authored_procedure_scope(source, document, rewritten_paths=rewritten_paths)
     from .workshop_quality import require_workshop_revision
 
-    quality = require_workshop_revision(row["normalized_source_document"], row["canonical_document"], revision_id)
+    quality = require_workshop_revision(
+        row["normalized_source_document"], row["canonical_document"], revision_id,
+        retained_labels=prior_publication["link_labels"] if profile == PUBLISHED_REWRITE_PROFILE else None,
+    )
     cur.execute("UPDATE canonical_article_revisions SET status='published',published_at=clock_timestamp() WHERE canonical_article_revision_id=%s",(revision_id,))
     if profile == PUBLISHED_REWRITE_PROFILE:
         from .published_rewrite import transfer_published_links

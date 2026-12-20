@@ -345,6 +345,9 @@ def test_published_rewrite_preserves_retained_inline_links(runtime, published, c
             return
     assert current["canonical_revision_id"] != prior["canonical_revision_id"]
     assert _REPLACEMENT in current["body"]
+    # The title is bound in a separate historical row. Only the four
+    # editable words in “Take the pump off” form scorable phrases.
+    assert current["quality"]["new_phrases"] == current["quality"]["phrases"] == 2
     [updated] = [b for b in current["document"]["blocks"] if b.get("block_id") == original["block_id"]]
     assert updated["text"] == _REPLACEMENT
     assert len(rows) == 2 and original in rows
