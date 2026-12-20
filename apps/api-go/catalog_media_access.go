@@ -119,8 +119,12 @@ type paidCatalogAsset struct {
 // Workshop demo. A real customer token never uses this account.
 const workshopOpenDemoImageAccountID = "00000000-0000-4000-8000-000000000001"
 
+// A failed SVG decode can request the raster using the same article capability.
+const catalogRasterQuery = "format=raster"
+
 func (s *Server) workshopOpenDemoImageRequest(r *http.Request) bool {
-	if s.workshopOpenDemoHost == "" || r.Host != s.workshopOpenDemoHost || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	if s.workshopOpenDemoHost == "" || r.Host != s.workshopOpenDemoHost || r.URL.ForceQuery ||
+		(r.URL.RawQuery != "" && r.URL.RawQuery != catalogRasterQuery) {
 		return false
 	}
 	ref, err := openPaidCatalogImageReference(r.PathValue("token"), s.catalogImageKey, time.Now())
@@ -380,7 +384,7 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	// and direct byte requests must read the pinned object on every request.
 	var image cachedCatalogImage
 	var cache *catalogImageCache
-	if articleProjection && acceptsCatalogDiagram(r.Header) {
+	if articleProjection && r.URL.RawQuery != catalogRasterQuery && acceptsCatalogDiagram(r.Header) {
 		cache = s.catalogImageCache
 		image = s.readCatalogDiagram(readCtx, ref.ObjectKey)
 	}
@@ -406,6 +410,10 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Add("Server-Timing", fmt.Sprintf("workshop-figure-size;desc=\"%d\"", len(image.body)))
+	if image.diagram.Version != 0 {
+		// ResourceTiming.contentType is unavailable in some browsers.
+		w.Header().Add("Server-Timing", "workshop-figure-svg")
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }

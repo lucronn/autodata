@@ -181,6 +181,55 @@ func TestCatalogDiagramAuthorizedDeliveryAndWithdrawal(t *testing.T) {
 	}
 }
 
+func TestCatalogDiagramRasterRetryChecksTheSameArticleAccess(t *testing.T) {
+	s, store, grant, reader, principal, ref := diagramMediaFixture()
+	s.workshopOpenDemoHost = "cars.example"
+	retry := func() *httptest.ResponseRecorder {
+		t.Helper()
+		token, err := sealPaidCatalogImageReference(ref, s.catalogImageKey, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("GET", "https://cars.example/v1/catalog/images/"+token+"?format=raster", nil)
+		r.SetPathValue("token", token)
+		r.Header.Set("Accept", "image/svg+xml,image/*")
+		w := httptest.NewRecorder()
+		if s.workshopOpenDemoImageRequest(r) {
+			s.serveOpenDemoCatalogImage(w, r)
+			r.URL.RawQuery += "&extra=1"
+			if s.workshopOpenDemoImageRequest(r) {
+				t.Fatal("unexpected demo query accepted")
+			}
+		} else {
+			s.servePaidCatalogImage(w, r, principal)
+		}
+		return w
+	}
+	vector := diagramMediaRequest(t, s, principal, ref, "image/svg+xml")
+	if !strings.Contains(strings.Join(vector.Header().Values("Server-Timing"), ","), "workshop-figure-svg") {
+		t.Fatal("missing SVG timing marker")
+	}
+	checkRaster := func() {
+		t.Helper()
+		w := retry()
+		if w.Code != 200 || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != string(reader.original.body) ||
+			strings.Contains(strings.Join(w.Header().Values("Server-Timing"), ","), "workshop-figure-svg") || store.reads != 1 {
+			t.Fatal("raster retry failed or renegotiated the cached diagram")
+		}
+	}
+	checkRaster()
+	grant.errorAfterFirst = ErrVehicleGrantRevoked
+	if retry().Code != 403 {
+		t.Fatal("raster retry ignored revoked access")
+	}
+	ref.CustomerAccountID = workshopOpenDemoImageAccountID
+	checkRaster()
+	store.view.Withdrawn = true
+	if retry().Code != 410 || reader.original.calls.Load() != 2 {
+		t.Fatal("withdrawn demo reached original bytes")
+	}
+}
+
 func TestCatalogImageCacheOnlyReusesNegotiatedArticleBytes(t *testing.T) {
 	s, c, grant, reader, principal, ref := diagramMediaFixture()
 	ref.ObjectKey = "procedure-images/" + paidCatalogSourceHash(string(reader.original.body))

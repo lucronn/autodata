@@ -8297,7 +8297,7 @@ test('large paid documents eagerly load the first figure and keep placeholders u
   }
 });
 
-test('reader Print releases offscreen images and waits for loaded figures or a visible failure marker', async () => {
+test('reader Print releases offscreen images and blocks printing when a requested illustration fails', async () => {
   for (const finish of ['loaded', 'renewed', 'marked unavailable', 'timeout', 'navigate', 'rerender']) {
     const h = warmFigureHarness();
     if (finish === 'renewed') h.images[0].complete = true;
@@ -8326,10 +8326,47 @@ test('reader Print releases offscreen images and waits for loaded figures or a v
     }
     await printing;
     assert.equal(h.timers.size, 0, finish);
-    const ready = ['loaded', 'renewed', 'marked unavailable'].includes(finish);
+    const ready = ['loaded', 'renewed'].includes(finish);
     assert.deepEqual(h.printed, ready ? [true] : [], finish);
     if (finish !== 'navigate') assert.equal(h.nodes.get('print-status').hidden, ready || finish === 'rerender', finish);
   }
+});
+
+test('a failed SVG decode requests the original once and Print waits for that image', async () => {
+  for (const metadata of [
+    { contentType: 'image/svg+xml', responseStatus: 200 },
+    { serverTiming: [{ name: 'workshop-figure-svg' }] },
+  ]) {
+    const h = warmFigureHarness({ count: 1 });
+    const [img] = h.images;
+    const url = img.src;
+    h.context.performance = { getEntriesByName: () => [metadata] };
+    if (metadata.serverTiming) img.dataset.replacement = '1';
+    const printing = h.context.printArticle();
+    img.dispatch('error', { isTrusted: true });
+    assert.equal(img.src, url + '?format=raster');
+    assert.deepEqual(h.printed, []);
+    img.complete = true;
+    img.naturalWidth = 300;
+    img.dispatch('load');
+    await printing;
+    assert.deepEqual(h.printed, [true]);
+  }
+});
+
+test('the failed raster retry leaves a placeholder and prevents a later incomplete print', async () => {
+  const h = warmFigureHarness({ count: 1 });
+  const [img] = h.images;
+  const url = img.src;
+  h.context.performance = { getEntriesByName: () => [{ contentType: 'image/svg+xml', responseStatus: 200 }] };
+  img.dispatch('error', { isTrusted: true });
+  assert.equal(img.src, url + '?format=raster');
+  img.dispatch('error', { isTrusted: true });
+  assert.equal(img.isConnected, false);
+  assert.match(h.nodes.get('article-content').textContent, /Illustration unavailable/);
+  await h.context.printArticle();
+  assert.deepEqual(h.printed, []);
+  assert.match(h.nodes.get('print-status').textContent, /illustrations are still unavailable/);
 });
 
 test('printing renews only unfinished figures after a quiet interval', async () => {
