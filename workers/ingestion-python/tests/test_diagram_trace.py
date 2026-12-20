@@ -22,7 +22,7 @@ def _check_exact(image):
     assert root.attrib == {
         "width": str(image.width), "height": str(image.height), "viewBox": f"0 0 {image.width} {image.height}",
     }
-    assert 1 <= len(root) <= 256
+    assert 1 <= len(root) <= diagram_trace._MAX_COLORS
     for path in root:
         assert path.tag == "{http://www.w3.org/2000/svg}path"
         assert set(path.attrib) == {"fill", "fill-rule", "d"}
@@ -182,6 +182,15 @@ def test_invisible_colors_do_not_split_the_background_or_consume_run_budget(monk
     assert noisy.getpixel((1, 0)) == (1, 32, 0, 0)
     noisy.putpixel((10, 1), (0, 0, 255, 128))
     assert trace_diagram(noisy) is None
+
+
+def test_exact_trace_palette_limit_matches_the_api_path_budget():
+    image = Image.new("RGB", (64, 64), "white")
+    for i in range(1023):
+        image.putpixel((i % 64, i // 64), (i // 256, i % 256, 0))
+    assert _check_exact(image).count(b"<path ") == 1024
+    image.putpixel((63, 15), (3, 255, 0))
+    assert trace_diagram(image) is None
 
 
 def test_visible_color_budget_applies_across_scanline_bands(monkeypatch):

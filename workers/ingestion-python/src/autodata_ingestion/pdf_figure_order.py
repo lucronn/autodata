@@ -397,6 +397,15 @@ def _pin_labels_match(paths, kinds, labels, height):
     return True
 
 
+def _path_points(op, args, matrix):
+    sx, _, _, sy, tx, ty = matrix
+    coords = list(map(float, args))
+    if op == b"re":
+        coords[2] += coords[0]
+        coords[3] += coords[1]
+    return [(sx * x + tx, sy * y + ty) for x, y in zip(coords[::2], coords[1::2])]
+
+
 def _native_drawing(page, media, lines):
     """Recognize one isolated drawing on a page without bitmap objects.
 
@@ -426,12 +435,7 @@ def _native_drawing(page, media, lines):
         if op in _PATH_BUILDERS and op != b"h":
             if not _upright_matrix(matrix) or len(points) > 4096:
                 raise ValueError("ambiguous native PDF path")
-            sx, _, _, sy, tx, ty = matrix
-            coords = list(map(float, args))
-            if op == b"re":
-                coords[2] += coords[0]
-                coords[3] += coords[1]
-            points.extend((sx * x + tx, sy * y + ty) for x, y in zip(coords[::2], coords[1::2]))
+            points.extend(_path_points(op, args, matrix))
             commands.append(op)
             curved |= op in {b"c", b"v", b"y"}
         elif op in _PATH_PAINTS or op == b"n":
@@ -499,7 +503,24 @@ def _complete_drawing_crop(png, box, labels):
         return True
 
 
-def _drawn_figures(page, layout, keys, lines):
+def _record_figure_marks(points, padding, clip, height, figures, marked, ambiguous):
+    # Include curve controls and stroke width. A path that crosses the
+    # picture edge may point to content outside the proposed crop.
+    xs, ys = zip(*points)
+    left, right = min(xs) - padding, max(xs) + padding
+    bottom, top = min(ys) - padding, max(ys) + padding
+    visible = clip and _contains_figure(clip, (left, bottom, right, top))
+    bounds = left, height - top, right, height - bottom
+    for key, box in figures.items():
+        if right <= box[0] or bounds[3] <= box[1] or left >= box[2] or bounds[1] >= box[3]:
+            continue
+        if visible and _contains_figure(box, bounds):
+            marked.add(key)
+        else:
+            ambiguous.add(key)
+
+
+def _drawn_figures(page, layout, keys, lines, marked):
     """Measure direct, upright images in the same top-down space as Poppler."""
     media = _rectangle(page.mediabox)
     width, height = media[2:]
@@ -516,16 +537,31 @@ def _drawn_figures(page, layout, keys, lines):
 
     figures = {}
     clips = [media]
+    widths = [1.0]
     path = []
+    points = []
+    ambiguous = set()
+    invalid_mark = False
 
     def visit(op, args, matrix, _text_matrix):
+        nonlocal invalid_mark
         if op in {b"gs", b"BDC", b"INLINE IMAGE"} or (op == b"Tr" and int(args[0]) not in (0, 1, 2)):
             raise ValueError("unsupported PDF visibility")
         if op == b"q":
             clips.append(clips[-1])
+            widths.append(widths[-1])
         elif op == b"Q":
             clips.pop()
+            widths.pop()
+        elif op == b"w":
+            widths[-1] = float(args[0])
         elif op in _PATH_BUILDERS:
+            # Only paths drawn after an image can mark that image. Keep
+            # these points separate from the much stricter clip geometry.
+            if marked is not None and figures and op != b"h" and not invalid_mark:
+                invalid_mark = not _upright_matrix(matrix) or len(points) > 4096
+                if not invalid_mark:
+                    points.extend(_path_points(op, args, matrix))
             # A generated PDF often clips every drawing to its own rectangle.
             # Other clip shapes must never authorize a cropped picture.
             if len(path) >= 5 or op == b"h":
@@ -548,6 +584,15 @@ def _drawn_figures(page, layout, keys, lines):
                 left, bottom, right, top = clips[-1]
                 clips[-1] = (max(left, min(xs)), max(bottom, min(ys)), min(right, max(xs)), min(top, max(ys)))
         elif op == b"n" or op in _PATH_PAINTS:
+            if (points or invalid_mark) and op != b"n":
+                if (invalid_mark or not _upright_matrix(matrix) or not math.isfinite(widths[-1]) or widths[-1] < 0
+                        or not all(math.isfinite(v) for point in points for v in point)):
+                    ambiguous.update(figures)
+                else:
+                    padding = 0 if op in (b"f", b"F", b"f*") else max(matrix[0], matrix[3]) * widths[-1] / 2
+                    _record_figure_marks(points, padding, clips[-1], height, figures, marked, ambiguous)
+            invalid_mark = False
+            points.clear()
             path.clear()
         elif op == b"Do":
             key, = args
@@ -561,6 +606,8 @@ def _drawn_figures(page, layout, keys, lines):
             figures[key] = (left, height - bottom - h, left + w, height - bottom)
 
     page.extract_text(visitor_operand_before=visit)
+    if marked is not None:
+        marked.difference_update(ambiguous)
     return figures if len(clips) == 1 and figures.keys() == set(keys) else {}
 
 
@@ -616,7 +663,7 @@ def _figure_text_rows(lines, source, figures, native, pins):
 
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
-    keep_pin_labels=True,
+    keep_pin_labels=True, keep_figure_marks=True,
 ):
     """Map measured diagrams to paragraph gaps, including same-row pairs."""
     if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
@@ -627,7 +674,8 @@ def measured_figure_slots(
     try:
         lines = [(_layout_line_text(line), _rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax")))
                  for line in layout.findall(".//{*}line")]
-        figures = _drawn_figures(page, layout, keys, lines)
+        marked = set()
+        figures = _drawn_figures(page, layout, keys, lines, marked if keep_figure_marks else None)
         if not figures:
             return {}
         pins = native and PIN_LABEL_KEY in figures
@@ -678,6 +726,13 @@ def measured_figure_slots(
                 crop = _render_labelled_crop(payload, page_number, box)
                 if not crop or (native and not _complete_drawing_crop(crop, box, overlays)):
                     return {}
+            elif key in marked:
+                # Failure here still leaves a useful embedded original,
+                # with the same measured position and caption.
+                try:
+                    crop = _render_labelled_crop(payload, page_number, box)
+                except (OSError, subprocess.SubprocessError):
+                    crop = None
             insertion = rows[gap] if gap < len(rows) else rows[-1] + 1
             slots[key] = (insertion, caption, consumed, crop)
         return slots

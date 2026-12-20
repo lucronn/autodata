@@ -14,7 +14,7 @@ from reportlab.pdfgen import canvas
 
 from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
-    PDF_AXIS_WIRING_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_READING_LAYOUT,
+    PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_READING_LAYOUT,
     PDF_WIRING_DRAWING_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
@@ -240,7 +240,9 @@ def _pump_wiring(pdf, case="connected"):
     if case == "single":
         rows = rows[:1]
     for index, (y, color) in enumerate(rows, 1):
-        if case == "labelled":
+        if case in ("labelled", "colored-labels"):
+            if case == "colored-labels":
+                pdf.setFillColor(color)
             pdf.drawCentredString(140, y - 4, f"A{index}")
             pdf.drawCentredString(471, y - 4, f"B{index}")
         pdf.setStrokeColor(color)
@@ -303,6 +305,23 @@ def test_wiring_between_separate_housings_preserves_text_and_conductors(capture_
             assert image.getpixel((213, row)) == image.getpixel((999, row)) == color
     trace = render_diagram(raster)
     assert trace and (trace.kind, trace.width, trace.height) == ("trace", 1212, 474)
+
+
+@requires_layout
+@requires_rendering
+def test_colored_pin_labels_and_wires_reproduce_every_antialiased_pixel():
+    from autodata_ingestion.diagram_render import _trace_matches, render_diagram
+
+    before, figure, after = _read(_create_pdf(lambda pdf: _pump_wiring(pdf, "colored-labels")))["blocks"]
+    assert before["text"] == "Check the pump harness routing in Figure 7."
+    assert figure["caption"] == "Figure 7: Pump harness wiring"
+    assert after["text"] == "Connect both plugs."
+    raster = base64.b64decode(figure["url"].split(",", 1)[1])
+    trace = render_diagram(raster)
+    assert trace and trace.kind == "trace"
+    with Image.open(BytesIO(raster)) as image:
+        assert trace.svg.count(b"<path ") == len(image.getcolors(1024))
+        assert _trace_matches(image, trace.svg)
 
 
 @requires_layout
@@ -550,6 +569,114 @@ def test_side_by_side_and_reused_figures_follow_visual_order(capture_fixture):
     ]
     assert blocks[1]["storage_key"] == blocks[5]["storage_key"] != blocks[2]["storage_key"]
     assert len([r for r in result.resource_manifest if r["role"] == "embedded_asset"]) == 2
+
+
+def _marked_picture(pdf, case="arrow"):
+    pdf.drawString(72, 720, "Disconnect the highlighted plug.")
+    if case == "before":
+        pdf.circle(258, 583, 11)
+    _picture(pdf, ImageReader(Image.new("RGB", (240, 160), "white")))
+    pdf.setLineWidth(2)
+    pdf.setStrokeColor("red")
+    if case == "arrow":
+        pdf.circle(258, 583, 11)
+        pdf.line(304, 619, 267, 591)
+        pdf.line(267, 591, 268, 599)
+        pdf.line(267, 591, 275, 592)
+    elif case == "outside":
+        pdf.line(48, 600, 96, 600)
+    elif case == "crossing":
+        pdf.circle(258, 583, 11)
+        pdf.line(109, 583, 247, 583)
+    elif case == "rotated":
+        pdf.saveState()
+        pdf.translate(258, 583)
+        pdf.rotate(30)
+        pdf.line(0, 0, 22, 0)
+        pdf.restoreState()
+    pdf.drawCentredString(282, 486, "Figure 4: Plug position")
+    pdf.drawString(72, 424, "Inspect the terminal.")
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_embedded_bitmap_keeps_painted_arrows_and_replays_prior_layout(capture_fixture, container):
+    from autodata_ingestion.pdf_figure_order import _render_labelled_crop
+
+    data = _create_pdf(_marked_picture)
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_mark_roots=frozenset({digest}))
+    original = capture_source_article(pinned, **options)
+    result = capture_source_article(context, **options)
+    assert result.source_body == original.source_body
+    parent, = [r for r in result.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_figure_mark_layout"] == PDF_FIGURE_MARK_LAYOUT
+    assert all("pdf_figure_mark_layout" not in r for r in original.resource_manifest)
+    before, figure, after = result.source_document["blocks"]
+    assert before["text"] == "Disconnect the highlighted plug."
+    assert figure["caption"] == "Figure 4: Plug position"
+    assert after["text"] == "Inspect the terminal."
+    raster, mime = capture_fixture.objects.data[figure["storage_key"]]
+    assert mime == "image/png"
+    reference = _render_labelled_crop(data, 1, (182, 137, 382, 287))
+    with Image.open(BytesIO(raster)) as image, Image.open(BytesIO(reference)) as expected:
+        assert image.size == (600, 450)
+        rgb = image.convert("RGB")
+        assert rgb.tobytes() == expected.convert("RGB").tobytes()
+        for x, y in [(247, 583), (285, 605), (268, 596), (272, 592)]:
+            assert rgb.getpixel(((x - 182) * 3, (655 - y) * 3)) == (255, 0, 0)
+    old = original.source_document["blocks"][1]
+    with Image.open(BytesIO(capture_fixture.objects.data[old["storage_key"]][0])) as plain:
+        assert plain.size == (240, 160) and plain.convert("RGB").getcolors() == [(240 * 160, (255, 255, 255))]
+    assert capture_source_article(pinned, **options).source_fingerprint == original.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == result.source_fingerprint
+
+
+@requires_layout
+@requires_rendering
+def test_only_the_marked_image_is_rendered_in_a_side_by_side_pair():
+    def draw(pdf):
+        pdf.drawString(72, 720, "Check both seals.")
+        _picture(pdf, _image(9), x=321)
+        _picture(pdf, _image(8), x=72)
+        pdf.saveState()
+        pdf.translate(440, 570)
+        pdf.scale(1.2, 1.5)
+        pdf.setFillColor("red")
+        pdf.rect(-10, -10, 20, 20, stroke=0, fill=1)
+        pdf.restoreState()
+        pdf.drawString(72, 460, "Fit the right seal.")
+
+    _, left, right, _ = _read(_create_pdf(draw))["blocks"]
+    with Image.open(BytesIO(base64.b64decode(left["url"].split(",", 1)[1]))) as image:
+        assert image.size == (96, 96)
+    with Image.open(BytesIO(base64.b64decode(right["url"].split(",", 1)[1]))) as image:
+        assert image.size == (600, 450)
+        assert image.convert("RGB").getpixel(((440 - 321) * 3, (655 - 570) * 3)) == (255, 0, 0)
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["before", "outside", "crossing", "rotated", "renderer-failed", "oversize"])
+def test_unproven_or_unrenderable_marks_keep_embedded_figure_and_caption(monkeypatch, case):
+    def render(*_):
+        if case == "renderer-failed":
+            raise OSError("renderer offline")
+        if case == "oversize":
+            return None
+        pytest.fail("unproven mark reached renderer")
+
+    monkeypatch.setattr("autodata_ingestion.pdf_figure_order._render_labelled_crop", render)
+    mode = "arrow" if case in ("renderer-failed", "oversize") else case
+    result = _read(_create_pdf(lambda pdf: _marked_picture(pdf, mode)))
+    assert "pdf_figure_marks" not in result
+    before, figure, after = result["blocks"]
+    assert before["text"] == "Disconnect the highlighted plug."
+    assert figure["caption"] == "Figure 4: Plug position"
+    assert after["text"] == "Inspect the terminal."
+    with Image.open(BytesIO(base64.b64decode(figure["url"].split(",", 1)[1]))) as image:
+        assert image.size == (240, 160)
 
 
 @requires_layout

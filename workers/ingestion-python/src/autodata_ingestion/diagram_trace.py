@@ -10,7 +10,9 @@ from PIL import Image
 
 _MAX_SIDE = 8_192
 _MAX_PIXELS = 16_000_000
-_MAX_COLORS = 256
+# Antialiased pin labels can add a full ramp per wire color. The API
+# accepts one trace path per color up to diagramMaxTracePaths.
+_MAX_COLORS = 1024
 _MAX_RUNS = 500_000
 _MAX_SPANS = 99_000
 _MAX_BYTES = 4 * 1024 * 1024
