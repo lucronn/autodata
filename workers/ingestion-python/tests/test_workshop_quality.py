@@ -75,6 +75,51 @@ def test_nested_editable_text_counts_but_protected_warning_and_literals_do_not()
     assert draft["blocks"][0] == source["blocks"][0]
 
 
+@pytest.mark.parametrize("original, changed", [
+    ("The panel displays “Service mode available” during diagnostics.",
+     "During diagnostic activity, the panel shows “Service mode available”."),
+    ("The button labeled 'Set cabin temperature' adjusts heating.",
+     "Adjust heating with the button marked 'Set cabin temperature'."),
+])
+def test_protected_labels_leave_only_the_surrounding_prose_to_score(original, changed):
+    source = document(original)
+    report = quality.require_workshop_revision(source, document(changed), uuid4())
+    assert report["phrases"] == report["new_phrases"] == 3
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
+        quality.require_workshop_revision(source, document(original), uuid4())
+
+
+def test_an_ordinary_quotation_cannot_mask_copied_prose():
+    source = document("The bulletin describes this as “ready for the next step”.")
+    draft = document("The report calls the status “ready for the next step”.")
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
+        quality.require_workshop_revision(source, draft, uuid4())
+
+
+def test_a_repeated_unbound_quotation_still_counts_as_copied_prose():
+    source = document("The screen reads “Ready for service”. Record “Ready for service”.")
+    draft = document("Write down “Ready for service” when the panel shows “Ready for service”.")
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
+        quality.require_workshop_revision(source, draft, uuid4())
+
+
+def test_an_authored_article_title_is_protected_only_in_its_bound_slot():
+    title = "Tire and Wheel Removal and Installation"
+    source = document(f"Before fitting the cover, consult {title}.")
+    draft = document(f"Refer to {title} before installing the cover.")
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
+        quality.require_workshop_revision(source, draft, uuid4())
+    source[INLINE_LINKS_FIELD] = [{
+        "block_id": "p0", "item_index": -1, "label": title, "label_sha256": sha256(title.encode()).hexdigest(),
+        "authored_id_sha256": "a" * 64, "target_ref_sha256": "b" * 64,
+    }]
+    draft[INLINE_LINKS_FIELD] = deepcopy(source[INLINE_LINKS_FIELD])
+    report = quality.require_workshop_revision(source, draft, uuid4())
+    assert report["new_phrases"] == report["phrases"] == 3
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
+        quality.require_workshop_revision(source, source, uuid4())
+
+
 def test_unmeasurable_words_and_unmatched_blocks_cannot_be_published():
     source = document("Service data")
     source["blocks"][0]["type"] = "heading"
@@ -140,7 +185,8 @@ def test_workshop_examples_and_references_survive_a_complete_rewrite(profile):
     assert result.document[INLINE_LINKS_FIELD] == source[INLINE_LINKS_FIELD]
     assert result.document["blocks"][-1] == {**image, "source_order": 9}
     report = quality.require_workshop_revision(source, result.document, uuid4())
-    assert report["new_phrases"] == report["phrases"] == 20
+    # The two words in the bound title are mandatory in both versions.
+    assert report["new_phrases"] == report["phrases"] == 18
     assert report["formatted"] == report["blocks"] == 8
 
     payload["replacements"][4]["text"] = "Read the seal renewal procedure before installing the cover."

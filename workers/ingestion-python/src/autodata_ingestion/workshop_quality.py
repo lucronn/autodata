@@ -9,6 +9,7 @@ import unicodedata
 
 from . import procedure_rewrite_auto as auto
 from . import procedure_rewrite_full as full
+from .retained_inline_article_links import _exact_label
 
 MIN_PERCENT = 90
 WORDING_LOW = "REWRITE_WORDING_BELOW_90"
@@ -30,19 +31,36 @@ def _phrases(words, size):
     return (tuple(words[i:i + size]) for i in range(len(words) - size + 1))
 
 
+def _editable_words(original, draft, labels):
+    # Exempt only verbatim text required in this slot. An ordinary quotation
+    # or a second, unbound occurrence still counts toward overlap.
+    quotations = auto._display_control_quotations(original)
+    if quotations and quotations == auto._display_control_quotations(draft):
+        for text, count in Counter(text for _, text in quotations).items():
+            if original.count(text) == draft.count(text) == count:
+                original = original.replace(text, " ")
+                draft = draft.replace(text, " ")
+    for label in labels:
+        if _exact_label(original, label) and _exact_label(draft, label):
+            original = original.replace(label, " ")
+            draft = draft.replace(label, " ")
+    return _words(original), _words(draft)
+
+
 def _wording(source, restored):
     # Derive protected safety and label paths from the source alone. A model
     # cannot opt out of comparison by declaring its own retentions.
-    slots = json.loads(auto._encode_automatic_prompt(source, context={}))["slots"]
+    prompt = json.loads(auto._encode_automatic_prompt(source, context={}))
+    labels = prompt.get("authored_link_labels_by_path", {})
     originals, drafts = Counter(), Counter()
     total = 0
-    for slot in slots:
+    for slot in prompt["slots"]:
         if slot["required_action"] == "retain":
             continue
-        original = _words(slot["text"])
+        path = slot["path"]
+        original, draft = _editable_words(slot["text"], full._get(restored, path), labels.get(path, ()))
         if not original:
             continue
-        draft = _words(full._get(restored, slot["path"]))
         if not draft:
             raise ValueError("REWRITE_SLOT_MISMATCH")
         # Short commands use the longest available phrase. Never cross a

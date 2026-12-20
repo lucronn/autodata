@@ -325,6 +325,7 @@ def test_full_introduction_only_candidate_approved_publish_recovery(fresh_databa
     from copy import deepcopy
     from autodata_ingestion.article_lifecycle import run_article_job,run_article_worker_once
     from autodata_ingestion.source_job_persistence import ensure_article_job
+    from autodata_ingestion.workshop_quality import QualityHold
     from test_article_worker import FullModel
     class RetainingModel(FullModel):
         def complete_json(self,prompt):
@@ -335,7 +336,9 @@ def test_full_introduction_only_candidate_approved_publish_recovery(fresh_databa
     model = RetainingModel()
     repo = fresh_database()
     old,candidate,expected = awaiting_full(repo,capture_fixture,provider=provider,body=body,model=model)
-    assert store.load_article_state(repo,old.canonical_article_id)['content_origin'] == 'source'
+    original = store.load_article_state(repo, old.canonical_article_id)
+    assert original["content_origin"] == "source"
+    source_calls = len(capture_fixture.calls(provider))
     original_blocks = deepcopy(candidate['normalized_source_document']['blocks'])
     for block in original_blocks:block['source_order'] += 1
     assert candidate['canonical_document']['blocks'][1:] == original_blocks
@@ -350,25 +353,45 @@ def test_full_introduction_only_candidate_approved_publish_recovery(fresh_databa
     with repo.connect() as conn:
         conn.execute("UPDATE source_fetch_jobs SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE source_fetch_job_id=%s",(old.job_id,))
     current = claim_source_job(repo,worker_id=uuid4())
-    assert current.token > first.token
+    assert current.token > first.token > old.token
+    revision = candidate["canonical_article_revision_id"]
+    with pytest.raises(LeaseLost):
+        store.publish_article_revision(repo, first, revision)
+
+    # Publication checks the body independently of the approved introduction.
+    error = "REWRITE_WORDING_UNSCORABLE" if content == "table_only" else "REWRITE_WORDING_BELOW_90"
+    with pytest.raises(QualityHold, match=f"^{error}$") as held:
+        store.publish_article_revision(repo, current, revision)
+    assert held.value.report["revision_id"] == str(revision)
+    assert held.value.report["new_phrases"] == 0
+    assert held.value.report["phrases"] == (0 if content == "table_only" else 1)
+
     class Never:
         def complete_json(self,prompt):pytest.fail('saved approved introduction was redrafted')
     run_article_job(repo,current,registry={},object_store=None,model_client=Never())
-    state = store.load_article_state(repo,old.canonical_article_id)
-    assert state['content_origin'] == 'canonical' and state['review_status'] == 'APPROVED'
-    assert state['canonical_revision_id'] == candidate['canonical_article_revision_id']
-    with pytest.raises(LeaseLost):store.publish_article_revision(repo,first,candidate['canonical_article_revision_id'])
-    assert store.publish_article_revision(repo,current,candidate['canonical_article_revision_id']) == state['canonical_revision_id']
-    source_calls = len(capture_fixture.calls(provider))
+    state = store.load_article_state(repo, old.canonical_article_id)
+    assert state["processing_state"] == "needs_review" and state["processing_error_code"] == error
+    assert not state["retryable"] and state["canonical_revision_id"] is None
+    assert state["content_origin"] == "source" and state["availability"] == "available"
+    assert state["source_revision_id"] == original["source_revision_id"]
+    assert state["document"] == original["document"]
+    with pytest.raises(LeaseLost):
+        store.publish_article_revision(repo, current, revision)
     for _ in range(100):
         assert not ensure_article_job(repo,old.canonical_article_id,normalization_version=old.normalization_version,rewrite_profile_version=old.rewrite_profile_version).created
         assert not run_article_worker_once(repo,worker_id=uuid4(),registry={},object_store=None,model_client=Never())
-        assert store.load_article_state(repo,old.canonical_article_id)['canonical_revision_id'] == state['canonical_revision_id']
+        assert store.load_article_state(repo, old.canonical_article_id)["canonical_revision_id"] is None
     assert len(capture_fixture.calls(provider)) == source_calls and model.calls == 1
     with repo.connect() as conn:
-        assert conn.execute('SELECT count(*) AS n FROM publication_events').fetchone()['n'] == 1
+        assert conn.execute('SELECT count(*) AS n FROM publication_events').fetchone()['n'] == 0
         assert conn.execute('SELECT count(*) AS n FROM canonical_article_rewrite_attempts').fetchone()['n'] == 1
-        assert conn.execute('SELECT retry_count FROM source_fetch_jobs WHERE source_fetch_job_id=%s',(old.job_id,)).fetchone()['retry_count'] == 3
+        job = conn.execute("SELECT retry_count, checkpoint FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                           (old.job_id,)).fetchone()
+        assert job["retry_count"] == 3 and job["checkpoint"]["content_review"]["state"] == "approved"
+        assert job["checkpoint"]["workshop_quality"] == held.value.report
+        saved = conn.execute("SELECT status, published_at FROM canonical_article_revisions WHERE canonical_article_revision_id=%s",
+                             (revision,)).fetchone()
+        assert saved == {"status": "validated", "published_at": None}
 
 
 @pytest.mark.parametrize('provider',['bankone','banktwo'])
@@ -499,7 +522,7 @@ def test_automatic_publication_rejects_tampered_saved_response(fresh_database, c
 @pytest.mark.parametrize(("source_text", "rewritten", "introduction", "gate", "error"), [
     pytest.param(
         "The acoustic insulation softens vibration from the ventilation system.",
-        "Vibration from the ventilation unit is damped by the acoustic insulation.",
+        "Acoustic insulation reduces ventilation system vibration.",
         "The acoustic insulation softens vibration from the ventilation system.",
         "require_distinct_generated_introduction", "REWRITE_INTRODUCTION_COPIED", id="copied-introduction",
     ),
