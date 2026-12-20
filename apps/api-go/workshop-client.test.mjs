@@ -6056,6 +6056,27 @@ test('open demo requests the real index and shows only readable articles', async
   }
 });
 
+test('generic reference headings identify the same component in the index, search and reader', async () => {
+  const items = ['Water Pump', 'Oil Pan'].map((component, index) => ({
+    id: String(index), title: 'Parts and Labor', component, availability: 'available',
+  }));
+  const h = articleIndexHarness([indexResponse('completed', { complete: true, items })]);
+  await h.load();
+  const titles = h.$('articles').firstElementChild.children.map(row => row.firstElementChild.children[0].textContent);
+  assert.deepEqual(titles, ['Water Pump · Parts and Labor', 'Oil Pan · Parts and Labor']);
+  assert.deepEqual(filterArticles(items, 'pump labor'), [items[0]]);
+  const reader = articleMediaHarness();
+  reader.render(mediaArticle([{ type: 'table', rows: [['Seal', '101']] }], [], items[1]));
+  assert.equal(reader.nodes.get('article-title').textContent, titles[1]);
+  assert.equal(reader.context.document.title, titles[1] + ' | AutoData');
+  assert.equal(items[1].title, 'Parts and Labor');
+  assert.equal(displayArticleTitle('Specifications Quick Reference', ' Axle '), 'Axle · Specifications Quick Reference');
+  for (const component of [null, '  ', 'Parts and Labor', 'https://supplier.invalid/item'])
+    assert.equal(displayArticleTitle('Parts and Labor', component), 'Parts and Labor');
+  assert.equal(displayArticleTitle('Replace the seal', 'Water Pump'), 'Replace the seal');
+  assert.equal(displayArticleTitle('10000 Miles', 'Engine'), '10,000 miles');
+});
+
 test('the index and search distinguish authored service schedules with a shared title', async () => {
   const common = { title: '105000 Miles or 168000 Kilometers', availability: 'available' };
   const normal = { ...common, id: 'normal', service_schedule: 'Normal Service' };

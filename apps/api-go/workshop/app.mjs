@@ -1582,7 +1582,7 @@ function renderArticleLinks(items) {
     const kind = typeof item.kind === "string"
       ? item.kind.trim().replace(/[_-]+/g, " ").replace(/\s+/g, " ")
       : "";
-    const title = displayArticleTitle(item.title) || "Untitled article";
+    const title = displayArticleTitle(item.title, item.component) || "Untitled article";
     const category = articleCategories.find(({ id }) => id === item.category);
     const label = item.service_schedule || category?.label || (kind ? kind[0].toUpperCase() + kind.slice(1) : "Article");
     if (link.children[0].textContent !== title) link.children[0].textContent = title;
@@ -2859,7 +2859,7 @@ function renderContent(parent, article, g, figures = null) {
     // The article heading already labels this chart on the page. Give the
     // drawing a name in the viewer without repeating that heading beneath it.
     const alt = !placeholder(standalone.alt) ? standalone.alt :
-      single.caption || standalone.caption || displayArticleTitle(article.title);
+      single.caption || standalone.caption || displayArticleTitle(article.title, article.component);
     addImage(parent, standalone, { ...single, alt }, g, figures);
   } else if (presentation.documentBlocks.length)
     renderBlocks(parent, presentation.documentBlocks, imagesByID, g, figures);
@@ -2991,7 +2991,7 @@ function renderArticle(article, g, redraw = false) {
     }
   }
   currentArticle = article;
-  const title = displayArticleTitle(article.title) || "Article";
+  const title = displayArticleTitle(article.title, article.component) || "Article";
   $("article-title").textContent = title;
   $("article-kind").textContent = article.service_schedule || "";
   showReaderVehicle();
