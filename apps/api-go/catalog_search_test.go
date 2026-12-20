@@ -6,6 +6,37 @@ import (
 	"testing"
 )
 
+func TestCatalogSearchCopiedComponentTitle(t *testing.T) {
+	items := []CatalogArticle{
+		{ID: "pump", Title: "Parts and Labor", Component: " Water Pump "},
+		{ID: "cover", Title: "Parts and Labor", Component: "Water Pump Cover"},
+		{ID: "sensor", Title: "Specifications Quick Reference", Component: "Right Rear Wheel Speed Sensor"},
+		{ID: "nested", Title: "Procedures (Service and Repair)", Component: "Pump · Rear (A+B)"},
+		{ID: "plain", Title: "Installation", Component: "Pump"},
+		{ID: "literal", Title: "Pump · Installation"},
+		{ID: "hidden", Title: "Index", Component: "https://supplier.invalid"},
+		{ID: "redundant", Title: "Parts and Labor", Component: "Labor"},
+	}
+	for _, tc := range []struct{ query, ids string }{
+		{"water pump · PARTS AND LABOR", "pump"},
+		{"Right Rear Wheel Speed Sensor · Specifications Quick Reference", "sensor"},
+		{"Pump · Rear (A+B) · Procedures (Service and Repair)", "nested"},
+		{"Parts and Labor", "pump,cover,redundant"},
+		{"Pump · Installation", "literal"},
+		{"Pump · Parts and Labor", ""},
+		{"https://supplier.invalid · Index", ""},
+		{"Labor · Parts and Labor", ""},
+	} {
+		var ids []string
+		for _, item := range filterCatalogArticleTitle(items, tc.query) {
+			ids = append(ids, item.ID)
+		}
+		if got := strings.Join(ids, ","); got != tc.ids {
+			t.Errorf("query %q returned %q, want %q", tc.query, got, tc.ids)
+		}
+	}
+}
+
 func TestCatalogArticleSearchUsesRenderedDocumentNotHiddenCompatibilityFields(t *testing.T) {
 	article := CatalogArticle{
 		ID: "private-marker", Title: "Service notes", Body: "HiddenBodyMarker",

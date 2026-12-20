@@ -31,6 +31,8 @@ const distanceNumber = new Intl.NumberFormat('en-US');
 
 // These headings recur for distinct components across catalog pages. Qualify
 // them on direct opens too, even when the reader has no index page loaded.
+// Keep the exact title lookup in catalog_search.go in sync.
+const componentSeparator = ' · ';
 const componentHeadings = new Set([
   'Parts and Labor', 'Specifications Quick Reference', 'Procedures (Service and Repair)',
   'Components (Description and Operation)', 'Mechanical (Specifications)', 'Scan Tool Data Definitions',
@@ -43,10 +45,21 @@ export function displayArticleTitle(title, component) {
   if (componentHeadings.has(title) && typeof component === 'string') {
     const name = component.trim();
     if (name && !title.toLowerCase().includes(name.toLowerCase()) && !/[:<>]|\/\/|\/api\//i.test(name))
-      return name + ' · ' + title;
+      return name + componentSeparator + title;
   }
   if (!mileageTitle.test(title)) return title;
   return title.toLowerCase().replace(/\d+/g, number => distanceNumber.format(number));
+}
+
+function copiedComponentHeading(query) {
+  const divider = query.lastIndexOf(componentSeparator);
+  if (divider < 1) return;
+  const suffix = query.slice(divider + componentSeparator.length).toLowerCase();
+  for (const heading of componentHeadings) {
+    if (heading.toLowerCase() !== suffix) continue;
+    const displayed = displayArticleTitle(heading, query.slice(0, divider));
+    if (displayed.toLowerCase() === query.toLowerCase()) return heading;
+  }
 }
 
 function distanceQuery(query) {
@@ -64,6 +77,7 @@ export function trimArticleSearch(value) {
 
 export function articleSearchParams(value) {
   const query = trimArticleSearch(value);
+  if (copiedComponentHeading(query)) return { title: query };
   return [...query].length > 120 || query.split(articleSearchWhitespace).length > 8
     ? { title: query }
     : { q: distanceQuery(query) };
@@ -71,13 +85,16 @@ export function articleSearchParams(value) {
 
 function articleTitleMatch(title) {
   // Match full titles with the same simple case folding as the API.
+  const heading = copiedComponentHeading(title);
   const literal = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const exact = new RegExp(`^${literal}$`, 'iu');
-  return item => exact.test(trimArticleSearch(item.title || ''));
+  return item => exact.test(trimArticleSearch(item.title || '')) ||
+    (heading && item.title === heading && exact.test(displayArticleTitle(item.title, item.component)));
 }
 
 export function prioritizeReadableTitle(items, query) {
-  const matches = articleTitleMatch(distanceQuery(query));
+  const { title, q } = articleSearchParams(query);
+  const matches = articleTitleMatch(title ?? q);
   const titles = [];
   const others = [];
   for (const item of items) {

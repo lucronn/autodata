@@ -11,10 +11,40 @@ import (
 // also reads stored images before a short-lived media URL has been minted.
 var catalogSearchImageURL = regexp.MustCompile(`^/v1/catalog/images/v2\.[a-zA-Z0-9_-]+$`)
 
+// Match only component labels that displayArticleTitle in workshop/catalog.mjs
+// can produce. Split at the last separator because a component can contain one.
+func catalogComponentHeading(title string) (string, string) {
+	const separator = " · "
+	divider := strings.LastIndex(title, separator)
+	if divider < 1 {
+		return "", ""
+	}
+	component, suffix := title[:divider], title[divider+len(separator):]
+	name := strings.ToLower(component)
+	if strings.ContainsAny(name, ":<>") || strings.Contains(name, "//") ||
+		strings.Contains(name, "/api/") || strings.Contains(strings.ToLower(suffix), name) {
+		return "", ""
+	}
+	for _, heading := range [...]string{
+		"Parts and Labor", "Specifications Quick Reference", "Procedures (Service and Repair)",
+		"Components (Description and Operation)", "Mechanical (Specifications)", "Scan Tool Data Definitions",
+		"System Operation and Component Description", "Index", "Diagnostic Starting Point",
+		"Fluid Types and Capacities (Specifications)", "Adjustments", "Specifications",
+		"Diagnostic Trouble Codes", "Service Precautions", "Description and Operation",
+	} {
+		if strings.EqualFold(suffix, heading) {
+			return component, heading
+		}
+	}
+	return "", ""
+}
+
 func filterCatalogArticleTitle(items []CatalogArticle, title string) []CatalogArticle {
+	component, heading := catalogComponentHeading(title)
 	matches := make([]CatalogArticle, 0)
 	for _, article := range items {
-		if strings.EqualFold(strings.TrimSpace(article.Title), title) {
+		if strings.EqualFold(strings.TrimSpace(article.Title), title) ||
+			(heading != "" && article.Title == heading && strings.EqualFold(strings.TrimSpace(article.Component), component)) {
 			matches = append(matches, article)
 		}
 	}
