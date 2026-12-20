@@ -399,3 +399,37 @@ def test_published_rewrite_copies_standalone_document_link(runtime, monkeypatch)
     [copied] = [row for row in rows if row["canonical_article_revision_id"] == current["canonical_revision_id"]]
     assert copied == {**original, "canonical_article_revision_id": current["canonical_revision_id"],
                       "created_at": copied["created_at"]}
+
+
+@pytest.mark.parametrize("code", [
+    "PUBLISHED_REWRITE_SOURCE_CHANGED", "PUBLISHED_REWRITE_FIXED_WORDING", "REWRITE_INPUT_LIMIT",
+])
+def test_replacement_preflight_preserves_the_only_job(runtime, published, monkeypatch, tmp_path, capsys, code):
+    from automatic_article_refresh import main
+    from autodata_ingestion import procedure_normalize, procedure_rewrite, published_rewrite
+
+    selection = tmp_path / "selection.json"
+    selection.write_text(json.dumps([{
+        "canonical_article_id": str(runtime.article_id),
+        "expected_source_revision_id": str(published["expected_source_revision_id"]),
+    }]))
+    args = [
+        "--selection", str(selection), "--actor", published["actor"], "--reason", published["reason"],
+        "--replace-published-from", str(published["expected_job_id"]),
+        "--expected-published-revision-id", str(published["expected_published_revision_id"]),
+    ]
+    before = all_rows(runtime.repo)
+    with monkeypatch.context() as patch:
+        if code == "PUBLISHED_REWRITE_SOURCE_CHANGED":
+            patch.setattr(procedure_normalize, "normalize_captured_document", lambda captured: {})
+        elif code == "REWRITE_INPUT_LIMIT":
+            patch.setattr(procedure_rewrite, "build_rewrite_prompt", lambda *args, **kwargs: "é" * 102401)
+        else:
+            patch.setattr(published_rewrite, "fixed_wording_below_minimum", lambda *args: True)
+        for flags in ([], ["--apply"]):
+            assert main([*args, *flags], repo=runtime.repo) == 1
+            result = capsys.readouterr()
+            assert not result.out
+            assert json.loads(result.err) == {"status": "blocked", "code": code}
+            assert all_rows(runtime.repo) == before
+    assert _schedule(runtime, published).created

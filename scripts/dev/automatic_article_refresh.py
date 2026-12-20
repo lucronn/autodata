@@ -186,10 +186,18 @@ def main(argv=None, *, repo=None, object_store=None):
             else:
                 from autodata_ingestion.published_rewrite import schedule_published_rewrite
 
-                job = schedule_published_rewrite(
-                    repo, article_id, expected_published_revision_id=args.expected_published_revision_id,
-                    apply=args.apply, **arguments,
-                )
+                try:
+                    job = schedule_published_rewrite(
+                        repo, article_id, expected_published_revision_id=args.expected_published_revision_id,
+                        apply=args.apply, **arguments,
+                    )
+                except ValueError as error:
+                    if str(error) not in {
+                        "PUBLISHED_REWRITE_FIXED_WORDING", "PUBLISHED_REWRITE_SOURCE_CHANGED", "REWRITE_INPUT_LIMIT",
+                    }:
+                        raise
+                    print(json.dumps({"status": "blocked", "code": str(error)}), file=sys.stderr)
+                    return 1
             if job is None:
                 results = [{**target, "action": "would_rewrite" if args.rewrite_held_from else "would_replace"}]
             else:

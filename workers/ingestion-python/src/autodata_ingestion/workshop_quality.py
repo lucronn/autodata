@@ -64,7 +64,7 @@ def shared_phrase_count(original, draft):
     return (source_phrases & draft_phrases).total()
 
 
-def _wording(source, restored, retained_labels, *, copied_paths=None):
+def _scored_passages(source, retained_labels):
     # Derive protected safety and label paths from the source alone. A model
     # cannot opt out of comparison by declaring its own retentions.
     prompt = json.loads(auto._encode_automatic_prompt(source, context={}))
@@ -74,14 +74,45 @@ def _wording(source, restored, retained_labels, *, copied_paths=None):
     if retained_labels:
         for path, titles in retained_labels.items():
             labels[path] = list(dict.fromkeys([*labels.get(path, []), *titles]))
+    for slot in prompt["slots"]:
+        if slot["required_action"] != "retain":
+            yield slot, labels.get(slot["path"], ())
+
+
+def fixed_wording_below_minimum(source, prompt_slots, retained_labels):
+    """Reject only if even perfect wording in every free passage would fall short."""
+    fixed = {slot["path"]: slot["required_text"] for slot in prompt_slots
+             if slot["required_action"] == "rewrite" and "required_text" in slot}
+    if not fixed:
+        return False
+    total = shared = 0
+    for slot, labels in _scored_passages(source, retained_labels):
+        text = slot["text"]
+        required = fixed.get(slot["path"])
+        if required is None:
+            # A longer alternative cannot earn more phrases than the source.
+            # Count even protected titles here to keep this an upper bound.
+            words = _words(text)
+            if words:
+                total += max(1, len(words) - 2)
+            continue
+        original, draft = _editable_words(text, required, labels)
+        if original and draft:
+            before, after, count = _phrase_counts(original, draft)
+            total += count
+            # Publication also checks matches across passages. Local matches
+            # alone provide a lower bound on the unavoidable overlap.
+            shared += (before & after).total()
+    return (total - shared) * 100 < MIN_PERCENT * total
+
+
+def _wording(source, restored, retained_labels, *, copied_paths=None):
     originals, drafts = Counter(), Counter()
     phrases_by_path = {}
     total = 0
-    for slot in prompt["slots"]:
-        if slot["required_action"] == "retain":
-            continue
+    for slot, labels in _scored_passages(source, retained_labels):
         path = slot["path"]
-        original, draft = _editable_words(slot["text"], full._get(restored, path), labels.get(path, ()))
+        original, draft = _editable_words(slot["text"], full._get(restored, path), labels)
         if not original:
             continue
         if not draft:

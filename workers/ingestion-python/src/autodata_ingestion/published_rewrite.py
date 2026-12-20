@@ -1,5 +1,6 @@
 """Stage a higher-originality draft against an exact, still-served publication."""
 
+import json
 from uuid import UUID
 
 from .article_lifecycle_types import (
@@ -10,7 +11,7 @@ from .source_job_persistence import (
     ACTIVE, _cursor, _insert_source_bound_job, _result, source_bound_rewrite_source_allowed,
     transform_owner_matches,
 )
-from .workshop_quality import assess_workshop_revision
+from .workshop_quality import assess_workshop_revision, fixed_wording_below_minimum
 
 
 def _publication(cur, article):
@@ -151,6 +152,27 @@ def require_published_rewrite_rights(cur, job, article):
     return row
 
 
+def _check_replacement_input(cur, row):
+    """Check the current worker input before reserving the only replacement job."""
+    from .procedure_normalize import normalize_captured_document
+    from .procedure_rewrite import build_rewrite_prompt
+    from .source_media_replay import _source_replay_row
+
+    captured = _source_replay_row(cur, row["source_revision_id"])
+    if (captured is None or captured["canonical_article_id"] != row["canonical_article_id"]
+            or captured["source_observation_id"] != row["source_observation_id"]
+            or normalize_captured_document(captured) != row["normalized_source_document"]):
+        raise ValueError("PUBLISHED_REWRITE_SOURCE_CHANGED")
+    source = row["normalized_source_document"]
+    prompt = build_rewrite_prompt(
+        source, context={"link_labels": row["link_labels"]}, profile_version=PUBLISHED_REWRITE_PROFILE,
+    )
+    if len(prompt.encode()) > 200 * 1024:
+        raise ValueError("REWRITE_INPUT_LIMIT")
+    if fixed_wording_below_minimum(source, json.loads(prompt)["slots"], row["link_labels"]):
+        raise ValueError("PUBLISHED_REWRITE_FIXED_WORDING")
+
+
 def schedule_published_rewrite(
     repo, canonical_article_id, *, expected_job_id, expected_source_revision_id,
     expected_published_revision_id, actor, reason, apply=False,
@@ -203,6 +225,7 @@ def schedule_published_rewrite(
         if cur.execute("""SELECT 1 FROM source_fetch_jobs WHERE canonical_article_id=%s
                 AND job_kind='article' AND status=ANY(%s)""", (article_id, list(ACTIVE))).fetchone():
             raise ValueError("PUBLISHED_REWRITE_BUSY")
+        _check_replacement_input(cur, row)
         if not apply:
             return None
         generation = article["request_generation"]
