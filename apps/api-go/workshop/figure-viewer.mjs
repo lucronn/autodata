@@ -1,0 +1,225 @@
+// Keep the authorized, decoded image alive across zoom, navigation and print.
+// Moving the drawing also keeps labels aligned with their original coordinates.
+export function openFigureViewer({ first, returnTo, signal, article, vehicle, watchImage, onClose }) {
+  const figures = Array.from(document.querySelectorAll("#article-content figure[data-asset-id]"))
+    .filter(figure => figure.querySelector(".figure-viewport img"));
+  let index = figures.indexOf(first);
+  if (index < 0 || signal.aborted) return null;
+
+  const dialog = document.createElement("dialog");
+  dialog.className = "figure-viewer";
+  dialog.setAttribute("aria-labelledby", "viewer-title");
+  const controls = new AbortController();
+  const listen = (node, event, callback, options = {}) =>
+    node.addEventListener(event, callback, { ...options, signal: controls.signal });
+  function create(parent, tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+  function button(parent, label, text, action) {
+    const node = create(parent, "button", "", text);
+    node.type = "button";
+    node.title = label;
+    node.setAttribute("aria-label", label);
+    node.addEventListener("click", action);
+    return node;
+  }
+
+  const surface = create(dialog, "div", "viewer-surface");
+  const heading = create(surface, "div", "viewer-heading");
+  const title = create(heading, "h2");
+  title.id = "viewer-title";
+  title.setAttribute("aria-live", "polite");
+  const print = button(heading, "Print illustration", "Print", () => window.print());
+  const expand = button(heading, "Enter fullscreen", "⛶", async () => {
+    try {
+      if (document.fullscreenElement === surface) await document.exitFullscreen();
+      else await surface.requestFullscreen();
+    } catch {
+      // Some embedded browsers only support the window-sized dialog.
+      expand.hidden = true;
+    }
+  });
+  expand.hidden = !document.fullscreenEnabled || !surface.requestFullscreen;
+  const dismiss = button(heading, "Close illustration", "×", close);
+  dismiss.autofocus = true;
+  const printInfo = create(surface, "div", "viewer-print");
+  create(printInfo, "strong", "", article);
+  create(printInfo, "p", "", vehicle);
+  const stage = create(surface, "div", "viewer-stage");
+  const sheet = create(stage, "div", "viewer-sheet");
+  const message = create(stage, "div", "viewer-message");
+  message.setAttribute("role", "status");
+  const toolbar = create(surface, "div", "viewer-toolbar");
+  const previous = button(toolbar, "Previous illustration", "‹", () => select(index - 1));
+  const counter = create(toolbar, "span", "viewer-counter");
+  const next = button(toolbar, "Next illustration", "›", () => select(index + 1));
+  if (figures.length === 1) previous.hidden = counter.hidden = next.hidden = true;
+  const zoom = create(toolbar, "div", "viewer-zoom");
+  const out = button(zoom, "Zoom out", "−", () => resize(scale / 1.5));
+  const fit = button(zoom, "Fit illustration", "Fit", () => resize(1));
+  const plus = button(zoom, "Zoom in", "+", () => resize(scale * 1.5));
+
+  let scale = 1, maxScale = 8, ratio = 1;
+  let restore, ready = false;
+  const pointers = new Map();
+  function resize(value, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2) {
+    if (!ready || !stage.clientWidth || !stage.clientHeight) return;
+    const x = (stage.scrollLeft + anchorX - sheet.offsetLeft) / Math.max(1, sheet.offsetWidth);
+    const y = (stage.scrollTop + anchorY - sheet.offsetTop) / Math.max(1, sheet.offsetHeight);
+    scale = Math.max(1, Math.min(maxScale, value));
+    const width = Math.min(stage.clientWidth, stage.clientHeight * ratio) * scale;
+    sheet.style.width = width + "px";
+    sheet.style.height = width / ratio + "px";
+    stage.scrollLeft = sheet.offsetLeft + x * sheet.offsetWidth - anchorX;
+    stage.scrollTop = sheet.offsetTop + y * sheet.offsetHeight - anchorY;
+    stage.classList.toggle("magnified", scale > 1);
+    out.disabled = scale <= 1;
+    plus.disabled = scale >= maxScale;
+    fit.textContent = scale === 1 ? "Fit" : Math.round(scale * 100) + "%";
+  }
+
+  function select(position) {
+    if (position < 0 || position >= figures.length) return;
+    restore?.();
+    restore = null;
+    pointers.clear();
+    index = position;
+    const figure = figures[index];
+    const viewport = figure.querySelector(".figure-viewport");
+    const img = viewport.querySelector("img");
+    title.textContent = figure.querySelector("figcaption")?.textContent || img?.alt || "Illustration";
+    counter.textContent = (index + 1) + " / " + figures.length;
+    previous.disabled = index === 0;
+    next.disabled = index === figures.length - 1;
+    ready = false;
+    print.disabled = plus.disabled = out.disabled = fit.disabled = true;
+    sheet.hidden = true;
+    message.hidden = false;
+    message.textContent = "Loading illustration…";
+    const unavailable = () => { message.textContent = "Illustration unavailable."; };
+    if (!img) {
+      unavailable();
+      return;
+    }
+    const request = new AbortController();
+    const stopWatching = watchImage(img);
+    const left = viewport.scrollLeft, top = viewport.scrollTop;
+    const drawing = img.closest(".positioned-figure") || img;
+    const display = () => {
+      // Freeze the inline footprint while the drawing is in the top layer.
+      viewport.style.height = viewport.getBoundingClientRect().height + "px";
+      viewport.inert = true;
+      img.tabIndex = -1;
+      ratio = drawing.offsetWidth / drawing.offsetHeight;
+      if (drawing === img || !Number.isFinite(ratio) || ratio <= 0)
+        ratio = img.naturalWidth / img.naturalHeight;
+      sheet.replaceChildren(drawing);
+      sheet.hidden = false;
+      message.hidden = true;
+      print.disabled = fit.disabled = false;
+      ready = true;
+      maxScale = Math.min(16, Math.max(6, img.naturalWidth / stage.clientWidth * 2));
+      resize(1);
+    };
+    restore = () => {
+      request.abort();
+      stopWatching();
+      if (sheet.contains(drawing)) {
+        viewport.append(drawing);
+        viewport.style.removeProperty("height");
+        viewport.inert = false;
+        img.tabIndex = 0;
+        viewport.scrollLeft = left;
+        viewport.scrollTop = top;
+      }
+    };
+    if (img.complete && img.naturalWidth) display();
+    else {
+      img.addEventListener("load", display, { once: true, signal: request.signal });
+      img.addEventListener("figureunavailable", unavailable, { once: true, signal: request.signal });
+    }
+  }
+
+  function close() {
+    if (controls.signal.aborted) return;
+    controls.abort();
+    observer.disconnect();
+    if (document.fullscreenElement === surface) document.exitFullscreen().catch(() => {});
+    restore?.();
+    dialog.close();
+    dialog.remove();
+    onClose();
+    if (!signal.aborted && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
+  }
+  function distance() {
+    const [a, b] = pointers.values();
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+  listen(stage, "dragstart", event => event.preventDefault());
+  listen(stage, "pointerdown", event => {
+    if (event.button || !ready || pointers.size >= 2) return;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    stage.setPointerCapture(event.pointerId);
+  });
+  listen(stage, "pointermove", event => {
+    const point = pointers.get(event.pointerId);
+    if (!point) return;
+    const before = pointers.size === 2 ? distance() : 0;
+    const dx = event.clientX - point.x, dy = event.clientY - point.y;
+    point.x = event.clientX;
+    point.y = event.clientY;
+    if (before) {
+      const [a, b] = pointers.values();
+      const rect = stage.getBoundingClientRect();
+      resize(scale * distance() / before, (a.x + b.x) / 2 - rect.left, (a.y + b.y) / 2 - rect.top);
+    } else {
+      stage.scrollBy(-dx, -dy);
+    }
+  });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"])
+    listen(stage, name, event => pointers.delete(event.pointerId));
+  listen(stage, "dblclick", event => {
+    const rect = stage.getBoundingClientRect();
+    resize(scale > 1 ? 1 : 2.5, event.clientX - rect.left, event.clientY - rect.top);
+  });
+  listen(stage, "wheel", event => {
+    if (event.ctrlKey || event.metaKey || !event.deltaY) return;
+    event.preventDefault();
+    const rect = stage.getBoundingClientRect();
+    resize(scale * (event.deltaY < 0 ? 1.2 : 1 / 1.2), event.clientX - rect.left, event.clientY - rect.top);
+  }, { passive: false });
+  listen(dialog, "keydown", event => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const keys = {
+      "+": plus, "=": plus, "-": out, "0": fit,
+      ArrowLeft: previous, ArrowRight: next,
+    };
+    if (scale > 1 && event.key.startsWith("Arrow")) {
+      const [x, y] = { ArrowLeft: [-80, 0], ArrowRight: [80, 0], ArrowUp: [0, -80], ArrowDown: [0, 80] }[event.key];
+      stage.scrollBy(x, y);
+    } else if (Object.hasOwn(keys, event.key)) keys[event.key].click();
+    else return;
+    event.preventDefault();
+  });
+  listen(document, "fullscreenchange", () => {
+    const label = document.fullscreenElement === surface ? "Exit fullscreen" : "Enter fullscreen";
+    expand.title = label;
+    expand.setAttribute("aria-label", label);
+  });
+  listen(dialog, "cancel", event => {
+    event.preventDefault();
+    close();
+  });
+  listen(signal, "abort", close);
+  listen(window, "pagehide", close);
+  const observer = new ResizeObserver(() => resize(scale));
+  document.body.append(dialog);
+  dialog.showModal();
+  observer.observe(stage);
+  select(index);
+  return { close };
+}

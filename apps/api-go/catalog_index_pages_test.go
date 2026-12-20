@@ -135,6 +135,30 @@ func TestPaidCatalogIndexPagesUseCompleteDescriptorOrder(t *testing.T) {
 	}
 }
 
+func TestCatalogIndexRevisionSeparatesVisibleFields(t *testing.T) {
+	item := CatalogArticle{ID: "fixture", Title: "Pump", Kind: "Cover", Availability: "available"}
+	revisions := make(map[string]bool)
+	check := func() {
+		t.Helper()
+		revision := catalogIndexRevision([]CatalogArticle{item})
+		if revisions[revision] {
+			t.Fatalf("different descriptors share a revision: %+v", item)
+		}
+		revisions[revision] = true
+	}
+	check()
+	item.Title, item.Kind = "PumpCover", ""
+	check()
+	item.SourceRevisionID = stringPointer("")
+	check()
+	item.SourceBodyPreview = true
+	check()
+	item.ServiceSchedule = "Normal Service"
+	check()
+	item.Complete = true
+	check()
+}
+
 func TestWorkshopIndexOpensWithStoredArticlesBeforeLaterPages(t *testing.T) {
 	server, store, grants := paidHTTPServer()
 	grants.err = nil

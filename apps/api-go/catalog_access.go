@@ -179,10 +179,16 @@ func (s *postgresCatalogStore) PaidArticleDescriptors(ctx context.Context, _ Pri
 	}
 	defer rows.Close()
 	result := []CatalogArticle{}
+	// Reuse pgx's scan destinations across the entire index. A fresh heap
+	// copy of the full article struct for every descriptor is expensive.
+	var article CatalogArticle
+	var preview []byte
+	columns := []any{&article.ID, &article.Title, &article.Kind, &article.Component, &article.SourceRevisionID,
+		&article.CanonicalRevisionID, &article.ContentOrigin, &article.Availability, &article.ReviewStatus,
+		&article.ServiceSchedule, &preview}
 	for rows.Next() {
-		var article CatalogArticle
-		var preview []byte
-		if err = rows.Scan(&article.ID, &article.Title, &article.Kind, &article.Component, &article.SourceRevisionID, &article.CanonicalRevisionID, &article.ContentOrigin, &article.Availability, &article.ReviewStatus, &article.ServiceSchedule, &preview); err != nil {
+		article = CatalogArticle{}
+		if err = rows.Scan(columns...); err != nil {
 			return nil, err
 		}
 		article.CanonicalArticleID = stringPointer(article.ID)
@@ -278,6 +284,12 @@ func scanPaidArticleSearchRow(row interface{ Scan(...any) error }, configuration
 		return CatalogArticle{}, false, err
 	}
 	if !catalogSearchWordsMatch(strings.Join([]string{article.Title, article.Component, article.Kind, article.ServiceSchedule}, " "), words) {
+		// An unprepared descriptor has no additional searchable text. Most
+		// rows in a newly purchased vehicle are still in this state.
+		if len(projection.document) == 0 && len(projection.linkedPreview) == 0 && len(original) == 0 &&
+			projection.body == "" && len(projection.steps) == 0 {
+			return CatalogArticle{}, false, nil
+		}
 		matched, err := projection.matchesContent(article, words)
 		if err != nil {
 			return CatalogArticle{}, false, err

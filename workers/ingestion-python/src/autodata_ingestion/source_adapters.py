@@ -879,6 +879,7 @@ def _adapt_pdf_resource(
     keep_single_line_compact_figures: bool = False,
     keep_wordless_pdf_figures: bool = False,
     keep_typed_pdf_layout: bool = False,
+    keep_pdf_reading_order: bool = False,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -890,7 +891,7 @@ def _adapt_pdf_resource(
     from .pdf_figure_order import (
         clipped_figure_text_gap, figure_text_gaps, is_single_wordless_figure,
         leading_figure_text_gap, native_pdf_document_dates, native_pdf_header_fields, native_pdf_layout,
-        native_pdf_paragraph_continuations, normalized_native_pdf_text,
+        measured_figure_slots, native_pdf_paragraph_continuations, normalized_native_pdf_text,
     )
     from .pdf_tables import native_pdf_tables
 
@@ -917,6 +918,9 @@ def _adapt_pdf_resource(
     if max_pages is not None and not pages:
         raise ValueError("embedded PDF has no readable pages within its page limit")
 
+    keep_pdf_reading_order = (keep_pdf_reading_order and 0 < len(pages) <= _MAX_BOUND_EMBEDDED_PDF_PAGES
+                              and len(resource.payload) <= _MAX_BOUND_EMBEDDED_PDF_BYTES)
+    reading_layout = False
     page_errors: list[dict[str, str]] = []
     page_texts: list[tuple[int, str]] = []
     page_image_digests: dict[str, set[int]] = {}
@@ -962,7 +966,7 @@ def _adapt_pdf_resource(
             on_native_text(tuple(page_texts))
             parallel_figures = True
 
-    layouts = native_pdf_layout(resource.payload, len(pages)) if keep_typed_pdf_layout else {}
+    layouts = native_pdf_layout(resource.payload, len(pages)) if (keep_typed_pdf_layout or keep_pdf_reading_order) else {}
 
     def figure_pages():
         for index, page, text in page_inputs:
@@ -981,17 +985,45 @@ def _adapt_pdf_resource(
             segment_plain_article_text(text, step_parser=step_parser)
             if text and (layout is not None or figure_gaps is not None and extracted_images) else []
         )
-        if joins := native_pdf_paragraph_continuations(layout, segments):
+        if joins := native_pdf_paragraph_continuations(layout, segments, join_instructions=keep_pdf_reading_order):
             paragraph_continuations[index] = joins
+            reading_layout |= keep_pdf_reading_order and (
+                not keep_typed_pdf_layout or joins != native_pdf_paragraph_continuations(layout, segments)
+            )
         if tables := native_pdf_tables(page, layout, segments):
             page_tables[index] = tables
         if index == 1:
             first_page_dates = native_pdf_document_dates(layout, segments)
             first_page_header = native_pdf_header_fields(layout, segments, first_page_dates)
+        measured_gaps = {}
+        if (keep_pdf_reading_order and layout is not None and figure_gaps is not None and segments
+                and extracted_images and len(extracted_images) == len(page_image_keys)
+                and (keep_multiple_pdf_figures or len(extracted_images) == 1)):
+            slots = measured_figure_slots(
+                page, layout, text, segments, page_image_keys, payload=resource.payload, page_number=index,
+            )
+            extracted_by_key = {image["pdf_key"]: image for image in extracted_images}
+            for key, (gap, caption, overlays, crop) in slots.items():
+                image = extracted_by_key[key]
+                if crop:
+                    # A crop can only replace one fully measured, labelled figure.
+                    converted = _browser_safe_image_payload(crop, fast_png=fast_png)
+                    if not converted or len(converted[1]) > _MAX_WORKSHOP_IMAGE_BYTES:
+                        continue
+                    replacement, = _pdf_page_image_records(index, [
+                        (image["pdf_index"], key, image["source_name"], False, converted),
+                    ])
+                    image.update(replacement)
+                if caption is not None or overlays:
+                    image["_pdf_consumed"] = (caption, overlays)
+                measured_gaps[key] = gap
+            reading_layout |= bool(measured_gaps)
         if extracted_images and extracted_images[0].get("_compact_pdf_figure") is True:
             [figure] = extracted_images
             if text:
-                gaps = figure_text_gaps(page, text, segments, page_image_keys, allow_single_line_figure=single_line)
+                gaps = measured_gaps or figure_text_gaps(
+                    page, text, segments, page_image_keys, allow_single_line_figure=single_line,
+                )
                 if figure["pdf_key"] in gaps:
                     if single_line:
                         figure["_single_line_pdf_figure"] = True
@@ -1010,7 +1042,7 @@ def _adapt_pdf_resource(
                     and (keep_multiple_pdf_figures or len(extracted_images) == 1)):
                 by_key = {image["pdf_key"]: image["image_id"] for image in extracted_images if image["pdf_key"]}
                 if len(by_key) == len(extracted_images):
-                    gaps = figure_text_gaps(
+                    gaps = measured_gaps or figure_text_gaps(
                         page, text, segments, page_image_keys,
                         allow_margin_images=keep_repeated_pdf_figures and keep_pdf_figures_with_margins,
                     )
@@ -1166,6 +1198,7 @@ def _adapt_pdf_resource(
             "media_type": image["media_type"],
             "content_sha256": image["content_sha256"],
             "page": image["page"],
+            **({"_pdf_consumed": image["_pdf_consumed"]} if "_pdf_consumed" in image else {}),
             **({"_retained_repeated_pdf_figure": True} if image["image_id"] in repeated_ids else {}),
             **({"_retained_pdf_figure_with_margins": True} if image["image_id"] in margin_ids else {}),
             **({"_clipped_pdf_figure": True} if image["image_id"] in clipped_ids else {}),
@@ -1207,8 +1240,11 @@ def _adapt_pdf_resource(
 
     candidates.extend(ocr_candidates)
 
+    if keep_pdf_reading_order and not keep_typed_pdf_layout:
+        reading_layout |= bool(page_tables or first_page_dates or first_page_header)
     extraction_metadata: dict[str, Any] = {
         **metadata,
+        **({"pdf_reading_layout": True} if reading_layout else {}),
         "page_count": len(pages),
         "text_extractor_status": text_extractor_status,
         "extracted_page_count": len({
@@ -2072,6 +2108,7 @@ def adapt_bound_article(
     keep_repeated_pdf_figures: bool = False, keep_pdf_figures_with_margins: bool = False,
     keep_clipped_pdf_figures: bool = False,
     keep_compact_pdf_figures: bool = False,
+    keep_pdf_reading_order: bool = False,
     keep_html_figure_captions: bool = False,
     keep_html_table_captions: bool = False,
     keep_html_media_table_headers: bool = False,
@@ -2301,6 +2338,10 @@ def adapt_bound_article(
                         keep_pdf_figures_with_margins=keep_pdf_figures_with_margins,
                         keep_clipped_pdf_figures=keep_clipped_pdf_figures,
                         keep_compact_pdf_figures=keep_compact_pdf_figures,
+                        keep_pdf_reading_order=keep_pdf_reading_order,
+                        keep_single_line_compact_figures=keep_pdf_reading_order,
+                        keep_wordless_pdf_figures=keep_pdf_reading_order,
+                        skip_blank_pages=keep_pdf_reading_order,
                         step_parser=step_parser,
                     ),
                     "asset_resource_refs": article.get("asset_resource_refs", []),
@@ -2363,6 +2404,7 @@ def adapt_bound_article(
                         keep_pdf_figures_with_margins=keep_pdf_figures_with_margins,
                         keep_clipped_pdf_figures=keep_clipped_pdf_figures,
                         keep_compact_pdf_figures=keep_compact_pdf_figures,
+                        keep_pdf_reading_order=keep_pdf_reading_order,
                         keep_html_figure_captions=keep_html_figure_captions,
                         keep_html_table_captions=keep_html_table_captions,
                         keep_html_media_table_headers=keep_html_media_table_headers,
@@ -2452,6 +2494,10 @@ def adapt_bound_article(
             keep_pdf_figures_with_margins=keep_pdf_figures_with_margins,
             keep_clipped_pdf_figures=keep_clipped_pdf_figures,
             keep_compact_pdf_figures=keep_compact_pdf_figures,
+            keep_pdf_reading_order=keep_pdf_reading_order,
+            keep_single_line_compact_figures=keep_pdf_reading_order,
+            keep_wordless_pdf_figures=keep_pdf_reading_order,
+            skip_blank_pages=keep_pdf_reading_order,
             step_parser=step_parser,
             on_native_text=on_primary_pdf_text,
         ), "asset_resource_refs": []}
@@ -2477,6 +2523,7 @@ def adapt_bound_pdf_embed(
     keep_single_line_compact_figures: bool = False,
     keep_wordless_pdf_figures: bool = False,
     keep_typed_pdf_layout: bool = False,
+    keep_pdf_reading_order: bool = False,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2493,6 +2540,7 @@ def adapt_bound_pdf_embed(
         keep_single_line_compact_figures=keep_single_line_compact_figures,
         keep_wordless_pdf_figures=keep_wordless_pdf_figures,
         keep_typed_pdf_layout=keep_typed_pdf_layout,
+        keep_pdf_reading_order=keep_pdf_reading_order,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2504,7 +2552,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_pdf_figures_with_margins=False, keep_clipped_pdf_figures=False,
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
-                     keep_typed_pdf_layout=False, step_parser=None,
+                     keep_typed_pdf_layout=False, keep_pdf_reading_order=False, step_parser=None,
                      on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
@@ -2524,6 +2572,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_single_line_compact_figures=keep_single_line_compact_figures,
             keep_wordless_pdf_figures=keep_wordless_pdf_figures,
             keep_typed_pdf_layout=keep_typed_pdf_layout,
+            keep_pdf_reading_order=keep_pdf_reading_order,
             step_parser=step_parser,
             on_native_text=on_native_text,
             fast_png=fast_png,
@@ -2532,7 +2581,9 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
         artifact = adapt_source_resource(resource)
     if require_complete_ocr and artifact.metadata.get("rasterization_status") == "unavailable":
         raise ValueError("linked PDF has pages requiring unavailable OCR")
-    result = _bound_pdf_blocks(artifact, figure_gaps or {}, step_parser=step_parser)
+    result = _bound_pdf_blocks(
+        artifact, figure_gaps or {}, step_parser=step_parser, keep_pdf_reading_order=keep_pdf_reading_order,
+    )
     if artifact.metadata.get("skipped_blank_pages") is True:
         result["skipped_blank_pages"] = True
     if artifact.metadata.get("retained_wordless_pdf_figures") is True:
@@ -2540,8 +2591,12 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
     return result
 
 
-def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int, int, int]], *, step_parser=None) -> dict[str, Any]:
+def _bound_pdf_blocks(
+    artifact: SourceArtifact, figure_gaps: dict[str, tuple[int, int, int]], *,
+    step_parser=None, keep_pdf_reading_order=False,
+) -> dict[str, Any]:
     from .article_document import NativePdfHeaderText, segment_plain_article_text
+    from .pdf_ocr import reader_ocr_lines
 
     text_candidates = [
         c
@@ -2554,8 +2609,12 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
     unplaced = []
     images = {}
     # Native text and OCR candidates are produced in separate passes.
-    for candidate in text_candidates:
-        segments = segment_plain_article_text(candidate.data.get("text", ""), step_parser=step_parser)
+    reading_layout = artifact.metadata.get("pdf_reading_layout") is True
+    lines = (reader_ocr_lines(text_candidates) if keep_pdf_reading_order
+             else ((candidate, candidate.data.get("text", "")) for candidate in text_candidates))
+    for candidate, line in lines:
+        reading_layout |= line != candidate.data.get("text", "")
+        segments = segment_plain_article_text(line, step_parser=step_parser)
         page = re.match(r"^page:(\d+)(?:$|:)", candidate.locator)
         if page:
             page_number = int(page[1])
@@ -2583,6 +2642,7 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
         figure.pop("_clipped_pdf_figure", None)
         figure.pop("_compact_pdf_figure", None)
         figure.pop("_single_line_pdf_figure", None)
+        figure.pop("_pdf_consumed", None)
         page_number = image.get("page")
         if isinstance(page_number, int):
             pages.setdefault(page_number, [])
@@ -2604,9 +2664,17 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
         figures = page_images.get(page, [])
         gaps = {figure["image_id"]: figure_gaps.get(figure["image_id"]) for figure in figures}
         at_gap = {}
+        consumed = set()
         if figures and all(gap is not None and gap[1] == len(text) for gap in gaps.values()):
             for figure in sorted(figures, key=lambda f: gaps[f["image_id"]][2]):
-                at_gap.setdefault(gaps[figure["image_id"]][0], []).append(figure)
+                image_id = figure["image_id"]
+                at_gap.setdefault(gaps[image_id][0], []).append(figure)
+                if "_pdf_consumed" in images[image_id]:
+                    caption, overlays = images[image_id]["_pdf_consumed"]
+                    if caption is not None:
+                        figure["caption"] = text[caption]["text"]
+                        consumed.add(caption)
+                    consumed.update(range(len(text) - overlays, len(text)))
             positioned = True
             positioned_with_margins |= any(
                 images[image_id].get("_retained_pdf_figure_with_margins") is True for image_id in gaps
@@ -2626,8 +2694,12 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
         for index, block in enumerate(text):
             if index < next_index:
                 continue
+            if index in consumed:
+                blocks.extend(at_gap.get(index, ()))
+                continue
             proposed = tables.get(index)
-            if proposed is not None and not any(index < gap < proposed[0] for gap in at_gap):
+            if (proposed is not None and not any(index < gap < proposed[0] for gap in at_gap)
+                    and not any(index < taken < proposed[0] for taken in consumed)):
                 next_index, table = proposed
                 blocks.extend(at_gap.get(index, ()))
                 blocks.append(table)
@@ -2637,7 +2709,7 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
                 blocks.append(block)
                 document_dates |= block.date
                 document_header |= not block.date
-            elif (index in continuations and index != next_index and index not in at_gap
+            elif (index in continuations and index != next_index and index not in at_gap and index - 1 not in consumed
                   and not isinstance(blocks[-1], NativePdfHeaderText)):
                 blocks[-1] = {**blocks[-1], "text": blocks[-1]["text"] + " " + block["text"]}
             else:
@@ -2647,6 +2719,7 @@ def _bound_pdf_blocks(artifact: SourceArtifact, figure_gaps: dict[str, tuple[int
     blocks.extend(unplaced)
     return {
         "blocks": blocks,
+        **({"pdf_reading_layout": True} if reading_layout else {}),
         **({"retained_pdf_document_dates": True} if document_dates else {}),
         **({"retained_pdf_document_header": True} if document_header else {}),
         **({"positioned_pdf_tables": True} if positioned_tables else {}),

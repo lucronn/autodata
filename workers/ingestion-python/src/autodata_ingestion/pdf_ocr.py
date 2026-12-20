@@ -64,6 +64,37 @@ def _rasterization_windows(
     yield from zip(starts, ends, strict=True)
 
 
+def reader_ocr_lines(candidates):
+    """Yield ordered line text while preserving the original word evidence."""
+    previous = None
+    words = []
+    for candidate in candidates:
+        data = candidate.data
+        text = data.get("text", "")
+        box = data.get("bbox") if candidate.kind == "image_text" else None
+        if previous and box and data.get("page_number") == previous.data["page_number"]:
+            x, y, w, h = previous.data["bbox"]
+            left, top, width, height = box
+            overlap = min(y + h, top + height) - max(y, top)
+            gap = left - (x + w)
+            # Preserve column boundaries, vertical line breaks and page order.
+            if overlap >= 0.5 * min(h, height) and 0 <= gap <= 1.25 * max(h, height):
+                words.append(text)
+                previous = candidate
+                continue
+        if words:
+            yield previous, " ".join(words)
+        if not box or not data.get("page_number"):
+            yield candidate, text
+            words = []
+            previous = None
+        else:
+            previous = candidate
+            words = [text]
+    if words:
+        yield previous, " ".join(words)
+
+
 def extract_scanned_pdf_text(
     content_sha256: str,
     payload: bytes,

@@ -32,6 +32,7 @@ from .article_lifecycle_types import (
     HTML_TABLE_SPAN_LAYOUT,
     LEADING_DECIMAL_LAYOUT,
     MIXED_HTML_PDF_LAYOUT,
+    PDF_READING_LAYOUT,
     STRUCTURED_TABLE_COLUMNS_LAYOUT,
 )
 from .pdf_figure_order import PDF_DOCUMENT_DATE_LAYOUT, PDF_DOCUMENT_HEADER_LAYOUT
@@ -70,7 +71,8 @@ def normalize_procedure_article(
     # A captured ordered document is authoritative. Normalization must not
     # abbreviate its tables, interleaved media or nested content via old steps.
     authoritative_source = any(
-        entry.get("role") == "body" and (
+        entry.get("role") in {"body", "document_asset"} and entry.get("pdf_reading_layout") == PDF_READING_LAYOUT
+        or entry.get("role") == "body" and (
             entry.get("html_table_caption_layout") == HTML_TABLE_CAPTION_LAYOUT
             or entry.get("html_media_table_header_layout") == HTML_MEDIA_TABLE_HEADER_LAYOUT
             or entry.get("html_table_cell_header_layout") == HTML_TABLE_CELL_HEADER_LAYOUT

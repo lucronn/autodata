@@ -48,7 +48,7 @@ func catalogSearchWordsMatch(text string, words []string) bool {
 }
 
 func catalogArticleSearchText(article CatalogArticle, storedImageRefs bool) string {
-	parts := []string{article.Title, article.Component, article.Kind}
+	parts := []string{article.Title, article.Component, article.Kind, article.ServiceSchedule}
 	images := append([]CatalogImage(nil), article.Images...)
 	for _, step := range article.Steps {
 		if step.Images != nil {

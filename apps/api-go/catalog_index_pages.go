@@ -2,8 +2,8 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"net/url"
 	"regexp"
 	"slices"
@@ -63,26 +63,35 @@ func parseCatalogIndexPageRequest(filters url.Values) (catalogIndexPageRequest, 
 // uses only index metadata so retained body bytes and processing timers
 // never affect a page revision.
 func catalogIndexRevision(items []CatalogArticle) string {
-	type descriptor struct {
-		ID, Title, Kind, Component, Category, Availability, ContentStatus string
-		ServiceSchedule                                                   string `json:",omitempty"`
-		SourceRevisionID, CanonicalRevisionID, ViewRevision               *string
-		ContentOrigin, Review                                             *string
-		Complete                                                          bool
-	}
+	// Length-prefix each field so separators in article titles are unambiguous.
+	// Zero represents an absent value, one represents an empty string.
 	sum := sha256.New()
-	encoder := json.NewEncoder(sum)
-	var projection descriptor
-	for _, item := range items {
-		projection = descriptor{
-			ID: item.ID, Title: item.Title, Kind: item.Kind, Component: item.Component, Category: item.Category,
-			ServiceSchedule: item.ServiceSchedule,
-			Availability:    item.Availability, ContentStatus: item.ContentStatus,
-			SourceRevisionID: item.SourceRevisionID, CanonicalRevisionID: item.CanonicalRevisionID,
-			ViewRevision: item.ViewRevision, ContentOrigin: item.ContentOrigin, Review: item.ReviewStatus,
-			Complete: item.Complete,
+	row := make([]byte, 0, 256)
+	field := func(value string) {
+		row = binary.AppendUvarint(row, uint64(len(value))+1)
+		row = append(row, value...)
+	}
+	for i := range items {
+		item := &items[i]
+		row = row[:0]
+		field(item.ID)
+		field(item.Title)
+		field(item.Kind)
+		field(item.Component)
+		field(item.Category)
+		field(item.Availability)
+		field(item.ContentStatus)
+		field(item.ServiceSchedule)
+		for _, value := range []*string{item.SourceRevisionID, item.CanonicalRevisionID, item.ViewRevision, item.ContentOrigin, item.ReviewStatus} {
+			if value == nil {
+				row = append(row, 0)
+			} else {
+				field(*value)
+			}
 		}
-		_ = encoder.Encode(&projection)
+		row = strconv.AppendBool(row, item.Complete)
+		row = strconv.AppendBool(row, item.SourceBodyPreview)
+		sum.Write(row)
 	}
 	return hex.EncodeToString(sum.Sum(nil))
 }

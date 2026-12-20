@@ -130,6 +130,7 @@ const adminJobRowsSQL = `
            END AS disposition,
            CASE
              WHEN j.status NOT IN ('dead_letter','needs_review','failed') THEN ''
+             WHEN j.error_code='MODEL_PAYMENT_REQUIRED' THEN 'MERCURY_HTTP_ERROR HTTP 402'
              WHEN j.checkpoint #>> '{rewrite_failure,code}'='MERCURY_HTTP_ERROR' THEN
                  concat_ws(' ', 'MERCURY_HTTP_ERROR',
                      CASE WHEN j.checkpoint #>> '{rewrite_failure,diagnostics,http_status}' ~ '^[1-5][0-9]{2}$'
@@ -188,9 +189,9 @@ SELECT json_build_object(
     'indexed', (SELECT count(DISTINCT id) FROM counts JOIN labels USING (id)),
     'articles', sum(articles), 'captured', sum(captured), 'published', sum(published),
     'attention', (SELECT count(*) FROM attention),
-    'model_failures', (SELECT count(*) FROM attention WHERE error='MODEL_TRANSPORT_FAILED'),
+    'model_failures', (SELECT count(*) FROM attention WHERE error IN ('MODEL_TRANSPORT_FAILED','MODEL_PAYMENT_REQUIRED')),
     'payment_required', (SELECT count(*) FROM attention
-                         WHERE error='MODEL_TRANSPORT_FAILED' AND detail='MERCURY_HTTP_ERROR HTTP 402'),
+                         WHERE error IN ('MODEL_TRANSPORT_FAILED','MODEL_PAYMENT_REQUIRED') AND detail='MERCURY_HTTP_ERROR HTTP 402'),
     'sources', json_agg(sources ORDER BY provider),
     'recent', (SELECT coalesce(json_agg(recent), '[]') FROM recent)
 ) FROM sources`
