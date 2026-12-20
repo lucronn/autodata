@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 import re
 
 from PIL import Image
@@ -16,67 +17,49 @@ _MAX_BYTES = 4 * 1024 * 1024
 _PIXEL_RUN = re.compile(rb"(.{4})\1*", re.DOTALL)
 
 
-def _difference(runs, covered):
-    """Yield disjoint intervals of one scanline exposed on the next."""
-    index = 0
-    for left, right in runs:
-        while index < len(covered) and covered[index][1] <= left:
-            index += 1
-        while index < len(covered) and covered[index][0] < right:
-            start, end = covered[index]
-            if start > left:
-                yield left, start
-            left = max(left, end)
-            if left >= right:
-                break
-            index += 1
-        if left < right:
-            yield left, right
-
-
 class _Contours:
-    """Directed horizontal edges joined by verticals at the same grid x."""
+    """Closed orthogonal paths for one color under the even-odd fill rule."""
 
     def __init__(self):
-        self.edges = []
-        self.next_edge = []
+        self.vertices = []
+        self.vertical = []
         self.open_ends = {}
 
-    def add(self, start, y, end):
-        # A horizontal edge's two ends each meet one vertical segment.
-        # Pair them in scan order to emit even long verticals as one command.
-        index = len(self.edges)
-        self.edges.append((start, y, end))
-        previous = self.open_ends.pop(start, None)
-        if previous is None:
-            self.open_ends[start] = index
-        else:
-            self.next_edge[previous] = index
-        following = self.open_ends.pop(end, None)
-        self.next_edge.append(following)
-        if following is None:
-            self.open_ends[end] = index
+    def add_row(self, y, corners):
+        # Sorted pairs are horizontal edges. Pair consecutive corners in the
+        # same column as well, so every vertex has exactly two neighbors.
+        for x in sorted(corners):
+            index = len(self.vertices)
+            self.vertices.append((x, y))
+            above = self.open_ends.pop(x, None)
+            self.vertical.append(above)
+            if above is None:
+                self.open_ends[x] = index
+            else:
+                self.vertical[above] = index
 
     def path(self):
         if self.open_ends:
             return None
         commands = []
-        for first, (left, top, _) in enumerate(self.edges):
-            if self.next_edge[first] is None:
+        for first in range(0, len(self.vertices), 2):
+            if self.vertical[first] is None:
                 continue
+            left, top = self.vertices[first]
             commands.append(f"M{left} {top}")
             index = first
             while True:
-                commands.append(f"H{self.edges[index][2]}")
-                following = self.next_edge[index]
-                self.next_edge[index] = None
-                if following == first:
+                # The other end of a horizontal edge is its even/odd neighbor.
+                across = index ^ 1
+                commands.append(f"H{self.vertices[across][0]}")
+                index = self.vertical[across]
+                if index is None:
+                    return None
+                self.vertical[across] = self.vertical[index] = None
+                if index == first:
                     commands.append("Z")
                     break
-                if following is None:
-                    return None
-                index = following
-                commands.append(f"V{self.edges[index][1]}")
+                commands.append(f"V{self.vertices[index][1]}")
         return "".join(commands)
 
 
@@ -117,39 +100,39 @@ def _scanlines(image, *, transparent):
 
 
 def _trace(image, background):
-    paths = {}
+    paths = defaultdict(_Contours)
     remaining_runs = _MAX_RUNS
+    # Include the top and bottom edges of the opaque base in the SVG budget.
+    remaining_spans = _MAX_SPANS - (2 if background is not None else 0)
     previous = {}
+    empty = frozenset()
     last_line = None
     for y, line in enumerate(_scanlines(image, transparent=background is None)):
         if line == last_line:
             continue
         last_line = line
-        current = {}
+        current = defaultdict(set)
         for run in _PIXEL_RUN.finditer(line):
             remaining_runs -= 1
             if remaining_runs < 0:
                 return None
             color = run[1]
             if color != background and color[3]:
-                current.setdefault(color, []).append((run.start() // 4, run.end() // 4))
+                ends = current[color]
+                ends.add(run.start() // 4)
+                ends.add(run.end() // 4)
 
         for color in previous.keys() | current.keys():
-            before = previous.get(color, ())
-            after = current.get(color, ())
-            if before == after:
+            # A horizontal boundary starts or stops where only one row
+            # changes color. At a diagonal contact both rows change, so the
+            # edges cross without a turn. Even-odd fill preserves both pixels.
+            corners = previous.get(color, empty) ^ current.get(color, empty)
+            if not corners:
                 continue
-            if color not in paths:
-                paths[color] = _Contours()
-            contour = paths[color]
-            # Close the old region first at diagonal pixel contacts. This
-            # keeps single-pixel gaps, isolated terminals and holes distinct.
-            for left, right in _difference(before, after):
-                contour.add(right, y, left)
-            for left, right in _difference(after, before):
-                contour.add(left, y, right)
-        if sum(len(contour.edges) for contour in paths.values()) > _MAX_SPANS:
-            return None
+            if len(corners) % 2 or len(corners) > 2 * remaining_spans:
+                return None
+            remaining_spans -= len(corners) // 2
+            paths[color].add_row(y, corners)
         previous = current
     return paths
 

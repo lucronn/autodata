@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw
 import pytest
 
 from autodata_ingestion import diagram_trace
+from autodata_ingestion.diagram_render import _trace_matches, render_diagram
 from autodata_ingestion.diagram_trace import trace_diagram
 
 
@@ -77,6 +78,46 @@ def test_grayscale_labels_and_diagonal_pixel_contacts():
             image.putpixel((x, y), rng.choice((0, 255)))
     assert len(image.getcolors()) > 2
     _check_exact(image)
+
+
+def _checkerboard(side):
+    row = b"\x00\xff" * (side // 2)
+    return Image.frombytes("L", (side, side), (row + row[::-1]) * (side // 2))
+
+
+def test_ingestion_traces_dense_diagonal_contacts_without_losing_single_pixels():
+    # Outlining each dark pixel separately would need 147,456 horizontal edges.
+    image = _checkerboard(384)
+    output = BytesIO()
+    image.save(output, format="PNG")
+    diagram = render_diagram(output.getvalue())
+    assert diagram and diagram.kind == "trace"
+    assert diagram.svg == _check_exact(image)
+    assert diagram.svg.count(b"H") == 2 * image.width - 1 + 2
+    image.putpixel((128, 128), 255)
+    assert not _trace_matches(image, diagram.svg)
+
+
+@pytest.mark.parametrize("opaque", [True, False])
+def test_multicolor_contours_share_the_exact_edge_and_byte_budgets(monkeypatch, opaque):
+    image = Image.new("RGBA", (128, 128), "white" if opaque else (0, 0, 0, 0))
+    tile = _checkerboard(8)
+    for index in range(255):
+        origin = (8 * (index % 16), 8 * (index // 16))
+        image.paste((index, 0, 210, 255), origin, tile)
+
+    svg = _check_exact(image)
+    # Each color has its own crossings. A painted base contributes two more edges.
+    spans = 255 * (2 * tile.width - 1) + (2 if opaque else 0)
+    assert svg.count(b"H") == spans
+    monkeypatch.setattr(diagram_trace, "_MAX_SPANS", spans)
+    monkeypatch.setattr(diagram_trace, "_MAX_BYTES", len(svg))
+    assert trace_diagram(image) == svg
+    monkeypatch.setattr(diagram_trace, "_MAX_SPANS", spans - 1)
+    assert trace_diagram(image) is None
+    monkeypatch.setattr(diagram_trace, "_MAX_SPANS", spans)
+    monkeypatch.setattr(diagram_trace, "_MAX_BYTES", len(svg) - 1)
+    assert trace_diagram(image) is None
 
 
 def test_binary_alpha_keeps_transparent_holes_clear():
