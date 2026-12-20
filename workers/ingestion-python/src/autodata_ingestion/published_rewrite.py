@@ -1,6 +1,5 @@
 """Stage a higher-originality draft against an exact, still-served publication."""
 
-import json
 from uuid import UUID
 
 from .article_lifecycle_types import (
@@ -123,7 +122,7 @@ def _key(article, row, profile):
     )
 
 
-def _binding(article, row, generation, *, draft_format=None):
+def _binding(article, row, generation, *, draft_format=None, saved_patch=None):
     marker = {
         "version": 1,
         "source_revision_id": str(article["current_source_revision_id"]),
@@ -143,7 +142,7 @@ def _binding(article, row, generation, *, draft_format=None):
 
         patch = publication_patch_plan(
             row["normalized_source_document"], row["canonical_document"], row["link_labels"],
-            publication_scope=draft_format in SCOPED_PUBLISHED_FORMATS,
+            publication_scope=draft_format in SCOPED_PUBLISHED_FORMATS, saved_patch=saved_patch,
         )
         if patch is not None:
             marker["draft_format"] = draft_format
@@ -156,6 +155,7 @@ def _matches_replacement(article, row, job):
     marker = job["checkpoint"].get("source_bound_rewrite")
     return isinstance(marker, dict) and marker == _binding(
         article, row, job["request_generation"] - 1, draft_format=marker.get("draft_format"),
+        saved_patch=marker.get("publication_patch"),
     )
 
 
@@ -207,7 +207,7 @@ def _check_replacement_input(cur, article, row, *, correction_job_id=None, edit=
     """Preview the exact source and prompt before reserving a replacement or correction."""
     from .procedure_normalize import normalize_captured_document
     from .procedure_rewrite import build_rewrite_prompt, rewrite_prompt_context
-    from .procedure_rewrite_auto import _base_auto_prompt
+    from .held_draft import _patch_plan
     from .source_media_replay import _source_replay_row
 
     captured = _source_replay_row(cur, row["source_revision_id"])
@@ -216,12 +216,6 @@ def _check_replacement_input(cur, article, row, *, correction_job_id=None, edit=
             or normalize_captured_document(captured) != row["normalized_source_document"]):
         raise ValueError("PUBLISHED_REWRITE_SOURCE_CHANGED")
     source = row["normalized_source_document"]
-    plan = _base_auto_prompt(
-        source, context={"link_labels": row["link_labels"]}, profile_version=PUBLISHED_REWRITE_PROFILE,
-        include_unique_tokens=True,
-    )
-    if fixed_wording_below_minimum(source, json.loads(plan)["slots"], row["link_labels"]):
-        raise ValueError("PUBLISHED_REWRITE_FIXED_WORDING")
     if correction_job_id is not None:
         profile = PUBLISHED_EDIT_PROFILE if edit else PUBLISHED_CORRECTION_PROFILE
         marker = _correction_binding(cur, article, row, article["request_generation"], edit=edit)
@@ -230,6 +224,9 @@ def _check_replacement_input(cur, article, row, *, correction_job_id=None, edit=
     else:
         profile = PUBLISHED_REWRITE_PROFILE
         marker = _binding(article, row, article["request_generation"], draft_format=PUBLISHED_PASSAGE_FORMAT)
+    plan = _patch_plan(source, row["link_labels"], marker.get("publication_patch"))
+    if fixed_wording_below_minimum(source, plan["slots"], row["link_labels"]):
+        raise ValueError("PUBLISHED_REWRITE_FIXED_WORDING")
     context = rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)
     prompt = build_rewrite_prompt(source, context=context, profile_version=profile)
     if len(prompt.encode()) > 200 * 1024:

@@ -149,7 +149,7 @@ def _plan(row, response, *, pooled=False):
     introduction = blocks[0]["text"]
     auto.check_automatic_introduction(source, introduction)
     served = {"blocks": blocks[1:]}
-    plan = held_draft._plan(source, labels)
+    plan = held_draft._plan(source, labels, draft=response)
     rows = response.get("replacements")
     if not isinstance(rows, list) or len(rows) != len(plan["slots"]):
         raise ValueError(_UNAVAILABLE)

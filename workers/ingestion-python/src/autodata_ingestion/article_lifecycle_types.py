@@ -31,6 +31,7 @@ RETAINED_OPTIONAL_OBSERVATION_REPAIR_PROFILE = "full-prose-optional-observation-
 RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE = "full-prose-conditional-note-repair-v1"
 RETAINED_ROTATION_REMOVAL_REPAIR_PROFILE = "full-prose-rotation-removal-repair-v1"
 RETAINED_SPACED_ROTATION_REPAIR_PROFILE = "full-prose-spaced-rotation-repair-v1"
+RETAINED_SPACED_ROTATION_FOLLOW_UP_PROFILE = "full-prose-spaced-rotation-repair-v2"
 RETAINED_AUTHORED_PROCEDURE_REPAIR_PROFILE = "full-prose-authored-procedure-repair-v1"
 RETAINED_PROCEDURE_CONDITION_REPAIR_PROFILE = "full-prose-procedure-condition-repair-v1"
 RETAINED_SHORT_ACTION_REPAIR_PROFILE = "full-prose-short-action-repair-v1"

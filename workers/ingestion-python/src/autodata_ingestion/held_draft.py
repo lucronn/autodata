@@ -10,13 +10,20 @@ from .procedure_rewrite_correction import _MAX_REPLY_BYTES, _variants
 from .retained_inline_article_links import _exact_label
 
 
-def _plan(source, published_labels=None):
-    if published_labels is not None:
-        return json.loads(auto._base_auto_prompt(
-            source, context={"link_labels": published_labels}, profile_version=PUBLISHED_REWRITE_PROFILE,
-            include_unique_tokens=True,
-        ))
-    return json.loads(auto._encode_automatic_prompt(source, context={}, include_unique_tokens=True))
+def _plan(source, published_labels=None, *, component_actions=True, draft=None):
+    plan = json.loads(auto._base_auto_prompt(
+        source, context={"link_labels": published_labels} if published_labels is not None else {},
+        profile_version=PUBLISHED_REWRITE_PROFILE if published_labels is not None else auto.PROFILE,
+        include_unique_tokens=True,
+    ))
+    if component_actions:
+        auto._apply_component_actions(plan, draft=draft)
+    return plan
+
+
+def _patch_plan(source, published_labels, patch):
+    draft = patch.get("draft") if isinstance(patch, dict) else None
+    return _plan(source, published_labels, draft=draft)
 
 
 def _editable(slot):
@@ -41,8 +48,8 @@ def _passages(plan, targets=None):
     return passages
 
 
-def build_held_prompt(source):
-    plan = _plan(source)
+def build_held_prompt(source, *, component_actions=True):
+    plan = _plan(source, component_actions=component_actions)
     return json.dumps({
         "profile_version": HELD_REWRITE_PROFILE, "prompt_version": plan["prompt_version"],
         "passages": _passages(plan),
@@ -102,14 +109,15 @@ def _rank(original, draft, labels):
     return (100 - quality.MIN_PERCENT) * count - 100 * shared
 
 
-def _held_options(source, response):
+def _held_options(source, response, *, prompt_version=None):
     if not full._source_valid(source):
         raise ValueError("REWRITE_DOCUMENT_INVALID")
     if not isinstance(response, dict) or set(response) != {"introduction", "rewrites"}:
         raise ValueError("REWRITE_CORRECTION_RESPONSE_INVALID")
     if len(json.dumps(response, ensure_ascii=False).encode()) > _MAX_REPLY_BYTES:
         raise ValueError("REWRITE_RESPONSE_LIMIT")
-    plan = _plan(source)
+    # Ordinal replies omit prescribed rows, so their saved prompt selects the wording.
+    plan = _plan(source, component_actions=prompt_version is None or prompt_version in auto._COMPONENT_ACTION_GUARDS)
     slots = plan["slots"]
     editable = [slot for slot in slots if _editable(slot)]
     choices = _variants({"rewrites": response["rewrites"]}, [None] * len(editable), 3)
@@ -169,16 +177,16 @@ def _select(source, plan, introduction, options, *, localize=False, publication_
     return {"introduction": introduction, "replacements": rows}, invalid
 
 
-def resolve_held_draft(source, response):
+def resolve_held_draft(source, response, *, prompt_version=None):
     """Bind the raw ordinal response to the immutable source for validation and replay."""
-    plan, options = _held_options(source, response)
+    plan, options = _held_options(source, response, prompt_version=prompt_version)
     draft, _ = _select(source, plan, response["introduction"], options)
     return draft
 
 
-def patch_plan(source, prior_raw):
+def patch_plan(source, prior_raw, *, prompt_version=None):
     """Derive the smallest correction set from a proven held response."""
-    plan, options = _held_options(source, prior_raw)
+    plan, options = _held_options(source, prior_raw, prompt_version=prompt_version)
     auto.check_automatic_introduction(source, prior_raw["introduction"])
     draft, invalid = _select(source, plan, prior_raw["introduction"], options, localize=True)
     overlapping = quality.wording_correction_paths(source, draft["replacements"])
@@ -191,7 +199,7 @@ def patch_plan(source, prior_raw):
     return {"draft": draft, "targets": targets}
 
 
-def publication_patch_plan(source, publication, link_labels, *, publication_scope=False):
+def publication_patch_plan(source, publication, link_labels, *, publication_scope=False, saved_patch=None):
     """Keep an existing introduction and the passages still valid under today's checks."""
     blocks = publication["blocks"]
     if (len(blocks) != len(source["blocks"]) + 1
@@ -204,7 +212,7 @@ def publication_patch_plan(source, publication, link_labels, *, publication_scop
         auto.check_automatic_introduction(source, introduction)
     except ValueError:
         return None
-    plan = _plan(source, link_labels)
+    plan = _patch_plan(source, link_labels, saved_patch)
     body = {"blocks": blocks[1:]}
     options = {
         slot["path"]: [full._get(body, slot["path"])] for slot in plan["slots"] if _editable(slot)
@@ -250,7 +258,7 @@ def build_patch_prompt(
     source, patch, *, published_labels=None, publication_scope=False, profile_version=PUBLISHED_REWRITE_PROFILE,
     pooled=False,
 ):
-    plan = _plan(source, published_labels)
+    plan = _patch_plan(source, published_labels, patch)
     previous = _patch_rows(plan, patch)
     labels = plan.get("authored_link_labels_by_path", {})
     passages = _passages(plan, set(patch["targets"]))
@@ -325,7 +333,7 @@ def build_patch_prompt(
 
 
 def _select_patch(source, response, patch, *, published_labels, publication_scope, localize, pooled=False):
-    plan = _plan(source, published_labels)
+    plan = _patch_plan(source, published_labels, patch)
     previous = _patch_rows(plan, patch)
     variants = _variants(response, [None] * len(patch["targets"]), 3)
     changes = dict(zip(patch["targets"], variants, strict=True))

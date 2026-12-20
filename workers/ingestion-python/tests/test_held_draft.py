@@ -175,6 +175,57 @@ def test_pooled_patch_keeps_the_incumbent_on_ties_and_ignores_rejected_actions()
     assert held_draft.resolve_patch(source, choices, patch, publication_scope=True, pooled=True) == patch["draft"]
 
 
+@pytest.mark.parametrize("current", [False, True])
+def test_fixed_component_rows_follow_the_saved_ordinal_and_patch_prompts(current):
+    first = "Remove the bolts and the fuel pump screen and feed tube."
+    second = "Remove the bolts and the fluid pump screen and return tube."
+    source = document(first, second, "Inspect the seal for cracks.")
+    raw = _reply(["Check the seal for cracks."] * 3)
+    prompt = held_draft.build_held_prompt(source, component_actions=current)
+    version = auto._auto_prompt_version(
+        source, context={}, prompt_hash=sha256(prompt.encode()).hexdigest(), profile_version=PROFILE,
+    )
+    assert version == (auto._COMPONENT_ACTION_PROMPT_VERSION if current else auto._SHORT_ACTION_PROMPT_VERSION)
+    options = {"prompt_version": version, "profile_version": PROFILE}
+    candidate = auto.render_auto(source, raw, **options)
+    assert auto.validate_auto(source, candidate, response=raw, **options).passed
+    recast = auto.recast_component_action if current else auto.recast_short_procedure
+    assert candidate["blocks"][1]["text"] == recast(first)
+    patch = held_draft.patch_plan(source, raw, prompt_version=version)
+    assert patch["targets"] == ["/blocks/2/text"]
+    choices = {"rewrites": [{"slot": 1, "candidates": ["Check for cracks in the seal."] * 3}]}
+    for labels in (None, {}):
+        settings = {"published_labels": labels, "publication_scope": True, "pooled": True}
+        prompt = json.loads(held_draft.build_patch_prompt(source, patch, **settings))
+        assert prompt["prompt_version"] == version
+        resolved = held_draft.resolve_patch(source, choices, patch, **settings)
+        assert [row["text"] for row in resolved["replacements"]] == [
+            recast(first), recast(second), "Check for cracks in the seal.",
+        ]
+    other = auto.recast_short_procedure if current else auto.recast_component_action
+    patch["draft"]["replacements"][0]["text"] = other(first)
+    with pytest.raises(ValueError, match="HELD_PATCH_INVALID"):
+        held_draft.build_patch_prompt(source, patch)
+
+
+def test_published_patch_rechecks_fixed_wording_without_changing_historical_bindings():
+    from autodata_ingestion.workshop_quality import fixed_wording_below_minimum
+
+    step = "Remove the bolts and the fuel pump screen and feed tube."
+    source = document(step, "Inspect the seal for cracks.", "Remove the cover from the pump.")
+    raw = _reply(["Check the seal for cracks."] * 3, ["Take the pump cover off."] * 3)
+    version = auto._SHORT_ACTION_PROMPT_VERSION
+    old = auto.render_auto(source, raw, prompt_version=version, profile_version=PROFILE)
+    original = held_draft.patch_plan(source, raw, prompt_version=version)
+    historical = held_draft.publication_patch_plan(source, old, {}, saved_patch=original)
+    current = held_draft.publication_patch_plan(source, old, {})
+    assert historical == original and historical["targets"] == current["targets"] == ["/blocks/1/text"]
+    for patch, blocked in ((historical, True), (current, False)):
+        plan = held_draft._patch_plan(source, {}, patch)
+        assert fixed_wording_below_minimum(source, plan["slots"], {}) is blocked
+        assert held_draft.publication_patch_plan(source, old, {}, saved_patch=patch) == patch
+
+
 def test_held_replay_survives_figure_placement_repair():
     old, _, repaired, previous = _fixture()
     raw = _reply(*[[row["text"]] * 3 for row in previous["replacements"]])
