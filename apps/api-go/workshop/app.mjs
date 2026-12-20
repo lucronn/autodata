@@ -2466,12 +2466,28 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
   } else {
     box.setAttribute("aria-hidden", "true");
     const rect = link.getBoundingClientRect();
-    const below = innerHeight - rect.bottom >= rect.top;
-    const space = below ? innerHeight - rect.bottom : rect.top;
-    box.style.setProperty("--figure-height", Math.min(430, Math.max(60, space - 100)) + "px");
-    box.style[below ? "top" : "bottom"] = (below ? rect.bottom : innerHeight - rect.top) + 8 + "px";
-    const left = rect.left + (rect.width - box.offsetWidth) / 2;
-    box.style.left = Math.max(12, Math.min(left, innerWidth - box.offsetWidth - 12)) + "px";
+    const row = link.closest('[data-layout="reference"]');
+    const room = innerWidth - rect.right - 20;
+    if (row && room >= 260) {
+      // A stacked diagram index needs all its links to stay under the pointer.
+      const top = Math.max(12, Math.min(rect.top, innerHeight - 530));
+      box.style.width = Math.min(room, 440) + "px";
+      box.style.left = rect.right + 8 + "px";
+      box.style.top = top + "px";
+      box.style.setProperty("--figure-height", Math.min(430, Math.max(60, innerHeight - top - 100)) + "px");
+    } else {
+      const above = rect.top, below = innerHeight - rect.bottom;
+      const next = row?.nextElementSibling?.matches('[data-layout="reference"]');
+      const previous = row?.previousElementSibling?.matches('[data-layout="reference"]');
+      let useBelow = below >= above;
+      if (next && !previous && above >= 260) useBelow = false;
+      if (previous && !next && below >= 260) useBelow = true;
+      const space = useBelow ? below : above;
+      box.style.setProperty("--figure-height", Math.min(430, Math.max(60, space - 100)) + "px");
+      box.style[useBelow ? "top" : "bottom"] = (useBelow ? rect.bottom : innerHeight - rect.top) + 8 + "px";
+      const left = rect.left + (rect.width - box.offsetWidth) / 2;
+      box.style.left = Math.max(12, Math.min(left, innerWidth - box.offsetWidth - 12)) + "px";
+    }
     let timer;
     const stay = () => clearTimeout(timer);
     signal.addEventListener("abort", stay);

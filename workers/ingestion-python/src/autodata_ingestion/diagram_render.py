@@ -54,7 +54,7 @@ def _trace_matches(image, svg):
     """
     import cairocffi as cairo
     from defusedxml.ElementTree import fromstring
-    from PIL import Image
+    from PIL import Image, ImageChops
 
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, *image.size)
     context = cairo.Context(surface)
@@ -78,8 +78,10 @@ def _trace_matches(image, svg):
     surface.flush()
     mode = "BGRA" if sys.byteorder == "little" else "ARGB"
     rendered = Image.frombytes("RGBA", image.size, bytes(surface.get_data()), "raw", mode)
-    # Transparent palette entries may contain arbitrary, invisible RGB values.
-    return rendered == image.convert("RGBA").convert("RGBa").convert("RGBA")
+    # Normalize invisible RGB in transparent entries. Compare all pixel channels
+    # explicitly since Pillow image equality also checks file metadata.
+    expected = image.convert("RGBA").convert("RGBa").convert("RGBA")
+    return ImageChops.difference(rendered, expected).getbbox(alpha_only=False) is None
 
 
 def _same_ink(image, proof):
