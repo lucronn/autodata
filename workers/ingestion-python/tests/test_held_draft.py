@@ -13,7 +13,7 @@ from autodata_ingestion.article_lifecycle_types import (
 from autodata_ingestion.authored_procedure_scope import require_authored_procedure_scope
 from autodata_ingestion.published_media_repair import repair_published_media
 from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
-from autodata_ingestion.workshop_quality import require_workshop_revision
+from autodata_ingestion.workshop_quality import assess_workshop_revision, require_workshop_revision
 from test_procedure_rewrite_full import Draft, document
 from test_published_media_repair import _fixture
 
@@ -124,6 +124,55 @@ def test_threshold_margin_counts_a_shared_trigram_against_the_unpadded_length():
     assert held_draft._rank(original, shorter, ()) < 0
     assert held_draft._rank(original, longer, ()) == 0
     assert held_draft._rank(original, longer + " kappa", ()) == 0
+
+
+def test_pooled_patch_removes_an_overlap_with_a_different_source_step():
+    source = document("Remove the cover from the pump.", "Keep the cover off the pump.")
+    old = deepcopy(source)
+    old["blocks"][0]["text"] = "Take the cover off the pump."
+    old["blocks"][1]["text"] = "Leave the pump uncovered."
+    old["blocks"].insert(0, {
+        "block_id": "full-prose:introduction:example", "type": "paragraph", "text": "Pump cover removal.",
+    })
+    patch = held_draft.publication_patch_plan(source, old, {}, publication_scope=True)
+    assert patch["targets"] == ["/blocks/0/text"]
+    choices = {"rewrites": [{"slot": 1, "candidates": [
+        "Install the cover on the pump.", "Take the pump cover off.", "Take the pump cover off!",
+    ]}]}
+    options = {"published_labels": {}, "publication_scope": True}
+    before = deepcopy((source, patch, choices))
+    legacy = held_draft.build_patch_prompt(source, patch, **options)
+    assert sha256(legacy.encode()).hexdigest() == "0d9d523f0e29d7f87ef06cd6df20bf260839e917fbedf90c75052d354f503252"
+    assert json.loads(legacy)["passages"][0]["avoid"] == []
+    assert held_draft.resolve_patch(source, choices, patch, **options) == patch["draft"]
+    old_score = assess_workshop_revision(source, old, uuid4())
+    assert (old_score["new_phrases"], old_score["phrases"]) == (3, 6)
+
+    prompt = json.loads(held_draft.build_patch_prompt(source, patch, pooled=True, **options))
+    assert prompt["response_shape"] == json.loads(legacy)["response_shape"]
+    assert prompt["passages"][0]["avoid"] == ["cover off the", "off the pump", "the cover off"]
+    chosen = held_draft.resolve_patch(source, choices, patch, pooled=True, **options)
+    assert (source, patch, choices) == before
+    assert [row["text"] for row in chosen["replacements"]] == ["Take the pump cover off.", "Leave the pump uncovered."]
+    render_options = {"profile_version": PUBLISHED_REWRITE_PROFILE, "prompt_version": prompt["prompt_version"]}
+    candidate = auto.render_auto(source, chosen, **render_options)
+    validation = auto.validate_auto(source, candidate, response=chosen, **render_options)
+    assert validation.passed
+    require_authored_procedure_scope(source, candidate, rewritten_paths=validation.report["changed_prose_slots"])
+    score = require_workshop_revision(source, candidate, uuid4())
+    assert (score["new_phrases"], score["phrases"]) == (5, 5)
+
+
+def test_pooled_patch_keeps_the_incumbent_on_ties_and_ignores_rejected_actions():
+    source = document("Inspect the seal for cracks.")
+    patch = held_draft.patch_plan(source, _reply(["Check the seal for cracks."] * 3))
+    choices = {"rewrites": [{"slot": 1, "candidates": [
+        "Remove the seal.", "Install the seal.", "Check the seal for cracks!",
+    ]}]}
+    old = json.loads(held_draft.build_patch_prompt(source, patch, publication_scope=True))
+    new = json.loads(held_draft.build_patch_prompt(source, patch, publication_scope=True, pooled=True))
+    assert old["passages"] == new["passages"] and old["rules"] != new["rules"]
+    assert held_draft.resolve_patch(source, choices, patch, publication_scope=True, pooled=True) == patch["draft"]
 
 
 def test_held_replay_survives_figure_placement_repair():

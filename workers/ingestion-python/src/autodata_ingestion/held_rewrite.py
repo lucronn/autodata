@@ -6,7 +6,7 @@ from uuid import UUID
 from . import article_lifecycle_store as store
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
-    SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json, transformation_key,
+    SCOPED_HELD_FORMATS, SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json, transformation_key,
 )
 from .held_draft import _held_options, patch_plan
 from .openai_terra import OPENAI_MODEL
@@ -242,7 +242,9 @@ def _binding(cur, article, prior, profile):
 def _matches_binding(job, expected):
     marker = job["checkpoint"].get("source_bound_rewrite")
     if job["rewrite_profile_version"] == HELD_PATCH_PROFILE and isinstance(marker, dict) and "draft_format" in marker:
-        expected = {**expected, "draft_format": HELD_PASSAGE_FORMAT}
+        if marker["draft_format"] not in SCOPED_HELD_FORMATS:
+            return False
+        expected = {**expected, "draft_format": marker["draft_format"]}
     return marker == expected
 
 

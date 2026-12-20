@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from hashlib import sha256
 from io import BytesIO
 import json
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_REWRITE_PROFILE,
     digest_json,
 )
+from autodata_ingestion.held_draft import build_patch_prompt
 from autodata_ingestion.published_media_publication import _publication_evidence
 from autodata_ingestion.published_rewrite import schedule_published_rewrite
 from autodata_ingestion.source_job_persistence import claim_source_job, ensure_article_job, refresh_article_job
@@ -156,6 +158,27 @@ def _schedule(runtime, arguments):
     return schedule_published_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
 
 
+def _set_queued_format(runtime, job_id, draft_format):
+    # Reproduce a job admitted by another worker release, before its first claim.
+    with runtime.repo.connect() as conn:
+        updated = conn.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(checkpoint,
+            '{source_bound_rewrite,draft_format}', to_jsonb(%s::text))
+            WHERE source_fetch_job_id=%s AND status='pending' AND retry_count=0""", (draft_format, job_id))
+        assert updated.rowcount == 1
+
+
+def _assert_passage_prompt(runtime, job_id, attempt, draft_format):
+    checkpoint = source_job(runtime, job_id)["checkpoint"]
+    marker = checkpoint["source_bound_rewrite"]
+    assert marker["draft_format"] == draft_format
+    patch = marker["publication_patch"] if "publication_patch" in marker else marker["patch"]
+    prompt = build_patch_prompt(
+        checkpoint["normalized_document"], patch, published_labels=marker.get("link_labels"),
+        publication_scope=True, profile_version=attempt["profile_version"], pooled=draft_format.endswith("-v3"),
+    )
+    assert attempt["prompt_hash"] == sha256(prompt.encode()).hexdigest()
+
+
 @pytest.fixture
 def patch_job(runtime, monkeypatch):
     arguments = _seed_publication(runtime, monkeypatch, extra={_INSPECTION: _ACCEPTED})
@@ -163,7 +186,7 @@ def patch_job(runtime, monkeypatch):
     assert (old["quality"]["new_phrases"], old["quality"]["phrases"]) == (4, 7)
     job = _schedule(runtime, arguments).job_id
     marker = source_job(runtime, job)["checkpoint"]["source_bound_rewrite"]
-    assert marker["draft_format"] == "published-passages-v2"
+    assert marker["draft_format"] == "published-passages-v3"
     patch = marker["publication_patch"]
     assert patch["targets"] == ["/blocks/0/text"]
     assert patch["draft"]["introduction"] == old["document"]["blocks"][0]["text"]
@@ -171,8 +194,11 @@ def patch_job(runtime, monkeypatch):
     return job, patch, old
 
 
-def test_published_patch_replays_only_the_overlapping_passage(runtime, patch_job):
+@pytest.mark.parametrize("draft_format", ["published-passages-v2", "published-passages-v3"])
+def test_published_patch_replays_only_the_overlapping_passage(runtime, patch_job, draft_format):
     job, patch, old = patch_job
+    if draft_format == "published-passages-v2":
+        _set_queued_format(runtime, job, draft_format)
     raw = {"rewrites": [{"slot": 1, "candidates": [
         "Install the cover on the pump.", _PUBLISHED, _REPLACEMENT,
     ]}]}
@@ -191,6 +217,7 @@ def test_published_patch_replays_only_the_overlapping_passage(runtime, patch_job
     with pytest.raises(WorkerStopped):
         run_job(runtime, job, _terra(runtime, respond=respond), hooks=stop_after_candidate)
     [attempt] = attempt_rows(runtime, job)
+    _assert_passage_prompt(runtime, job, attempt, draft_format)
     assert attempt["response"] == raw and attempt["response_hash"] == digest_json(raw)
     assert _served(runtime) == old
 
@@ -235,6 +262,15 @@ def test_published_patch_rejects_changed_or_missing_draft_before_dispatch(runtim
     assert _served(runtime) == old
 
 
+def test_published_patch_rejects_future_formats_before_dispatch(runtime, patch_job):
+    job, _, old = patch_job
+    _set_queued_format(runtime, job, "published-passages-v4")
+    assert run_job(runtime, job, _terra(runtime))
+    assert source_job(runtime, job)["error_code"] == "PUBLISHED_REWRITE_STALE"
+    assert not attempt_rows(runtime, job) and runtime.model.calls == 0
+    assert _served(runtime) == old
+
+
 def test_published_patch_rejects_an_unsolicited_introduction(runtime, patch_job):
     job, _, old = patch_job
     raw = {"introduction": "This article describes a pump.", "rewrites": [
@@ -265,8 +301,9 @@ def correction_arguments(runtime, published):
     return {**published, "expected_job_id": rejected, "correct": True}
 
 
+@pytest.mark.parametrize("draft_format", ["published-passages-v2", "published-passages-v3"])
 def test_published_correction_replays_one_saved_delivery_and_replaces_only_after_validation(
-    runtime, correction_arguments,
+    runtime, correction_arguments, draft_format,
 ):
     arguments = correction_arguments
     rejected = arguments["expected_job_id"]
@@ -282,7 +319,10 @@ def test_published_correction_replays_one_saved_delivery_and_replaces_only_after
     marker = job["checkpoint"]["source_bound_rewrite"]
     assert marker["correction_job_id"] == str(rejected)
     assert marker["prior_canonical_revision_id"] == str(prior["canonical_revision_id"])
-    assert marker["draft_format"] == "published-passages-v2"
+    assert marker["draft_format"] == "published-passages-v3"
+    if draft_format == "published-passages-v2":
+        _set_queued_format(runtime, job_id, draft_format)
+        assert _schedule(runtime, arguments).job_id == job_id
     patch = marker["publication_patch"]
     assert patch["targets"] == ["/blocks/0/text"]
     assert claim_source_job(runtime.repo, worker_id=uuid4()) is None
@@ -302,6 +342,7 @@ def test_published_correction_replays_one_saved_delivery_and_replaces_only_after
     with pytest.raises(WorkerStopped):
         run_job(runtime, job_id, client, hooks=stop_after_candidate)
     [attempt] = attempt_rows(runtime, job_id)
+    _assert_passage_prompt(runtime, job_id, attempt, draft_format)
     assert attempt["response"] == raw and attempt["response_hash"] == digest_json(raw)
     assert _served(runtime) == prior
     runtime.expire_lease(job_id)
@@ -419,13 +460,19 @@ def test_published_correction_reopens_only_the_failed_scoped_passage(runtime, mo
     assert [row["text"] for row in reply["replacements"]] == [_REPLACEMENT, _TORQUE, restored, _ACCEPTED]
 
 
-def test_published_correction_rechecks_rejected_attempt_before_dispatch(runtime, correction_arguments):
+@pytest.mark.parametrize("change", ["response_hash", "draft_format"])
+def test_published_correction_rechecks_binding_before_dispatch(runtime, correction_arguments, change):
     arguments = correction_arguments
     prior = _served(runtime)
     job = _schedule(runtime, arguments).job_id
-    with runtime.repo.connect() as conn:
-        conn.execute("""UPDATE canonical_article_rewrite_attempts SET response_hash=repeat('0', 64)
-            WHERE source_fetch_job_id=%s""", (arguments["expected_job_id"],))
+    if change == "draft_format":
+        _set_queued_format(runtime, job, "published-passages-v4")
+        with pytest.raises(ValueError, match="PUBLISHED_REWRITE_STALE"):
+            _schedule(runtime, arguments)
+    else:
+        with runtime.repo.connect() as conn:
+            conn.execute("""UPDATE canonical_article_rewrite_attempts SET response_hash=repeat('0', 64)
+                WHERE source_fetch_job_id=%s""", (arguments["expected_job_id"],))
     assert run_job(runtime, job, _terra(runtime, profile=PUBLISHED_CORRECTION_PROFILE))
     assert source_job(runtime, job)["error_code"] in ("PUBLISHED_CORRECTION_UNAVAILABLE", "PUBLISHED_REWRITE_STALE")
     assert not attempt_rows(runtime, job) and runtime.model.calls == 1

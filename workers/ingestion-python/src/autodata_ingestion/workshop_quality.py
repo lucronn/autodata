@@ -106,39 +106,101 @@ def fixed_wording_below_minimum(source, prompt_slots, retained_labels):
     return (total - shared) * 100 < MIN_PERCENT * total
 
 
-def _wording(source, restored, retained_labels, *, copied_paths=None):
+def _passage_counts(original, draft, labels):
+    left, right = _editable_words(original, draft, labels)
+    if not left:
+        return Counter(), Counter(), 0
+    if not right:
+        raise ValueError("REWRITE_SLOT_MISMATCH")
+    return _phrase_counts(left, right)
+
+
+def _wording(source, restored, retained_labels, *, matches=None):
     originals, drafts = Counter(), Counter()
     phrases_by_path = {}
     total = 0
     for slot, labels in _scored_passages(source, retained_labels):
         path = slot["path"]
-        original, draft = _editable_words(slot["text"], full._get(restored, path), labels)
-        if not original:
-            continue
-        if not draft:
-            raise ValueError("REWRITE_SLOT_MISMATCH")
-        before, after, count = _phrase_counts(original, draft)
+        before, after, count = _passage_counts(slot["text"], full._get(restored, path), labels)
         originals.update(before)
         drafts.update(after)
-        if copied_paths is not None:
+        if matches is not None:
             phrases_by_path[path] = after
         total += count
     # Pool matches to catch text moved between steps. Repeated phrases
     # can match at most as many times as they occur on both sides.
-    if copied_paths is not None:
-        copied_paths.update(path for path, phrases in phrases_by_path.items() if not originals.keys().isdisjoint(phrases))
+    if matches is not None:
+        for path, phrases in phrases_by_path.items():
+            if overlap := phrases.keys() & originals.keys():
+                matches[path] = overlap
     copied = (originals & drafts).total()
     return max(0, total - copied), total
 
 
-def wording_correction_paths(source, replacements, *, retained_labels=None):
-    """Find the editable passages sharing wording when the whole draft misses the target."""
+def wording_overlaps(source, replacements, *, retained_labels=None):
+    """Return the publication score and each passage's matches anywhere in the source."""
     restored = deepcopy(source)
     for row in replacements:
         full._set(restored, row["path"], row["text"])
-    overlaps = set()
-    changed, total = _wording(source, restored, retained_labels, copied_paths=overlaps)
-    return overlaps if changed * 100 < MIN_PERCENT * total else set()
+    matches = {}
+    changed, total = _wording(source, restored, retained_labels, matches=matches)
+    return changed, total, matches
+
+
+def wording_correction_paths(source, replacements, *, retained_labels=None):
+    """Find the editable passages sharing wording when the whole draft misses the target."""
+    changed, total, matches = wording_overlaps(source, replacements, retained_labels=retained_labels)
+    return set(matches) if changed * 100 < MIN_PERCENT * total else set()
+
+
+def _pooled_margin(originals, drafts, counts):
+    """Contribution of one choice with all other passages held fixed."""
+    before, after, count = counts
+    # Both sides can change when a short alternative changes the phrase length.
+    shared = sum(
+        min(originals[phrase] + before[phrase], drafts[phrase] + after[phrase])
+        - min(originals[phrase], drafts[phrase])
+        for phrase in before.keys() | after.keys()
+    )
+    return (100 - MIN_PERCENT) * count - 100 * shared
+
+
+def select_pooled_wording(source, rows, approved, *, retained_labels):
+    """Improve the local winners using only alternatives that passed the passage checks."""
+    selected = {row["path"]: row for row in rows}
+    originals, drafts = Counter(), Counter()
+    choices = {}
+    for slot, labels in _scored_passages(source, retained_labels):
+        path = slot["path"]
+        current = selected[path]
+        counts = _passage_counts(slot["text"], current["text"], labels)
+        originals.update(counts[0])
+        drafts.update(counts[1])
+        if len(approved.get(path, ())) > 1:
+            choices[path] = [(current, counts)]
+            for row in approved[path].values():
+                if row != current:
+                    choices[path].append((row, _passage_counts(slot["text"], row["text"], labels)))
+
+    # Two sweeps keep work linear in the approved text size. The second can
+    # revisit shared phrases affected by a later step. Ties keep the incumbent.
+    for _ in range(2):
+        changed = False
+        for path, options in choices.items():
+            _, (before, after, _) = options[0]
+            originals.subtract(before)
+            drafts.subtract(after)
+            # Stable sort of the prior choice and at most three proposed rewrites.
+            options.sort(key=lambda option: _pooled_margin(originals, drafts, option[1]), reverse=True)
+            best, (before, after, _) = options[0]
+            if best != selected[path]:
+                selected[path] = best
+                changed = True
+            originals.update(before)
+            drafts.update(after)
+        if not changed:
+            break
+    return [selected[row["path"]] for row in rows]
 
 
 def _layout(block):

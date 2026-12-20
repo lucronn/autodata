@@ -95,12 +95,7 @@ def _rank(original, draft, labels):
         raise ValueError(auto.PROCEDURE_CONDITION_MUTATION)
     if auto._display_control_quotations(original) != auto._display_control_quotations(draft):
         raise ValueError("REWRITE_DISPLAY_QUOTATION_MUTATION")
-    left, right = quality._editable_words(original, draft, labels)
-    if left and not right:
-        raise ValueError("REWRITE_SLOT_MISMATCH")
-    if not left:
-        return 0
-    source_phrases, draft_phrases, count = quality._phrase_counts(left, right)
+    source_phrases, draft_phrases, count = quality._passage_counts(original, draft, labels)
     shared = (source_phrases & draft_phrases).total()
     # Maximize the contribution to the publication threshold. Matching one
     # phrase in ten meets 90%, matching one in nine falls short.
@@ -123,10 +118,11 @@ def _held_options(source, response):
     return plan, dict(zip((slot["path"] for slot in editable), choices, strict=True))
 
 
-def _select(source, plan, introduction, options, *, localize=False, publication_scope=False):
+def _select(source, plan, introduction, options, *, localize=False, publication_scope=False, pooled=False):
     slots = plan["slots"]
     labels = plan.get("authored_link_labels_by_path", {})
     best = {}
+    approved = {}
     rejected = {}
     # Check one whole column at a time so validation cost stays linear in
     # the number of passages. The assembled article is checked again in full.
@@ -152,6 +148,8 @@ def _select(source, plan, introduction, options, *, localize=False, publication_
             except ValueError as error:
                 rejected.setdefault(path, str(error))
                 continue
+            if pooled and _editable(slot):
+                approved.setdefault(path, {})[row["text"]] = row
             if path not in best or score > best[path][0]:
                 best[path] = score, row
     rows, invalid = [], set()
@@ -166,6 +164,8 @@ def _select(source, plan, introduction, options, *, localize=False, publication_
             invalid.add(path)
         else:
             raise ValueError(rejected[path])
+    if pooled and not invalid and any(len(choices) > 1 for choices in approved.values()):
+        rows = quality.select_pooled_wording(source, rows, approved, retained_labels=labels)
     return {"introduction": introduction, "replacements": rows}, invalid
 
 
@@ -248,16 +248,24 @@ def _patch_rows(plan, patch):
 
 def build_patch_prompt(
     source, patch, *, published_labels=None, publication_scope=False, profile_version=PUBLISHED_REWRITE_PROFILE,
+    pooled=False,
 ):
     plan = _plan(source, published_labels)
     previous = _patch_rows(plan, patch)
     labels = plan.get("authored_link_labels_by_path", {})
     passages = _passages(plan, set(patch["targets"]))
+    if pooled:
+        _, _, matches = quality.wording_overlaps(
+            source, patch["draft"]["replacements"], retained_labels=published_labels,
+        )
     for passage, path in zip(passages, patch["targets"], strict=True):
-        original, draft = quality._editable_words(passage["source"], previous[path], labels.get(path, ()))
-        if original and draft:
-            before, after, _ = quality._phrase_counts(original, draft)
-            passage["avoid"] = sorted(" ".join(words) for words in before & after)
+        if pooled:
+            passage["avoid"] = sorted(" ".join(words) for words in matches.get(path, ()))
+        else:
+            original, draft = quality._editable_words(passage["source"], previous[path], labels.get(path, ()))
+            if original and draft:
+                before, after, _ = quality._phrase_counts(original, draft)
+                passage["avoid"] = sorted(" ".join(words) for words in before & after)
     payload = {
         "profile_version": HELD_PATCH_PROFILE, "prompt_version": plan["prompt_version"],
         "draft_hash": digest_json(patch), "passages": passages,
@@ -296,6 +304,11 @@ def build_patch_prompt(
             "An existing control name, figure number, specification or procedure title always takes priority.",
             auto._ACTION_GUIDANCE, auto._FIGURE_PUNCTUATION_RULE,
         ])
+    if pooled:
+        payload["rules"].append(
+            "The avoid list also includes wording from other passages in the same article. Recast those "
+            "phrases without borrowing facts from another step or changing any required terms."
+        )
     if publication_scope:
         payload["rules"].append(
             "Preserve every source condition and procedure referral. Follow any scope hint even when "
@@ -311,7 +324,7 @@ def build_patch_prompt(
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _select_patch(source, response, patch, *, published_labels, publication_scope, localize):
+def _select_patch(source, response, patch, *, published_labels, publication_scope, localize, pooled=False):
     plan = _plan(source, published_labels)
     previous = _patch_rows(plan, patch)
     variants = _variants(response, [None] * len(patch["targets"]), 3)
@@ -321,13 +334,14 @@ def _select_patch(source, response, patch, *, published_labels, publication_scop
     }
     return _select(
         source, plan, patch["draft"]["introduction"], options,
-        localize=localize, publication_scope=publication_scope,
+        localize=localize, publication_scope=publication_scope, pooled=pooled,
     )
 
 
-def resolve_patch(source, response, patch, *, published_labels=None, publication_scope=False):
+def resolve_patch(source, response, patch, *, published_labels=None, publication_scope=False, pooled=False):
     """Keep proven rows and compare only requested alternatives with the previous wording."""
     draft, _ = _select_patch(
-        source, response, patch, published_labels=published_labels, publication_scope=publication_scope, localize=False,
+        source, response, patch, published_labels=published_labels, publication_scope=publication_scope,
+        localize=False, pooled=pooled,
     )
     return draft

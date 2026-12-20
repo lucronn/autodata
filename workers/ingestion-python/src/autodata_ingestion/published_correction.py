@@ -116,7 +116,7 @@ def _verified_reply(cur, prior, row, candidate, attempt):
         patch = context["publication_patch"]
         draft, invalid = held_draft._select_patch(
             source, attempt["response"], patch, published_labels=context["link_labels"],
-            publication_scope=True, localize=True,
+            publication_scope=True, localize=True, pooled=context.get("pooled", False),
         )
         if not invalid or not invalid.issubset(patch["targets"]):
             raise ValueError(_UNAVAILABLE)
@@ -129,7 +129,7 @@ def _verified_reply(cur, prior, row, candidate, attempt):
     return response
 
 
-def _plan(row, response):
+def _plan(row, response, *, pooled=False):
     source = row["normalized_source_document"]
     labels = row["link_labels"]
     blocks = row["canonical_document"]["blocks"]
@@ -152,7 +152,7 @@ def _plan(row, response):
         if held_draft._editable(slot):
             options[path] = [full._get(served, path), choice["text"]]
     draft, invalid = held_draft._select(
-        source, plan, introduction, options, localize=True, publication_scope=True,
+        source, plan, introduction, options, localize=True, publication_scope=True, pooled=pooled,
     )
     overlap = wording_correction_paths(source, draft["replacements"], retained_labels=labels)
     targets = [path for path in options if path in invalid or path in overlap]
@@ -161,7 +161,7 @@ def _plan(row, response):
     return {"draft": draft, "targets": targets}
 
 
-def correction_evidence(cur, prior, row):
+def correction_evidence(cur, prior, row, *, pooled=False):
     """Reconstruct the same passages at preview, admission, dispatch and publication."""
     if (prior["status"] not in ("needs_review", "dead_letter") or prior["retryable"]
             or prior["retry_count"] != 1 or prior["lease_owner"] is not None):
@@ -178,5 +178,5 @@ def correction_evidence(cur, prior, row):
             prior["status"], prior["error_code"], prior["checkpoint"], store._correction_round_bindings(rounds),
             candidate["rewrite_result_hash"], candidate["validation_hash"],
         ]),
-        "publication_patch": _plan(row, response),
+        "publication_patch": _plan(row, response, pooled=pooled),
     }

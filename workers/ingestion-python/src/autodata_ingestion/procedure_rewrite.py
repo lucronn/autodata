@@ -249,7 +249,7 @@ from hashlib import sha256
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILES, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE, PUBLISHED_CORRECTION_PROFILE,
     PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_REWRITE_PROFILE,
-    RewriteResult, ValidationResult, digest_json,
+    SCOPED_HELD_FORMATS, SCOPED_PUBLISHED_FORMATS, RewriteResult, ValidationResult, digest_json,
 )
 
 _PROFILE = "technical-prose-v1"
@@ -382,16 +382,24 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
             raise ValueError("HELD_PATCH_INVALID")
         if "draft_format" not in marker:
             return marker["patch"]
-        if marker["draft_format"] != HELD_PASSAGE_FORMAT:
+        if marker["draft_format"] not in SCOPED_HELD_FORMATS:
             raise ValueError("HELD_PATCH_INVALID")
-        return {"patch": marker["patch"], "publication_scope": True}
+        context = {"patch": marker["patch"], "publication_scope": True}
+        if marker["draft_format"] == HELD_PASSAGE_FORMAT:
+            context["pooled"] = True
+        return context
     if profile not in PUBLISHED_REWRITE_PROFILES:
         return vehicle
     marker = checkpoint.get("source_bound_rewrite")
     if not isinstance(marker, dict) or not isinstance(marker.get("link_labels"), dict):
         raise ValueError("PUBLISHED_REWRITE_LINK_INVALID")
     context = {"link_labels": marker["link_labels"]}
-    scoped = marker.get("draft_format") == PUBLISHED_PASSAGE_FORMAT
+    draft_format = marker.get("draft_format")
+    scoped = draft_format in SCOPED_PUBLISHED_FORMATS
+    if "draft_format" in marker and not scoped and draft_format != "published-passages-v1":
+        raise ValueError("PUBLISHED_REWRITE_STALE")
+    if draft_format == PUBLISHED_PASSAGE_FORMAT:
+        context["pooled"] = True
     if (scoped and "publication_patch" not in marker) or (profile == PUBLISHED_CORRECTION_PROFILE and not scoped):
         raise ValueError("PUBLISHED_REWRITE_STALE")
     if scoped:
@@ -409,12 +417,14 @@ def resolve_rewrite_response(source, response, profile, context):
 
     if profile == HELD_PATCH_PROFILE:
         if context.get("publication_scope"):
-            return resolve_patch(source, response, context["patch"], publication_scope=True)
+            return resolve_patch(
+                source, response, context["patch"], publication_scope=True, pooled=context.get("pooled", False),
+            )
         return resolve_patch(source, response, context)
     if profile in PUBLISHED_REWRITE_PROFILES and "publication_patch" in context:
         return resolve_patch(
             source, response, context["publication_patch"], published_labels=context["link_labels"],
-            publication_scope=context.get("publication_scope", False),
+            publication_scope=context.get("publication_scope", False), pooled=context.get("pooled", False),
         )
     return response
 
