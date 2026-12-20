@@ -10,6 +10,7 @@ from autodata_ingestion import held_draft, procedure_rewrite as rewrite, procedu
 from autodata_ingestion.article_lifecycle_types import (
     HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE as PROFILE, PUBLISHED_REWRITE_PROFILE,
 )
+from autodata_ingestion.authored_procedure_scope import require_authored_procedure_scope
 from autodata_ingestion.published_media_repair import repair_published_media
 from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
 from autodata_ingestion.workshop_quality import require_workshop_revision
@@ -273,3 +274,133 @@ def test_published_passages_fail_closed_on_missing_reply_or_modified_retained_st
     old["blocks"][1], old["blocks"][2] = old["blocks"][2], old["blocks"][1]
     assert held_draft.publication_patch_plan(source, old, context["link_labels"]) is None
     assert held_draft.publication_patch_plan(source, source, context["link_labels"]) is None
+
+
+_REFERRAL = "Install the panel clip as described in Panel Clip Guide."
+
+
+def _published_scope(wording, *, original="Panel Clip » Install — Panel Clip Guide"):
+    source = document(original, "Inspect the seal for cracks.", "Remove the cover from the pump.")
+    old = deepcopy(source)
+    old["blocks"][0]["text"] = wording
+    old["blocks"][1]["text"] = "Check the seal for cracks."
+    old["blocks"][2]["text"] = "Take the cover off the pump."
+    old["blocks"].insert(0, {
+        "block_id": "full-prose:introduction:fixture", "type": "paragraph",
+        "text": "Pump cover service includes checking the seal and fitting the panel clip.",
+    })
+    choices = _reply(
+        ["Fit the panel clip.", "Install the clip for the panel.", "The panel clip must be installed."],
+        ["Check for cracks in the seal."] * 3,
+    )
+    del choices["introduction"]
+    return source, old, choices
+
+
+def test_scoped_selection_skips_an_invented_location_and_checks_the_result_again():
+    source, old, _ = _published_scope("Fit the panel clip.", original="Install the panel clip.")
+    plan = held_draft._plan(source, {})
+    path = "/blocks/1/text"
+    changed = "Check for cracks in the seal near the pump."
+    options = {"/blocks/0/text": ["Fit the panel clip."] * 2, path: [changed, "Check the seal for cracks."],
+               "/blocks/2/text": ["Take the cover off the pump."] * 2}
+    draft, invalid = held_draft._select(
+        source, plan, old["blocks"][0]["text"], options, localize=True, publication_scope=True,
+    )
+    assert path not in invalid
+    assert draft["replacements"][1]["text"] == "Check the seal for cracks."
+    old["blocks"][2]["text"] = changed
+    with pytest.raises(ValueError, match="REWRITE_DIRECTION_MUTATION"):
+        require_authored_procedure_scope(source, old, rewritten_paths=[path])
+
+
+def test_scoped_selection_preserves_a_valid_referral_when_all_alternatives_omit_it():
+    source, old, choices = _published_scope(_REFERRAL)
+    patch = held_draft.publication_patch_plan(source, old, {}, publication_scope=True)
+    assert patch["targets"] == ["/blocks/0/text", "/blocks/1/text"]
+    options = {"published_labels": {}, "publication_scope": True}
+    prompt = json.loads(held_draft.build_patch_prompt(source, patch, **options))
+    assert "procedure title" in prompt["passages"][0]["scope"]
+    assert "scope" not in prompt["passages"][1]
+    before = deepcopy((source, old, patch, choices))
+    result = held_draft.resolve_patch(source, choices, patch, **options)
+    assert (source, old, patch, choices) == before
+    assert [row["text"] for row in result["replacements"]] == [
+        _REFERRAL, "Check for cracks in the seal.", "Take the cover off the pump.",
+    ]
+    render_options = {"profile_version": PUBLISHED_REWRITE_PROFILE, "prompt_version": prompt["prompt_version"]}
+    candidate = auto.render_auto(source, result, **render_options)
+    validation = auto.validate_auto(source, candidate, response=result, **render_options)
+    assert validation.passed
+    require_authored_procedure_scope(source, candidate, rewritten_paths=validation.report["changed_prose_slots"])
+    score = require_workshop_revision(source, candidate, uuid4())
+    assert (score["new_phrases"], score["phrases"]) == (10, 11)
+
+
+def test_scoped_selection_reopens_missing_referral_and_requires_a_valid_alternative():
+    source, old, choices = _published_scope("Fit the panel clip.")
+    legacy = held_draft.publication_patch_plan(source, old, {})
+    assert legacy["targets"] == ["/blocks/1/text"]
+    patch = held_draft.publication_patch_plan(source, old, {}, publication_scope=True)
+    assert patch["targets"] == ["/blocks/0/text", "/blocks/1/text"]
+    assert patch["draft"]["replacements"][0]["text"] == source["blocks"][0]["text"]
+    options = {"published_labels": {}, "publication_scope": True}
+    with pytest.raises(ValueError, match="^REWRITE_UNCHANGED$"):
+        held_draft.resolve_patch(source, choices, patch, **options)
+    choices["rewrites"][0]["candidates"][2] = _REFERRAL
+    result = held_draft.resolve_patch(source, choices, patch, **options)
+    assert result["replacements"][0]["text"] == _REFERRAL
+
+
+def test_historical_publication_and_held_prompt_bytes_and_selection_are_preserved():
+    source, old, choices = _published_scope(_REFERRAL)
+    patch = held_draft.publication_patch_plan(source, old, {})
+    published = held_draft.build_patch_prompt(source, patch, published_labels={})
+    held = held_draft.build_patch_prompt(source, patch)
+    # Byte hashes from before authored-scope selection. Stored attempts bind to the exact prompt.
+    assert sha256(published.encode()).hexdigest() == "bcabddad0dad1ef1bdd5cf969b596797f9f1d0fa2df7406f193d3eda66b6fb43"
+    assert sha256(held.encode()).hexdigest() == "67d236080a6aafaf9cc1b70572d71750276182355a99e8ace520019ab1d210cc"
+    legacy = held_draft.resolve_patch(source, choices, patch, published_labels={})
+    assert legacy["replacements"][0]["text"] == "Install the clip for the panel."
+    assert legacy == held_draft.resolve_patch(source, choices, patch)
+    assert published == held_draft.build_patch_prompt(source, patch, published_labels={}, publication_scope=False)
+    assert published != held_draft.build_patch_prompt(source, patch, published_labels={}, publication_scope=True)
+
+
+def test_publication_scope_binds_a_distinct_prompt_even_without_recognized_procedure_hints():
+    source, _, context = _published_passages()
+    patch = context["publication_patch"]
+    labels = context["link_labels"]
+    historical = held_draft.build_patch_prompt(source, patch, published_labels=labels)
+    scoped = held_draft.build_patch_prompt(source, patch, published_labels=labels, publication_scope=True)
+    assert json.loads(scoped)["passages"] == json.loads(historical)["passages"]
+    assert scoped != historical
+    correction = held_draft.build_patch_prompt(
+        source, patch, published_labels=labels, publication_scope=True, profile_version="fixture-correction",
+    )
+    assert json.loads(correction) == {**json.loads(scoped), "profile_version": "fixture-correction"}
+
+
+@pytest.mark.parametrize(("original", "prior", "incomplete", "hint"), [
+    (
+        "Remove the oil pan-to-bell housing bolt under the starter motor.",
+        "Under the starter motor, remove the oil pan-to-bell housing bolt.",
+        "Remove the fastener beneath the starter motor.", "oil pan-to-bell housing bolt",
+    ),
+    (
+        "Remove the bolts and the lower RH secondary timing chain guide.",
+        "Take out the bolts and remove the lower RH secondary timing chain guide.",
+        "Remove the bolts and take off the lower right-hand secondary guide.", "complete guide name",
+    ),
+])
+def test_service_scope_beats_wording_score_for_a_more_precise_prior_step(original, prior, incomplete, hint):
+    source, old, choices = _published_scope(prior, original=original)
+    patch = held_draft.publication_patch_plan(source, old, {}, publication_scope=True)
+    choices["rewrites"][0]["candidates"] = [incomplete] * 3
+    options = {"published_labels": {}, "publication_scope": True}
+    prompt = json.loads(held_draft.build_patch_prompt(source, patch, **options))
+    assert hint in prompt["passages"][0]["scope"]
+    legacy = held_draft.resolve_patch(source, choices, patch, published_labels={})
+    assert legacy["replacements"][0]["text"] == incomplete
+    scoped = held_draft.resolve_patch(source, choices, patch, **options)
+    assert scoped["replacements"][0]["text"] == prior

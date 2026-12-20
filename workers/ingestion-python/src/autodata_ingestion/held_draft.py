@@ -5,6 +5,7 @@ from . import procedure_rewrite_auto as auto
 from . import procedure_rewrite_full as full
 from . import workshop_quality as quality
 from .article_lifecycle_types import HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, digest_json
+from .authored_procedure_scope import authored_procedure_hint, require_authored_passage_scope
 from .procedure_rewrite_correction import _MAX_REPLY_BYTES, _variants
 from .retained_inline_article_links import _exact_label
 
@@ -122,7 +123,7 @@ def _held_options(source, response):
     return plan, dict(zip((slot["path"] for slot in editable), choices, strict=True))
 
 
-def _select(source, plan, introduction, options, *, localize=False):
+def _select(source, plan, introduction, options, *, localize=False, publication_scope=False):
     slots = plan["slots"]
     labels = plan.get("authored_link_labels_by_path", {})
     best = {}
@@ -145,6 +146,8 @@ def _select(source, plan, introduction, options, *, localize=False):
                 rejected.setdefault(path, errors[path])
                 continue
             try:
+                if publication_scope and row["action"] == "rewrite":
+                    require_authored_passage_scope(slot["text"], row["text"])
                 score = _rank(slot["text"], row["text"], labels.get(path, ())) if _editable(slot) else 0
             except ValueError as error:
                 rejected.setdefault(path, str(error))
@@ -188,7 +191,7 @@ def patch_plan(source, prior_raw):
     return {"draft": draft, "targets": targets}
 
 
-def publication_patch_plan(source, publication, link_labels):
+def publication_patch_plan(source, publication, link_labels, *, publication_scope=False):
     """Keep an existing introduction and the passages still valid under today's checks."""
     blocks = publication["blocks"]
     if (len(blocks) != len(source["blocks"]) + 1
@@ -208,7 +211,9 @@ def publication_patch_plan(source, publication, link_labels):
     }
     if len(options) < 2:
         return None
-    draft, invalid = _select(source, plan, introduction, options, localize=True)
+    draft, invalid = _select(
+        source, plan, introduction, options, localize=True, publication_scope=publication_scope,
+    )
     overlaps = quality.wording_correction_paths(source, draft["replacements"], retained_labels=link_labels)
     targets = [path for path in options if path in invalid or path in overlaps]
     if not targets or len(targets) == len(options):
@@ -241,7 +246,9 @@ def _patch_rows(plan, patch):
     return previous
 
 
-def build_patch_prompt(source, patch, *, published_labels=None):
+def build_patch_prompt(
+    source, patch, *, published_labels=None, publication_scope=False, profile_version=PUBLISHED_REWRITE_PROFILE,
+):
     plan = _plan(source, published_labels)
     previous = _patch_rows(plan, patch)
     labels = plan.get("authored_link_labels_by_path", {})
@@ -279,7 +286,7 @@ def build_patch_prompt(source, patch, *, published_labels=None):
         ],
     }
     if published_labels is not None:
-        payload["profile_version"] = PUBLISHED_REWRITE_PROFILE
+        payload["profile_version"] = profile_version
         payload["rules"].extend([
             "The article already has an introduction. Only return rewrites for the listed passages. "
             "Use three distinct constructions, never the same phrasing with minor changes. Check that each "
@@ -289,10 +296,18 @@ def build_patch_prompt(source, patch, *, published_labels=None):
             "An existing control name, figure number, specification or procedure title always takes priority.",
             auto._ACTION_GUIDANCE, auto._FIGURE_PUNCTUATION_RULE,
         ])
+        if publication_scope:
+            payload["rules"].append(
+                "Preserve every source condition and procedure referral. Follow any scope hint even when "
+                "that requires repeating words on the avoid list."
+            )
+            for passage in passages:
+                if hint := authored_procedure_hint(passage["source"]):
+                    passage["scope"] = hint
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def resolve_patch(source, response, patch, *, published_labels=None):
+def resolve_patch(source, response, patch, *, published_labels=None, publication_scope=False):
     """Keep proven rows and compare only requested alternatives with the previous wording."""
     plan = _plan(source, published_labels)
     previous = _patch_rows(plan, patch)
@@ -301,5 +316,5 @@ def resolve_patch(source, response, patch, *, published_labels=None):
     options = {
         path: [text, *changes.get(path, [text] * 3)] for path, text in previous.items()
     }
-    draft, _ = _select(source, plan, patch["draft"]["introduction"], options)
+    draft, _ = _select(source, plan, patch["draft"]["introduction"], options, publication_scope=publication_scope)
     return draft

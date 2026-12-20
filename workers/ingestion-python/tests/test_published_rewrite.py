@@ -12,7 +12,8 @@ import pytest
 
 from autodata_ingestion import workshop_quality
 from autodata_ingestion.article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, PUBLISHED_REWRITE_PROFILE, digest_json,
+    AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    digest_json,
 )
 from autodata_ingestion.published_media_publication import _publication_evidence
 from autodata_ingestion.published_rewrite import schedule_published_rewrite
@@ -33,11 +34,12 @@ _INSPECTION = "Inspect the seal for cracks."
 _ACCEPTED = "Check for cracks in the seal."
 
 
-def _reply(prompt, text, torque=_TORQUE):
-    instruction, spec = prompt["slots"]
+def _reply(prompt, text, torque=_TORQUE, *, extra=None):
+    instruction, spec, *additional = prompt["slots"]
+    assert [row["text"] for row in additional] == list(extra or {})
     assert (instruction["text"], spec["text"]) == (_SOURCE, _TORQUE)
     assert spec["required_action"] == "retain"
-    return {
+    reply = {
         "introduction": "This procedure describes pump cover removal.",
         "replacements": [
             {"block_id": instruction["block_id"], "path": instruction["path"], "text": text,
@@ -46,30 +48,30 @@ def _reply(prompt, text, torque=_TORQUE):
              "action": "retain", "reason": "Preserve the exact torque specification."},
         ],
     }
+    for row in additional:
+        reply["replacements"].append({
+            "block_id": row["block_id"], "path": row["path"],
+            "action": "rewrite", "text": extra[row["text"]], "reason": "",
+        })
+    return reply
 
 
 class HistoricalDraft:
     _model = "mercury-3"
 
+    def __init__(self, extra=None):
+        self.extra = extra
+
     def complete_json(self, prompt):
-        slots = json.loads(prompt)["slots"]
-        reply = _reply({"slots": slots[:2]}, _PUBLISHED)
-        if len(slots) > 2:
-            [inspection] = slots[2:]
-            assert inspection["text"] == _INSPECTION
-            reply["replacements"].append({
-                "block_id": inspection["block_id"], "path": inspection["path"],
-                "action": "rewrite", "text": _ACCEPTED, "reason": "",
-            })
-        return reply
+        return _reply(json.loads(prompt), _PUBLISHED, extra=self.extra)
 
 
-def _terra(runtime, outcome="success", *, respond=None):
+def _terra(runtime, outcome="success", *, respond=None, profile=PUBLISHED_REWRITE_PROFILE):
     def transport(request, timeout):
         payload = json.loads(request.data)
         assert payload["model"] == "gpt-6.1-terra"
         prompt = json.loads(payload["messages"][-1]["content"])
-        assert prompt["profile_version"] == PUBLISHED_REWRITE_PROFILE
+        assert prompt["profile_version"] == profile
         runtime.model.calls += 1
         if outcome == "timeout":
             raise TimeoutError("fixture")
@@ -100,12 +102,23 @@ def _served(runtime):
         """, (runtime.article_id,)).fetchone()
 
 
-def _seed_publication(runtime, monkeypatch, *, with_inspection=False):
+def _saved_publication(runtime, source_id):
+    binding = SimpleNamespace(source_revision_id=source_id, context=SimpleNamespace(vehicle={}))
+    with runtime.repo.connect() as conn, conn.cursor() as cur:
+        article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
+                              (runtime.article_id,)).fetchone()
+        revision, _, _, saved, reply, _, _ = _publication_evidence(
+            cur, article, binding, fixture_mode=False, lock=False,
+        )
+    return revision, saved, reply
+
+
+def _seed_publication(runtime, monkeypatch, *, extra=None):
+    extra = extra or {}
     scope_fixture_article(runtime)
     connector = runtime.servers["bankone"]
     html = f'<p>{_SOURCE}</p><img data-resource-ref="cover" alt="Pump cover"><p>{_TORQUE}</p>'
-    if with_inspection:
-        html += f"<p>{_INSPECTION}</p>"
+    html += "".join(f"<p>{text}</p>" for text in extra)
     connector.body(html.encode(), "text/html", assets=["cover"])
     with Image.new("RGB", (64, 32), "blue") as image, BytesIO() as output:
         image.save(output, format="PNG")
@@ -117,14 +130,15 @@ def _seed_publication(runtime, monkeypatch, *, with_inspection=False):
     # Earlier publications received their real score retroactively.
     with monkeypatch.context() as legacy:
         legacy.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
-        assert run_job(runtime, first.job_id, HistoricalDraft(), registry=runtime.registry)
+        assert run_job(runtime, first.job_id, HistoricalDraft(extra), registry=runtime.registry)
     original = _served(runtime)
     assert original and original["content_origin"] == "canonical", runtime.diagnostics()
     assert _PUBLISHED in original["body"] and original["images"][0]["status"] == "available"
     score = original["quality"]
     assert score["below_minimum"]
-    assert (score["new_phrases"], score["phrases"]) == ((4, 7) if with_inspection else (1, 4))
-    assert score["layout"] == ["summary", "reading", "diagram", "reading"] + (["reading"] if with_inspection else [])
+    if not extra:
+        assert (score["new_phrases"], score["phrases"]) == (1, 4)
+    assert score["layout"] == ["summary", "reading", "diagram", "reading"] + ["reading"] * len(extra)
     runtime.reset_counters()
     return {
         "expected_job_id": first.job_id, "expected_source_revision_id": original["source_revision_id"],
@@ -144,10 +158,13 @@ def _schedule(runtime, arguments):
 
 @pytest.fixture
 def patch_job(runtime, monkeypatch):
-    arguments = _seed_publication(runtime, monkeypatch, with_inspection=True)
+    arguments = _seed_publication(runtime, monkeypatch, extra={_INSPECTION: _ACCEPTED})
     old = _served(runtime)
+    assert (old["quality"]["new_phrases"], old["quality"]["phrases"]) == (4, 7)
     job = _schedule(runtime, arguments).job_id
-    patch = source_job(runtime, job)["checkpoint"]["source_bound_rewrite"]["publication_patch"]
+    marker = source_job(runtime, job)["checkpoint"]["source_bound_rewrite"]
+    assert marker["draft_format"] == "published-passages-v2"
+    patch = marker["publication_patch"]
     assert patch["targets"] == ["/blocks/0/text"]
     assert patch["draft"]["introduction"] == old["document"]["blocks"][0]["text"]
     assert [row["text"] for row in patch["draft"]["replacements"]] == [_PUBLISHED, _TORQUE, _ACCEPTED]
@@ -190,13 +207,7 @@ def test_published_patch_replays_only_the_overlapping_passage(runtime, patch_job
     expected["blocks"][1]["text"] = _REPLACEMENT
     assert current["document"] == expected
 
-    binding = SimpleNamespace(source_revision_id=old["source_revision_id"], context=SimpleNamespace(vehicle={}))
-    with runtime.repo.connect() as conn, conn.cursor() as cur:
-        article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
-                              (runtime.article_id,)).fetchone()
-        revision, _, _, saved, reply, _, _ = _publication_evidence(
-            cur, article, binding, fixture_mode=False, lock=False,
-        )
+    revision, saved, reply = _saved_publication(runtime, old["source_revision_id"])
     assert revision["canonical_document"] == expected and saved == attempt
     resolved = deepcopy(patch["draft"])
     resolved["replacements"][0]["text"] = _REPLACEMENT
@@ -234,6 +245,171 @@ def test_published_patch_rejects_an_unsolicited_introduction(runtime, patch_job)
     assert attempt["status"] == "failed" and attempt["response"] == raw
     assert source_job(runtime, job)["error_code"] == "REWRITE_CORRECTION_RESPONSE_INVALID"
     assert _served(runtime) == old
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
+
+
+@pytest.fixture
+def correction_arguments(runtime, published):
+    prior = _served(runtime)
+    rejected = _schedule(runtime, published).job_id
+    assert run_job(runtime, rejected, _terra(runtime, "overlap"))
+    assert source_job(runtime, rejected)["error_code"] == workshop_quality.WORDING_LOW
+    assert _served(runtime) == prior
+    return {**published, "expected_job_id": rejected, "correct": True}
+
+
+def test_published_correction_replays_one_saved_delivery_and_replaces_only_after_validation(
+    runtime, correction_arguments,
+):
+    arguments = correction_arguments
+    rejected = arguments["expected_job_id"]
+    prior = _served(runtime)
+    before = all_rows(runtime.repo)
+    assert schedule_published_rewrite(runtime.repo, runtime.article_id, **arguments) is None
+    assert all_rows(runtime.repo) == before
+    scheduled = _schedule(runtime, arguments)
+    job_id = scheduled.job_id
+    assert scheduled.created and _schedule(runtime, arguments).job_id == job_id
+    job = source_job(runtime, job_id)
+    assert job["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE and job["max_attempts"] == 1
+    marker = job["checkpoint"]["source_bound_rewrite"]
+    assert marker["correction_job_id"] == str(rejected)
+    assert marker["prior_canonical_revision_id"] == str(prior["canonical_revision_id"])
+    assert marker["draft_format"] == "published-passages-v2"
+    patch = marker["publication_patch"]
+    assert patch["targets"] == ["/blocks/0/text"]
+    assert claim_source_job(runtime.repo, worker_id=uuid4()) is None
+    raw = {"rewrites": [{"slot": 1, "candidates": [
+        "Install the cover on the pump.", _PUBLISHED, _REPLACEMENT,
+    ]}]}
+
+    def respond(prompt):
+        assert prompt["draft_hash"] == digest_json(patch)
+        assert prompt["response_shape"] == {"rewrites": [{"slot": 1, "candidates": ["string"] * 3}]}
+        [passage] = prompt["passages"]
+        assert (passage["slot"], passage["source"]) == (1, _SOURCE)
+        assert _TORQUE not in json.dumps(prompt, ensure_ascii=False)
+        return raw
+
+    client = _terra(runtime, profile=PUBLISHED_CORRECTION_PROFILE, respond=respond)
+    with pytest.raises(WorkerStopped):
+        run_job(runtime, job_id, client, hooks=stop_after_candidate)
+    [attempt] = attempt_rows(runtime, job_id)
+    assert attempt["response"] == raw and attempt["response_hash"] == digest_json(raw)
+    assert _served(runtime) == prior
+    runtime.expire_lease(job_id)
+    assert run_job(runtime, job_id, None), runtime.diagnostics()
+    current = _served(runtime)
+    assert current["canonical_revision_id"] == attempt["canonical_article_revision_id"]
+    assert current["source_revision_id"] == prior["source_revision_id"] and current["images"] == prior["images"]
+    assert current["quality"]["new_phrases"] == current["quality"]["phrases"] == 3
+    assert current["document"]["blocks"][0]["text"] == patch["draft"]["introduction"]
+    assert current["document"]["blocks"][1]["text"] == _REPLACEMENT
+    assert current["document"]["blocks"][2:] == prior["document"]["blocks"][2:]
+
+    revision, saved, reply = _saved_publication(runtime, prior["source_revision_id"])
+    assert revision["canonical_document"] == current["document"] and saved == attempt
+    assert [row["text"] for row in reply["replacements"]] == [_REPLACEMENT, _TORQUE]
+    attempts = all_rows(runtime.repo)["canonical_article_rewrite_attempts"]
+    assert len(attempts) == len(before["canonical_article_rewrite_attempts"]) + 1
+    assert all(row in attempts for row in before["canonical_article_rewrite_attempts"])
+    joined = _schedule(runtime, arguments)
+    assert not joined.created and joined.job_id == job_id
+    assert not run_job(runtime, job_id, client)
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 2, "schedule": 2}
+
+
+def test_published_correction_combines_valid_steps_after_a_rejected_procedure_referral(runtime, monkeypatch):
+    referral = "Panel Clip » Install — Panel Clip Guide"
+    retained = "Install the panel clip as described in Panel Clip Guide."
+    arguments = _seed_publication(runtime, monkeypatch, extra={
+        referral: retained, _INSPECTION: "Check the seal for cracks.",
+    })
+    old = _served(runtime)
+    rejected = _schedule(runtime, arguments).job_id
+
+    def omit_referral(prompt):
+        return _reply(prompt, _PUBLISHED, extra={referral: "Fit the panel clip.", _INSPECTION: _ACCEPTED})
+
+    assert run_job(runtime, rejected, _terra(runtime, respond=omit_referral))
+    assert source_job(runtime, rejected)["error_code"] == "REWRITE_CLAUSE_MUTATION"
+    assert _served(runtime) == old
+    job = _schedule(runtime, {**arguments, "expected_job_id": rejected, "correct": True}).job_id
+    patch = source_job(runtime, job)["checkpoint"]["source_bound_rewrite"]["publication_patch"]
+    assert [row["text"] for row in patch["draft"]["replacements"]] == [_PUBLISHED, _TORQUE, retained, _ACCEPTED]
+
+    def correct(prompt):
+        assert [row["source"] for row in prompt["passages"]] == [_SOURCE, referral]
+        return {"rewrites": [
+            {"slot": 1, "candidates": [_REPLACEMENT] * 3},
+            {"slot": 2, "candidates": ["Fit the panel clip."] * 3},
+        ]}
+
+    assert run_job(runtime, job, _terra(runtime, profile=PUBLISHED_CORRECTION_PROFILE, respond=correct))
+    current = _served(runtime)
+    assert current["canonical_revision_id"] != old["canonical_revision_id"]
+    assert current["images"] == old["images"] and current["source_revision_id"] == old["source_revision_id"]
+    assert (current["quality"]["new_phrases"], current["quality"]["phrases"]) == (9, 10)
+    assert [block["text"] for block in current["document"]["blocks"][1:] if block["type"] == "paragraph"] == [
+        _REPLACEMENT, _TORQUE, retained, _ACCEPTED,
+    ]
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 2, "schedule": 2}
+
+
+def test_published_correction_rechecks_rejected_attempt_before_dispatch(runtime, correction_arguments):
+    arguments = correction_arguments
+    prior = _served(runtime)
+    job = _schedule(runtime, arguments).job_id
+    with runtime.repo.connect() as conn:
+        conn.execute("""UPDATE canonical_article_rewrite_attempts SET response_hash=repeat('0', 64)
+            WHERE source_fetch_job_id=%s""", (arguments["expected_job_id"],))
+    assert run_job(runtime, job, _terra(runtime, profile=PUBLISHED_CORRECTION_PROFILE))
+    assert source_job(runtime, job)["error_code"] in ("PUBLISHED_CORRECTION_UNAVAILABLE", "PUBLISHED_REWRITE_STALE")
+    assert not attempt_rows(runtime, job) and runtime.model.calls == 1
+    assert _served(runtime) == prior
+
+
+def test_failed_correction_of_a_targeted_replacement_keeps_publication_readable(runtime, patch_job):
+    rejected, _, old = patch_job
+    raw = {"rewrites": [{"slot": 1, "candidates": [_PUBLISHED] * 3}]}
+    assert run_job(runtime, rejected, _terra(runtime, respond=lambda prompt: raw))
+    assert source_job(runtime, rejected)["error_code"] == workshop_quality.WORDING_LOW
+    arguments = {
+        "correct": True, "expected_job_id": rejected, "expected_source_revision_id": old["source_revision_id"],
+        "expected_published_revision_id": old["canonical_revision_id"],
+        "actor": "fixture", "reason": "Correct only the held passage.",
+    }
+    job = _schedule(runtime, arguments).job_id
+    client = _terra(runtime, profile=PUBLISHED_CORRECTION_PROFILE, respond=lambda prompt: raw)
+    assert run_job(runtime, job, client)
+    assert source_job(runtime, job)["error_code"] == workshop_quality.WORDING_LOW
+    assert _served(runtime) == old
+    joined = _schedule(runtime, arguments)
+    assert not joined.created and joined.job_id == job
+    assert not run_job(runtime, job, client)
+    assert len(all_rows(runtime.repo)["publication_events"]) == 1
+    assert runtime.counters() == {"source": 0, "asset": 0, "model": 2, "schedule": 2}
+
+
+@pytest.mark.parametrize(("outcome", "code"), [
+    ("timeout", "PUBLISHED_CORRECTION_UNAVAILABLE"),
+    ("success", "PUBLISHED_REWRITE_NOT_REQUIRED"),
+])
+def test_published_correction_rejects_ambiguous_and_published_attempts(runtime, published, outcome, code):
+    replacement = _schedule(runtime, published).job_id
+    assert run_job(runtime, replacement, _terra(runtime, outcome))
+    [attempt] = attempt_rows(runtime, replacement)
+    assert attempt["status"] == ("ambiguous" if outcome == "timeout" else "succeeded")
+    current = _served(runtime)
+    arguments = {
+        **published, "expected_job_id": replacement, "correct": True,
+        "expected_published_revision_id": current["canonical_revision_id"],
+    }
+    before = all_rows(runtime.repo)
+    for apply in (False, True):
+        with pytest.raises(ValueError, match=f"^{code}$"):
+            schedule_published_rewrite(runtime.repo, runtime.article_id, **arguments, apply=apply)
+    assert all_rows(runtime.repo) == before and _served(runtime) == current
     assert runtime.counters() == {"source": 0, "asset": 0, "model": 1, "schedule": 1}
 
 

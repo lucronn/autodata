@@ -95,6 +95,17 @@ older reservations use the full article prompt.
 The current text, images and layout stay live until a validated draft passes
 the technical, wording and presentation checks in the publication transaction.
 
+If a replacement fails the wording threshold or a supported technical check,
+use the same selection and published revision with
+`--correct-published-from REJECTED_REPLACEMENT_JOB_ID`. A `would_correct`
+preview verifies the stored Terra response and identifies overlapping or
+invalid passages. Apply and run the returned job as above. The worker can
+reserve one correction per source revision. It compares alternative passages
+with both drafts and rechecks the complete article before publication.
+`PUBLISHED_CORRECTION_UNAVAILABLE` means the original rejection could not be
+verified. `PUBLISHED_CORRECTION_NO_TARGETS` means no editable passage needs
+another model request.
+
 ## Historical rollout and verification
 
 Status: reviewed implementation merged; the first finite worker is disabled and stopped after two admissions, with both reservations retained. Bankone published automatically as UNREVIEWED; Banktwo failed once with readable source fallback. The [bounded live proof](../verification/2026-11-06-new-article-live-proof.md) does not establish two-bank publication or full-rewrite quality. The implementation gate is `docs/superpowers/plans/2026-11-06-new-article-worker.md`, record `docs/agents/records/2026-11-06-new-article-worker.json`; Issue https://github.com/lucronn/autodata/issues/186 and Project https://github.com/users/lucronn/projects/8 track the same work. Source base is merged PR350 `b3618fb6e68f1734ef029096748e30e655451a26` / tree `b686966c9bb4c01c7d35262c661f8645f9fb9f04`.

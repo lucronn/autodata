@@ -15,6 +15,7 @@ import re
 from . import procedure_rewrite_full as full
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
 )
 from .bankone_brake_recovery import reservoir_preparation_facts
@@ -2391,10 +2392,13 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
         from .held_draft import build_patch_prompt
 
         return build_patch_prompt(document, context)
-    if profile_version == PUBLISHED_REWRITE_PROFILE and "publication_patch" in context:
+    if profile_version in PUBLISHED_REWRITE_PROFILES and "publication_patch" in context:
         from .held_draft import build_patch_prompt
 
-        return build_patch_prompt(document, context["publication_patch"], published_labels=context["link_labels"])
+        return build_patch_prompt(
+            document, context["publication_patch"], published_labels=context["link_labels"],
+            publication_scope=context.get("publication_scope", False), profile_version=profile_version,
+        )
     if profile_version == HELD_REWRITE_PROFILE:
         from .held_draft import build_held_prompt
 
@@ -2738,7 +2742,7 @@ def _build_auto_prompt_v65_with_technical_tokens(document, *, context):
 def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROFILE):
     """Identify the rules bound to the saved model attempt."""
     if (profile_version in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE)
-            or profile_version == PUBLISHED_REWRITE_PROFILE and "publication_patch" in context):
+            or profile_version in PUBLISHED_REWRITE_PROFILES and "publication_patch" in context):
         prompt = build_auto_prompt(document, context=context, profile_version=profile_version)
         if sha256(prompt.encode()).hexdigest() == prompt_hash:
             return json.loads(prompt)["prompt_version"]
@@ -3310,6 +3314,15 @@ def _proximity_references(text):
             past = bool(subject and subject["past"])
             references.append(((identity, target, past), match.span("relation") if ambiguous else None))
     return references
+
+
+def require_proximity_scope(original, replacement):
+    """Reject new, lost or moved proximity claims before publishing a fresh passage."""
+    if _PROXIMITY.search(original) or _PROXIMITY.search(replacement):
+        before = [relation for relation, _ in _proximity_references(original)]
+        after = [relation for relation, _ in _proximity_references(replacement)]
+        if before != after:
+            raise ValueError("REWRITE_DIRECTION_MUTATION")
 
 
 def _normalize_proximity(original, replacement):
@@ -4464,7 +4477,7 @@ def _require_changes(
     source, candidate, *, prompt_version, include_cell_blocks=None, slot_errors=None, introduction_only=False,
     bankone_structure=None, verified_color_notes=False, allow_rotation_removal=False, allow_optional_observation=False,
     enforce_spaced_rotation=False, preserve_single_use_parts=False, preserve_filter_preparation=False,
-    preserve_service_labels=False,
+    preserve_service_labels=False, preserve_note_labels=False,
 ):
     # The introduced first block is the only offset in source paths.
     restored = {"blocks": candidate["blocks"][1:]}
@@ -4716,7 +4729,7 @@ def _require_changes(
             if replacement != recast:
                 raise ValueError("REWRITE_ROTATION_DIRECTION_MUTATION")
             return
-        if guard_note_labels:
+        if guard_note_labels or preserve_note_labels:
             original_label = authored_note_prefix(original)
             replacement_label = authored_note_prefix(replacement)
             if original_label == original:
@@ -4987,7 +5000,10 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
                          preserve_single_use_parts=preserve_single_use_parts,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v61(source, context={})["prompt_version"]
-    if saved_prompt_version == _NOTE_LABEL_PROMPT_VERSION:
+    # Supplemental spatial or measurement checks must still preserve the
+    # exact Note: labels required by the saved prompt.
+    preserve_note_labels = saved_prompt_version == _NOTE_LABEL_PROMPT_VERSION
+    if preserve_note_labels:
         saved_prompt_version = _auto_prompt_payload_v60(source, context={})["prompt_version"]
     if saved_prompt_version == _ASSEMBLY_LABEL_PROMPT_VERSION:
         saved_prompt_version = _auto_prompt_payload_v59(source, context={})["prompt_version"]
@@ -5024,6 +5040,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
         allow_optional_observation=allow_optional_observation,
         enforce_spaced_rotation=enforce_spaced_rotation, preserve_single_use_parts=preserve_single_use_parts,
         preserve_filter_preparation=preserve_filter_preparation, preserve_service_labels=preserve_service_labels,
+        preserve_note_labels=preserve_note_labels,
     )
 
 

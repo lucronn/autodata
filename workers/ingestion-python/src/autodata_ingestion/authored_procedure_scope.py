@@ -2,6 +2,7 @@
 
 import re
 
+from .procedure_rewrite_auto import require_proximity_scope
 from .procedure_rewrite_full import _get
 from .service_procedure_scope import service_procedure_facts
 
@@ -68,6 +69,13 @@ def _keeps_location(wording, part, part_number, location, location_number):
     ) is not None
 
 
+def _component_action(original):
+    component, separator, operation = original.partition("»")
+    action = _ACTION.fullmatch(operation.strip()) if separator else None
+    component = component.strip()
+    return component, action, _LOCATED_PART.fullmatch(component) if action else None
+
+
 def correct_authored_procedure_step(original, wording):
     """Return a recast only for a supported source instruction that lost scope."""
     verify = _VERIFY_FIRST.fullmatch(original.strip())
@@ -76,12 +84,10 @@ def correct_authored_procedure_step(original, wording):
         condition, instruction = (rewritten_clause or verify).groups()
         return f"Verify that {condition.strip()}. Then {instruction}"
 
-    component, separator, operation = original.partition("»")
-    action = _ACTION.fullmatch(operation.strip()) if separator else None
+    component, action, location = _component_action(original)
     if action is None:
         return None
     verb, reference = action.groups()
-    location = _LOCATED_PART.fullmatch(component.strip())
     location_lost = location and not _keeps_location(wording, *location.groups())
     reference_lost = reference and _words(reference) not in _words(wording)
     if not (location_lost or reference_lost):
@@ -92,7 +98,7 @@ def correct_authored_procedure_step(original, wording):
         preposition = "from" if verb.casefold() == "remove" else "at"
         target = f"{part} ({part_number}) {preposition} the {position} ({position_number})"
     else:
-        target = component.strip()
+        target = component
         numbered = _NUMBERED_PART.fullmatch(target)
         if reference and numbered and _words(reference).startswith(_words(numbered[1]) + " "):
             target = f"component identified by {numbered[2]}"
@@ -121,21 +127,96 @@ def _coolant_concentration(text):
     return (match["coolant"], match["reference"]) if match else None
 
 
+_SERVICE_HINTS = {
+    "cold coolant fill": (
+        "Start with 'With a cold system, add'. Keep the coolant mixture and the fill line on the radiator surge tank."
+    ),
+    "remove timing guide": (
+        "Keep the complete guide name verbatim. Try 'Take out the bolts and remove the' followed by that name."
+    ),
+    "install timing guide": (
+        "Keep the complete guide name verbatim. Try 'Fit the' followed by that name and 'and install its bolts'."
+    ),
+    "install oil pump assembly": (
+        "Keep the balancer shaft lower housing and oil pump together as a single assembly with its callout."
+    ),
+    "secure balance shafts": (
+        "Slide the named wedge to the balance shaft weights, then tighten the named thumb screw to hold the shafts."
+    ),
+    "loosen balance shaft holding tool": (
+        "Loosen the thumb screw first. Slide the wedge away from the balance shaft weights. Repeat both tool names."
+    ),
+    "warranty labor operation": (
+        "Keep the full coverage name and market, labor operation instruction and exact warranty lookup reference."
+    ),
+    "set code for non-communicating LIN device": (
+        "Keep the loss of serial data communication and the master control module setting a no communication code "
+        "for the affected LIN device."
+    ),
+    "remove bolt below starter": (
+        "Keep 'oil pan-to-bell housing bolt' intact and place 'under the starter motor' first or last."
+    ),
+    "remove oil pan at illustrated pads": (
+        "Keep the LH rear and RH comparison. Apply the pry tool at the illustrated pry pads to remove the oil pan."
+    ),
+    "lubricate pilot hole at flange contact": (
+        "Keep the small amount, pilot hole callout, inner diameter and wheel bearing/hub flange contact surface."
+    ),
+}
+
+
+def authored_procedure_hint(original):
+    """Give the model the specific constraints recognized in the source step."""
+    if _VERIFY_FIRST.fullmatch(original.strip()):
+        return "Begin by explicitly verifying the condition before the next action."
+    _, action, location = _component_action(original)
+    if action:
+        hints = []
+        if location:
+            hints.append("Pair the numbered part with its numbered location using 'from' or 'at'.")
+        if action[2]:
+            hints.append("Repeat the full procedure title following the dash verbatim.")
+        return " ".join(hints) or None
+    text = _words(original)
+    if _timing_mark_target(text):
+        return (
+            "Mark the link that lines up with the timing mark. Keep the side, intake or exhaust VCT assembly "
+            "and any illustration reference."
+        )
+    if _checks_lin_wiring(text):
+        return "Keep the single wire and all listed faults. End with the check using proper terminal test probes."
+    if _LIN_REFERENCE_CHECK.fullmatch(text):
+        return "Keep testing or monitoring LIN bus reference voltage as a way to identify which fault to inspect for."
+    if _coolant_concentration(text):
+        return (
+            "Begin with 'For other concentrations'. Keep the exact coolant name, distilled water or both. "
+            "End with the full service reference."
+        )
+    if service := service_procedure_facts(text):
+        return _SERVICE_HINTS.get(service[0])
+    return None
+
+
+def require_authored_passage_scope(original, wording):
+    """Apply the same authored-scope checks to a proposed passage and to the final article."""
+    require_proximity_scope(original, wording)
+    if correct_authored_procedure_step(original, wording) is not None:
+        raise ValueError("REWRITE_CLAUSE_MUTATION")
+    original, wording = _words(original), _words(wording)
+    if (target := _timing_mark_target(original)) is not None and _timing_mark_target(wording) != target:
+        raise ValueError("REWRITE_CLAUSE_MUTATION")
+    if _checks_lin_wiring(original) and not _checks_lin_wiring(wording):
+        raise ValueError("REWRITE_CLAUSE_MUTATION")
+    if _LIN_REFERENCE_CHECK.fullmatch(original) and not _LIN_REFERENCE_CHECK.fullmatch(wording):
+        raise ValueError("REWRITE_CLAUSE_MUTATION")
+    if (mixture := _coolant_concentration(original)) is not None and _coolant_concentration(wording) != mixture:
+        raise ValueError("REWRITE_CLAUSE_MUTATION")
+    if (service := service_procedure_facts(original)) is not None and service_procedure_facts(wording) != service:
+        raise ValueError("REWRITE_CLAUSE_MUTATION")
+
+
 def require_authored_procedure_scope(source, document, *, rewritten_paths):
     """Check new publications without changing validation of historical replies."""
     candidate = {"blocks": document["blocks"][1:]}
     for path in rewritten_paths:
-        original, wording = _get(source, path), _get(candidate, path)
-        if correct_authored_procedure_step(original, wording) is not None:
-            raise ValueError("REWRITE_CLAUSE_MUTATION")
-        original, wording = _words(original), _words(wording)
-        if (target := _timing_mark_target(original)) is not None and _timing_mark_target(wording) != target:
-            raise ValueError("REWRITE_CLAUSE_MUTATION")
-        if _checks_lin_wiring(original) and not _checks_lin_wiring(wording):
-            raise ValueError("REWRITE_CLAUSE_MUTATION")
-        if _LIN_REFERENCE_CHECK.fullmatch(original) and not _LIN_REFERENCE_CHECK.fullmatch(wording):
-            raise ValueError("REWRITE_CLAUSE_MUTATION")
-        if (mixture := _coolant_concentration(original)) is not None and _coolant_concentration(wording) != mixture:
-            raise ValueError("REWRITE_CLAUSE_MUTATION")
-        if (service := service_procedure_facts(original)) is not None and service_procedure_facts(wording) != service:
-            raise ValueError("REWRITE_CLAUSE_MUTATION")
+        require_authored_passage_scope(_get(source, path), _get(candidate, path))
