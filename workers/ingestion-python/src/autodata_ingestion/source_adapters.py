@@ -891,6 +891,7 @@ def _adapt_pdf_resource(
     keep_caption_pairs: bool = True,
     keep_caption_rows: bool = True,
     keep_wrapped_captions: bool = True,
+    keep_single_captions: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -945,6 +946,7 @@ def _adapt_pdf_resource(
     caption_pairs = False
     caption_rows = False
     wrapped_captions = False
+    single_captions = False
     page_errors: list[dict[str, str]] = []
     page_texts: list[tuple[int, str]] = []
     page_image_digests: dict[str, set[int]] = {}
@@ -1038,6 +1040,7 @@ def _adapt_pdf_resource(
                 keep_figure_marks=keep_figure_marks,
                 keep_marked_labels=keep_marked_labels, keep_caption_pairs=check_captions,
                 keep_wrapped_captions=keep_caption_rows and keep_wrapped_captions,
+                keep_single_captions=keep_caption_pairs and keep_single_captions,
             )
             if incomplete:
                 # Small line drawings normally share the same filter as logos.
@@ -1084,6 +1087,7 @@ def _adapt_pdf_resource(
                 if slot.caption_lines or slot.overlays:
                     image["_pdf_consumed"] = (slot.caption_lines, slot.overlays)
                     wrapped_captions |= len(slot.caption_lines) > 1
+                    single_captions |= len(slot.caption_lines) > 1 and len(slots) == 1
                 measured_gaps[key] = slot.gap
                 caption_pairs |= slot.caption_pair
                 caption_rows |= slot.caption_pair and len(slots) > 2
@@ -1326,6 +1330,7 @@ def _adapt_pdf_resource(
         **({"pdf_caption_pairs": True} if caption_pairs else {}),
         **({"pdf_caption_rows": True} if caption_rows else {}),
         **({"pdf_wrapped_captions": True} if wrapped_captions else {}),
+        **({"pdf_single_captions": True} if single_captions else {}),
         "page_count": len(pages),
         "text_extractor_status": text_extractor_status,
         "extracted_page_count": len({
@@ -2201,6 +2206,7 @@ def adapt_bound_article(
     keep_caption_pairs: bool = True,
     keep_caption_rows: bool = True,
     keep_wrapped_captions: bool = True,
+    keep_single_captions: bool = True,
     keep_html_figure_captions: bool = False,
     keep_html_table_captions: bool = False,
     keep_html_media_table_headers: bool = False,
@@ -2451,6 +2457,7 @@ def adapt_bound_article(
                         keep_figure_marks=keep_figure_marks,
                         keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
                         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
+                        keep_single_captions=keep_single_captions,
                         keep_single_line_compact_figures=keep_pdf_reading_order,
                         keep_wordless_pdf_figures=keep_pdf_reading_order,
                         skip_blank_pages=keep_pdf_reading_order,
@@ -2525,6 +2532,7 @@ def adapt_bound_article(
                         keep_figure_marks=keep_figure_marks,
                         keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
                         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
+                        keep_single_captions=keep_single_captions,
                         keep_html_figure_captions=keep_html_figure_captions,
                         keep_html_table_captions=keep_html_table_captions,
                         keep_html_media_table_headers=keep_html_media_table_headers,
@@ -2623,6 +2631,7 @@ def adapt_bound_article(
             keep_figure_marks=keep_figure_marks,
             keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
             keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
+            keep_single_captions=keep_single_captions,
             keep_single_line_compact_figures=keep_pdf_reading_order,
             keep_wordless_pdf_figures=keep_pdf_reading_order,
             skip_blank_pages=keep_pdf_reading_order,
@@ -2663,6 +2672,7 @@ def adapt_bound_pdf_embed(
     keep_caption_pairs: bool = True,
     keep_caption_rows: bool = True,
     keep_wrapped_captions: bool = True,
+    keep_single_captions: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2688,6 +2698,7 @@ def adapt_bound_pdf_embed(
         keep_figure_marks=keep_figure_marks,
         keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
+        keep_single_captions=keep_single_captions,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2704,6 +2715,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_connector_paths=True,
                      keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True, keep_caption_rows=True,
                      keep_wrapped_captions=True,
+                     keep_single_captions=True,
                      step_parser=None, on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
@@ -2732,6 +2744,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_figure_marks=keep_figure_marks,
             keep_marked_labels=keep_marked_labels, keep_caption_pairs=keep_caption_pairs,
             keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
+            keep_single_captions=keep_single_captions,
             step_parser=step_parser,
             on_native_text=on_native_text,
             fast_png=fast_png,
@@ -2744,6 +2757,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
         artifact, figure_gaps or {}, step_parser=step_parser, keep_pdf_reading_order=keep_pdf_reading_order,
     )
     for flag in ("native_pdf_drawings", "native_pdf_wiring", "native_axis_wiring", "native_pin_labels",
+                 "pdf_single_captions",
                  "pdf_figure_marks", "pdf_marked_labels", "pdf_caption_pairs", "pdf_caption_rows",
                  "native_grouped_wires", "native_connector_paths", "pdf_wrapped_captions",
                  "skipped_blank_pages", "retained_wordless_pdf_figures"):

@@ -730,6 +730,48 @@ def _wrapped_caption_lines(layout):
     return wraps
 
 
+_SINGLE_CAPTION_PROSE = re.compile(
+    r"^(?:press|push|pull|rotate|hold|slide|release|insert|torque|adjust|measure|clean|repeat|"
+    r"drain|fill|bleed|flush|place|position|set|wear|wait|support|raise|lower|unplug|plug|"
+    r"secure|lock|unlock|isolate|align|discard|lubricate|wipe|test|confirm|"
+    r"then|if|when|while|once|before|after)\b|\b(?:must|should|shall)\b", re.I,
+)
+
+
+def _single_wrapped_caption(layout, lines, rows, segments, picture, gap):
+    """Only combine a unique, centered two-line caption touching the picture's gap."""
+    heads = [i for i, (text, _) in enumerate(lines) if _PRINTED_CAPTION.fullmatch(text)]
+    if len(heads) != 1:
+        return ()
+    index, = heads
+    if index not in (gap - 2, gap) or index + 1 >= len(lines):
+        return ()
+    if _wrapped_caption_lines(layout).get(lines[index]) != lines[index + 1]:
+        return ()
+    tail, bounds = lines[index + 1]
+    if _SINGLE_CAPTION_PROSE.search(tail):
+        return ()
+    first, second = rows[index], rows[index + 1]
+    if second != first + 1 or any(
+        segments[rows[i]].get("kind") != "text" or segments[rows[i]].get("text") != lines[i][0]
+        for i in (index, index + 1)
+    ):
+        return ()
+    left, top, right, bottom = picture
+    head = lines[index][1]
+    if ((index and lines[index - 1][1][3] > head[1])
+            or (index + 2 < len(lines) and lines[index + 2][1][1] < bounds[3])):
+        return ()
+    distance = top - bounds[3] if index < gap else head[1] - bottom
+    if not 0 <= distance <= 2 * (head[3] - head[1]):
+        return ()
+    center = (left + right) / 2
+    for x0, _, x1, _ in (head, bounds):
+        if not left <= x0 < x1 <= right or abs((x0 + x1) / 2 - center) > 2:
+            return ()
+    return first, second
+
+
 def _paired_captions(lines, source, segments, figures, wraps):
     """Match printed captions to rows of pictures, independently of PDF paint order."""
     labels, prose = [], []
@@ -842,6 +884,7 @@ def _distinct_pin_labels(overlays):
 
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
+    keep_single_captions=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
     keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True,
 ):
@@ -921,8 +964,10 @@ def measured_figure_slots(
                 # Keep small recurring header/footer artwork on the legacy path.
                 return {}
             caption_lines = captions_by_key.get(key, ())
+            if keep_single_captions and keep_wrapped_captions and len(figures) == 1:
+                caption_lines = _single_wrapped_caption(layout, lines, rows, segments, box, gap)
             for index in (gap - 1, gap):
-                if not 0 <= index < len(lines):
+                if not 0 <= index < len(lines) or rows[index] in caption_lines:
                     continue
                 line, (x0, y0, x1, y1) = lines[index]
                 distance = top - y1 if index < gap else y0 - bottom
