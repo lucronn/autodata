@@ -18,7 +18,7 @@ _RASTER_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
 def _eligible(conn, digests, *, lock=False):
     query = """
         SELECT a.content_sha256 AS digest, a.object_key, a.media_type,
-               a.metadata ? 'diagram_vector' AS complete
+               a.metadata->'diagram_vector' AS vector
         FROM source_artifacts a
         JOIN source_snapshots s USING (source_snapshot_id, content_sha256, object_key)
         WHERE a.content_sha256 = ANY(%s::bpchar[]) AND a.extraction_status <> 'quarantined'
@@ -51,15 +51,19 @@ def _publish(repo, objects, inputs, digest, diagram):
     _read(objects, vector, MAX_VECTOR_BYTES)
     metadata = {"version": 1, "sha256": vector, "kind": diagram.kind,
                 "width": diagram.width, "height": diagram.height}
+    if diagram.kind == "geometry":
+        metadata["ink_check"] = 2
+    previous = inputs[digest]["vector"]
     with repo.connect() as conn:
         if _eligible(conn, inputs, lock=True) != inputs:
             return False
         result = conn.execute("""
             UPDATE source_artifacts
             SET metadata=jsonb_set(metadata, '{diagram_vector}', %s)
-            WHERE content_sha256=%s AND object_key=%s AND NOT metadata ? 'diagram_vector'
+            WHERE content_sha256=%s AND object_key=%s
+              AND metadata->'diagram_vector' IS NOT DISTINCT FROM %s::jsonb
               AND (NOT metadata ? 'raster_dimensions' OR metadata->'raster_dimensions'=%s)
-        """, (Jsonb(metadata), digest, _key(digest),
+        """, (Jsonb(metadata), digest, _key(digest), Jsonb(previous) if previous is not None else None,
               Jsonb({"width": diagram.width, "height": diagram.height})))
         return result.rowcount == 1
 
@@ -67,9 +71,15 @@ def _publish(repo, objects, inputs, digest, diagram):
 def _derivative(objects, approved, resource, deadline):
     digest = resource["sha256"]
     parent = resource.get("derived_from_sha256")
-    if digest not in approved or approved[digest]["complete"]:
+    if digest not in approved or approved[digest]["media_type"] != resource["media_type"]:
         return None
-    if approved[digest]["media_type"] != resource["media_type"]:
+    previous = approved[digest]["vector"]
+    # Only native geometry predating the dark-stroke check needs a new proof.
+    # Keep its object until a verified replacement is ready and its inputs still match.
+    if previous is not None and not (
+        parent and isinstance(previous, dict) and previous.get("kind") == "geometry"
+        and previous.get("version") == 1 and "ink_check" not in previous
+    ):
         return None
     inputs = {digest: approved[digest]}
     svg = b""

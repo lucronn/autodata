@@ -55,6 +55,34 @@ def test_indexed_wiring_proof_ignores_file_metadata_but_checks_every_pixel(forma
         assert not _trace_matches(changed, result.svg)
 
 
+@pytest.mark.parametrize("background,ink,width", [
+    ("white", "black", 1), ("white", "red", 2), ((0, 0, 0, 0), "black", 1),
+])
+def test_geometry_proof_rejects_missing_and_added_thin_wires(background, ink, width):
+    blank = Image.new("RGBA", (300, 160), background)
+    wire = blank.copy()
+    ImageDraw.Draw(wire).line((10, 60, 290, 60), fill=ink, width=width)
+    assert not _same_ink(wire, blank)
+    assert not _same_ink(blank, wire)
+    shifted = blank.copy()
+    ImageDraw.Draw(shifted).line((10, 61, 290, 61), fill=ink, width=width)
+    assert _same_ink(wire, shifted)
+
+
+def test_crisp_wire_falls_back_to_exact_trace_when_export_washes_out_the_stroke():
+    # The SVG backend drops crispEdges, turning the black conductor pale gray.
+    svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480">
+        <rect width="640" height="480" fill="white"/>
+        <path shape-rendering="crispEdges" stroke="black" stroke-width="0.2" fill="none"
+              d="M10 60.5H600"/></svg>"""
+    raster = rasterize_svg(svg)
+    result = render_diagram(raster, svg)
+    assert result and result.kind == "trace"
+    with Image.open(BytesIO(raster)) as expected:
+        assert expected.convert("RGB").getpixel((50, 60)) == (0, 0, 0)
+        assert _trace_matches(expected, result.svg)
+
+
 def test_geometry_ignores_png_dpi_but_rejects_an_rgb_or_alpha_change():
     svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160">
         <rect width="300" height="160" fill="white"/>
@@ -157,7 +185,7 @@ def test_embedded_pdf_figure_enrichment_rechecks_permissions_and_reuses_metadata
     repo = MagicMock()
     update = repo.connect.return_value.__enter__.return_value.execute
     update.return_value.rowcount = 1
-    state = {objects.digest: {"complete": False, "media_type": "image/png"}}
+    state = {objects.digest: {"vector": None, "media_type": "image/png"}}
     allowed = True
 
     def eligible(conn, digests, *, lock=False):
@@ -176,14 +204,58 @@ def test_embedded_pdf_figure_enrichment_rechecks_permissions_and_reuses_metadata
     update.assert_not_called()
     allowed = True
     assert run() == 1
-    metadata, digest, key, _ = update.call_args.args[1]
+    metadata, digest, key, previous, _ = update.call_args.args[1]
+    assert previous is None
     assert key == objects.key and digest == objects.digest
     assert metadata.obj["kind"] == "trace" and metadata.obj["version"] == 1
     assert objects.blobs[ingestion._key(metadata.obj["sha256"])].startswith(b"<svg ")
-    state[digest]["complete"] = True
+    state[digest]["vector"] = metadata.obj
     assert run() == 0
-    state[digest]["complete"] = False
+    state[digest]["vector"] = None
     objects.blobs[key] = b"stale bytes"
     assert run() == 0
     update.assert_called_once()
     assert len(objects.blobs) == 2
+
+
+def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_pointer(monkeypatch):
+    native = b"""<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160">
+        <path d="M12 27H45V108" stroke="red" fill="none"/></svg>"""
+    objects = MemoryObjects(rasterize_svg(native))
+    parent = sha256(native).hexdigest()
+    objects.blobs[ingestion._key(parent)] = native
+    original = {"role": "asset_original", "sha256": parent, "media_type": "image/svg+xml",
+                "object_key": ingestion._key(parent)}
+    old = {"version": 1, "sha256": "a" * 64, "kind": "geometry", "width": 300, "height": 160}
+    state = {
+        objects.digest: {"vector": old, "media_type": "image/png"},
+        parent: {"vector": None, "media_type": "image/svg+xml"},
+    }
+    repo = MagicMock()
+    update = repo.connect.return_value.__enter__.return_value.execute
+    update.return_value.rowcount = 1
+    concurrent = True
+
+    def eligible(conn, digests, *, lock=False):
+        if lock and concurrent:
+            return {**state, objects.digest: {**state[objects.digest], "vector": {**old, "ink_check": 2}}}
+        return {digest: state[digest] for digest in digests}
+
+    monkeypatch.setattr(ingestion, "_eligible", eligible)
+
+    def run(provenance):
+        return ingestion.enrich_diagrams(repo, objects, [objects.image], provenance, stopped=lambda: False)
+
+    assert run([objects.asset]) == 0
+    objects.asset["derived_from_sha256"] = parent
+    assert run([objects.asset]) == 0
+    assert run([objects.asset, original]) == 0
+    update.assert_not_called()
+    concurrent = False
+    assert run([objects.asset, original]) == 1
+    metadata, digest, _, previous, _ = update.call_args.args[1]
+    assert previous.obj == old
+    assert metadata.obj["kind"] == "geometry" and metadata.obj["ink_check"] == 2
+    state[digest]["vector"] = metadata.obj
+    assert run([objects.asset, original]) == 0
+    update.assert_called_once()

@@ -28,7 +28,14 @@ def _check_exact(image):
         if "fill-opacity" in path.attrib:
             assert re.fullmatch(r"0\.\d{8}", path.get("fill-opacity"))
         assert set(path.attrib) - {"fill-opacity"} == {"fill", "fill-rule", "d"}
-        assert re.fullmatch("#[a-f0-9]{6}", path.get("fill"))
+        fill = path.get("fill")
+        if fill.startswith("rgb("):
+            assert "fill-opacity" in path.attrib and fill.endswith(")")
+            channels = fill[4:-1].split(",")
+            assert len(channels) == 3
+            assert all(re.fullmatch(r"(?:0|[1-9][0-9]?)\.\d{8}%|100\.00000000%", value) for value in channels)
+        else:
+            assert re.fullmatch("#[a-f0-9]{6}", fill)
         assert path.get("fill-rule") == "evenodd"
         assert re.fullmatch(r"(M\d+ \d+H\d+(V\d+H\d+)+Z)+", path.get("d"))
     with Image.open(BytesIO(cairosvg.svg2png(bytestring=svg))) as rendered:
@@ -205,6 +212,49 @@ def test_multicolor_contours_share_the_exact_edge_and_byte_budgets(monkeypatch, 
     assert trace_diagram(image) is None
     monkeypatch.setattr(diagram_trace, "_MAX_SPANS", spans)
     monkeypatch.setattr(diagram_trace, "_MAX_BYTES", len(svg) - 1)
+    assert trace_diagram(image) is None
+
+
+def test_translucent_wires_roundtrip_through_the_cairo_png_encoder():
+    image = Image.new("RGBA", (96, 48))
+    draw = ImageDraw.Draw(image)
+    draw.line((1, 16, 94, 16), fill=(2, 64, 128, 128))
+    draw.line((12, 2, 12, 46), fill=(128, 0, 255, 2))
+    svg = _check_exact(image)
+    assert b'fill="#024080"' in svg and b'fill="#8000ff"' in svg
+    data = BytesIO()
+    image.save(data, format="PNG")
+    result = render_diagram(data.getvalue())
+    assert result and result.kind == "trace" and result.svg == svg
+    assert _trace_matches(image, svg)
+
+    # The same premultiplied byte truncates to 127 in Pillow yet rounds to
+    # 128 in the source renderer. The altered pixel must still fail proof.
+    image.putpixel((12, 8), (127, 0, 255, 2))
+    assert not _trace_matches(image, svg)
+    assert trace_diagram(image) is None
+
+
+@pytest.mark.parametrize("ink,expected_hex,percentage", [
+    ((36, 0, 255, 7), b"#2400ff", b"rgb(14.28571429%,0.00000000%,100.00000000%)"),
+    ((247, 128, 255, 180), b"#f780ff", b"rgb(96.66666667%,50.00000000%,100.00000000%)"),
+])
+def test_percentage_fill_only_for_ink_that_hex_would_change(ink, expected_hex, percentage):
+    image = Image.new("RGBA", (96, 48))
+    draw = ImageDraw.Draw(image)
+    draw.line((2, 6, 93, 6), fill=ink)
+    draw.line((2, 9, 93, 9), fill=(128, 0, 255, 2))
+    draw.line((2, 12, 93, 12), fill="black")
+    svg = _check_exact(image)
+    assert svg.count(b'rgb(') == 1 and percentage in svg
+    assert b'fill="#8000ff"' in svg and b'fill="#000000"' in svg
+    assert _trace_matches(image, svg)
+    assert not _trace_matches(image, svg.replace(percentage, expected_hex))
+    data = BytesIO()
+    image.save(data, format="PNG")
+    result = render_diagram(data.getvalue())
+    assert result and result.kind == "trace" and result.svg == svg
+    image.putpixel((30, 6), (1, 2, 3, 128))
     assert trace_diagram(image) is None
 
 
