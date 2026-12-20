@@ -200,6 +200,11 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     resize(scale * (event.deltaY < 0 ? 1.2 : 1 / 1.2), event.clientX - rect.left, event.clientY - rect.top);
   }, { passive: false });
   listen(dialog, "keydown", event => {
+    // The opening key can still be held when Close receives focus.
+    if (event.target === dismiss && event.repeat && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      return;
+    }
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     const keys = {
       "+": plus, "=": plus, "-": out, "0": fit,

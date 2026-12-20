@@ -2794,8 +2794,8 @@ for (const mode of ['synchronous popup invocation', 'asynchronous popup rejectio
 }
 
 // Execute production app boundaries without starting its browser bootstrap.
-function appSection(start, end) {
-  const source = readFileSync(new URL('./workshop/app.mjs', import.meta.url), 'utf8');
+function appSection(start, end, filename = 'app.mjs') {
+  const source = readFileSync(new URL('./workshop/' + filename, import.meta.url), 'utf8');
   assert.equal(source.split(start).length, 2, `unique app boundary: ${start}`);
   assert.equal(source.split(end).length, 2, `unique app boundary: ${end}`);
   const first = source.indexOf(start), last = source.indexOf(end);
@@ -8116,6 +8116,40 @@ test('returning to a repeated article reference restores only its matching, auth
   assert.deepEqual(scrolls, [890]);
 });
 
+test('held Enter and Space activate a figure once across the change in focus to the viewer', () => {
+  const h = articleMediaHarness();
+  const content = h.render(mediaArticle([{ type: 'image', asset_id: 'diagram' }], [{ id: 'diagram', url: mediaURL('diagram') }]));
+  const [image] = mediaDescendants(content, 'img');
+  let opens = 0;
+  h.context.inspectFigure = () => { opens++; };
+  const dialog = new ArticleMediaNode('dialog');
+  const dismiss = new ArticleMediaNode('button');
+  let steps = 0;
+  runInNewContext(appSection('listen(dialog, "keydown",', 'listen(document, "fullscreenchange",', 'figure-viewer.mjs'), {
+    dialog, dismiss, scale: 1, plus: {}, out: {}, fit: {}, previous: {}, next: { click() { steps++; } },
+    listen(node, type, handler) { node.addEventListener(type, handler); },
+  });
+  function keydown(target, key, repeat = false) {
+    let prevented = false;
+    target.dispatch('keydown', { key, repeat, target: target === dialog ? dismiss : image,
+      preventDefault() { prevented = true; } });
+    return prevented;
+  }
+  for (const key of ['Enter', ' ']) {
+    const before = opens;
+    assert.equal(keydown(image, key), true);
+    assert.equal(keydown(dialog, key, true), true, 'holding the opener must not activate Close');
+    assert.equal(keydown(dialog, key), false, 'a fresh press activates the focused button');
+    assert.equal(keydown(image, key, true), true, 'holding Close must not reopen the viewer');
+    assert.equal(opens, before + 1);
+  }
+  assert.equal(keydown(dialog, 'Escape'), false);
+  assert.equal(keydown(dialog, 'ArrowRight', true), true);
+  assert.equal(steps, 1);
+  image.parentNode.dispatch('click');
+  assert.equal(opens, 3);
+});
+
 test('inline figure links preview on hover, touch and keyboard after focus settles', () => {
   const target = '11111111-1111-4111-8111-111111111111';
   const pending = [];
@@ -9215,6 +9249,51 @@ test('a fresh article aligns its focused heading once unless the reader has alre
     frames[0]();
     const shouldAlign = !interruption || interruption === 'heading below viewport';
     assert.deepEqual(alignments, shouldAlign ? ['start'] : [], interruption);
+  }
+});
+
+test('a figure URL aligns only the requested figure in the current untouched reader', async () => {
+  const hash = '#workshop-figure-2';
+  const article = mediaArticle([{ type: 'image', asset_id: 'pump', caption: 'Figure 2' }],
+    [{ id: 'pump', url: mediaURL('pump') }]);
+  for (const change of ['valid', 'missing', 'malformed', 'other article', 'reference', 'focus', 'wheel', 'touchmove', 'navigation']) {
+    const frames = [];
+    const h = articleMediaHarness({
+      location: new URL('https://cars.example/workshop?article=a' + hash),
+      session: { state: { authenticated: true, csrf: 'fixture' } },
+      stage() {},
+      requestAnimationFrame(callback) { frames.push(callback); },
+      requestArticleJSON: async () => ({ data: { article } }),
+      async readArticle(read, { onUpdate }) {
+        const result = await read();
+        onUpdate(result);
+        return result;
+      },
+    });
+    const heading = h.nodes.get('article-title');
+    h.context.document.activeElement = heading;
+    heading.getBoundingClientRect = () => ({ bottom: 180 });
+    const content = h.nodes.get('article-content');
+    const reader = h.nodes.get('reader');
+    runInNewContext(appSection('async function loadArticle(', 'function openArticle('), h.context);
+    await h.context.loadArticle('a', h.g);
+    const [figure] = content.querySelectorAll('figure');
+    content.querySelector = selector => {
+      assert.equal(selector, 'figure' + hash);
+      return change === 'missing' ? null : figure;
+    };
+    if (change === 'malformed') h.context.location.hash += ',button';
+    if (change === 'other article') h.context.location.search = '?article=b';
+    if (change === 'reference') h.context.restoreArticleReference = () => true;
+    if (change === 'focus') h.context.document.activeElement = h.nodes.get('print');
+    if (change === 'wheel' || change === 'touchmove') h.context.window.dispatchEvent(new Event(change));
+    if (change === 'navigation') h.navigation.clear();
+    assert.equal(frames.length, 1);
+    frames[0]();
+    assert.equal(figure.focusCalls, change === 'valid' ? 1 : undefined, change);
+    assert.equal(figure.lastScroll?.block, change === 'valid' ? 'start' : undefined, change);
+    const fallback = ['missing', 'malformed', 'other article'].includes(change);
+    assert.equal(reader.lastScroll?.block, fallback ? 'start' : undefined, change);
   }
 });
 

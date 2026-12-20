@@ -1934,7 +1934,7 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
     img.addEventListener("keydown", event => {
       if (!["Enter", " "].includes(event.key)) return;
       event.preventDefault();
-      inspectFigure(figure, img, g);
+      if (!event.repeat) inspectFigure(figure, img, g);
     });
     const dimensions = image.raster_dimensions;
     if (!layout && dimensions && [dimensions.width, dimensions.height].every(
@@ -3285,9 +3285,13 @@ async function loadArticleView(id, g, order, {
         if (controller.signal.aborted) return;
         controller.abort();
         if (!g.current() || document.activeElement !== heading) return;
-        if (restoreArticleReference(id)) return;
-        if (heading.getBoundingClientRect().bottom > 0)
-          $("reader").scrollIntoView({ behavior: "instant", block: "start" });
+        if (restoreArticleReference(id) || heading.getBoundingClientRect().bottom <= 0) return;
+        // New tabs and reloads can resolve the fragment before the article arrives.
+        if (/^#workshop-figure-[1-9]\d*$/.test(location.hash) && new URLSearchParams(location.search).get("article") === id) {
+          const figure = $("article-content").querySelector("figure" + location.hash);
+          if (figure) return jumpToFigure(figure);
+        }
+        $("reader").scrollIntoView({ behavior: "instant", block: "start" });
       });
     }
     if (paidOrder && article.id === id && readable &&
