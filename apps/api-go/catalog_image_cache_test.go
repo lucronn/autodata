@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -115,5 +118,133 @@ func TestCatalogImageCacheRequiresValidatedContentAddress(t *testing.T) {
 	reader.contentType = "image/jpeg"
 	if _, err := s.catalogImageCache.read(ctx, reader, legacy, catalogDiagram{}); err == nil {
 		t.Fatal("invalid image media admitted")
+	}
+}
+
+type blockedImageReader struct {
+	release chan struct{}
+	calls   atomic.Int32
+	body    []byte
+	media   string
+	err     error
+}
+
+func (r *blockedImageReader) ReadImage(context.Context, string) ([]byte, string, error) {
+	r.calls.Add(1)
+	<-r.release
+	return r.body, r.media, r.err
+}
+
+func TestCatalogImageCacheColdDiagram(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		diagram := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16, SHA256: paidCatalogSourceHash(testTraceSVG)}
+		key := "sources/" + diagram.SHA256[:16] + "/" + diagram.SHA256
+		cache := &catalogImageCache{capacity: 1024}
+		reader := &blockedImageReader{release: make(chan struct{}), body: []byte(testTraceSVG), media: "image/svg+xml"}
+		images := make([]cachedCatalogImage, 12)
+		for i := range images {
+			go func() {
+				entry, err := cache.read(context.Background(), reader, key, diagram)
+				if err != nil || string(entry.body) != testTraceSVG || len(entry.gzip) == 0 {
+					t.Errorf("diagram %d: invalid payload, err=%v", i, err)
+				}
+				images[i] = entry
+			}()
+		}
+		synctest.Wait()
+		close(reader.release)
+		synctest.Wait()
+		if reader.calls.Load() != 1 {
+			t.Fatalf("cold diagram caused %d storage reads, want 1", reader.calls.Load())
+		}
+		for _, entry := range images {
+			if len(entry.gzip) == 0 || &entry.gzip[0] != &images[0].gzip[0] || &entry.body[0] == &reader.body[0] {
+				t.Fatal("readers must share the verified cache copy and its gzip encoding")
+			}
+		}
+	})
+}
+
+func TestCatalogImageCacheWaiterDeadlineAndIdentity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := &catalogImageCache{capacity: 1024}
+		diagram := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16, SHA256: paidCatalogSourceHash(testTraceSVG)}
+		key := "sources/" + diagram.SHA256
+		reader := &blockedImageReader{release: make(chan struct{}), body: []byte(testTraceSVG), media: "image/svg+xml"}
+		start := func(cache *catalogImageCache, key string, diagram catalogDiagram) {
+			go func() {
+				entry, err := cache.read(context.Background(), reader, key, diagram)
+				if err != nil || len(entry.body) == 0 || entry.key != key || entry.diagram != diagram {
+					t.Errorf("wrong image for %s, diagram=%+v, err=%v", key, diagram, err)
+				}
+			}()
+		}
+		start(cache, key, diagram)
+		synctest.Wait()
+		start(cache, "different/"+diagram.SHA256, diagram)
+		start(cache, key, catalogDiagram{})
+		start(nil, key, diagram)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		// The fake clock advances while every caller is blocked. A waiter
+		// must be able to exit before the storage reader is released.
+		entry, err := cache.read(ctx, reader, key, diagram)
+		if !errors.Is(err, context.DeadlineExceeded) || entry.body != nil {
+			t.Errorf("expired waiter got %d bytes, err=%v", len(entry.body), err)
+		}
+		if reader.calls.Load() != 4 {
+			t.Errorf("distinct object keys, metadata and uncached reads must load independently, got %d reads", reader.calls.Load())
+		}
+		close(reader.release)
+		synctest.Wait()
+	})
+}
+
+func TestCatalogImageCacheWaiterRetriesUnshareableRead(t *testing.T) {
+	_, _, _, original, _, _ := paidMediaFixture()
+	key := "sources/" + paidCatalogSourceHash(string(original.body))
+	unavailable := errors.New("storage unavailable")
+	for _, tc := range []struct {
+		name                string
+		body                []byte
+		media               string
+		storageErr, wantErr error
+	}{
+		{"legacy digest mismatch", []byte(string(original.body) + "legacy"), "image/png", nil, nil},
+		{"invalid media", original.body, "image/jpeg", nil, ErrCatalogNotFound},
+		{"storage failure", nil, "", unavailable, unavailable},
+		{"canceled", original.body, "image/png", nil, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cache := &catalogImageCache{capacity: 1024}
+				first := &blockedImageReader{release: make(chan struct{}), body: tc.body, media: tc.media, err: tc.storageErr}
+				retry := &paidMediaReader{body: original.body, contentType: original.contentType}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				go func() {
+					entry, err := cache.read(ctx, first, key, catalogDiagram{})
+					if !errors.Is(err, tc.wantErr) || (err != nil && entry.body != nil) {
+						t.Errorf("first read got %d bytes, err=%v, want %v", len(entry.body), err, tc.wantErr)
+					}
+				}()
+				synctest.Wait()
+				go func() {
+					entry, err := cache.read(context.Background(), retry, key, catalogDiagram{})
+					if err != nil || string(entry.body) != string(original.body) {
+						t.Errorf("waiter did not receive its verified retry: %v", err)
+					}
+				}()
+				synctest.Wait()
+				if tc.wantErr == context.Canceled {
+					cancel()
+				}
+				close(first.release)
+				synctest.Wait()
+				if retry.calls.Load() != 1 || len(cache.entries) != 1 || len(cache.loading) != 0 {
+					t.Errorf("got %d retries, %d cached and %d pending", retry.calls.Load(), len(cache.entries), len(cache.loading))
+				}
+			})
+		})
 	}
 }

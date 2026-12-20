@@ -22,9 +22,15 @@ const (
 type catalogImageCache struct {
 	mu       sync.Mutex
 	entries  map[string]*list.Element
+	loading  map[catalogImageRequest]chan struct{}
 	recent   list.List
 	size     int
 	capacity int
+}
+
+type catalogImageRequest struct {
+	key     string
+	diagram catalogDiagram
 }
 
 type cachedCatalogImage struct {
@@ -56,6 +62,10 @@ func (c *catalogImageCache) get(key string, diagram catalogDiagram, now time.Tim
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.getLocked(key, diagram, now)
+}
+
+func (c *catalogImageCache) getLocked(key string, diagram catalogDiagram, now time.Time) cachedCatalogImage {
 	item := c.entries[catalogObjectDigest(key)]
 	if item == nil {
 		return cachedCatalogImage{}
@@ -72,9 +82,9 @@ func (c *catalogImageCache) get(key string, diagram catalogDiagram, now time.Tim
 	return entry
 }
 
-func (c *catalogImageCache) put(entry cachedCatalogImage) {
+func (c *catalogImageCache) put(entry cachedCatalogImage) cachedCatalogImage {
 	if c == nil || entry.size() > c.capacity {
-		return
+		return entry
 	}
 	// Keep only the payload bytes, independent of the storage reader's buffer.
 	entry.body = bytes.Clone(entry.body)
@@ -93,6 +103,7 @@ func (c *catalogImageCache) put(entry cachedCatalogImage) {
 	for c.size > c.capacity || c.recent.Len() > catalogImageCacheEntries {
 		c.remove(c.recent.Back())
 	}
+	return entry
 }
 
 // Returned bytes are immutable and may be passed directly to ResponseWriter.
@@ -100,10 +111,52 @@ func (c *catalogImageCache) read(ctx context.Context, reader catalogImageObjectR
 	if err := ctx.Err(); err != nil {
 		return cachedCatalogImage{}, err
 	}
-	if entry := c.get(key, diagram, time.Now()); entry.body != nil {
+	if c == nil {
+		return c.fetch(ctx, reader, key, diagram)
+	}
+	request := catalogImageRequest{key, diagram}
+	c.mu.Lock()
+	if entry := c.getLocked(key, diagram, time.Now()); entry.body != nil {
+		c.mu.Unlock()
 		return entry, nil
 	}
+	if pending := c.loading[request]; pending != nil {
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return cachedCatalogImage{}, ctx.Err()
+		case <-pending:
+		}
+		if err := ctx.Err(); err != nil {
+			return cachedCatalogImage{}, err
+		}
+		if entry := c.get(key, diagram, time.Now()); entry.body != nil {
+			return entry, nil
+		}
+		// An unverified original or a failed request belongs only to its
+		// caller. Read independently under this request's remaining budget.
+		return c.fetch(ctx, reader, key, diagram)
+	}
+	if c.loading == nil {
+		c.loading = make(map[catalogImageRequest]chan struct{})
+	}
+	pending := make(chan struct{})
+	c.loading[request] = pending
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.loading, request)
+		close(pending)
+		c.mu.Unlock()
+	}()
+	return c.fetch(ctx, reader, key, diagram)
+}
+
+func (c *catalogImageCache) fetch(ctx context.Context, reader catalogImageObjectReader, key string, diagram catalogDiagram) (cachedCatalogImage, error) {
 	body, media, err := reader.ReadImage(ctx, key)
+	if err := ctx.Err(); err != nil {
+		return cachedCatalogImage{}, err
+	}
 	if err != nil {
 		return cachedCatalogImage{}, err
 	}
@@ -130,11 +183,14 @@ func (c *catalogImageCache) read(ctx context.Context, reader catalogImageObjectR
 		// identity bytes available for clients that decline compression.
 		entry.gzip, _ = encodeWorkshopGzip(body)
 	}
+	if err := ctx.Err(); err != nil {
+		return cachedCatalogImage{}, err
+	}
 	// Older original objects can use a non-content-addressed key. They may
 	// still be served under their existing authorization, but never cached.
 	if verified {
 		entry.expires = time.Now().Add(catalogImageCacheTTL)
-		c.put(entry)
+		return c.put(entry), nil
 	}
 	return entry, nil
 }

@@ -2157,6 +2157,21 @@ footer a {
   .site-notice { display: none; }
 }
 @media print {
+  /* Keep numbered instructions in the PDF's reading order across page breaks. */
+  .procedure-step {
+    position: static;
+  }
+  .procedure-step:has(.step-number) {
+    display: grid;
+    grid-template-columns: var(--step-gutter) minmax(0, 1fr);
+    padding-inline-start: 0;
+  }
+  .procedure-step .step-number {
+    position: static;
+  }
+  .procedure-step:has(.step-number) > :not(.step-number) {
+    grid-column: 2;
+  }
   .article-content :is(p, li) {
     orphans: 3;
     widows: 3;
@@ -2167,8 +2182,17 @@ footer a {
   .article-content figure + figure {
     break-before: auto;
   }
+  /* Keep the title, vehicle and first scanned page together in both orientations. */
+  .document:has(.article-content > figure[data-page]:first-child) .reader-vehicle {
+    margin-bottom: 4pt;
+    font-size: 9pt;
+  }
+  .document:has(.article-content > figure[data-page]:first-child) h2 {
+    font-size: 15pt;
+    margin-bottom: 8pt;
+  }
   .article-content > figure[data-page] {
-    --figure-height: 72vh;
+    --figure-height: calc(100vh - 144pt);
     margin-block: 0;
   }
   .article-content > figure[data-page] + figure[data-page] {
@@ -2202,9 +2226,18 @@ footer a {
   .figure-viewer::backdrop {
     background: none;
   }
+  .viewer-surface {
+    display: grid;
+    height: calc(100vh - 2px);
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
   .viewer-print {
     display: block;
     margin-block: 0 12pt;
+    overflow-wrap: anywhere;
+  }
+  .viewer-stage {
+    container-type: size;
   }
   .viewer-heading {
     padding: 0 0 6pt;
@@ -2219,12 +2252,12 @@ footer a {
   }
   .viewer-sheet > img {
     height: auto;
-    max-height: 75vh;
+    max-height: 100cqh;
     object-fit: contain;
   }
   .viewer-sheet .positioned-figure {
     height: auto;
-    width: min(100%, 75vh * var(--figure-ratio));
+    width: min(100%, 100cqh * var(--figure-ratio));
     margin-inline: auto;
   }
 }
