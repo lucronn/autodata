@@ -7998,6 +7998,52 @@ test('inline figure links preview on hover, touch and keyboard after focus settl
   assert.equal(calls.length, 3);
 });
 
+test('circuit tables link only the supplied numbers within the selected vehicle', () => {
+  const h = articleMediaHarness({
+    session: { state: { authenticated: true, mode: 'firebase' } },
+    scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+  });
+  const labels = ['30', ...Array.from({ length: 12 }, (_, i) => String(301 + i))];
+  const text = labels.join(', ');
+  const article_links = labels.filter(label => label !== '311').map(label => ({
+    label, target_article_id: '11111111-1111-4111-8111-111111111' + label.padStart(3, '0'),
+  }));
+  const row = ['Fuse', { text, article_links }];
+  const article = mediaArticle([{ type: 'table', rows: [row] }], [], { id: routeArticle });
+  const cell = mediaDescendants(h.render(article), 'td')[1];
+  assert.equal(cell.textContent, text);
+  const links = mediaDescendants(cell, 'a');
+  assert.deepEqual(links.map(a => a.textContent), article_links.map(ref => ref.label));
+  for (const [i, link] of links.entries()) {
+    const url = new URL(link.href, h.context.location.origin);
+    assert.equal(url.origin, h.context.location.origin);
+    assert.equal(url.pathname, '/workshop');
+    assert.deepEqual([...url.searchParams], [
+      ['configuration', routeConfiguration], ['region', 'US'], ['article', article_links[i].target_article_id],
+    ]);
+  }
+});
+
+test('standalone charts use the displayed title only for missing descriptions', () => {
+  const chart = { type: 'image', asset_id: 'chart', status: 'available' };
+  const image = { id: 'chart', url: mediaURL('chart'), alt: 'image' };
+  const title = '12000 miles';
+  for (const [placement, manifest, expected, captions] of [
+    [{ alt: 'image' }, {}, '12,000 miles', []],
+    [{ alt: 'Article illustration' }, { alt: 'Service illustration' }, '12,000 miles', []],
+    [{}, { alt: 'Mileage by month' }, 'Mileage by month', []],
+    [{ alt: 'image', caption: 'Intervals' }, {}, 'Intervals', ['Intervals']],
+    [{ alt: 'Intervals' }, {}, 'Intervals', ['Intervals']],
+  ]) {
+    const article = mediaArticle([{ ...chart, ...placement }], [{ ...image, ...manifest }], { title });
+    const original = structuredClone(article);
+    const root = articleMediaHarness().render(article);
+    assert.equal(mediaDescendants(root, 'img')[0].alt, expected);
+    assert.deepEqual(mediaDescendants(root, 'figcaption').map(node => node.textContent), captions);
+    assert.deepEqual(article, original);
+  }
+});
+
 test('complete diagram pages identify each sheet in its figure caption and image description', () => {
   const title = 'Rear lighting circuit';
   const heading = { type: 'heading', text: title };

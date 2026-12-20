@@ -66,7 +66,13 @@ func (links catalogArticleLinkProjection) collectTitleMentions(result []catalogT
 	}
 	add := func(value any, row, index int) {
 		for _, binding := range links.inline[id] {
-			if binding.itemIndex == index {
+			if binding.itemIndex != index {
+				continue
+			}
+			if kind == "table" && binding.cellSHA256 != "" && binding.tableRow == row {
+				return
+			}
+			if kind != "table" && binding.cellSHA256 == "" {
 				return
 			}
 		}

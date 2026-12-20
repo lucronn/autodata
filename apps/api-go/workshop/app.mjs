@@ -2628,11 +2628,17 @@ function articleLinkText(value, tag, g) {
     wrapper.append(link);
     return wrapper;
   }
+  // In a circuit list, 10 and 101 refer to separate destinations.
+  const circuits = new Map();
+  if (tag === "span" && /^\d+(?: *, *\d+)+$/.test(text)) {
+    for (const token of text.matchAll(/\d+/g))
+      circuits.set(token[0], circuits.has(token[0]) ? -1 : token.index);
+  }
   const matches = links.flatMap(reference => {
     const label = reference?.label;
     if (typeof label !== "string" || !label) return [];
-    const start = text.indexOf(label);
-    if (start < 0 || text.lastIndexOf(label) !== start) return [];
+    const start = circuits.size ? circuits.get(label) ?? -1 : text.indexOf(label);
+    if (start < 0 || !circuits.size && text.lastIndexOf(label) !== start) return [];
     const link = articleReferenceLink(label, reference.target_article_id, g, figureLabel(label, true));
     return link ? [{ start, end: start + label.length, link }] : [];
   }).sort((a, b) => a.start - b.start);
@@ -2845,7 +2851,17 @@ function renderContent(parent, article, g, figures = null) {
   const presentation = articlePresentation(article),
     images = imageMap(article),
     imagesByID = indexRenderableImages(images);
-  if (presentation.documentBlocks.length)
+  const single = presentation.documentBlocks.length === 1 && presentation.documentBlocks[0];
+  const standalone = single?.type === "image" && single.status !== "unavailable" &&
+    imagesByID.get(imageReferenceID(single));
+  const placeholder = text => typeof text !== "string" || /^(?:image|(?:article|service) illustration)?$/i.test(text.trim());
+  if (standalone && placeholder(single.alt)) {
+    // The article heading already labels this chart on the page. Give the
+    // drawing a name in the viewer without repeating that heading beneath it.
+    const alt = !placeholder(standalone.alt) ? standalone.alt :
+      single.caption || standalone.caption || displayArticleTitle(article.title);
+    addImage(parent, standalone, { ...single, alt }, g, figures);
+  } else if (presentation.documentBlocks.length)
     renderBlocks(parent, presentation.documentBlocks, imagesByID, g, figures);
   else if (presentation.steps.length) {
     renderBlocks(parent, presentation.introBlocks, imagesByID, g);

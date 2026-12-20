@@ -29,6 +29,8 @@ type retainedCatalogInlineLink struct {
 	label      string
 	targetHash string
 	itemIndex  int
+	tableRow   int
+	cellSHA256 string
 }
 
 type catalogArticleLinkProjection struct {
@@ -49,6 +51,10 @@ func projectStoredCatalogDocument(document *CatalogDocument, raw []byte, links c
 // Capture stores these bindings on the immutable document so the source view
 // can resolve them before a rewrite is available.
 func capturedInlineCatalogLinks(value any, retained map[string][]retainedCatalogInlineLink) map[string][]retainedCatalogInlineLink {
+	return decodeCatalogInlineLinks(value, retained, false)
+}
+
+func decodeCatalogInlineLinks(value any, retained map[string][]retainedCatalogInlineLink, banktwo bool) map[string][]retainedCatalogInlineLink {
 	doc, _ := value.(map[string]any)
 	rows, _ := doc["authored_inline_article_links"].([]any)
 	if len(rows) == 0 || len(rows) > maxCatalogArticleLinkTargets {
@@ -64,15 +70,29 @@ func capturedInlineCatalogLinks(value any, retained map[string][]retainedCatalog
 		labelHash, _ := row["label_sha256"].(string)
 		authored, _ := row["authored_id_sha256"].(string)
 		target, _ := row["target_ref_sha256"].(string)
-		index, ok := row["item_index"].(float64)
+		index, ok := catalogJSONListNumber(row["item_index"])
 		sum := sha256.Sum256([]byte(label))
-		if !ok || index < -1 || index > 2147483647 || index != float64(int(index)) ||
+		if !ok || index < -1 ||
 			block == "" || len(block) > 256 || label == "" || len(label) > 384 ||
 			hex.EncodeToString(sum[:]) != labelHash || !catalogArticleReferenceDigest.MatchString(authored) ||
 			!catalogArticleReferenceDigest.MatchString(target) {
 			continue
 		}
 		binding := retainedCatalogInlineLink{label: label, targetHash: target, itemIndex: int(index)}
+		// Table coordinates come only from the current Banktwo referrals.
+		// A partial or malformed cell binding must never become a list item.
+		rowIndex, hasRow := row["table_row"]
+		cellHash, hasHash := row["cell_sha256"]
+		if hasRow || hasHash {
+			position, valid := catalogJSONListNumber(rowIndex)
+			digest, _ := cellHash.(string)
+			if !banktwo || !valid || position < 0 || index < 0 || strings.TrimSpace(label) == "" ||
+				!catalogArticleReferenceDigest.MatchString(digest) {
+				continue
+			}
+			binding.tableRow = int(position)
+			binding.cellSHA256 = digest
+		}
 		if !slices.Contains(retained[block], binding) {
 			retained[block] = append(retained[block], binding)
 		}
@@ -198,13 +218,17 @@ func addResolvedCatalogArticleLinks(slots map[string][]map[string]any, resolve c
 	return resolved
 }
 
-// Project an exact authored title within a paragraph or numbered list item.
+// Project exact authored labels only in their original block and placement.
 // The original stored document can still be rendered when a target is unavailable.
 func applyRetainedInlineCatalogLinks(bindings map[string][]retainedCatalogInlineLink, matches map[string]map[string]any, resolved map[string]string) {
 	for blockID, node := range matches {
+		if node["type"] == "table" {
+			applyCatalogTableLinks(node, bindings[blockID], resolved)
+			continue
+		}
 		for _, binding := range bindings[blockID] {
 			target := resolved[binding.targetHash]
-			if !commerceUUID(target) || node == nil {
+			if !commerceUUID(target) || node == nil || binding.cellSHA256 != "" {
 				continue
 			}
 			if binding.itemIndex == -1 && node["type"] == "paragraph" {
@@ -230,6 +254,86 @@ func applyRetainedInlineCatalogLinks(bindings map[string][]retainedCatalogInline
 			}
 		}
 	}
+}
+
+func applyCatalogTableLinks(table map[string]any, bindings []retainedCatalogInlineLink, resolved map[string]string) {
+	type position struct{ row, column int }
+	cells := make(map[position][]retainedCatalogInlineLink)
+	for _, binding := range bindings {
+		if binding.cellSHA256 != "" && binding.tableRow >= 0 && binding.itemIndex >= 0 {
+			key := position{binding.tableRow, binding.itemIndex}
+			cells[key] = append(cells[key], binding)
+		}
+	}
+	for key, slots := range cells {
+		place := catalogTitleMention{kind: "table", row: key.row, index: key.column}
+		cell, items := place.placement(table)
+		text, _ := cell["text"].(string)
+		blocks, _ := cell["blocks"].([]any)
+		images, _ := cell["images"].([]any)
+		if text == "" || cell["table_header"] == true || cell["type"] == "link" || cell["href"] != nil ||
+			cell["target_article_id"] != nil || len(blocks) != 0 || len(images) != 0 {
+			continue
+		}
+		links := catalogTableCellLinks(text, slots, resolved)
+		if len(links) == 0 {
+			continue
+		}
+		cell["article_links"] = links
+		if items != nil {
+			items[key.column] = cell
+		}
+	}
+}
+
+var catalogCircuitCell = regexp.MustCompile(`^[0-9]+(?: *, *[0-9]+)+$`)
+
+func catalogTableCellLinks(text string, slots []retainedCatalogInlineLink, resolved map[string]string) []CatalogArticleLink {
+	// Mirror Banktwo capture: only a complete list of distinct circuit numbers.
+	if !catalogCircuitCell.MatchString(text) {
+		return nil
+	}
+	type span struct{ start, end int }
+	numbers := make(map[string]span)
+	offset := 0
+	for _, part := range strings.Split(text, ",") {
+		number := strings.Trim(part, " ")
+		if _, duplicate := numbers[number]; duplicate {
+			return nil
+		}
+		start := offset + strings.Index(part, number)
+		numbers[number] = span{start, start + len(number)}
+		offset += len(part) + 1
+	}
+
+	// Invalid labels and unavailable targets may still conflict with valid links.
+	var spans []span
+	var links []CatalogArticleLink
+	digest := paidCatalogSourceHash(text)
+	for _, slot := range slots {
+		if slot.cellSHA256 != digest {
+			continue
+		}
+		var target string
+		location, exact := numbers[slot.label]
+		if exact {
+			target = resolved[slot.targetHash]
+		} else if hasInlineCatalogLabel(text, slot.label) {
+			start := strings.Index(text, slot.label)
+			location = span{start, start + len(slot.label)}
+		} else {
+			continue
+		}
+		for i, other := range spans {
+			if location.start < other.end && other.start < location.end {
+				links[i].TargetArticleID = ""
+				target = ""
+			}
+		}
+		spans = append(spans, location)
+		links = append(links, CatalogArticleLink{Label: slot.label, TargetArticleID: target})
+	}
+	return slices.DeleteFunc(links, func(link CatalogArticleLink) bool { return !commerceUUID(link.TargetArticleID) })
 }
 
 func hasInlineCatalogLabel(text, label string) bool {
@@ -260,8 +364,12 @@ func appendInlineCatalogLink(node map[string]any, label, target string) bool {
 var banktwoAuthoredArticleLinkSlotsSQL = `(
 		SELECT jsonb_build_object('authored_inline_article_links',COALESCE(jsonb_agg(slot),'[]'::jsonb))
 		FROM (
-			SELECT entries.slot
+			SELECT CASE WHEN NOT (entries.slot ? 'table_row' OR entries.slot ? 'cell_sha256')
+				OR (entries.slot->>'authored_id_sha256'=referral.authored_path_sha256
+					AND entries.slot->>'target_ref_sha256'=encode(sha256(convert_to(child.source_article_ref,'UTF8')),'hex'))
+				THEN entries.slot END AS slot
 			FROM banktwo_authored_article_referrals referral
+			JOIN canonical_articles child ON child.canonical_article_id=referral.target_article_id
 			JOIN source_snapshots proof ON proof.source_snapshot_id=referral.descriptor_source_snapshot_id
 			CROSS JOIN LATERAL jsonb_array_elements(referral.inline_slots) entries(slot)
 			WHERE referral.parent_article_id=a.canonical_article_id
@@ -275,7 +383,7 @@ func decodeBanktwoAuthoredLinkSlots(raw []byte) map[string][]retainedCatalogInli
 	if json.Unmarshal(raw, &slots) != nil {
 		return nil
 	}
-	return capturedInlineCatalogLinks(slots, nil)
+	return decodeCatalogInlineLinks(slots, nil, true)
 }
 
 func (s *postgresCatalogStore) authoredArticleLinkResolver(ctx context.Context, identity PaidArticleIdentity, readyOnly bool) catalogArticleLinkResolver {
