@@ -87,6 +87,6 @@ func (s *Server) readCatalogDiagram(ctx context.Context, original string) cached
 		return cachedCatalogImage{}
 	}
 	key := "sources/" + diagram.SHA256[:16] + "/" + diagram.SHA256
-	entry, _ := s.readAuthorizedCatalogImage(ctx, key, diagram)
+	entry, _ := s.catalogImageCache.read(ctx, s.catalogImageReader, key, diagram)
 	return entry
 }

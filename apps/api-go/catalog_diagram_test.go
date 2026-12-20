@@ -181,6 +181,32 @@ func TestCatalogDiagramAuthorizedDeliveryAndWithdrawal(t *testing.T) {
 	}
 }
 
+func TestCatalogImageCacheOnlyReusesNegotiatedArticleBytes(t *testing.T) {
+	s, c, grant, reader, principal, ref := diagramMediaFixture()
+	ref.ObjectKey = "procedure-images/" + paidCatalogSourceHash(string(reader.original.body))
+	reader.key = ref.ObjectKey
+	c.source.Images[0].StorageKey = ref.ObjectKey
+	c.view.Article.Images[0].StorageKey = ref.ObjectKey
+	read := func(projection, accept string, calls int32) {
+		t.Helper()
+		ref.Projection = projection
+		w := diagramMediaRequest(t, s, principal, ref, accept)
+		if w.Code != 200 || w.Body.String() != string(reader.original.body) || reader.original.calls.Load() != calls {
+			t.Fatalf("%s %q returned %d with %d storage reads, want %d", projection, accept, w.Code, reader.original.calls.Load(), calls)
+		}
+	}
+	const images = "image/webp,image/svg+xml,image/*"
+	read("article", images, 1)
+	read("article", images, 1)
+	read("source", images, 2)
+	read("article", "", 3)
+	read("article", "*/*", 4)
+	read("article", images, 4)
+	if grant.calls.Load() != 12 {
+		t.Fatal("warm image bypassed grant recheck")
+	}
+}
+
 func TestCatalogDiagramFallsBackToOriginal(t *testing.T) {
 	for _, reason := range []string{"Original", "no explicit SVG", "metadata missing", "version", "kind", "dimensions", "digest", "MIME", "unsafe SVG", "storage error", "withdrawn mapping"} {
 		t.Run(reason, func(t *testing.T) {

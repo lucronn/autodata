@@ -376,12 +376,16 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	}
 	readCtx, readCancel := context.WithTimeout(ctx, 4*time.Second)
 	defer readCancel()
+	// Only a negotiated article image can reuse a rendering. Source review
+	// and direct byte requests must read the pinned object on every request.
 	var image cachedCatalogImage
+	var cache *catalogImageCache
 	if articleProjection && acceptsCatalogDiagram(r.Header) {
+		cache = s.catalogImageCache
 		image = s.readCatalogDiagram(readCtx, ref.ObjectKey)
 	}
 	if image.body == nil {
-		image, err = s.readAuthorizedCatalogImage(readCtx, ref.ObjectKey, catalogDiagram{})
+		image, err = cache.read(readCtx, s.catalogImageReader, ref.ObjectKey, catalogDiagram{})
 	}
 	if err != nil {
 		if errors.Is(err, ErrCatalogNotFound) || os.IsNotExist(err) || minio.ToErrorResponse(err).Code == "NoSuchKey" {

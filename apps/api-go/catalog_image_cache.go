@@ -96,14 +96,14 @@ func (c *catalogImageCache) put(entry cachedCatalogImage) {
 }
 
 // Returned bytes are immutable and may be passed directly to ResponseWriter.
-func (s *Server) readAuthorizedCatalogImage(ctx context.Context, key string, diagram catalogDiagram) (cachedCatalogImage, error) {
+func (c *catalogImageCache) read(ctx context.Context, reader catalogImageObjectReader, key string, diagram catalogDiagram) (cachedCatalogImage, error) {
 	if err := ctx.Err(); err != nil {
 		return cachedCatalogImage{}, err
 	}
-	if entry := s.catalogImageCache.get(key, diagram, time.Now()); entry.body != nil {
+	if entry := c.get(key, diagram, time.Now()); entry.body != nil {
 		return entry, nil
 	}
-	body, media, err := s.catalogImageReader.ReadImage(ctx, key)
+	body, media, err := reader.ReadImage(ctx, key)
 	if err != nil {
 		return cachedCatalogImage{}, err
 	}
@@ -111,9 +111,17 @@ func (s *Server) readAuthorizedCatalogImage(ctx context.Context, key string, dia
 	if len(body) == 0 || len(body) > catalogImageMaxBytes {
 		return cachedCatalogImage{}, ErrCatalogNotFound
 	}
+	entry := cachedCatalogImage{key: key, diagram: diagram, body: body, media: media}
+	if diagram.Version == 0 {
+		if !validCatalogImageMedia(body, media) {
+			return cachedCatalogImage{}, ErrCatalogNotFound
+		}
+		if c == nil {
+			return entry, nil
+		}
+	}
 	hash := sha256.Sum256(body)
 	verified := hex.EncodeToString(hash[:]) == catalogObjectDigest(key)
-	entry := cachedCatalogImage{key: key, diagram: diagram, body: body, media: media, expires: time.Now().Add(catalogImageCacheTTL)}
 	if diagram.Version != 0 {
 		if !verified || media != "image/svg+xml" || !validCatalogDiagram(body, diagram) {
 			return cachedCatalogImage{}, ErrCatalogNotFound
@@ -121,13 +129,12 @@ func (s *Server) readAuthorizedCatalogImage(ctx context.Context, key string, dia
 		// Encode once per validated diagram, outside the cache lock. Keep
 		// identity bytes available for clients that decline compression.
 		entry.gzip, _ = encodeWorkshopGzip(body)
-	} else if !validCatalogImageMedia(body, media) {
-		return cachedCatalogImage{}, ErrCatalogNotFound
 	}
 	// Older original objects can use a non-content-addressed key. They may
 	// still be served under their existing authorization, but never cached.
 	if verified {
-		s.catalogImageCache.put(entry)
+		entry.expires = time.Now().Add(catalogImageCacheTTL)
+		c.put(entry)
 	}
 	return entry, nil
 }

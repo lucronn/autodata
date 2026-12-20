@@ -90,7 +90,7 @@ func TestCatalogImageCacheRequiresValidatedContentAddress(t *testing.T) {
 	ctx := context.Background()
 	key := "procedure-images/" + paidCatalogSourceHash(string(reader.body))
 	for i := 0; i < 2; i++ {
-		entry, err := s.readAuthorizedCatalogImage(ctx, key, catalogDiagram{})
+		entry, err := s.catalogImageCache.read(ctx, reader, key, catalogDiagram{})
 		if err != nil || entry.media != "image/png" || entry.gzip != nil || string(entry.body) != string(reader.body) {
 			t.Fatal("authorized image not returned", err)
 		}
@@ -100,12 +100,12 @@ func TestCatalogImageCacheRequiresValidatedContentAddress(t *testing.T) {
 	}
 	stopped, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := s.readAuthorizedCatalogImage(stopped, key, catalogDiagram{}); err == nil {
+	if _, err := s.catalogImageCache.read(stopped, reader, key, catalogDiagram{}); err == nil {
 		t.Fatal("cancelled request read cached image")
 	}
 	legacy := "procedure-images/" + strings.Repeat("c", 64)
 	for i := 0; i < 2; i++ {
-		if _, err := s.readAuthorizedCatalogImage(ctx, legacy, catalogDiagram{}); err != nil {
+		if _, err := s.catalogImageCache.read(ctx, reader, legacy, catalogDiagram{}); err != nil {
 			t.Fatal("legacy original changed", err)
 		}
 	}
@@ -113,7 +113,7 @@ func TestCatalogImageCacheRequiresValidatedContentAddress(t *testing.T) {
 		t.Fatal("unexpected caching of a digest mismatch")
 	}
 	reader.contentType = "image/jpeg"
-	if _, err := s.readAuthorizedCatalogImage(ctx, legacy, catalogDiagram{}); err == nil {
+	if _, err := s.catalogImageCache.read(ctx, reader, legacy, catalogDiagram{}); err == nil {
 		t.Fatal("invalid image media admitted")
 	}
 }
