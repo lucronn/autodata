@@ -21,7 +21,11 @@ SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v1"
 STANDALONE_NOTE_CORRECTION_METHOD = "source-bound-sentence-correction-v2"
 TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v3"
 POOLED_TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v4"
-TERRA_SENTENCE_CORRECTION_METHODS = (TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD)
+OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v5"
+POOLED_TERRA_SENTENCE_CORRECTION_METHODS = (
+    POOLED_TERRA_SENTENCE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
+)
+TERRA_SENTENCE_CORRECTION_METHODS = (TERRA_SENTENCE_CORRECTION_METHOD, *POOLED_TERRA_SENTENCE_CORRECTION_METHODS)
 SENTENCE_CORRECTION_METHODS = (
     SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD, *TERRA_SENTENCE_CORRECTION_METHODS,
 )
@@ -29,6 +33,16 @@ _TERRA_WORDING_RULE = (
     "Rebuild each editable sentence so at least 90% of three-word phrases are new. "
     "Check every run of three words for overlap. Keep the exact technical terms, figure references, "
     "and timing conditions even when they limit rewording. Do not pad short instructions."
+)
+_OVERLAP_RULE = (
+    "Each wording_feedback entry covers the listed slots. Use only each slot's own source or statement for facts. "
+    "The draft is editing context. Its repeated_phrases match this or another step in the article, even across "
+    "punctuation or technical values. Recast each avoidable match without moving facts between steps. "
+    "Shift the inspection point, recast a possessive, or turn a chain of part names into a clause. "
+    "For example, 'Remove the pump cover bolts.' can become 'Remove the bolts that secure the cover on the pump.' "
+    "For a cover removal, 'Take the cover off the pump.' may match a neighboring step. Try 'Take the pump cover "
+    "off.' Keep exact part names, required titles and qualifiers. Use three distinct sentence structures. "
+    "Never invent a relationship or replace a named component with a vague synonym."
 )
 SENTENCE_RECOVERY_METHOD = "source-bound-sentence-recovery-v1"
 SENTENCE_INSTRUCTION_RECOVERY_METHOD = "source-bound-sentence-recovery-v2"
@@ -238,7 +252,25 @@ def _bound_wording(source, wording):
             and _preserves_conditional_installation(source, wording))
 
 
-def _request(payload, complete_json, exchanges, *, correction_method):
+def _wording_feedback(source, draft, groups):
+    """One draft can cover several statement slots. Keep the publication scorer's exact phrase boundaries."""
+    rows = draft["replacements"]
+    _, _, matches = quality.wording_overlaps(source, rows)
+    feedback = []
+    start = 1
+    for index, count in groups:
+        row = rows[index]
+        if phrases := matches.get(row["path"]):
+            feedback.append({
+                "slots": list(range(start, start + count)),
+                "draft": row["text"],
+                "repeated_phrases": sorted(" ".join(words) for words in phrases),
+            })
+        start += count
+    return feedback
+
+
+def _request(payload, complete_json, exchanges, *, correction_method, source, draft, groups):
     if correction_method in TERRA_SENTENCE_CORRECTION_METHODS:
         payload["rules"].append(_TERRA_WORDING_RULE)
     shape = {"rewrites": [{"slot": "integer", "candidates": ["string"] * _ALTERNATIVES}]}
@@ -248,11 +280,24 @@ def _request(payload, complete_json, exchanges, *, correction_method):
             "Include one short descriptive introduction based only on these source passages. "
             "Name the topic as the subject of the sentence. Omit instructions, technical values and generic lead-ins."
         )
-    prompt = json.dumps({
-        "method": correction_method,
-        "response_shape": shape,
-        **payload,
-    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    request = {"method": correction_method, "response_shape": shape, **payload}
+
+    def encode():
+        return json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    if correction_method == OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD:
+        request["wording_feedback"] = _wording_feedback(source, draft, groups)
+        request["rules"].append(_OVERLAP_RULE)
+    prompt = encode()
+    # Drop optional context before enforcing the cap on source text and token constraints.
+    if "wording_feedback" in request and len(prompt.encode()) > _MAX_PROMPT_BYTES:
+        for entry in request["wording_feedback"]:
+            del entry["draft"]
+        prompt = encode()
+        if len(prompt.encode()) > _MAX_PROMPT_BYTES:
+            del request["wording_feedback"]
+            request["rules"].pop()
+            prompt = encode()
     if len(prompt.encode()) > _MAX_PROMPT_BYTES:
         raise ValueError("REWRITE_CORRECTION_INPUT_LIMIT")
     reply = complete_json(prompt)
@@ -287,7 +332,8 @@ def _correct_passages(source, slots, draft, failures, complete_json, exchanges, 
             "Keep all components, directions, conditions, reasons, alternatives, warnings, and action order.",
             "Preserve the force of each imperative, prohibition, and condition. Introduce no facts or procedures.",
         ],
-    }, complete_json, exchanges, correction_method=correction_method)
+    }, complete_json, exchanges, correction_method=correction_method,
+       source=source, draft=draft, groups=((index, 1) for index in indices))
     if revise_introduction and isinstance(reply, dict) and "introduction" in reply:
         # Preserve the saved reply for replay. Keep the checked server introduction
         # when the model returns another directive or an unsupported claim.
@@ -311,10 +357,11 @@ def _correct_passages(source, slots, draft, failures, complete_json, exchanges, 
         if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
             options = _rank_alternatives(slots[index], options, draft["replacements"][index], failures[index])
         proposals.append(options)
-    if correction_method == POOLED_TERRA_SENTENCE_CORRECTION_METHOD:
-        _apply_pooled_wording(source, draft, dict(zip(indices, proposals, strict=True)))
-    else:
-        _apply_variants(source, slots, draft, indices, proposals)
+    if correction_method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS:
+        choices = dict(zip(indices, proposals, strict=True))
+        _apply_pooled_wording(source, draft, choices)
+        return choices
+    _apply_variants(source, slots, draft, indices, proposals)
 
 
 def _sentences(text):
@@ -446,7 +493,8 @@ def prior_statement_overflow(source, previous, *, attempts, preserve_notes):
     return sum(map(len, _statement_groups(slots, failures).values())) > _MAX_STATEMENTS
 
 
-def _correct_sentences(source, slots, draft, failures, complete_json, exchanges, *, recover, correction_method):
+def _correct_sentences(source, slots, draft, failures, complete_json, exchanges, *, recover, correction_method,
+                       passage_choices):
     groups, texts, literals, statements = [], [], [], []
     selected = _second_round(slots, failures)
     if not selected:
@@ -473,7 +521,7 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
             "Copy all [TOKENn] markers once in order, with the original action or component.",
             "Introduce no new procedures or facts.",
         ],
-    }, complete_json, exchanges, correction_method=correction_method)
+    }, complete_json, exchanges, correction_method=correction_method, source=source, draft=draft, groups=groups)
     variants = _statement_variants(reply, texts, literals)
     options = [_statement_options(text, rows) for text, rows in zip(texts, variants, strict=True)]
     recovery = {}
@@ -483,7 +531,11 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
         original = slots[index]["text"]
         group = options[offset:offset + count]
         bounded = _combined_options(original, group)
-        if bounded and correction_method == POOLED_TERRA_SENTENCE_CORRECTION_METHOD:
+        if correction_method == OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD:
+            # An earlier alternative can become the best whole-article choice after a neighboring edit.
+            # Recheck it with the new candidates under the same scope and technical guards.
+            bounded = list(dict.fromkeys(text for text in (*bounded, *passage_choices.get(index, ())) if text))
+        if bounded and correction_method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS:
             pooled[index] = bounded
         elif bounded:
             if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
@@ -541,14 +593,16 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
         revise_intro = correction_method == TERRA_SENTENCE_CORRECTION_METHOD and (
             draft["introduction"] != previous["introduction"]
         )
-        _correct_passages(source, slots, draft, failures, complete_json, exchanges,
-                          correction_method=correction_method, revise_introduction=revise_intro)
+        passage_choices = _correct_passages(
+            source, slots, draft, failures, complete_json, exchanges,
+            correction_method=correction_method, revise_introduction=revise_intro,
+        )
         if model_call_budget == MAX_SENTENCE_CORRECTION_CALLS:
             failures = _correction_targets(source, slots, draft, correction_method)
             if failures:
                 recovery = _correct_sentences(
                     source, slots, draft, failures, complete_json, exchanges, recover=recover,
-                    correction_method=correction_method,
+                    correction_method=correction_method, passage_choices=passage_choices,
                 )
     document, error_code = _validate_sentence_draft(source, slots, draft, version)
     evidence = {
