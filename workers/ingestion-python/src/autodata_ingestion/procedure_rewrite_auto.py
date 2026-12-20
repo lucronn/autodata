@@ -14,7 +14,8 @@ import re
 
 from . import procedure_rewrite_full as full
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
+    AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
+    ValidationResult,
 )
 from .bankone_brake_recovery import reservoir_preparation_facts
 from .procedure_rewrite_fidelity import (
@@ -2274,7 +2275,15 @@ _TERRA_DRAFT_CHECK = (
 )
 
 
-def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True):
+_ACTION_GUIDANCE = (
+    "Keep the listed action groups in execution order. Use the original action verbs in at least one "
+    "clear clause for each operation. Preserve an opening condition such as 'With ...,' or 'If ...,' "
+    "verbatim. Rebuild surrounding phrases, including part relationships. For example, 'Remove the pump "
+    "access cover.' can become 'Remove the cover that provides access to the pump.'"
+)
+
+
+def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     slots = payload["slots"]
@@ -2333,6 +2342,15 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True):
     )
     if draft_check:
         rules.append(_TERRA_DRAFT_CHECK)
+    if action_hints:
+        actions = {
+            slot["path"]: order for slot in slots
+            if slot["required_action"] == "rewrite" and "required_text" not in slot
+            and (order := _execution_order(slot["text"]))
+        }
+        if actions:
+            payload["actions_by_path"] = actions
+            rules.append(_ACTION_GUIDANCE)
     payload["rules"] = rules
     # The introduction should never cite IDs from document metadata.
     payload.pop("introduction_allowed_technical_tokens", None)
@@ -2344,6 +2362,10 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True):
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     result = encode()
+    if "actions_by_path" in payload and len(result.encode()) > _MAX_PROMPT_BYTES:
+        del payload["actions_by_path"]
+        rules.remove(_ACTION_GUIDANCE)
+        result = encode()
     if draft_check and len(result.encode()) > _MAX_PROMPT_BYTES:
         rules.pop()
         result = encode()
@@ -2365,6 +2387,10 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True):
 
 
 def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
+    if profile_version == HELD_REWRITE_PROFILE:
+        from .held_draft import build_held_prompt
+
+        return build_held_prompt(document)
     prompt = _base_auto_prompt(
         document, context=context, profile_version=profile_version, include_unique_tokens=include_unique_tokens,
     )
@@ -2703,6 +2729,11 @@ def _build_auto_prompt_v65_with_technical_tokens(document, *, context):
 
 def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROFILE):
     """Identify the rules bound to the saved model attempt."""
+    if profile_version == HELD_REWRITE_PROFILE:
+        prompt = build_auto_prompt(document, context=context, profile_version=profile_version)
+        if sha256(prompt.encode()).hexdigest() == prompt_hash:
+            return json.loads(prompt)["prompt_version"]
+        return None
     if profile_version not in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE):
         return None
     base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
@@ -2710,12 +2741,16 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     prompt = _workshop_prompt(base)
     if sha256(prompt.encode()).hexdigest() == prompt_hash:
         return current_version
+    if _ACTION_GUIDANCE in prompt:
+        prompt = _workshop_prompt(base, action_hints=False)
+        if sha256(prompt.encode()).hexdigest() == prompt_hash:
+            return current_version
     if _TERRA_DRAFT_CHECK in prompt:
-        prompt = _workshop_prompt(base, draft_check=False)
+        prompt = _workshop_prompt(base, draft_check=False, action_hints=False)
         if sha256(prompt.encode()).hexdigest() == prompt_hash:
             return current_version
     if _FIGURE_PUNCTUATION_RULE in prompt:
-        previous = _workshop_prompt(base, figure_punctuation=False, draft_check=False)
+        previous = _workshop_prompt(base, figure_punctuation=False, draft_check=False, action_hints=False)
         if sha256(previous.encode()).hexdigest() == prompt_hash:
             return current_version
     if profile_version == PUBLISHED_REWRITE_PROFILE:
@@ -5053,6 +5088,10 @@ def _restore_authored_note_labels(source, response):
 
 def render_auto(source, response, *, prompt_version=None, profile_version=PROFILE, bankone_structure=None,
                 verified_color_notes=False):
+    if profile_version == HELD_REWRITE_PROFILE:
+        from .held_draft import resolve_held_draft
+
+        response = resolve_held_draft(source, response)
     if _keeps_authored_note_labels(prompt_version):
         response = _restore_authored_note_labels(source, response)
     candidate = full.render_full(
@@ -5067,6 +5106,14 @@ def render_auto(source, response, *, prompt_version=None, profile_version=PROFIL
 
 def validate_auto(source, candidate, *, response=None, prompt_version=None, profile_version=PROFILE,
                   bankone_structure=None, verified_color_notes=False):
+    if profile_version == HELD_REWRITE_PROFILE and response is not None:
+        from .held_draft import resolve_held_draft
+
+        try:
+            response = resolve_held_draft(source, response)
+        except ValueError:
+            # Feed an invalid response through the normal full validation report.
+            response = {}
     if _keeps_authored_note_labels(prompt_version):
         response = _restore_authored_note_labels(source, response)
     validation = full.validate_full(

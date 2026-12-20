@@ -1,0 +1,204 @@
+"""Stage one fresh Terra draft against verified, unpublished rewrite evidence."""
+
+from uuid import UUID
+
+from . import article_lifecycle_store as store
+from .article_lifecycle_types import (
+    AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
+    SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json, transformation_key,
+)
+from .openai_terra import OPENAI_MODEL
+from .procedure_rewrite_correction import rebuild_retained_correction
+from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHOD
+from .source_job_persistence import (
+    ACTIVE, STAGED_MEDIA_REFRESH, _cursor, _insert_source_bound_job, _result,
+    source_bound_rewrite_source_allowed, transform_owner_matches,
+)
+from .workshop_quality import WORDING_LOW, assess_workshop_revision
+
+
+def _verify_wording_hold(cur, prior, candidate):
+    checkpoint = prior["checkpoint"]
+    revision_id = candidate["canonical_article_revision_id"]
+    if (prior["status"] != "needs_review" or prior["phase"] != "publishing"
+            or prior["error_code"] != WORDING_LOW or checkpoint.get("rewrite_error_code")
+            or candidate["status"] != "validated" or candidate["published_at"] is not None
+            or checkpoint.get("candidate_revision_id") != str(revision_id)
+            or candidate["model_metadata"].get("provider") != "openai"
+            or candidate["model_metadata"].get("model") != OPENAI_MODEL
+            or candidate["normalized_source_hash"] != checkpoint["normalized_hash"]
+            or candidate["rewrite_result_hash"] != digest_json(candidate["canonical_document"])):
+        raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
+    validation = store.automatic_candidate_validation(cur, prior, candidate, require_current=True)
+    quality = assess_workshop_revision(
+        candidate["normalized_source_document"], candidate["canonical_document"], revision_id,
+    )
+    if (not validation.passed or candidate["validation_report"] != validation.report
+            or candidate["validation_hash"] != digest_json(validation.report)
+            or checkpoint.get("validation_hash") != candidate["validation_hash"]
+            or checkpoint.get("workshop_quality") != quality
+            or quality["new_phrases"] * 100 >= quality["minimum"] * quality["phrases"]):
+        raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
+
+
+def _verify_failed_correction(cur, prior, rounds):
+    checkpoint = prior["checkpoint"]
+    if (prior["rewrite_profile_version"] != SOURCE_BOUND_CORRECTION_PROFILE
+            or prior["status"] != "dead_letter" or prior["phase"] != "rewriting"
+            or checkpoint.get("candidate_revision_id") or not prior["error_code"]):
+        raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
+    document = checkpoint["normalized_document"]
+    binding, original = store._bound_correction_draft(cur, prior, document)
+    if binding.get("correction_method") != TERRA_SENTENCE_CORRECTION_METHOD:
+        raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
+    store._validate_correction_rounds(
+        rounds, binding=binding, model=OPENAI_MODEL, token=prior["lease_token"],
+        input_hash=checkpoint["normalized_hash"], revision=None,
+    )
+    replay = rebuild_retained_correction(
+        document, original["response"], model_call_budget=binding["model_call_budget"], attempts=rounds,
+        method=binding["correction_method"], preserve_notes=binding["preserve_notes"],
+    )
+    if replay.document is not None or replay.error_code != prior["error_code"]:
+        raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
+
+
+def _key(article, source, profile):
+    return transformation_key(
+        article["canonical_article_id"], source["source_fingerprint"], NORMALIZATION_VERSION, profile,
+        projection_version=source["projection_version"],
+    )
+
+
+def _binding(cur, article, prior):
+    """Bind to the observation used by load_source_revision and the prior terminal evidence."""
+    if (prior is None or prior["job_kind"] != "article" or prior["retryable"]
+            or prior["next_attempt_at"] is not None or prior["lease_owner"] is not None
+            or prior["rewrite_profile_version"] not in (
+                AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE,
+            )
+            or prior["normalization_version"] != NORMALIZATION_VERSION
+            or article["target_normalization_version"] != NORMALIZATION_VERSION
+            or prior["canonical_article_id"] != article["canonical_article_id"]
+            or prior["source_revision_id"] != article["current_source_revision_id"]
+            or prior["canonical_vehicle_id"] != article["vehicle_id"]
+            or prior["provider_slug"] != article["provider_slug"]
+            or prior["source_vehicle_ref"] != article["source_vehicle_ref"]
+            or prior["source_article_ref"] != article["source_article_ref"]):
+        raise ValueError("HELD_REWRITE_STALE")
+    checkpoint = prior["checkpoint"]
+    if (STAGED_MEDIA_REFRESH in checkpoint or "correction_recovery" in checkpoint
+            or not isinstance(checkpoint.get("normalized_document"), dict)
+            or checkpoint.get("normalized_hash") != digest_json(checkpoint["normalized_document"])):
+        raise ValueError("HELD_REWRITE_STALE")
+    source = cur.execute("""
+        SELECT s.source_fingerprint, s.projection_version,
+               o.source_observation_id, o.source_fetch_job_id, o.request_generation
+        FROM canonical_article_source_revisions s
+        JOIN canonical_article_source_observations o USING (canonical_article_id, source_revision_id)
+        WHERE s.source_revision_id=%s AND s.canonical_article_id=%s
+        ORDER BY o.captured_at, o.source_observation_id LIMIT 1
+    """, (prior["source_revision_id"], prior["canonical_article_id"])).fetchone()
+    if source is None or prior["transformation_key"] != _key(article, source, prior["rewrite_profile_version"]):
+        raise ValueError("HELD_REWRITE_STALE")
+    observation = (source["source_observation_id"], source["source_fetch_job_id"], source["request_generation"])
+    if not source_bound_rewrite_source_allowed(
+        cur, article, prior["source_revision_id"], predecessor_observation=observation,
+        require_current_observation_scope=True,
+    ):
+        raise ValueError("HELD_REWRITE_SOURCE_UNAVAILABLE")
+    store._require_source_bound_rewrite_rights(cur, prior, article)
+    rounds = cur.execute("""
+        SELECT * FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s
+        ORDER BY attempt_number, lease_token
+    """, (prior["source_fetch_job_id"],)).fetchall()
+    if not rounds or any(
+        row["status"] != "succeeded" or row["model"] != OPENAI_MODEL or row["provider"] != "openai"
+        or row["response_hash"] != digest_json(row["response"]) for row in rounds
+    ):
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    candidate = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s",
+                            (prior["transformation_key"],)).fetchone()
+    if candidate is None:
+        _verify_failed_correction(cur, prior, rounds)
+    else:
+        _verify_wording_hold(cur, prior, candidate)
+    marker = {
+        "version": 1, "prior_job_id": str(prior["source_fetch_job_id"]),
+        "prior_generation": prior["request_generation"], "prior_rewrite_profile": prior["rewrite_profile_version"],
+        "source_revision_id": str(prior["source_revision_id"]), "source_hash": checkpoint["normalized_hash"],
+        "source_observation_id": str(source["source_observation_id"]),
+        "prior_evidence_hash": digest_json([
+            prior["error_code"], checkpoint, store._correction_round_bindings(rounds),
+            candidate["rewrite_result_hash"] if candidate else None,
+        ]),
+    }
+    return marker, _key(article, source, HELD_REWRITE_PROFILE)
+
+
+def require_held_rewrite_rights(cur, job, article):
+    """Recheck source visibility, the prior result and ownership before IO and publication."""
+    checkpoint = job["checkpoint"]
+    marker = checkpoint.get("source_bound_rewrite")
+    try:
+        prior_id = UUID(marker["prior_job_id"])
+    except (TypeError, ValueError, KeyError, AttributeError):
+        raise ValueError("HELD_REWRITE_STALE") from None
+    if (not transform_owner_matches(article, job) or article["current_canonical_revision_id"] is not None
+            or job["max_attempts"] != 1 or marker.get("prior_generation") != job["request_generation"] - 1
+            or STAGED_MEDIA_REFRESH in checkpoint or "new_article_rollout" in checkpoint):
+        raise ValueError("HELD_REWRITE_STALE")
+    prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (prior_id,)).fetchone()
+    expected, key = _binding(cur, article, prior)
+    if (marker != expected or job["transformation_key"] != key
+            or checkpoint.get("normalized_hash") != expected["source_hash"]):
+        raise ValueError("HELD_REWRITE_STALE")
+
+
+def schedule_held_rewrite(
+    repo, canonical_article_id, *, expected_job_id, expected_source_revision_id, actor, reason, apply=False,
+):
+    """Preview or reserve one explicit operator job without changing the prior job or its draft."""
+    article_id, prior_id, source_id = (
+        UUID(str(value)) for value in (canonical_article_id, expected_job_id, expected_source_revision_id)
+    )
+    if not all(isinstance(value, str) and value.strip() and len(value) <= limit and value.isprintable()
+               for value, limit in ((actor, 256), (reason, 2048))):
+        raise ValueError("HELD_REWRITE_AUDIT_INVALID")
+    with repo.connect() as conn, _cursor(conn) as cur:
+        if not apply:
+            cur.execute("SET TRANSACTION READ ONLY")
+        lock = " FOR UPDATE" if apply else ""
+        prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s" + lock,
+                            (prior_id,)).fetchone()
+        article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s" + lock,
+                              (article_id,)).fetchone()
+        if article is None or article["current_source_revision_id"] != source_id:
+            raise ValueError("HELD_REWRITE_STALE")
+        marker, key = _binding(cur, article, prior)
+        generation = prior["request_generation"] + 1
+        existing = cur.execute("SELECT * FROM source_fetch_jobs WHERE transformation_key=%s", (key,)).fetchone()
+        if existing:
+            if (existing["checkpoint"].get("source_bound_rewrite") != marker
+                    or existing["rewrite_profile_version"] != HELD_REWRITE_PROFILE
+                    or existing["request_generation"] != generation or existing["canonical_article_id"] != article_id
+                    or existing["source_revision_id"] != source_id or not transform_owner_matches(article, existing)):
+                raise ValueError("HELD_REWRITE_STALE")
+            return _result(cur, article, existing)
+        if (not transform_owner_matches(article, prior) or article["current_canonical_revision_id"] is not None
+                or cur.execute("""SELECT 1 FROM canonical_article_revisions WHERE canonical_article_id=%s
+                                AND source_revision_id=%s AND status='published'""", (article_id, source_id)).fetchone()):
+            raise ValueError("HELD_REWRITE_STALE")
+        if cur.execute("""SELECT 1 FROM source_fetch_jobs WHERE canonical_article_id=%s
+                AND job_kind='article' AND status=ANY(%s)""", (article_id, list(ACTIVE))).fetchone():
+            raise ValueError("HELD_REWRITE_BUSY")
+        if not apply:
+            return None
+        checkpoint = {"source_bound_rewrite": marker, "refresh_actor": actor, "refresh_reason": reason}
+        job = _insert_source_bound_job(cur, article, source_id, key, generation, HELD_REWRITE_PROFILE, checkpoint)
+        cur.execute("""
+            UPDATE canonical_articles SET current_job_id=%s, request_generation=%s,
+                target_rewrite_profile_version=%s, updated_at=clock_timestamp()
+            WHERE canonical_article_id=%s
+        """, (job["source_fetch_job_id"], generation, HELD_REWRITE_PROFILE, article_id))
+        return _result(cur, article, job, True)

@@ -263,6 +263,31 @@ def grant_scope(repo, configuration, monkeypatch):
     return receipt["order_id"]
 
 
+def test_automatic_correction_can_repair_a_changed_action(fresh_database, monkeypatch):
+    from autodata_ingestion.openai_terra import OPENAI_MODEL
+    from test_procedure_rewrite_full import Draft, response
+
+    repo = fresh_database()
+    snapshot = rollout()
+    job, _ = parked_job(repo, snapshot, provider="banktwo", source_body="Remove the cover from the pump.")
+    lease = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    model = Draft(response("Install the cover on the pump."))
+    model._model = OPENAI_MODEL
+    run_article_job(repo, lease, registry={}, object_store=None, model_client=model)
+    with repo.connect() as conn:
+        prior = conn.execute("""SELECT j.error_code,j.source_revision_id,a.vehicle_configuration_id
+            FROM source_fetch_jobs j JOIN canonical_articles a USING (canonical_article_id)
+            WHERE j.source_fetch_job_id=%s""", (job,)).fetchone()
+    assert prior["error_code"] == "REWRITE_ACTION_MUTATION"
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+    grant_scope(repo, prior["vehicle_configuration_id"], monkeypatch)
+    correction = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    assert correction.source_revision_id == prior["source_revision_id"]
+    assert correction.rewrite_profile_version == SOURCE_BOUND_CORRECTION_PROFILE
+    assert correction.checkpoint["source_bound_rewrite"]["prior_job_id"] == str(job)
+    assert correction.checkpoint["source_bound_rewrite"]["model_call_budget"] == 2
+
+
 def test_automatic_correction_admits_once_and_resumes_its_pending_job(fresh_database, monkeypatch):
     repo = fresh_database()
     snapshot = rollout()

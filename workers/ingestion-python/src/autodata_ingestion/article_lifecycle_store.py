@@ -11,7 +11,8 @@ from .procedure_rewrite import rewrite_provider
 from .openai_terra import OPENAI_MODEL
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
-    PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
+    HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE,
+    SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
     digest_json, transformation_key,
 )
 from .source_job_persistence import (
@@ -706,6 +707,9 @@ def _require_staged_media_refresh_rights(cur, job, article):
 
 
 def _require_source_bound_rewrite_rights(cur, job, article):
+    if job["rewrite_profile_version"] == HELD_REWRITE_PROFILE:
+        from .held_rewrite import require_held_rewrite_rights
+        return require_held_rewrite_rights(cur, job, article)
     if job["rewrite_profile_version"] == PUBLISHED_REWRITE_PROFILE:
         from .published_rewrite import require_published_rewrite_rights
         return require_published_rewrite_rights(cur, job, article)
@@ -805,6 +809,8 @@ def prepare_rewrite_attempt(repo, lease, document, *, context, model):
     from .procedure_rewrite import build_rewrite_prompt
     if lease.rewrite_profile_version == SOURCE_BOUND_CORRECTION_PROFILE:
         raise ValueError("SOURCE_BOUND_CORRECTION_DISPATCH_REQUIRED")
+    if lease.rewrite_profile_version == HELD_REWRITE_PROFILE and model != OPENAI_MODEL:
+        raise ValueError("HELD_REWRITE_MODEL_INVALID")
     if lease.rewrite_profile_version == PUBLISHED_REWRITE_PROFILE and model != OPENAI_MODEL:
         raise ValueError("PUBLISHED_REWRITE_MODEL_INVALID")
     prompt=build_rewrite_prompt(document,context=context,profile_version=lease.rewrite_profile_version)
@@ -1493,6 +1499,8 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
     profile = job["rewrite_profile_version"]
     if profile not in AUTOMATIC_REWRITE_PROFILES or candidate["rewrite_profile_version"] != profile:
         raise ValueError("automatic candidate profile binding mismatch")
+    if profile == HELD_REWRITE_PROFILE and candidate["model_metadata"].get("model") != OPENAI_MODEL:
+        raise ValueError("HELD_REWRITE_MODEL_INVALID")
     if profile == PUBLISHED_REWRITE_PROFILE and candidate["model_metadata"].get("model") != OPENAI_MODEL:
         raise ValueError("PUBLISHED_REWRITE_MODEL_INVALID")
     from .retained_banktwo_notice_reply import (

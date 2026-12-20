@@ -10,7 +10,8 @@ from .article_document import (
     has_only_list_ordinal_additions, has_only_table_span_additions, project_ordered_document,
 )
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE,
+    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, HELD_REWRITE_PROFILE,
+    RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE,
     RETAINED_INTRODUCTION_REPAIR_PROFILE, RETAINED_OPTIONAL_OBSERVATION_REPAIR_PROFILE,
     RETAINED_ROTATION_REMOVAL_REPAIR_PROFILE,
     SOURCE_BOUND_CORRECTION_PROFILE,
@@ -238,7 +239,8 @@ def repair_published_media(
     if uses_automatic_reply:
         supported_prompts = (
             _BOUND_AUTOMATIC_PROMPTS
-            if ordinals or conditional_note or introduction_repair or bankone_structure is not None else _SUPPORTED_PROMPTS
+            if ordinals or conditional_note or introduction_repair or bankone_structure is not None
+            or profile == HELD_REWRITE_PROFILE else _SUPPORTED_PROMPTS
         )
         if not isinstance(prompt_version, str) or prompt_version not in supported_prompts:
             raise ValueError("PUBLISHED_MEDIA_REPAIR_PROMPT_UNSUPPORTED")
@@ -307,7 +309,11 @@ def repair_published_media(
             raise ValueError("PUBLISHED_MEDIA_REPAIR_UNCHANGED")
 
     remapped_structure = None
-    if profile == TECHNICAL_V2:
+    if profile == HELD_REWRITE_PROFILE:
+        # These replies are indexed by editable passage, independent of image
+        # positions. Rebuild the exact replacements from each source below.
+        new_response = deepcopy(response)
+    elif profile == TECHNICAL_V2:
         new_response = _remap_v2_operations(old_source, repaired_source)
     else:
         new_response, remapped_structure = _remap_replacements(
