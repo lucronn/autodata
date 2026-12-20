@@ -1731,7 +1731,7 @@ function focusArticleIndex(id) {
   const link = articleIndexLink(id);
   const target = link || $("catalog-title");
   target.focus({ preventScroll: Boolean(link) });
-  link?.scrollIntoView({ behavior: "instant", block: "nearest" });
+  link?.scrollIntoView({ behavior: "instant", block: "center" });
 }
 const articlePageSize = 100;
 const articleIndexPagePreferences = "workshop-index-pages, workshop-index-live-pages";
@@ -2440,6 +2440,7 @@ function linkFigureReferences(content, g, articleID) {
   }
 }
 
+let restoringArticleLink = null;
 function bindReaderLink(link, navigate, showPreview = null) {
   if (showPreview) {
     const preview = () => {
@@ -2449,6 +2450,8 @@ function bindReaderLink(link, navigate, showPreview = null) {
       if (event.pointerType === "mouse") preview();
     });
     link.addEventListener("focus", () => {
+      // History restores keyboard focus without requesting another preview.
+      if (restoringArticleLink === link) return;
       // A dialog restores focus as it closes. Leave the preview dismissed.
       const previous = activeFigurePreview;
       if (!link.matches(":focus-visible") || (previous && (!previous.link || previous.link === link))) return;
@@ -4823,7 +4826,12 @@ function restoreArticleReference(id) {
   if (!ref || position.articleID !== id || ref.revision !== renderedRevision) return false;
   const link = $("article-content").querySelectorAll("a[data-article-target]")[ref.index];
   if (link?.dataset.articleTarget !== ref.target) return false;
-  link.focus({ preventScroll: true });
+  restoringArticleLink = link;
+  try {
+    link.focus({ preventScroll: true });
+  } finally {
+    restoringArticleLink = null;
+  }
   const rect = link.getBoundingClientRect();
   if (ref.top > 0 && ref.top + rect.height <= window.innerHeight)
     window.scrollBy({ top: rect.top - ref.top, behavior: "instant" });

@@ -5839,6 +5839,7 @@ test('a history return focuses the same authorized article after revalidation or
     if (retained) {
       assert.match(h.context.document.activeElement.href, /article=original-id/);
       assert.equal(h.context.document.activeElement.scrollOptions.behavior, 'instant');
+      assert.equal(h.context.document.activeElement.scrollOptions.block, 'center');
     }
     assert.deepEqual(h.requests.map(request => request.path), ['/v1/catalog/vehicles/B/articles?region=US']);
   }
@@ -8128,6 +8129,56 @@ test('returning to a repeated article reference restores only its matching, auth
   }
   assert.equal(restored.focusCalls, 1);
   assert.deepEqual(scrolls, [890]);
+});
+
+test('keyboard history restoration focuses the reference without reloading its linked preview', () => {
+  const target = '55555555-5555-4555-8555-555555555555';
+  const h = articleMediaHarness({
+    openDemo: true, vehicle: { id: routeConfiguration, region: 'US' },
+    location: new URL('https://cars.example/workshop?demo=1&article=' + routeArticle),
+    scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+    crypto: { randomUUID: () => 'tab-key' },
+    history: { replaceState(state) { this.state = state; } },
+    requestAnimationFrame(callback) { callback(); },
+  });
+  const source = mediaArticle([{ type: 'link', text: 'Figure 8: Pump', target_article_id: target }],
+    [], { id: routeArticle });
+  const [original] = mediaDescendants(h.render(source), 'a');
+  original.getBoundingClientRect = () => ({ top: 0 });
+  h.context.rememberArticlePosition(routeArticle, original);
+  h.context.resetReaderContent();
+  const [restored] = mediaDescendants(h.render(source), 'a');
+  restored.getBoundingClientRect = () => ({ top: 900, height: 35 });
+  restored.matches = selector => selector === ':focus-visible';
+  restored.focus = () => {
+    h.context.document.activeElement = restored;
+    restored.dispatch('focus');
+  };
+  let previews = 0;
+  h.context.showLinkedFigurePreview = () => previews++;
+  assert.equal(h.context.restoreArticleReference(routeArticle), true);
+  assert.equal(h.context.document.activeElement, restored);
+  assert.equal(previews, 0);
+  restored.dispatch('focus');
+  assert.equal(previews, 1, 'deliberately tabbing to the link still opens a preview');
+});
+
+test('printing in the illustration viewer restores the underlying reader position', () => {
+  const window = new EventTarget();
+  const moves = [];
+  window.scrollTo = position => moves.push({ ...position });
+  runInNewContext(appSection('let readerScroll', 'listen(window, "pagehide"', 'figure-viewer.mjs'), {
+    window, listen: (node, type, handler) => node.addEventListener(type, handler),
+  });
+  for (const top of [4275, 5361]) {
+    window.scrollY = top;
+    window.scrollX = 0;
+    window.dispatchEvent(new Event('beforeprint'));
+    window.scrollY = 0;
+    window.dispatchEvent(new Event('afterprint'));
+    window.dispatchEvent(new Event('afterprint'));
+  }
+  assert.deepEqual(moves, [4275, 5361].map(top => ({ top, left: 0, behavior: 'instant' })));
 });
 
 test('held Enter and Space activate a figure once across the change in focus to the viewer', () => {
