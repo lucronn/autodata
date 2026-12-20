@@ -1,5 +1,6 @@
 """Stage a retained Terra draft or one targeted follow-up using verified unpublished evidence."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 from uuid import UUID
 
@@ -11,7 +12,9 @@ from .article_lifecycle_types import (
 )
 from .held_draft import _held_options, patch_plan
 from .openai_terra import OPENAI_MODEL
-from .procedure_rewrite_auto import _auto_prompt_version, failed_rewrite_passages, render_auto
+from .procedure_rewrite_auto import (
+    _auto_prompt_version, failed_rewrite_passages, legacy_direction_spelling, render_auto,
+)
 from .procedure_rewrite_correction import rebuild_retained_correction
 from .procedure_rewrite_sentence_correction import (
     MAX_SENTENCE_CORRECTION_CALLS, TERRA_SENTENCE_CORRECTION_METHOD, prior_statement_overflow,
@@ -75,8 +78,8 @@ def _verify_failed_correction(cur, prior, rounds):
         raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
 
 
-def _verify_rejected_draft(prior, candidate, attempt):
-    """A rejected v5 reply leaves a building copy of the source, not the proposed prose."""
+def _verify_rejected_candidate(prior, candidate, attempt):
+    """A rejected reply leaves a building copy of the source, not the proposed prose."""
     checkpoint = prior["checkpoint"]
     source = checkpoint["normalized_document"]
     if (prior["status"] != "dead_letter" or prior["phase"] != "validating"
@@ -88,6 +91,11 @@ def _verify_rejected_draft(prior, candidate, attempt):
             or candidate["canonical_document"] != source or candidate["rewrite_result_hash"] != checkpoint["normalized_hash"]
             or candidate["validation_report"] != {} or candidate["validation_hash"] != digest_json({})):
         raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
+
+
+def _verify_rejected_draft(prior, candidate, attempt):
+    _verify_rejected_candidate(prior, candidate, attempt)
+    source = prior["checkpoint"]["normalized_document"]
     version = _auto_prompt_version(
         source, context={}, prompt_hash=attempt["prompt_hash"], profile_version=HELD_REWRITE_PROFILE,
     )
@@ -283,7 +291,11 @@ def _verify_held_binding(cur, job, article):
             or STAGED_MEDIA_REFRESH in checkpoint or "new_article_rollout" in checkpoint):
         raise ValueError("HELD_REWRITE_STALE")
     prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (prior_id,)).fetchone()
-    expected, key = _binding(cur, article, prior, job["rewrite_profile_version"])
+    # A v2 patch is bound to the exact rows selected by its original v5
+    # draft, including any source placeholders rejected under that grammar.
+    legacy = job["rewrite_profile_version"] == HELD_PATCH_PROFILE and marker.get("draft_format") == "held-passages-v2"
+    with legacy_direction_spelling() if legacy else nullcontext():
+        expected, key = _binding(cur, article, prior, job["rewrite_profile_version"])
     if (not _matches_binding(job, expected) or job["transformation_key"] != key
             or checkpoint.get("normalized_hash") != expected["source_hash"]):
         raise ValueError("HELD_REWRITE_STALE")

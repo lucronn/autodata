@@ -7,10 +7,11 @@ from . import procedure_rewrite_auto as auto
 from .article_document import project_ordered_document
 from .article_lifecycle_types import HELD_PATCH_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, digest_json
 from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
-from .held_draft import resolve_patch
-from .held_rewrite import _key, _verify_held_binding
+from .held_draft import _select_patch, resolve_patch
+from .held_rewrite import _key, _verify_held_binding, _verify_rejected_candidate
 from .openai_terra import OPENAI_MODEL
 from .procedure_normalize import normalize_captured_document
+from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
 from .procedure_rewrite_full import _get
 from .retained_note_label_repair import _Plan, _publish_archived_reply_repair, _source_evidence
 from .retained_procedure_repair import _valid_audit
@@ -23,6 +24,7 @@ CHECKPOINT = "held_patch_recovery"
 _INVALID = "HELD_PATCH_RECOVERY_INVALID"
 _STALE = "HELD_PATCH_RECOVERY_STALE"
 _CLAUSE = "REWRITE_CLAUSE_MUTATION"
+_UNCHANGED = "REWRITE_UNCHANGED"
 
 
 def _lost_scope(source_text, text):
@@ -58,6 +60,33 @@ def _reselect(source, raw, patch):
     return reply, paths
 
 
+def _recover_compact_sides(source, raw, context):
+    """Reproduce the v2 failure before trying any of its saved alternatives."""
+    patch = context["patch"]
+    try:
+        resolve_rewrite_response(source, raw, HELD_PATCH_PROFILE, context)
+    except ValueError as error:
+        if str(error) != _UNCHANGED:
+            raise ValueError(_INVALID) from error
+    else:
+        raise ValueError(_INVALID)
+    with auto.legacy_direction_spelling():
+        _, rejected = _select_patch(
+            source, raw, patch, published_labels=None, publication_scope=True, localize=True,
+        )
+    paths = [path for path in patch["targets"] if path in rejected]
+    if (not paths or set(paths) != rejected
+            or not all(auto._COMPACT_SIDE.search(_get(source, path)) for path in paths)):
+        raise ValueError(_INVALID)
+    # Selection now uses the corrected grammar. Every passage, including the
+    # old placeholders, must pass before the full document can be rendered.
+    try:
+        reply = resolve_patch(source, raw, patch, publication_scope=True)
+    except ValueError as error:
+        raise ValueError(_INVALID) from error
+    return reply, paths
+
+
 def _verify_failure(cur, prior, candidate, attempt):
     checkpoint = prior["checkpoint"]
     revision = candidate["canonical_article_revision_id"]
@@ -65,11 +94,16 @@ def _verify_failure(cur, prior, candidate, attempt):
                 "canonical_article_id", "source_revision_id", "transformation_key",
                 "normalization_version", "rewrite_profile_version",
             ))
-            or candidate["status"] != "validated" or candidate["published_at"] is not None
             or candidate["review_status"] != "UNREVIEWED" or store._latest_content_review(cur, candidate)
             or checkpoint.get("candidate_revision_id") != str(revision)
-            or checkpoint.get("validation_hash") != candidate["validation_hash"]
-            or checkpoint.get("rewrite_error_code") or checkpoint.get("workshop_quality") is not None
+            or checkpoint.get("normalized_document") != candidate["normalized_source_document"]
+            or checkpoint.get("normalized_hash") != candidate["normalized_source_hash"]
+            or candidate["normalized_source_hash"] != digest_json(candidate["normalized_source_document"])
+            or attempt["input_hash"] != candidate["normalized_source_hash"]
+            or not isinstance(attempt["response"], dict) or attempt["response_hash"] != digest_json(attempt["response"])
+            or attempt["prompt_hash"] != candidate["model_metadata"].get("prompt_hash")
+            or candidate["model_metadata"].get("profile_version") != HELD_PATCH_PROFILE
+            or not store._matches_rewrite_model(attempt, candidate["model_metadata"])
             or candidate["rewrite_result_hash"] != digest_json(candidate["canonical_document"])
             or candidate["validation_hash"] != digest_json(candidate["validation_report"])
             or candidate["model_metadata"].get("transformation_method") is not None
@@ -77,19 +111,29 @@ def _verify_failure(cur, prior, candidate, attempt):
             or attempt["profile_version"] != HELD_PATCH_PROFILE
             or attempt["canonical_article_revision_id"] != revision or attempt["attempt_number"] != 1
             or not 1 <= attempt["lease_token"] <= prior["lease_token"]
-            or attempt["status"] != "succeeded" or attempt["error_code"] is not None
             or attempt["model"] != OPENAI_MODEL or attempt["provider"] != "openai"
             or attempt["dispatched_at"] is None or attempt["completed_at"] is None
             or attempt["completed_at"] < attempt["dispatched_at"]):
         raise ValueError(_INVALID)
-    validation = store.automatic_candidate_validation(cur, prior, candidate, require_current=True)
     source = candidate["normalized_source_document"]
     document = candidate["canonical_document"]
-    if (not validation.passed or validation.report != candidate["validation_report"]
-            or project_ordered_document(document) != {
-                "body": candidate["canonical_body"], "steps": candidate["canonical_steps"],
-                "images": candidate["canonical_images"],
-            }):
+    if project_ordered_document(document) != {
+        "body": candidate["canonical_body"], "steps": candidate["canonical_steps"], "images": candidate["canonical_images"],
+    }:
+        raise ValueError(_INVALID)
+    if prior["error_code"] == _UNCHANGED:
+        try:
+            _verify_rejected_candidate(prior, candidate, attempt)
+        except ValueError as error:
+            raise ValueError(_INVALID) from error
+        return
+    if (candidate["status"] != "validated" or candidate["published_at"] is not None
+            or checkpoint.get("validation_hash") != candidate["validation_hash"]
+            or checkpoint.get("rewrite_error_code") or checkpoint.get("workshop_quality") is not None
+            or attempt["status"] != "succeeded" or attempt["error_code"] is not None):
+        raise ValueError(_INVALID)
+    validation = store.automatic_candidate_validation(cur, prior, candidate, require_current=True)
+    if not validation.passed or validation.report != candidate["validation_report"]:
         raise ValueError(_INVALID)
     try:
         require_authored_procedure_scope(source, document, rewritten_paths=validation.report["changed_prose_slots"])
@@ -101,7 +145,7 @@ def _verify_failure(cur, prior, candidate, attempt):
 
 def _rebuild(cur, article, prior, *, lock):
     if (not prior or prior["rewrite_profile_version"] != HELD_PATCH_PROFILE
-            or prior["status"] != "dead_letter" or prior["phase"] != "publishing" or prior["error_code"] != _CLAUSE
+            or prior["status"] != "dead_letter"
             or prior["job_kind"] != "article" or prior["retryable"] or prior["retry_count"] != 1
             or prior["lease_owner"] is not None or prior["next_attempt_at"] is not None
             or prior["source_revision_id"] != article["current_source_revision_id"]
@@ -111,13 +155,17 @@ def _rebuild(cur, article, prior, *, lock):
             or prior["source_article_ref"] != article["source_article_ref"]
             or prior["normalization_version"] != article["target_normalization_version"]):
         raise ValueError(_INVALID)
+    marker = prior["checkpoint"].get("source_bound_rewrite")
+    if not isinstance(marker, dict):
+        raise ValueError(_INVALID)
+    failure = (prior["phase"], prior["error_code"])
+    scoped = failure == ("validating", _UNCHANGED) and marker.get("draft_format") == "held-passages-v2"
+    if not scoped and (failure != ("publishing", _CLAUSE) or "draft_format" in marker):
+        raise ValueError(_INVALID)
     try:
         _verify_held_binding(cur, prior, article)
     except ValueError as error:
         raise ValueError(_INVALID) from error
-    marker = prior["checkpoint"]["source_bound_rewrite"]
-    if "draft_format" in marker:
-        raise ValueError(_INVALID)
     descriptor = article["descriptor_source_snapshot_id"]
     captured = _source_evidence(cur, article, prior["source_revision_id"], descriptor, lock=lock)
     suffix = " FOR UPDATE" if lock else ""
@@ -132,13 +180,14 @@ def _rebuild(cur, article, prior, *, lock):
     attempt = rounds[0]
     _verify_failure(cur, prior, candidate, attempt)
     source = candidate["normalized_source_document"]
-    patch = marker["patch"]
+    context = rewrite_prompt_context(HELD_PATCH_PROFILE, prior["checkpoint"], None)
     version = auto._auto_prompt_version(
-        source, context=patch, profile_version=HELD_PATCH_PROFILE, prompt_hash=attempt["prompt_hash"],
+        source, context=context, profile_version=HELD_PATCH_PROFILE, prompt_hash=attempt["prompt_hash"],
     )
     if version is None:
         raise ValueError(_INVALID)
-    reply, paths = _reselect(source, attempt["response"], patch)
+    select = _recover_compact_sides if scoped else _reselect
+    reply, paths = select(source, attempt["response"], context)
     options = {"prompt_version": version, "profile_version": HELD_PATCH_PROFILE}
     document = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, document, response=reply, **options)
@@ -157,7 +206,7 @@ def _rebuild(cur, article, prior, *, lock):
         "prior_revision_id": str(candidate["canonical_article_revision_id"]),
         "descriptor_snapshot_id": str(descriptor), "source_observation_id": str(captured["source_observation_id"]),
         "prior_document_hash": candidate["rewrite_result_hash"], "prior_validation_hash": candidate["validation_hash"],
-        "prior_checkpoint_hash": digest_json(prior["checkpoint"]), "prior_error_code": _CLAUSE,
+        "prior_checkpoint_hash": digest_json(prior["checkpoint"]), "prior_error_code": prior["error_code"],
         "archived_attempt": store._correction_round_bindings(rounds)[0],
         "archived_input_hash": attempt["input_hash"], "guard_version": version,
         "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),

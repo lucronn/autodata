@@ -6,6 +6,8 @@ and some clause assignments and task qualifiers. Semantic equivalence
 still requires source comparison.
 """
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from hashlib import sha256
 from itertools import groupby
@@ -441,6 +443,45 @@ _ACTIONS = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+_LEGACY_DIRECTION_SPELLING = ContextVar("legacy_direction_spelling", default=False)
+_COMPACT_SIDE = re.compile(r"\b(left|right)hand\b", re.IGNORECASE)
+_COMPACT_PAIR = re.compile(r"\b(?:lefthand\s+and\s+righthand|righthand\s+and\s+lefthand)\b", re.IGNORECASE)
+_BOTH_SIDES = re.compile(r"\bboth\s+sides\b", re.IGNORECASE)
+_THREAD_SIDE = re.compile(r"\b(left|right)[-\s]?hand(?:ed)?[-\s]+threads?\b|\b(LH|RH)[-\s]+threads?\b", re.IGNORECASE)
+
+
+@contextmanager
+def legacy_direction_spelling():
+    """Replay the original passage selection without changing another worker's checks."""
+    token = _LEGACY_DIRECTION_SPELLING.set(True)
+    try:
+        yield
+    finally:
+        _LEGACY_DIRECTION_SPELLING.reset(token)
+
+
+def _direction_words(text):
+    if _LEGACY_DIRECTION_SPELLING.get():
+        return text
+    return _COMPACT_SIDE.sub(r"\1-hand", text)
+
+
+def _direction_pair(original, replacement):
+    if _LEGACY_DIRECTION_SPELLING.get():
+        return original, replacement
+
+    def threads(text):
+        return tuple(match.group()[0].casefold() for match in _THREAD_SIDE.finditer(text))
+
+    if threads(original) != threads(replacement):
+        raise ValueError("REWRITE_DIRECTION_MUTATION")
+    # "Rear lefthand and righthand" describes both sides of the rear.
+    # Keep the two sides together and attached to the same operation.
+    if _COMPACT_PAIR.search(original) and _BOTH_SIDES.search(replacement):
+        return _COMPACT_PAIR.sub("(left and right)", original), _BOTH_SIDES.sub("(left and right)", replacement)
+    return original, replacement
+
 
 # Location markers are compared on each recognized instruction. Compound
 # labels retain both axes and permit "left front" and "front-left".
@@ -3360,7 +3401,7 @@ def _normalize_proximity(original, replacement):
 
 def _direction_labels(text):
     labels = []
-    for match in _DIRECTION.finditer(text):
+    for match in _DIRECTION.finditer(_direction_words(text)):
         if match["inner"]:
             labels.append("inner")
         elif match["outer"]:
@@ -3627,7 +3668,7 @@ def _explicit_intro_directions(text):
         direction for direction in _direction_labels(text)
         if " " in direction
     } | {
-        direction for match in _INTRO_DIRECTION.finditer(text) for direction in _direction_labels(match.group())
+        direction for match in _INTRO_DIRECTION.finditer(_direction_words(text)) for direction in _direction_labels(match.group())
     }
 
 
@@ -4850,7 +4891,8 @@ def _require_changes(
             source_directions, draft_directions = _normalize_boundary_aliases(original, replacement)
             source_directions, draft_directions = _normalize_proximity(source_directions, draft_directions)
         if guard_direction and not bound_alternatives:
-            if _direction_scope(source_directions) != _direction_scope(draft_directions):
+            source_scope, draft_scope = _direction_pair(source_directions, draft_directions)
+            if _direction_scope(source_scope) != _direction_scope(draft_scope):
                 raise ValueError("REWRITE_DIRECTION_MUTATION")
         if guard_actions and not technical_only and not bound_alternatives:
             original_actions = _execution_order(source_directions)
