@@ -8341,7 +8341,9 @@ test('held Enter and Space activate a figure once across the change in focus to 
   assert.equal(opens, 3);
 });
 
-test('a moving pinch keeps the same diagram point under the two fingers', () => {
+function figureGestureHarness() {
+  let reflow;
+  const print = { matches: false };
   const stage = new ArticleMediaNode('div');
   Object.assign(stage, {
     clientWidth: 400, clientHeight: 400, scrollLeft: 200, scrollTop: 200,
@@ -8356,14 +8358,49 @@ test('a moving pinch keeps the same diagram point under the two fingers', () => 
   };
   const context = {
     stage, sheet, ready: true, ratio: 1, scale: 2, maxScale: 8, plus: {}, out: {}, fit: {}, document: {},
+    window: { matchMedia: () => print }, dialog: new ArticleMediaNode('dialog'), dismiss: {}, previous: {}, next: {},
+    ResizeObserver: class { constructor(callback) { reflow = callback; } },
     listen(node, type, handler) { node.addEventListener(type, handler); },
   };
   runInNewContext(
     appSection('const pointers = new Map()', 'function select(position)', 'figure-viewer.mjs') +
-    appSection('function pinchPosition()', 'listen(stage, "dblclick"', 'figure-viewer.mjs'), context,
+    appSection('function pinchPosition()', 'listen(document, "fullscreenchange"', 'figure-viewer.mjs') +
+    appSection('const observer = new ResizeObserver(', 'document.body.append(dialog)', 'figure-viewer.mjs'), context,
   );
   const point = (event, pointerId, x, y) =>
     stage.dispatch(event, { pointerId, button: 0, clientX: x + 20, clientY: y + 60 });
+  return { context, stage, sheet, point, print, reflow };
+}
+
+test('a zoomed diagram keeps its focal point across rotation, print and hidden layout', () => {
+  const { context, stage, sheet, point, print, reflow } = figureGestureHarness();
+  context.resize(3);
+  point('pointerdown', 1, 100, 220);
+  point('pointermove', 1, 220, 80);
+  stage.dispatch('pointerup', { pointerId: 1 });
+  context.dialog.dispatch('keydown', { key: 'ArrowUp', preventDefault() {} });
+  const position = () => [sheet.offsetWidth, Math.round(stage.scrollLeft), Math.round(stage.scrollTop)];
+  assert.deepEqual(position(), [1200, 280, 460]);
+
+  // The browser can clamp both offsets before delivering a resize.
+  Object.assign(stage, { clientWidth: 600, clientHeight: 300, scrollLeft: 0, scrollTop: 0 });
+  reflow();
+  assert.deepEqual(position(), [900, 60, 345]);
+  print.matches = true;
+  Object.assign(stage, { clientWidth: 800, clientHeight: 1000 });
+  reflow();
+  assert.deepEqual(position(), [900, 60, 345]);
+  print.matches = false;
+  stage.clientHeight = 0;
+  reflow();
+  assert.deepEqual(position(), [900, 60, 345]);
+  Object.assign(stage, { clientWidth: 400, clientHeight: 400 });
+  reflow();
+  assert.deepEqual(position(), [1200, 280, 460]);
+});
+
+test('a moving pinch keeps the same diagram point under the two fingers', () => {
+  const { context, stage, point } = figureGestureHarness();
   point('pointerdown', 1, 120, 200);
   point('pointerdown', 2, 280, 200);
   point('pointermove', 2, 360, 200);

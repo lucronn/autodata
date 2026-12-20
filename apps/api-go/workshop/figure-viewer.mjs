@@ -66,6 +66,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
   let scale = 1, maxScale = 8, ratio = 1;
   let restore, ready = false;
   const pointers = new Map();
+  let center = { x: 0.5, y: 0.5 };
   function setDisabled(control, disabled) {
     // Disabling the focused button would send subsequent keys outside the dialog.
     if (disabled && control === document.activeElement) dismiss.focus({ preventScroll: true });
@@ -79,15 +80,28 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     };
   }
 
-  function resize(value, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2, point) {
-    if (!ready || !stage.clientWidth || !stage.clientHeight) return;
-    const { x, y } = point || sheetPoint(anchorX, anchorY);
-    scale = Math.max(1, Math.min(maxScale, value));
+  function rememberCenter() {
+    center = sheetPoint(stage.clientWidth / 2, stage.clientHeight / 2);
+  }
+
+  function pan(x, y) {
+    stage.scrollBy(x, y);
+    rememberCenter();
+  }
+
+  function positionSheet({ x, y }, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2) {
     const width = Math.min(stage.clientWidth, stage.clientHeight * ratio) * scale;
     sheet.style.width = width + "px";
     sheet.style.height = width / ratio + "px";
     stage.scrollLeft = sheet.offsetLeft + x * sheet.offsetWidth - anchorX;
     stage.scrollTop = sheet.offsetTop + y * sheet.offsetHeight - anchorY;
+  }
+
+  function resize(value, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2, point) {
+    if (!ready || !stage.clientWidth || !stage.clientHeight) return;
+    scale = Math.max(1, Math.min(maxScale, value));
+    positionSheet(point || sheetPoint(anchorX, anchorY), anchorX, anchorY);
+    rememberCenter();
     stage.classList.toggle("magnified", scale > 1);
     setDisabled(out, scale <= 1);
     setDisabled(plus, scale >= maxScale);
@@ -202,7 +216,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
       const dx = Math.round(event.clientX - point.x), dy = Math.round(event.clientY - point.y);
       point.x += dx;
       point.y += dy;
-      stage.scrollBy(-dx, -dy);
+      pan(-dx, -dy);
     }
   });
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"])
@@ -230,7 +244,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     };
     if (scale > 1 && event.key.startsWith("Arrow")) {
       const [x, y] = { ArrowLeft: [-80, 0], ArrowRight: [80, 0], ArrowUp: [0, -80], ArrowDown: [0, 80] }[event.key];
-      stage.scrollBy(x, y);
+      pan(x, y);
     } else if (Object.hasOwn(keys, event.key)) keys[event.key].click();
     else return;
     event.preventDefault();
@@ -256,7 +270,12 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     readerScroll = null;
   });
   listen(window, "pagehide", close);
-  const observer = new ResizeObserver(() => resize(scale));
+  const observer = new ResizeObserver(() => {
+    // A rotation can clamp the scroll offsets before this callback. Keep the
+    // point chosen by the reader, even when it only fits after rotating back.
+    if (ready && stage.clientWidth && stage.clientHeight && !window.matchMedia("print").matches)
+      positionSheet(center);
+  });
   document.body.append(dialog);
   dialog.showModal();
   observer.observe(stage);
