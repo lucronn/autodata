@@ -234,6 +234,7 @@ function clearProtected() {
   clearTimeout(searchTimer);
   searchItems = null;
   searchQuery = "";
+  composingSearch = false;
   searchPending = false;
   searchRefreshPending = false;
   searchComplete = false;
@@ -1134,7 +1135,8 @@ async function selectVehicle(g, articleID = "", {
   const authorizedLink = savedLink && !openDemo && session.state.authenticated &&
     session.state.mode === "firebase";
   const directArticle = authorizedLink && uuid(articleID);
-  const savedQuery = authorizedLink && !articleID ? trimArticleSearch($("search").value) : "";
+  const savedQuery = !articleID && (authorizedLink || openDemo && savedLink)
+    ? trimArticleSearch($("search").value) : "";
   const guest = !openDemo && !session.state.authenticated;
   // A navigation can load commerce from the prior release during rollout.
   const needsPublicLabel = guest && savedLink && typeof quoteConfigurationLabel === "function" && !vehicleIdentityLabel();
@@ -1464,7 +1466,9 @@ function searchHitsOnCurrentIndex(items) {
   return items.filter((item) => sameArticleDescriptor(item, descriptors.get(item.id)));
 }
 
+let composingSearch = false;
 function scheduleArticleSearch({ fromIndex = false, immediate = false, restoreFocus } = {}) {
+  if (composingSearch) return;
   const query = trimArticleSearch($("search").value);
   const refresh = fromIndex && query === searchQuery;
   if (refresh && searchPending && !indexCatalogEmpty) {
@@ -1498,6 +1502,8 @@ function scheduleArticleSearch({ fromIndex = false, immediate = false, restoreFo
       signal: generation.signal,
     }).then((result) => {
       if (!current()) return;
+      if (result.configuration && (result.configuration.id !== vehicleID || result.configuration.region !== region))
+        throw new Error("The search results do not match the selected vehicle.");
       const items = Array.isArray(result.items) ? result.items : [];
       // A newer index may retire or replace results from the older search.
       searchItems = searchRefreshPending ? searchHitsOnCurrentIndex(items) : items;
@@ -4496,14 +4502,13 @@ async function restoreRoute(initialYears = null, {
       const indexOptions = focusArticle ? { quoteMode: "if-needed", focusArticle, indexAnchor } : {};
       const exact = { configuration_id: params.get("configuration"), region: params.get("region") };
       const hasHierarchy = Boolean(params.get("year"));
-      const savedQuery = hasHierarchy && !openDemo && !articleID && validScope(exact) &&
-        params.get("q")?.trim();
-      if (savedQuery && sessionRequest) {
+      const savedQuery = hasHierarchy && !articleID && validScope(exact) && params.get("q")?.trim();
+      if (savedQuery && !openDemo && sessionRequest) {
         status("Checking your account…", { busy: true });
         await sessionRequest;
         if (!g.current()) return;
       }
-      const scopedSearch = savedQuery && session.state.authenticated && session.state.mode === "firebase";
+      const scopedSearch = savedQuery && (openDemo || session.state.authenticated && session.state.mode === "firebase");
       if (uuid(exact.configuration_id) &&
           (!hasHierarchy || scopedSearch || (uuid(articleID) && validScope(exact)))) {
         vehicle = { id: exact.configuration_id, region: exact.region };
@@ -4719,7 +4724,22 @@ $("purchase-action").addEventListener("click", (event) => {
 $("check-order").addEventListener("click", checkPaymentStatus);
 $("article-prev").addEventListener("click", () => moveArticlePage(-1));
 $("article-next").addEventListener("click", () => moveArticlePage(1));
-$("search").addEventListener("input", (event) => {
+$("search").addEventListener("input", onArticleSearchInput);
+$("search").addEventListener("compositionstart", () => {
+  composingSearch = true;
+  searchNavigation.clear();
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  searchPending = false;
+  searchRefreshPending = false;
+});
+$("search").addEventListener("compositionend", event => {
+  // Some browsers mark even the final input event as composing.
+  composingSearch = false;
+  onArticleSearchInput(event);
+});
+function onArticleSearchInput(event) {
+  if (composingSearch || event?.isComposing) return;
   const query = trimArticleSearch($("search").value);
   // Preserve the protected result when whitespace changes after dispatch.
   if (query && query === searchQuery && searchTimer === null && (searchPending || searchItems !== null)) return;
@@ -4733,11 +4753,11 @@ $("search").addEventListener("input", (event) => {
     indexComplete = false;
     indexFailed = false;
   }
-  const immediate = !event?.isComposing &&
+  const immediate = event?.type === "compositionend" ||
     ["insertFromPaste", "insertFromDrop", "insertReplacementText"].includes(event?.inputType);
   scheduleArticleSearch({ immediate });
   if (loadIndex) void loadIndexPage();
-});
+}
 $("search").addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.isComposing || searchTimer === null) return;
   event.preventDefault();
@@ -4899,13 +4919,18 @@ function showReturnedArticleIndex(indexLink = null, focusArticle = "", indexAnch
   clearReader();
   $("completion-status").textContent = "";
   const needsIndex = !articles.length && !indexComplete && !searchItems;
-  const refreshIndex = () => operation(
-    (g) => loadArticles(g, "", {
+  const refreshIndex = () => operation(async (g) => {
+    const query = trimArticleSearch($("search").value);
+    if (needsIndex && openDemo && query && await loadSavedSearch(g, query, focusArticle)) {
+      if (g.current() && !focusArticle) focusArticleIndex();
+      return;
+    }
+    await loadArticles(g, "", {
       focusOnShow: needsIndex && !focusArticle, focusArticle,
-      indexAnchor: !openDemo && !trimArticleSearch($("search").value) ? indexAnchor : "",
+      indexAnchor: !openDemo && !query ? indexAnchor : "",
       offset: indexPage?.offset ?? null,
-    }), refreshIndex,
-  );
+    });
+  }, refreshIndex);
   if (needsIndex) return refreshIndex();
   show("catalog");
   // A newly readable search result can move onto a different page while the reader has focus.
