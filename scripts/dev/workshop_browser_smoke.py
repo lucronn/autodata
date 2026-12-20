@@ -1545,7 +1545,14 @@ async def expect_html_table_figure(article):
         'nodes => nodes.map(node => node.tagName).join(",")'
     ) == 'P,FIGURE,P'
     await expect(cell.locator('figure figcaption')).to_have_text('Alignment witness marks')
-    await expect(cell.get_by_role('img', name='Alignment marks')).to_have_js_property('naturalWidth', 1)
+    image = cell.get_by_role('img', name='Alignment marks')
+    await expect(image).to_have_js_property('naturalWidth', 1)
+    await image.click()
+    viewer = article.page.locator('dialog.figure-viewer')
+    await expect(viewer.get_by_role('img', name='Alignment marks')).to_be_visible()
+    await viewer.get_by_role('button', name='Close illustration').click()
+    await expect(viewer).to_have_count(0)
+    await expect(image).to_be_focused()
 
 
 async def expect_html_list_figure(article):

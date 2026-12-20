@@ -396,6 +396,8 @@ function sourceTable(data, full) {
 
 const jobReasons = {
   MODEL_TRANSPORT_FAILED: "Workshop received no usable reply from the rewrite service.",
+  MODEL_PAYMENT_REQUIRED: "Inception requires payment or additional quota (HTTP 402).",
+  REWRITE_FIGURE_REFERENCE_MUTATION: "The draft changed a figure reference.",
   MODEL_CONFIGURATION_INVALID: "Check the rewrite service credentials and model settings.",
   REWRITE_UNCHANGED: "The draft repeated the source wording.",
   REWRITE_WORDING_BELOW_90: "Fewer than 90% of editable phrases changed.",
@@ -419,7 +421,7 @@ function jobStatus(job) {
   const status = archived || job.disposition === "retry_scheduled" ? job.disposition : job.status;
   const detail = job.detail || "";
   const reason = detail === "MERCURY_HTTP_ERROR HTTP 402"
-    ? "Inception requires payment or additional quota (HTTP 402)."
+    ? jobReasons.MODEL_PAYMENT_REQUIRED
     : [jobReasons[job.error] || human(job.error), detail.replace("MERCURY_HTTP_ERROR ", "")].filter(Boolean).join(" · ");
   return el("div", "job-status", tag(status), sub(archived ? [human(job.status), reason].filter(Boolean).join(" · ") : reason));
 }
@@ -434,7 +436,7 @@ function rewriteAlert(data) {
       el("p", "", number(data.payment_required) + " of " + number(data.model_failures) +
         " unresolved model requests returned HTTP 402. Check the account’s billing status and remaining quota.")),
     el("div", "stack",
-      link("View affected jobs", "jobs", { status: "attention", q: "MODEL_TRANSPORT_FAILED" }), billing),
+      link("View billing failures", "jobs", { status: "attention", q: "HTTP 402" }), billing),
   );
 }
 

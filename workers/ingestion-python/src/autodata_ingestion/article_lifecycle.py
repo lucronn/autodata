@@ -18,7 +18,7 @@ from .article_lifecycle_types import (
     HTML_TABLE_CELL_HEADER_LAYOUT,
     HTML_TABLE_LIST_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT, PDF_CLIPPED_FIGURE_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT, PDF_FAST_PNG_ENCODING,
-    PDF_LEGACY_FIGURE_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT, SourceArticleContext,
+    PDF_LEGACY_FIGURE_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT, SourceArticleContext,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
 )
 from .positioned_figure import FIGURE_LABEL_LAYOUT
@@ -125,6 +125,7 @@ def _capture_context(repo,lease):
         legacy_positioned_label_body = previous_body
         previous_pdf_roots = {previous_body} if previous_body is not None else set()
         legacy_blank_pdf_roots = set()
+        reading_layout_roots = set()
         compact_layout_roots = set()
         clipped_layout_roots = set()
         margin_layout_roots = set()
@@ -179,6 +180,8 @@ def _capture_context(repo,lease):
                 if resource.get("pdf_blank_page_layout") != PDF_BLANK_PAGE_LAYOUT:
                     legacy_blank_pdf_roots.add(digest)
             if is_pdf or (resource.get("role") == "body" and digest == previous_body):
+                if resource.get("pdf_reading_layout") == PDF_READING_LAYOUT:
+                    reading_layout_roots.add(digest)
                 if resource.get("pdf_compact_figure_layout") == PDF_COMPACT_FIGURE_LAYOUT:
                     compact_layout_roots.add(digest)
                 if resource.get("pdf_clipped_figure_layout") == PDF_CLIPPED_FIGURE_LAYOUT:
@@ -199,6 +202,7 @@ def _capture_context(repo,lease):
                 frozenset(previous_pdf_roots - margin_layout_roots) if previous_has_repeats else frozenset()
             ),
             published_legacy_pdf_layout_roots=frozenset(legacy_layout_roots) if previous_has_repeats else frozenset(),
+            legacy_published_pdf_reading_roots=frozenset(previous_pdf_roots - reading_layout_roots),
             legacy_published_pdf_compact_roots=frozenset(previous_pdf_roots - compact_layout_roots),
             legacy_published_pdf_clipped_roots=frozenset(previous_pdf_roots - clipped_layout_roots),
             legacy_published_pdf_blank_roots=frozenset(legacy_blank_pdf_roots),
@@ -379,6 +383,11 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
             retryable=status not in (400,401,403,404)
             if lease.source_revision_id is None:
                 fail_source_job(repo,lease,code="SOURCE_TRANSPORT_FAILED",retryable=retryable)
+            elif failure is not None and failure.code == "MERCURY_HTTP_ERROR" and status == 402:
+                # A billing refusal is definitive. Preserve the dispatched attempt and
+                # provider diagnostics without spending the job's retry budget.
+                store.record_rewrite_failure(repo, lease, code="MODEL_PAYMENT_REQUIRED", failure=failure)
+                fail_source_job(repo, lease, code="MODEL_PAYMENT_REQUIRED", retryable=False)
             else:
                 store.record_rewrite_failure(repo, lease, code="MODEL_DELIVERY_AMBIGUOUS",
                                              ambiguous=True, failure=failure)

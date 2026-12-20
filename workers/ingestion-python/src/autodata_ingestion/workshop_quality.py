@@ -102,6 +102,9 @@ def assess_workshop_revision(source, candidate, revision_id):
 
 def require_workshop_revision(source, candidate, revision_id):
     report = assess_workshop_revision(source, candidate, revision_id)
+    # Apply the current reference policy to new publications, including
+    # recovered drafts. Historical score backfills stay read-only assessments.
+    auto.require_preserved_figure_references(source, candidate["blocks"][-report["blocks"]:])
     # A diagram or protected reference cannot establish wording originality.
     if not report["phrases"]:
         raise QualityHold(WORDING_UNSCORABLE, report)

@@ -6,10 +6,12 @@ from uuid import uuid4
 
 import pytest
 
+from autodata_ingestion import procedure_rewrite as rewrite
 from autodata_ingestion import procedure_rewrite_auto as auto
 from autodata_ingestion import workshop_quality as quality
 from autodata_ingestion.article_lifecycle_types import SOURCE_BOUND_REWRITE_PROFILE
-from test_procedure_rewrite_full import document
+from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
+from test_procedure_rewrite_full import Draft, document, response
 
 
 def pair(shared=1, unformatted=1, total=10):
@@ -88,9 +90,75 @@ def test_new_prose_guidance_preserves_saved_prompt_identity(profile):
     source = document("Inspect the housing.")
     base = auto._base_auto_prompt(source, context={}, profile_version=profile, include_unique_tokens=True)
     previous = auto._with_workshop_style(base)
-    current = auto.build_auto_prompt(source, context={}, profile_version=profile, include_unique_tokens=True)
-    assert "90%" in current and current != previous
-    for text in (base, previous, current):
+    previous_originality = auto._with_workshop_style(base, originality=True)
+    current = rewrite.build_rewrite_prompt(source, context={}, profile_version=profile)
+    assert "90%" in current and len(current.encode()) < len(previous_originality.encode()) // 2
+    assert json.loads(current)["slots"] == json.loads(base)["slots"]
+    for text in (base, previous, previous_originality, current):
         assert auto._auto_prompt_version(
             source, context={}, prompt_hash=sha256(text.encode()).hexdigest(), profile_version=profile,
         ) == json.loads(base)["prompt_version"]
+
+
+@pytest.mark.parametrize("profile", [auto.PROFILE, SOURCE_BOUND_REWRITE_PROFILE])
+def test_workshop_examples_and_references_survive_a_complete_rewrite(profile):
+    title = "Seal Replacement"
+    source = document(
+        "Inspect the seal for cracks.", "Remove the cover from the pump.",
+        "Remove the 2 clips holding the cable.", "Inspect the seal shown in figure 2.",
+        "Before fitting the cover, consult Seal Replacement.", "Tighten the bolts to 25 Nm.",
+        "Figure 2. Position of the cable clip.",
+    )
+    source[INLINE_LINKS_FIELD] = [{
+        "block_id": "p4", "item_index": -1, "label": title, "label_sha256": sha256(title.encode()).hexdigest(),
+        "authored_id_sha256": "a" * 64, "target_ref_sha256": "b" * 64,
+    }]
+    image = {
+        "block_id": "img", "source_order": 8, "type": "image", "alt": "Figure from page 4", "status": "available",
+        "storage_key": "fixture", "content_sha256": "c" * 64, "evidence_ids": ["fixture-evidence"],
+    }
+    source["blocks"].append(image)
+    before = deepcopy(source)
+    payload = response(
+        "Check for cracks in the seal.", "Take the cover off the pump.",
+        "Take off the 2 clips that hold the cable.", "Check the seal in Fig. 2.",
+        "Refer to Seal Replacement before installing the cover.", "Tighten the bolts to 25 Nm.",
+        "Figure 2. Cable clip location.", introduction="Pump cover removal includes a check for seal damage.",
+    )
+    payload["replacements"][5].update(action="retain", reason="Keep the torque specification.")
+    client = Draft(payload)
+    result = rewrite.rewrite_ordered_document(source, client=client, context={}, profile_version=profile)
+    assert result.error_code is None and client.calls == 1 and source == before
+    assert client.prompt["technical_tokens_by_path"] == {
+        "/blocks/2/text": ["2 clips"], "/blocks/3/text": ["2"], "/blocks/6/text": ["2"],
+    }
+    assert client.prompt["figure_references_by_path"] == {
+        "/blocks/3/text": ["figure 2"], "/blocks/6/text": ["Figure 2"],
+    }
+    assert client.prompt["authored_link_labels_by_path"] == {"/blocks/4/text": [title]}
+    assert INLINE_LINKS_FIELD not in client.prompt["document"] and "b" * 64 not in json.dumps(client.prompt)
+    assert result.document[INLINE_LINKS_FIELD] == source[INLINE_LINKS_FIELD]
+    assert result.document["blocks"][-1] == {**image, "source_order": 9}
+    report = quality.require_workshop_revision(source, result.document, uuid4())
+    assert report["new_phrases"] == report["phrases"] == 20
+    assert report["formatted"] == report["blocks"] == 8
+
+    payload["replacements"][4]["text"] = "Read the seal renewal procedure before installing the cover."
+    result = rewrite.rewrite_ordered_document(source, client=Draft(payload), context={}, profile_version=profile)
+    assert result.error_code == "REWRITE_INLINE_ARTICLE_LINK_MUTATION" and result.document == source
+
+
+@pytest.mark.parametrize("original,draft", [
+    ("Inspect the seal shown in figure 2.", "Check the seal in step 2."),
+    ("Check the seal in Fig. AB12ABC123456789.", "Inspect the seal in step AB12ABC123456789."),
+    ("Figure 1. Position of the cable clip.", "The cable clip is shown in Figure 1."),
+    ("Inspect the seal shown in step 2.", "Check the seal in Fig. 2."),
+])
+def test_draft_and_publication_reject_changed_figure_targets_even_with_the_same_number(original, draft):
+    source = document(original)
+    payload = response(draft)
+    result = rewrite.rewrite_ordered_document(source, client=Draft(payload), context={}, profile_version=auto.PROFILE)
+    assert result.error_code == "REWRITE_FIGURE_REFERENCE_MUTATION" and result.document == source
+    assert result.raw_response == payload
+    with pytest.raises(ValueError, match="REWRITE_FIGURE_REFERENCE_MUTATION"):
+        quality.require_workshop_revision(source, document(draft), uuid4())

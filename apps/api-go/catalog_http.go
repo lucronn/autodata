@@ -560,25 +560,24 @@ func (s *Server) catalogIndexRows(ctx context.Context, principal Principal, vehi
 		items = filterCatalogArticleTitle(items, title)
 	}
 	if scope, ok := ctx.Value(paidCatalogContextKey{}).(paidCatalogContext); ok && scope.openDemo && (query != "" || title != "") {
-		available := make([]CatalogArticle, 0, len(items))
-		for _, item := range items {
-			if item.Availability == "available" {
-				available = append(available, item)
-			}
-		}
-		items = available
+		items = slices.DeleteFunc(items, func(item CatalogArticle) bool { return item.Availability != "available" })
 	}
 	if paid || title != "" {
-		descriptors := make([]CatalogArticle, 0, len(items))
-		for _, item := range items {
-			if paid && (item.CanonicalArticleID == nil || item.ID != *item.CanonicalArticleID) {
-				continue
-			}
+		// The store returns a request-owned slice. Compact it in place before
+		// category filtering and paging instead of copying the entire index.
+		if items == nil {
+			items = []CatalogArticle{}
+		}
+		if paid {
+			items = slices.DeleteFunc(items, func(item CatalogArticle) bool {
+				return item.CanonicalArticleID == nil || item.ID != *item.CanonicalArticleID
+			})
+		}
+		for i := range items {
+			item := &items[i]
 			item.Document, item.Body, item.Steps, item.Images = nil, "", nil, []CatalogImage{}
 			item.SourceReview, item.OriginalSourceReview = nil, nil
-			descriptors = append(descriptors, item)
 		}
-		items = descriptors
 	} else {
 		for index := range items {
 			rewriteCatalogImageURLs(&items[index], s.catalogImageKey)

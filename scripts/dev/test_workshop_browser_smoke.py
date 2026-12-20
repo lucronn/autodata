@@ -1473,6 +1473,9 @@ class API21FakeLocator:
         return "P,P,P,FIGURE,P,FIGURE,P,P"
 
     def get_by_role(self, role, *, name, exact=False):
+        if self.selector == 'dialog.figure-viewer':
+            assert (role, name) in (('img', 'Alignment marks'), ('button', 'Close illustration'))
+            return self.locator(role)
         if role == 'img':
             assert name == 'Alignment marks'
             assert self.selector.endswith('td:has(img[alt="Alignment marks"])')

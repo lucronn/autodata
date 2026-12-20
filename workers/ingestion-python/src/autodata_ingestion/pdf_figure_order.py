@@ -255,7 +255,7 @@ _STRUCTURED_LINE = re.compile(
 )
 
 
-def native_pdf_paragraph_continuations(layout, segments):
+def native_pdf_paragraph_continuations(layout, segments, *, join_instructions=False):
     """Find physical line wraps whose text and order match the projection."""
     if layout is None or len(segments) < 2:
         return []
@@ -264,7 +264,8 @@ def native_pdf_paragraph_continuations(layout, segments):
     for index, (previous, next_block) in enumerate(zip(segments, segments[1:]), start=1):
         if previous.get("kind") == next_block.get("kind") == "text":
             before, after = previous["text"], next_block["text"]
-            if not (_STRUCTURED_LINE.match(before) or _STRUCTURED_LINE.match(after)):
+            step = join_instructions and re.match(r"^\d+[.)]\s", before)
+            if (step or not _STRUCTURED_LINE.match(before)) and not _STRUCTURED_LINE.match(after):
                 pairs.setdefault((before, after), []).append(index)
 
     continuations = set()
@@ -295,13 +296,165 @@ def native_pdf_paragraph_continuations(layout, segments):
                 x, y, right, bottom = boxes[index]
                 next_x, next_y, _, next_bottom = boxes[index + 1]
                 line_height, next_height = bottom - y, next_bottom - next_y
-                if (abs(x - next_x) <= 0.5 and right - x >= width * 0.92
-                        and abs(line_height - next_height) <= 0.1 * line_height
-                        and 0 <= next_y - bottom <= 0.3 * line_height):
+                wrap = abs(x - next_x) <= 0.5 and next_y >= bottom
+                if (join_instructions and -0.5 <= next_x - x <= 2 * line_height
+                        and next_y >= bottom - 0.1 * line_height and not before.endswith((".", "!", "?", ":"))
+                        and not _PRINTED_CAPTION.fullmatch(before)):
+                    wrap = True
+                if (wrap and right - x >= width * 0.92 and abs(line_height - next_height) <= 0.1 * line_height
+                        and next_y - bottom <= 0.3 * line_height):
                     continuations.add(position)
     except (KeyError, ValueError):
         return []
     return sorted(continuations)
+
+
+def _drawn_figures(page, layout, keys):
+    """Measure direct, upright images in the same top-down space as Poppler."""
+    media = _rectangle(page.mediabox)
+    width, height = media[2:]
+    if (page.rotation or page.user_unit != 1 or media[:2] != (0, 0)
+            or _rectangle(page.cropbox) != media or len(keys) > 32
+            or (float(layout.attrib["width"]), float(layout.attrib["height"])) != (width, height)):
+        return {}
+    for key in keys:
+        image = page["/Resources"]["/XObject"][key]
+        if image.get("/Subtype") != "/Image" or any(key in image for key in ("/Mask", "/SMask", "/ImageMask", "/OC")):
+            return {}
+
+    figures = {}
+    clips = [media]
+    path = []
+
+    def visit(op, args, matrix, _text_matrix):
+        if op in {b"gs", b"BDC", b"INLINE IMAGE"} or (op == b"Tr" and int(args[0]) not in (0, 1, 2)):
+            raise ValueError("unsupported PDF visibility")
+        if op == b"q":
+            clips.append(clips[-1])
+        elif op == b"Q":
+            clips.pop()
+        elif op in _PATH_BUILDERS:
+            # A generated PDF often clips every drawing to its own rectangle.
+            # Other clip shapes must never authorize a cropped picture.
+            if len(path) >= 5 or op == b"h":
+                return
+            a, b, c, d, x, y = map(float, matrix)
+            if b or c or op not in {b"re", b"m", b"l"}:
+                path.append(None)
+                return
+            left, bottom = x + a * float(args[0]), y + d * float(args[1])
+            path.append((left, bottom))
+            if op == b"re":
+                right, top = left + a * float(args[2]), bottom + d * float(args[3])
+                path.extend([(right, bottom), (right, top), (left, top)])
+        elif op in {b"W", b"W*"}:
+            if (len(path) != 4 or None in path or len(set(path)) != 4 or clips[-1] is None
+                    or any(x != u and y != v for (x, y), (u, v) in zip(path, path[1:] + path[:1]))):
+                clips[-1] = None
+            else:
+                xs, ys = zip(*path)
+                left, bottom, right, top = clips[-1]
+                clips[-1] = (max(left, min(xs)), max(bottom, min(ys)), min(right, max(xs)), min(top, max(ys)))
+        elif op == b"n" or op in _PATH_PAINTS:
+            path.clear()
+        elif op == b"Do":
+            key, = args
+            if key in figures or key not in keys or not _upright_matrix(matrix):
+                raise ValueError("ambiguous image placement")
+            w, _, _, h, left, bottom = matrix
+            box = _rectangle((left, bottom, left + w, bottom + h))
+            if (min(w, h) < 64 or clips[-1] is None or not _contains_figure(clips[-1], box, rounding=0.001)
+                    or not _links_clear_of_figure(page, box)):
+                raise ValueError("cropped or obscured figure")
+            figures[key] = (left, height - bottom - h, left + w, height - bottom)
+
+    page.extract_text(visitor_operand_before=visit)
+    return figures if len(clips) == 1 and figures.keys() == set(keys) else {}
+
+
+def _render_labelled_crop(payload, page_number, box):
+    # Include arrows, circles and text painted over an embedded picture.
+    # Crop in the renderer so a large page never creates an unbounded raster.
+    left, top, right, bottom = box
+    scale = 3
+    x, y = math.floor(left * scale), math.floor(top * scale)
+    w, h = math.ceil(right * scale) - x, math.ceil(bottom * scale) - y
+    if w * h > 4_000_000:
+        return None
+    return subprocess.run(
+        ["pdftoppm", "-f", str(page_number), "-l", str(page_number), "-singlefile", "-png",
+         "-r", str(scale * 72), "-x", str(x), "-y", str(y), "-W", str(w), "-H", str(h), "-"],
+        input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3, check=True,
+    ).stdout
+
+
+_PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+\d{1,5}[a-z]?(?:[.:](?:\s+.{1,150})?)?", re.I)
+
+
+def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_number):
+    """Map measured diagrams to paragraph gaps, including same-row pairs."""
+    if layout is None or not keys or len(keys) > 32 or len(segments) != len(text.splitlines()):
+        return {}
+    try:
+        figures = _drawn_figures(page, layout, keys)
+        if not figures:
+            return {}
+        lines = [(_layout_line_text(line), _rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax")))
+                 for line in layout.findall(".//{*}line")]
+        if not lines or any(a[1][1] >= b[1][1] for a, b in zip(lines, lines[1:])):
+            return {}
+        # A page may paint numbered callouts after all its prose. Only let
+        # these disappear from the text when they are inside one proven crop.
+        overlays = []
+        if len(figures) == 1:
+            box, = figures.values()
+            overlays = [(s, bounds) for s, bounds in lines if _contains_figure(box, bounds)]
+            if overlays and (len(overlays) > 32 or any(not re.fullmatch(r"[0-9A-Z]{1,3}", s) for s, _ in overlays)):
+                return {}
+            lines = [line for line in lines if line not in overlays]
+        if not lines or text.splitlines() != [s for s, _ in lines + overlays]:
+            return {}
+
+        slots = {}
+        captions = set()
+        # PDF transforms can put two pictures in one row fractions of a point apart.
+        ordered = sorted(figures.items(), key=lambda item: (round(item[1][1], 2), item[1][0]))
+        previous = None
+        for key, box in ordered:
+            left, top, right, bottom = box
+            if previous and top < previous[3]:
+                if abs(top - previous[1]) > 2 or left < previous[2]:
+                    return {}
+            previous = box
+            gap = sum(bounds[3] <= top for _, bounds in lines)
+            if any(bounds[1] < bottom for _, bounds in lines[gap:]):
+                return {}
+            if gap in (0, len(lines)) and (
+                right - left < float(layout.attrib["width"]) / 4 or bottom - top < float(layout.attrib["height"]) / 8
+            ):
+                # Keep small recurring header/footer artwork on the legacy path.
+                return {}
+            caption = None
+            for index in (gap - 1, gap):
+                if not 0 <= index < len(lines):
+                    continue
+                line, (x0, y0, x1, y1) = lines[index]
+                distance = top - y1 if index < gap else y0 - bottom
+                if (0 <= distance <= 2 * (y1 - y0) and left <= (x0 + x1) / 2 <= right
+                        and _PRINTED_CAPTION.fullmatch(line) and line == segments[index].get("text")):
+                    if caption is not None or index in captions:
+                        return {}
+                    caption = index
+                    captions.add(index)
+            crop = _render_labelled_crop(payload, page_number, box) if overlays else None
+            if overlays and not crop:
+                return {}
+            slots[key] = (gap, caption, len(overlays), crop)
+        return slots
+    except Exception:
+        # Geometry is optional. Preserve the unmodified figure and text if
+        # either reader cannot prove the same placement.
+        return {}
 
 
 def clipped_figure_text_gap(page, text, segments, image_key, *, step_parser=None):

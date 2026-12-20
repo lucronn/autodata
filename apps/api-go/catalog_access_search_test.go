@@ -40,6 +40,17 @@ func TestPaidSearchMatchesTheAuthoredServiceSchedule(t *testing.T) {
 	}
 }
 
+func TestPaidSearchCombinesScheduleWithArticleText(t *testing.T) {
+	row := paidSearchProjectionRow{
+		schedule: "Severe Service",
+		document: []byte(`{"blocks":[{"type":"paragraph","text":"Inspect the drive belt."}]}`),
+	}
+	article, matched, err := scanPaidArticleSearchRow(row, paidTestConfiguration, []string{"severe", "belt"})
+	if err != nil || !matched || article.Document != nil || article.Body != "" {
+		t.Fatalf("combined schedule search matched=%v err=%v", matched, err)
+	}
+}
+
 func TestPaidSearchCurrentOriginalMatchesWithoutReturningItsContent(t *testing.T) {
 	row := paidSearchProjectionRow{
 		document: []byte(`{"schema_version":1,"blocks":[{"type":"paragraph","text":"Take off the cover"}]}`),

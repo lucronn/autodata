@@ -43,6 +43,7 @@ from .article_lifecycle_types import (
     PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FAST_PNG_ENCODING,
     PDF_LEGACY_FIGURE_LAYOUT,
+    PDF_READING_LAYOUT,
     PDF_REPEAT_MARGIN_LAYOUT,
     PDF_SINGLE_LINE_FIGURE_LAYOUT,
     PDF_WORDLESS_FIGURE_LAYOUT,
@@ -500,6 +501,7 @@ WORKSHOP_CAPTURE_OPTIONS = {
     "keep_html_headings": True,
     "keep_bound_pdf_iframes": True,
     "keep_pdf_figure_order": True,
+    "keep_pdf_reading_order": True,
     "keep_multiple_pdf_figures": True,
     "keep_html_table_image_order": True,
     "keep_repeated_pdf_figures": True,
@@ -544,7 +546,7 @@ def capture_source_article(
     keep_embedded_pdf=False, keep_html_headings=False, keep_bound_pdf_iframes=False,
     keep_pdf_figure_order=False, keep_multiple_pdf_figures=False, keep_html_table_image_order=False,
     keep_repeated_pdf_figures=False, keep_pdf_figures_with_margins=False, keep_clipped_pdf_figures=False,
-    keep_compact_pdf_figures=False,
+    keep_compact_pdf_figures=False, keep_pdf_reading_order=False,
     keep_html_figure_captions=False, keep_html_table_captions=False, keep_html_flow_figure_captions=False,
     keep_html_table_spans=False,
     keep_html_media_table_headers=False,
@@ -654,6 +656,9 @@ def capture_source_article(
 
     legacy_pdf_roots = context.legacy_published_pdf_roots | context.published_legacy_pdf_layout_roots
 
+    def retain_pdf_reading_order(digest):
+        return keep_pdf_reading_order and digest not in context.legacy_published_pdf_reading_roots
+
     def retain_repeats(digest):
         return keep_repeated_pdf_figures and digest not in legacy_pdf_roots
 
@@ -759,6 +764,7 @@ def capture_source_article(
                         keep_single_line_compact_figures=keep_single_line_pdf_figures,
                         keep_wordless_pdf_figures=keep_wordless_linked_pdf_figures,
                         keep_typed_pdf_layout=ref == typed_pdf_body_ref,
+                        keep_pdf_reading_order=retain_pdf_reading_order(payload.content_sha256),
                         step_parser=linked_step_parser,
                         on_native_text=native_text if native_ready is not None else None,
                         fast_png=fast_png,
@@ -889,6 +895,7 @@ def capture_source_article(
             keep_pdf_figures_with_margins=retain_repeats_with_margins(body.body["sha256"]),
             keep_clipped_pdf_figures=retain_clipped_figures(body.body["sha256"]),
             keep_compact_pdf_figures=retain_compact_figures(body.body["sha256"]),
+            keep_pdf_reading_order=retain_pdf_reading_order(body_digest),
             keep_html_table_captions=(
                 keep_html_table_captions and body.body["sha256"] != context.legacy_published_html_table_caption_body
             ),
@@ -1122,6 +1129,9 @@ def capture_source_article(
     bankone_list_boundaries = article.get("bankone_list_boundaries") is True
     positioned_html_table_images = article.get("positioned_html_table_images") is True
     positioned_pdf_figures = article.get("positioned_pdf_figures") is True
+    pdf_reading_layout = any(article.get(flag) is True for flag in (
+        "pdf_reading_layout", "positioned_single_line_pdf_figures", "retained_wordless_pdf_figures", "skipped_blank_pages",
+    ))
     retained_pdf_repeats = article.get("retained_repeated_pdf_figures") is True
     pdf_asset_order = article.get("pdf_legacy_asset_order", [])
     structured_table_cell_order = structured_table_column_order = structured_table_nested_media = False
@@ -1165,6 +1175,8 @@ def capture_source_article(
     ]
     if "article_link_bindings" in resources[0]:
         manifest[0]["article_link_bindings"] = deepcopy(resources[0]["article_link_bindings"])
+    if pdf_reading_layout:
+        resources[0]["pdf_reading_layout"] = manifest[0]["pdf_reading_layout"] = PDF_READING_LAYOUT
     if article.get("retained_pdf_figures_with_margins") is True:
         resources[0]["pdf_figure_layout"] = manifest[0]["pdf_figure_layout"] = PDF_REPEAT_MARGIN_LAYOUT
     if article.get("retained_clipped_pdf_figures") is True:
@@ -1302,6 +1314,9 @@ def capture_source_article(
                 positioned_pdf_figures |= adapted.get("positioned_pdf_figures") is True
                 retained_pdf_repeats |= adapted.get("retained_repeated_pdf_figures") is True
                 linked_decimal_preserved |= adapted.get("preserved_leading_decimals") is True
+                if adapted.get("pdf_reading_layout") is True:
+                    pdf_reading_layout = True
+                    resource["pdf_reading_layout"] = PDF_READING_LAYOUT
                 if adapted.get("positioned_pdf_tables") is True:
                     resource["pdf_table_layout"] = PDF_TABLE_LAYOUT
                 if adapted.get("retained_pdf_document_dates") is True:
@@ -1333,7 +1348,7 @@ def capture_source_article(
                     "pdf_figure_layout", "pdf_clipped_figure_layout", "pdf_compact_figure_layout",
                     "pdf_blank_page_layout", "pdf_single_line_figure_layout",
                     "pdf_wordless_figure_layout", "pdf_figure_encoding", "pdf_table_layout",
-                    "pdf_document_date_layout", "pdf_document_header_layout",
+                    "pdf_document_date_layout", "pdf_document_header_layout", "pdf_reading_layout",
                 ) if key in resource}
             )
             if role == "asset":
@@ -1636,7 +1651,7 @@ def capture_source_article(
             )
     body_text, steps, images = project_document(
         doc, include_cell_figure_captions=html_figure_captions, include_table_captions=html_table_captions,
-        include_flow_figure_captions=html_flow_figure_captions, preserve_table_list_scope=html_table_lists,
+        include_flow_figure_captions=html_flow_figure_captions or pdf_reading_layout, preserve_table_list_scope=html_table_lists,
     )
     projection_partial = bool(failures or any(image.get("status") == "unavailable" for image in images))
     if recover_legacy_bankone_svg:

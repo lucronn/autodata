@@ -178,11 +178,15 @@ def test_workshop_style_never_displaces_required_tokens_at_the_prompt_limit():
 
     source = document("Remove the 2 clips holding the cable.")
     context = {"vehicle": ""}
-    base = auto._encode_automatic_prompt(source, context=context, include_unique_tokens=True)
+    base = rewrite.build_rewrite_prompt(source, context=context, profile_version=PROFILE)
     context["vehicle"] = "x" * (200 * 1024 - len(base.encode()))
     prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=PROFILE)
     assert len(prompt.encode()) == 200 * 1024
     assert json.loads(prompt)["technical_tokens_by_path"] == {"/blocks/0/text": ["2 clips"]}
+    assert "90%" in prompt
+    assert auto._auto_prompt_version(
+        source, context=context, prompt_hash=sha256(prompt.encode()).hexdigest(), profile_version=PROFILE,
+    ) == json.loads(base)["prompt_version"]
 
 
 @pytest.mark.parametrize("profile", [PROFILE, SOURCE_BOUND_REWRITE_PROFILE])

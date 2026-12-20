@@ -1001,6 +1001,162 @@ select:enabled:hover, .search-label input:hover {
     }
   }
 }
+.figure-viewer {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: white;
+  background: var(--ink);
+  overflow: hidden;
+}
+html:has(.figure-viewer[open]) {
+  overflow: hidden;
+}
+.viewer-surface {
+  background: var(--ink);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  width: 100%;
+  height: 100%;
+}
+.viewer-heading, .viewer-toolbar, .viewer-zoom {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.viewer-heading {
+  padding: max(6px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 6px max(16px, env(safe-area-inset-left));
+}
+.viewer-heading h2 {
+  font-size: 16px;
+  letter-spacing: 0;
+  line-height: 1.3;
+  flex: 1;
+  min-width: 0;
+  margin-right: 8px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.figure-viewer button {
+  font-size: 26px;
+  line-height: 1;
+  font-weight: 500;
+  min-width: 44px;
+  border-radius: 8px;
+  color: inherit;
+}
+.viewer-heading button:first-of-type, .viewer-zoom button:nth-child(2) {
+  min-width: 52px;
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.figure-viewer button:disabled {
+  opacity: 0.35;
+}
+.figure-viewer button:enabled:is(:hover, :focus-visible) {
+  background: #ffffff25;
+}
+.figure-viewer button:focus-visible {
+  outline-color: white;
+  outline-offset: -2px;
+}
+.viewer-toolbar {
+  justify-content: center;
+  gap: clamp(4px, 1vw, 12px);
+  padding: 6px 8px max(6px, env(safe-area-inset-bottom));
+}
+.viewer-counter {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.viewer-zoom {
+  gap: 0;
+  background: #ffffff14;
+  border-radius: 8px;
+}
+.viewer-toolbar > button:not([hidden]) ~ .viewer-zoom {
+  margin-inline-start: clamp(2px, 3vw, 32px);
+}
+.viewer-stage {
+  display: flex;
+  position: relative;
+  overflow: hidden;
+  background: white;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+.viewer-sheet {
+  flex: none;
+  margin: auto;
+  cursor: zoom-in;
+  background: white;
+}
+.viewer-stage.magnified {
+  cursor: grab;
+}
+.magnified .viewer-sheet {
+  cursor: inherit;
+}
+.viewer-stage.magnified:active {
+  cursor: grabbing;
+}
+.viewer-message {
+  color: var(--quiet);
+  margin: auto;
+}
+.viewer-sheet img, .viewer-sheet .positioned-figure {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  -webkit-touch-callout: none;
+}
+.viewer-sheet .positioned-figure {
+  position: relative;
+  container-type: inline-size;
+}
+.viewer-print {
+  display: none;
+}
+@media screen {
+  .article-content .figure-viewport:has(img), .figure-preview-body:enabled {
+    cursor: zoom-in;
+  }
+  .article-content .figure-viewport img:focus-visible, .figure-preview-body:focus-visible {
+    outline-offset: -3px;
+  }
+  .article-content .figure-viewport:has(img):hover {
+    box-shadow: inset 0 0 0 2px var(--blue);
+  }
+  .article-content .figure-viewport img:hover {
+    outline: 2px solid var(--blue);
+    outline-offset: -2px;
+  }
+}
+@media (max-width: 359px) {
+  .viewer-toolbar {
+    gap: 0;
+    padding-inline: 0;
+  }
+  .viewer-counter {
+    font-size: 12px;
+  }
+  .viewer-toolbar > button:not([hidden]) ~ .viewer-zoom {
+    margin-inline-start: 4px;
+  }
+}
 .figure-reference {
   font-weight: 650;
   white-space: nowrap;
@@ -1043,6 +1199,9 @@ select:enabled:hover, .search-label input:hover {
   overflow: hidden;
 }
 .figure-preview-body {
+  display: block;
+  width: 100%;
+  font-weight: 400;
   padding: 8px;
   text-align: center;
   color: var(--quiet);
@@ -1119,11 +1278,11 @@ dialog.figure-preview .figure-preview-header {
   max-height: none;
   object-fit: fill;
 }
-:is(.article-content, .figure-preview) .figure-label {
+:is(.article-content, .figure-preview, .viewer-sheet) .figure-label {
   display: block;
   white-space: pre;
 }
-:is(.article-content, .figure-preview) .positioned-figure .figure-label {
+:is(.article-content, .figure-preview, .viewer-sheet) .positioned-figure .figure-label {
   position: absolute;
   margin-block-start: 1em;
   color: black;
@@ -1908,6 +2067,8 @@ footer a {
   .welcome,
   .catalog,
   .reader-nav,
+  .demo-banner,
+  #open-demo-banner,
   .figure-preview,
   #print-status,
   footer,
@@ -1983,4 +2144,68 @@ footer a {
 }
 @media print {
   .site-notice { display: none; }
+}
+@media print {
+  .article-content :is(p, li) {
+    orphans: 3;
+    widows: 3;
+  }
+  .article-content :is(p, ol, ul, aside):has(+ figure), .article-content li > p:has(+ figure) {
+    break-after: avoid;
+  }
+  .article-content figure + figure {
+    break-before: auto;
+  }
+  .article-content .figure-viewport, .article-content .table-scroll {
+    overflow: visible;
+    max-height: none;
+  }
+  .article-content figcaption {
+    break-before: avoid;
+    color: black;
+  }
+  html:has(.figure-viewer[open]) {
+    overflow: visible;
+  }
+  body:has(.figure-viewer[open]) > :not(.figure-viewer),
+  .figure-viewer button, .viewer-toolbar {
+    display: none !important;
+  }
+  .figure-viewer[open], .viewer-surface, .viewer-stage {
+    display: block;
+    position: static;
+    width: 100%;
+    height: auto;
+    overflow: visible;
+    background: white;
+    color: black;
+  }
+  .figure-viewer::backdrop {
+    background: none;
+  }
+  .viewer-print {
+    display: block;
+    margin-block: 0 12pt;
+  }
+  .viewer-heading {
+    padding: 0 0 6pt;
+  }
+  .viewer-heading h2 {
+    display: block;
+    overflow: visible;
+  }
+  .viewer-sheet {
+    width: 100% !important;
+    height: auto !important;
+  }
+  .viewer-sheet > img {
+    height: auto;
+    max-height: 75vh;
+    object-fit: contain;
+  }
+  .viewer-sheet .positioned-figure {
+    height: auto;
+    width: min(100%, 75vh * var(--figure-ratio));
+    margin-inline: auto;
+  }
 }

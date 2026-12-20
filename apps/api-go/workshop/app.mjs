@@ -1,4 +1,5 @@
 import * as catalog from "./catalog.mjs";
+import { openFigureViewer } from "./figure-viewer.mjs";
 import { createSession } from "./auth.mjs";
 import * as commerce from "./commerce.mjs";
 import {
@@ -1902,6 +1903,15 @@ function addImage(parent, image, reference, g, figures = null, useAltCaption = f
     img.decoding = "async";
     img.referrerPolicy = "no-referrer";
     const viewport = element("div", undefined, "figure-viewport");
+    img.setAttribute("aria-haspopup", "dialog");
+    img.title = "Expand illustration";
+    img.tabIndex = 0;
+    viewport.addEventListener("click", () => inspectFigure(figure, img, g));
+    img.addEventListener("keydown", event => {
+      if (!["Enter", " "].includes(event.key)) return;
+      event.preventDefault();
+      inspectFigure(figure, img, g);
+    });
     const dimensions = image.raster_dimensions;
     if (!layout && dimensions && [dimensions.width, dimensions.height].every(
       value => Number.isInteger(value) && value >= 1 && value <= 10000
@@ -2357,6 +2367,33 @@ function previewDrawing(img) {
   return drawing;
 }
 
+function watchVisibleFigure(img) {
+  const watch = figureWatches.get(img);
+  if (img.complete && img.naturalWidth) return () => {};
+  img.loading = "eager";
+  if (watch) {
+    watch.previewing = true;
+    watch.arm();
+  }
+  return () => {
+    if (watch) {
+      watch.previewing = false;
+      watch.arm();
+    }
+  };
+}
+
+function inspectFigure(first, returnTo, g) {
+  if (!g.current() || !first.isConnected || $("reader").hidden) return;
+  activeFigurePreview?.close();
+  activeFigurePreview = openFigureViewer({
+    first, returnTo, signal: g.signal, watchImage: watchVisibleFigure,
+    article: $("article-title").textContent,
+    vehicle: [$("reader-vehicle").textContent, $("reader-engine").textContent].filter(Boolean).join(" · "),
+    onClose() { activeFigurePreview = null; },
+  });
+}
+
 function showFigurePreview(link, { figure, img, caption }, g, modal) {
   if (!g.current() || !img.isConnected) return;
   activeFigurePreview?.close();
@@ -2364,21 +2401,23 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
   const header = element("div", undefined, "figure-preview-header");
   const title = figureLabel(caption?.textContent) ? caption.textContent : link.textContent;
   header.append(element("span", title));
-  const body = element("div", pendingSourceImageText, "figure-preview-body");
+  const body = element("button", pendingSourceImageText, "figure-preview-body");
+  body.type = "button";
+  body.setAttribute("aria-label", "Expand illustration");
+  body.setAttribute("aria-haspopup", "dialog");
+  if (!modal) body.tabIndex = -1;
+  body.addEventListener("click", () => inspectFigure(figure, link, g));
   box.append(header, body);
   const controller = new AbortController();
   const { signal } = controller;
-  const watch = figureWatches.get(img);
+  const stopWatching = watchVisibleFigure(img);
   const close = () => {
     if (signal.aborted) return;
     controller.abort();
     if (box.open) box.close();
     box.remove();
     activeFigurePreview = null;
-    if (watch?.previewing) {
-      watch.previewing = false;
-      watch.arm();
-    }
+    stopWatching();
   };
   activeFigurePreview = { link, close };
   g.signal.addEventListener("abort", close, { signal });
@@ -2417,7 +2456,9 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
       node.addEventListener("pointerenter", stay, { signal });
       node.addEventListener("pointerleave", () => { timer = setTimeout(close, 140); }, { signal });
     }
-    link.addEventListener("blur", close, { signal });
+    link.addEventListener("blur", event => {
+      if (!box.contains(event.relatedTarget)) close();
+    }, { signal });
     window.addEventListener("resize", close, { signal });
     window.addEventListener("scroll", close, { signal, capture: true });
     window.addEventListener("keydown", event => {
@@ -2428,12 +2469,10 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
   if (img.complete && img.naturalWidth) draw();
   else {
     img.addEventListener("load", draw, { once: true, signal });
-    img.addEventListener("figureunavailable", () => { body.textContent = unavailableImageText; }, { signal });
-    img.loading = "eager";
-    if (watch) {
-      watch.previewing = true;
-      watch.arm();
-    }
+    img.addEventListener("figureunavailable", () => {
+      body.textContent = unavailableImageText;
+      body.disabled = true;
+    }, { signal });
   }
 }
 

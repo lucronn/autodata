@@ -39,6 +39,9 @@ func newPostgresProjectionStore(ctx context.Context) (*postgresProjectionStore, 
 	if err != nil {
 		return nil, err
 	}
+	// The entitlement and article views have high estimated costs but return
+	// a handful of rows. LLVM compilation dominated each short reader query.
+	config.ConnConfig.RuntimeParams["jit"] = "off"
 	config.MaxConns = int32(envInt("AUTODATA_API_DB_MAX_CONNS", 8))
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {

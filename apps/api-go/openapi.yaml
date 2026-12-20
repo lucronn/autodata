@@ -2557,6 +2557,59 @@ components:
           - json
         url:
           type: string
+    CatalogInlineArticleLinks:
+      type: array
+      description: Each label appears verbatim in the surrounding text and opens an authorized procedure for this configuration.
+      items:
+        type: object
+        additionalProperties: false
+        required: [label, target_article_id]
+        properties:
+          label:
+            type: string
+            minLength: 1
+            maxLength: 384
+          target_article_id:
+            type: string
+            format: uuid
+            pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+    CatalogTableCell:
+      type: object
+      additionalProperties: false
+      properties:
+        text:
+          type: string
+        article_links:
+          $ref: '#/components/schemas/CatalogInlineArticleLinks'
+        table_header:
+          type: boolean
+        header_scope:
+          type: string
+          enum: [row, col, rowgroup, colgroup]
+        rowspan:
+          type: integer
+        colspan:
+          type: integer
+        asset_id:
+          type: string
+        image_id:
+          type: string
+        status:
+          type: string
+        unavailable_reason:
+          type: string
+        evidence_ids:
+          type: array
+          items:
+            type: string
+        images:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogImage'
+        blocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogDocument/properties/blocks/items'
     CatalogDocument:
       type: object
       additionalProperties: false
@@ -2590,6 +2643,8 @@ components:
                 type: string
               type:
                 type: string
+              article_links:
+                $ref: '#/components/schemas/CatalogInlineArticleLinks'
               target_article_id:
                 type: string
                 format: uuid
@@ -2624,7 +2679,9 @@ components:
               columns:
                 type: array
                 items:
-                  type: string
+                  oneOf:
+                  - type: string
+                  - $ref: '#/components/schemas/CatalogTableCell'
               items:
                 type: array
                 items:
@@ -2637,6 +2694,8 @@ components:
                     properties:
                       text:
                         type: string
+                      article_links:
+                        $ref: '#/components/schemas/CatalogInlineArticleLinks'
                       number:
                         type: integer
                         minimum: -2147483648
@@ -2662,31 +2721,8 @@ components:
                     - type: string
                     - type: number
                     - nullable: true
-                    - type: object
-                      additionalProperties: false
-                      properties:
-                        text:
-                          type: string
-                        asset_id:
-                          type: string
-                        image_id:
-                          type: string
-                        status:
-                          type: string
-                        unavailable_reason:
-                          type: string
-                        evidence_ids:
-                          type: array
-                          items:
-                            type: string
-                        images:
-                          type: array
-                          items:
-                            $ref: '#/components/schemas/CatalogImage'
-                        blocks:
-                          type: array
-                          items:
-                            $ref: '#/components/schemas/CatalogDocument/properties/blocks/items'
+                      enum: [null]
+                    - $ref: '#/components/schemas/CatalogTableCell'
               caption:
                 type: string
               images:

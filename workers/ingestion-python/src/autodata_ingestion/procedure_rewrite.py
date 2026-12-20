@@ -425,10 +425,14 @@ def rewrite_ordered_document(document, *, client, context, profile_version=_PROF
         if not validation.passed:
             return result(source, raw=raw, error=validation.error_codes[0])
         if profile_version in AUTOMATIC_REWRITE_PROFILES:
-            from .procedure_rewrite_auto import require_component_installation_modality, require_required_procedure_actions
+            from .procedure_rewrite_auto import (
+                require_component_installation_modality, require_preserved_figure_references,
+                require_required_procedure_actions,
+            )
 
             try:
                 paths = validation.report["changed_prose_slots"]
+                require_preserved_figure_references(source, candidate["blocks"][1:])
                 require_required_procedure_actions(source, candidate, rewritten_paths=paths)
                 require_component_installation_modality(source, candidate, rewritten_paths=paths)
             except ValueError as error:

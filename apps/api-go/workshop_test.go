@@ -394,7 +394,7 @@ func TestWorkshopPublicAssetsRevalidateByContent(t *testing.T) {
 		}
 		const immutable = "private, max-age=31536000, immutable, no-transform"
 		const edgeCache = "public, max-age=86400, immutable, no-transform"
-		for _, name := range []string{"bootstrap.mjs", "app.mjs", "auth.mjs", "article-read.mjs", "progress.mjs",
+		for _, name := range []string{"bootstrap.mjs", "app.mjs", "auth.mjs", "article-read.mjs", "figure-viewer.mjs", "progress.mjs",
 			"catalog.mjs", "commerce.mjs", "firebase-web.mjs", "demo.mjs", "styles.css", "fonts/InstrumentSans.woff2"} {
 			fresh := request(http.MethodGet, match[1]+name, "")
 			legacy := request(http.MethodGet, "/workshop/"+name, "")

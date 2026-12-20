@@ -2090,6 +2090,34 @@ def test_rewrite_failure_checkpoint_distinguishes_parser_and_storage(runtime, mo
     assert runtime.read_current()["content_origin"] == "source"
 
 
+def test_model_payment_refusal_records_a_final_failure_without_retry(runtime):
+    from urllib.error import HTTPError
+    from autodata_ingestion.article_lifecycle import run_article_worker_once
+    from autodata_ingestion.mercury2 import Mercury2Client
+
+    def payment_required(request, timeout):
+        raise HTTPError(request.full_url, 402, "PRIVATE_PROVIDER_BODY", {}, None)
+
+    ensure = automatic_runtime(runtime, "bankone")
+    ensure()
+    client = Mercury2Client(api_key="fixture", base_url="http://fixture", transport=payment_required)
+    args = dict(worker_id=uuid4(), registry=runtime.registry, object_store=runtime.objects,
+                model_client=client, job_id=runtime.current_job_id())
+    assert run_article_worker_once(runtime.repo, **args)
+    assert not run_article_worker_once(runtime.repo, **args)
+    with runtime.repo.connect() as conn:
+        attempt, = conn.execute("SELECT * FROM canonical_article_rewrite_attempts").fetchall()
+        job = conn.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (args["job_id"],)).fetchone()
+    assert attempt["status"] == "failed" and attempt["dispatched_at"] is not None
+    assert attempt["response"] is None and attempt["error_code"] == "MODEL_PAYMENT_REQUIRED"
+    assert job["status"] == "dead_letter" and job["error_code"] == attempt["error_code"]
+    assert not job["retryable"] and job["next_attempt_at"] is None and job["retry_count"] == 1
+    failure = job["checkpoint"]["rewrite_failure"]
+    assert failure["attempt_id"] == str(attempt["rewrite_attempt_id"])
+    assert failure["code"] == "MERCURY_HTTP_ERROR" and failure["diagnostics"]["http_status"] == 402
+    assert "PRIVATE_PROVIDER_BODY" not in str(failure)
+
+
 def test_timeout_after_dispatch_keeps_unknown_delivery_consumed(runtime):
     from autodata_ingestion.article_lifecycle import run_article_worker_once
     from autodata_ingestion.mercury2 import Mercury2Client

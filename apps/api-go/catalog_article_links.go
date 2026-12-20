@@ -33,12 +33,13 @@ type retainedCatalogInlineLink struct {
 
 type catalogArticleLinkProjection struct {
 	resolve  catalogArticleLinkResolver
+	titles   catalogTitleResolver
 	retained map[string]retainedCatalogLink
 	inline   map[string][]retainedCatalogInlineLink
 }
 
 func projectStoredCatalogDocument(document *CatalogDocument, raw []byte, links catalogArticleLinkProjection) *CatalogDocument {
-	if links.resolve == nil || (len(links.retained) == 0 && len(links.inline) == 0 &&
+	if links.resolve == nil || (links.titles == nil && len(links.retained) == 0 && len(links.inline) == 0 &&
 		!bytes.Contains(raw, []byte(`"target_ref_sha256"`))) {
 		return publicCatalogDocument(document)
 	}
@@ -231,8 +232,7 @@ func applyRetainedInlineCatalogLinks(bindings map[string][]retainedCatalogInline
 	}
 }
 
-func appendInlineCatalogLink(node map[string]any, label, target string) bool {
-	text, _ := node["text"].(string)
+func hasInlineCatalogLabel(text, label string) bool {
 	if label == "" || strings.Count(text, label) != 1 {
 		return false
 	}
@@ -240,7 +240,12 @@ func appendInlineCatalogLink(node map[string]any, label, target string) bool {
 	end := start + len(label)
 	before, _ := utf8.DecodeLastRuneInString(text[:start])
 	after, _ := utf8.DecodeRuneInString(text[end:])
-	if unicode.IsLetter(before) || unicode.IsDigit(before) || unicode.IsLetter(after) || unicode.IsDigit(after) {
+	return !unicode.IsLetter(before) && !unicode.IsDigit(before) && !unicode.IsLetter(after) && !unicode.IsDigit(after)
+}
+
+func appendInlineCatalogLink(node map[string]any, label, target string) bool {
+	text, _ := node["text"].(string)
+	if !hasInlineCatalogLabel(text, label) {
 		return false
 	}
 	links, _ := node["article_links"].([]CatalogArticleLink)

@@ -380,6 +380,9 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 			tools = s.catalogSocketEdits(ctx, v, *row.SourceRevisionID)
 		}
 		links.resolve = s.authoredArticleLinkResolver(ctx, *scope.identity, scope.openDemo)
+		if links.resolve != nil && row.SourceRevisionID != nil && row.Availability == "available" {
+			links.titles = s.catalogTitleResolver(ctx, *scope.identity, *row.SourceRevisionID, scope.openDemo)
+		}
 		if links.resolve != nil && scope.identity.ProviderSlug == "banktwo" {
 			links.inline = decodeBanktwoAuthoredLinkSlots(authoredLinkSlots)
 		} else if links.resolve != nil && article.Complete {
@@ -785,6 +788,7 @@ func projectCatalogReaderDocument(raw []byte, links catalogArticleLinkProjection
 	if links.resolve != nil && len(links.retained) != 0 {
 		retainedMatches = make(map[string]map[string]any)
 	}
+	var mentions []catalogTitleMention
 	inlineMatches := make(map[string]map[string]any)
 	var project func(any) any
 	project = func(value any) any {
@@ -857,6 +861,9 @@ func projectCatalogReaderDocument(raw []byte, links catalogArticleLinkProjection
 					tool.node = out
 				}
 			}
+			if links.titles != nil && blockID != "" {
+				mentions = links.collectTitleMentions(mentions, node, out)
+			}
 			if len(links.inline[blockID]) != 0 {
 				if _, duplicate := inlineMatches[blockID]; duplicate {
 					inlineMatches[blockID] = nil
@@ -899,6 +906,9 @@ func projectCatalogReaderDocument(raw []byte, links catalogArticleLinkProjection
 	}
 	for _, tool := range tools {
 		tool.apply()
+	}
+	if len(slots)+len(mentions) <= maxCatalogArticleLinkTargets {
+		applyCatalogTitleMentions(mentions, links.titles)
 	}
 	raw, err := json.Marshal(projectedValue)
 	if err != nil {
