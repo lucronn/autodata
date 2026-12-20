@@ -13,7 +13,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 from autodata_ingestion import source_adapters
-from autodata_ingestion.article_lifecycle_types import PDF_READING_LAYOUT
+from autodata_ingestion.article_lifecycle_types import PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
 from autodata_ingestion.procedure_normalize import normalize_procedure_article
@@ -62,12 +62,36 @@ def _captioned(pdf):
     pdf.drawString(72, 424, "Install the replacement.")
 
 
+def _connector(pdf, *, table=False):
+    pdf.setLineWidth(2)
+    pdf.rect(165, 490, 280, 150)
+    pdf.rect(261, 640, 88, 16)
+    if table:
+        pdf.line(165, 565, 445, 565)
+        pdf.line(305, 490, 305, 640)
+    else:
+        for row in range(2):
+            for col in range(4):
+                pdf.circle(201 + col * 68, 530 + row * 70, 17)
+
+
+def _native_captioned(pdf):
+    pdf.drawString(72, 710, "Inspect the seal.")
+    _connector(pdf)
+    pdf.drawCentredString(305, 472, "Figure 4: Seal position")
+    pdf.drawString(72, 410, "Install the replacement.")
+
+
+requires_rendering = pytest.mark.skipif(not which("pdftoppm"), reason="requires Poppler rendering")
+
+
 @requires_layout
 @pytest.mark.parametrize("container", ["direct", "linked", "wrapped"])
-def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capture_fixture, container):
+@pytest.mark.parametrize("artwork", [_captioned, pytest.param(_native_captioned, marks=requires_rendering)])
+def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capture_fixture, container, artwork):
     from autodata_ingestion.procedure_rewrite_auto import render_auto, validate_auto
 
-    data = _create_pdf(_captioned)
+    data = _create_pdf(artwork)
     provider = "banktwo" if container == "linked" else "bankone"
     context = capture_fixture.context(provider)
     root = data
@@ -88,6 +112,10 @@ def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capt
     digest = sha256(root).hexdigest()
     parent, = [entry for entry in captured.resource_manifest if entry.get("sha256") == digest]
     assert parent["pdf_reading_layout"] == PDF_READING_LAYOUT
+    if artwork is _native_captioned:
+        assert parent["pdf_native_drawing_layout"] == PDF_NATIVE_DRAWING_LAYOUT
+        assert sum(r["role"] == "embedded_asset" for r in captured.resource_manifest) == 1
+        assert capture_source_article(context, **options).source_fingerprint == captured.source_fingerprint
     assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
     assert captured.source_body.count("Figure 4: Seal position") == 1
     original = captured.source_document
@@ -121,6 +149,79 @@ def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capt
     )
     assert guarded.source_document == prior.source_document
     assert guarded.source_fingerprint == prior.source_fingerprint
+    if artwork is _native_captioned:
+        # A previously published mixed PDF may already use the reading layout
+        # without having captured any paths. Keep that exact projection pinned.
+        pinned = replace(context, legacy_published_pdf_drawing_roots=frozenset({digest}))
+        assert capture_source_article(pinned, **options).source_document == prior.source_document
+
+
+@requires_layout
+@pytest.mark.parametrize("case", [
+    "table", "disconnected", "overlap", "two-captions", "missing-caption", "distant", "renderer-failed",
+    "blank-crop", "clipped-crop",
+])
+def test_unproven_path_art_keeps_the_original_text(monkeypatch, case):
+    from autodata_ingestion import pdf_figure_order
+
+    def draw(pdf):
+        pdf.drawString(72, 710, "Check the connector orientation in Figure 4.")
+        _connector(pdf, table=case == "table")
+        if case == "disconnected":
+            pdf.line(72, 470, 108, 470)
+        if case == "overlap":
+            pdf.drawString(240, 566, "Disconnect the battery.")
+        if case != "missing-caption":
+            pdf.drawCentredString(305, 430 if case == "distant" else 472, "Figure 4: Pump connector face")
+        if case == "two-captions":
+            pdf.drawCentredString(305, 455, "Figure 5: Socket")
+        pdf.drawString(72, 370, "Connect the pump harness.")
+
+    def fail(*_):
+        if case == "renderer-failed":
+            raise OSError("renderer offline")
+        if case not in {"blank-crop", "clipped-crop"}:
+            pytest.fail("ambiguous drawing reached the renderer")
+        crop = Image.new("RGB", (864, 522), "white")
+        if case == "clipped-crop":
+            crop.paste((0, 0, 0), (0, 20, 100, 105))
+        buffer = BytesIO()
+        crop.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    data = _create_pdf(draw)
+    monkeypatch.setattr(pdf_figure_order, "_render_labelled_crop", fail)
+    resource = SourceResource.from_bytes("fixture:pdf", "fixture", data, "application/pdf")
+    legacy = adapt_bound_pdf_embed(
+        resource, keep_pdf_figure_order=True, keep_pdf_reading_order=True, keep_native_pdf_drawings=False,
+    )
+    assert _read(data) == legacy
+
+
+@requires_layout
+@requires_rendering
+def test_native_drawing_above_caption_keeps_the_exact_reference_and_renders_a_verified_trace():
+    from autodata_ingestion.diagram_render import render_diagram
+
+    def draw(pdf):
+        pdf.drawString(72, 710, "Check the connector orientation in Figure 4.")
+        _connector(pdf)
+        pdf.drawCentredString(305, 472, "Figure 4: Pump connector face")
+        pdf.drawString(72, 410, "Connect the pump harness.")
+
+    first, figure, last = _read(_create_pdf(draw))["blocks"]
+    assert first["text"] == "Check the connector orientation in Figure 4."
+    assert figure["caption"] == "Figure 4: Pump connector face"
+    assert last["text"] == "Connect the pump harness."
+    raster = base64.b64decode(figure["url"].split(",", 1)[1])
+    with Image.open(BytesIO(raster)) as image:
+        assert image.size == (864, 522)
+        # Sample the housing, the upper tab and each terminal's right edge.
+        terminals = [(218 + col * 68, 530 + row * 70) for col in range(4) for row in range(2)]
+        for x, y in [(165, 592), (300, 656), *terminals]:
+            assert image.getpixel(((x - 161) * 3, (660 - y) * 3)) == (0, 0, 0)
+    trace = render_diagram(raster)
+    assert trace and (trace.kind, trace.width, trace.height) == ("trace", 864, 522)
 
 
 @requires_layout
@@ -151,7 +252,7 @@ def test_side_by_side_and_reused_figures_follow_visual_order(capture_fixture):
 
 
 @requires_layout
-@pytest.mark.skipif(not which("pdftoppm"), reason="requires Poppler rendering")
+@requires_rendering
 def test_graphic_includes_callouts_painted_after_prose(monkeypatch):
     from autodata_ingestion import pdf_figure_order
 

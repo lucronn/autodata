@@ -43,6 +43,7 @@ from .article_lifecycle_types import (
     PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FAST_PNG_ENCODING,
     PDF_LEGACY_FIGURE_LAYOUT,
+    PDF_NATIVE_DRAWING_LAYOUT,
     PDF_READING_LAYOUT,
     PDF_REPEAT_MARGIN_LAYOUT,
     PDF_SINGLE_LINE_FIGURE_LAYOUT,
@@ -768,6 +769,7 @@ def capture_source_article(
                         keep_wordless_pdf_figures=keep_wordless_linked_pdf_figures,
                         keep_typed_pdf_layout=ref == typed_pdf_body_ref,
                         keep_pdf_reading_order=retain_pdf_reading_order(payload.content_sha256),
+                        keep_native_pdf_drawings=payload.content_sha256 not in context.legacy_published_pdf_drawing_roots,
                         step_parser=linked_step_parser,
                         on_native_text=native_text if native_ready is not None else None,
                         fast_png=fast_png,
@@ -899,6 +901,7 @@ def capture_source_article(
             keep_clipped_pdf_figures=retain_clipped_figures(body.body["sha256"]),
             keep_compact_pdf_figures=retain_compact_figures(body.body["sha256"]),
             keep_pdf_reading_order=retain_pdf_reading_order(body_digest),
+            keep_native_pdf_drawings=body_digest not in context.legacy_published_pdf_drawing_roots,
             keep_html_table_captions=(
                 keep_html_table_captions and body.body["sha256"] != context.legacy_published_html_table_caption_body
             ),
@@ -1186,6 +1189,8 @@ def capture_source_article(
         manifest[0]["article_link_bindings"] = deepcopy(resources[0]["article_link_bindings"])
     if pdf_reading_layout:
         resources[0]["pdf_reading_layout"] = manifest[0]["pdf_reading_layout"] = PDF_READING_LAYOUT
+    if article.get("native_pdf_drawings") is True:
+        resources[0]["pdf_native_drawing_layout"] = manifest[0]["pdf_native_drawing_layout"] = PDF_NATIVE_DRAWING_LAYOUT
     if article.get("retained_pdf_figures_with_margins") is True:
         resources[0]["pdf_figure_layout"] = manifest[0]["pdf_figure_layout"] = PDF_REPEAT_MARGIN_LAYOUT
     if article.get("retained_clipped_pdf_figures") is True:
@@ -1326,6 +1331,8 @@ def capture_source_article(
                 if adapted.get("pdf_reading_layout") is True:
                     pdf_reading_layout = True
                     resource["pdf_reading_layout"] = PDF_READING_LAYOUT
+                if adapted.get("native_pdf_drawings") is True:
+                    resource["pdf_native_drawing_layout"] = PDF_NATIVE_DRAWING_LAYOUT
                 if adapted.get("positioned_pdf_tables") is True:
                     resource["pdf_table_layout"] = PDF_TABLE_LAYOUT
                 if adapted.get("retained_pdf_document_dates") is True:
@@ -1358,6 +1365,7 @@ def capture_source_article(
                     "pdf_blank_page_layout", "pdf_single_line_figure_layout",
                     "pdf_wordless_figure_layout", "pdf_figure_encoding", "pdf_table_layout",
                     "pdf_document_date_layout", "pdf_document_header_layout", "pdf_reading_layout",
+                    "pdf_native_drawing_layout",
                 ) if key in resource}
             )
             if role == "asset":

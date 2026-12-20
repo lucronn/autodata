@@ -309,6 +309,73 @@ def native_pdf_paragraph_continuations(layout, segments, *, join_instructions=Fa
     return sorted(continuations)
 
 
+def _native_drawing(page, media):
+    """Recognize one isolated drawing on a page without bitmap objects.
+
+    A connector face, for example, has several curved terminals inside a
+    housing. Reject disconnected artwork, straight table rules, clips and
+    visibility effects. Use path bounds only to locate the crop. Poppler
+    paints the original page, including the supplier's strokes and colors.
+    """
+    if page.get("/Annots") or page.get("/Group"):
+        return {}
+    paths = []
+    points = []
+    curved = False
+    curves = 0
+
+    def visit(op, args, matrix, _text_matrix):
+        nonlocal curved, curves
+        if op in _AMBIGUOUS_OPERATORS or op in {b"Do", b"sh", b"scn", b"SCN"}:
+            raise ValueError("unsupported native PDF artwork")
+        if op in _PATH_BUILDERS and op != b"h":
+            if not _upright_matrix(matrix) or len(points) > 4096:
+                raise ValueError("ambiguous native PDF path")
+            sx, _, _, sy, tx, ty = matrix
+            coords = list(map(float, args))
+            if op == b"re":
+                coords[2] += coords[0]
+                coords[3] += coords[1]
+            points.extend((sx * x + tx, sy * y + ty) for x, y in zip(coords[::2], coords[1::2]))
+            curved |= op in {b"c", b"v", b"y"}
+        elif op in _PATH_PAINTS or op == b"n":
+            if points and op != b"n":
+                if len(paths) >= 1024:
+                    raise ValueError("too many native PDF paths")
+                xs, ys = zip(*points)
+                paths.append((min(xs), min(ys), max(xs), max(ys)))
+                curves += int(curved)
+            points.clear()
+            curved = False
+
+    page.extract_text(visitor_operand_before=visit)
+    if curves < 2 or len(paths) < 3:
+        return {}
+    frame = max(paths, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
+    left, bottom, right, top = frame
+    if (min(right - left, top - bottom) < 64
+            or any(x1 < left or x0 > right or y1 < bottom or y0 > top for x0, y0, x1, y1 in paths)):
+        return {}
+    # Leave room for stroke widths on every edge.
+    x0, y0, x1, y1 = zip(*paths)
+    left, bottom, right, top = _rectangle((min(x0) - 4, min(y0) - 4, max(x1) + 4, max(y1) + 4))
+    height = media[3]
+    if not _contains_figure(media, (left, bottom, right, top)):
+        return {}
+    return {"native-drawing": (left, height - top, right, height - bottom)}
+
+
+def _complete_drawing_crop(png):
+    """Verify visible ink with whitespace on all edges of the rendered crop."""
+    from io import BytesIO
+    from PIL import Image, ImageChops
+
+    with Image.open(BytesIO(png)) as image:
+        bounds = ImageChops.difference(image, Image.new(image.mode, image.size, "white")).getbbox()
+        return (bounds is not None and bounds[0] >= 2 and bounds[1] >= 2
+                and bounds[2] <= image.width - 2 and bounds[3] <= image.height - 2)
+
+
 def _drawn_figures(page, layout, keys):
     """Measure direct, upright images in the same top-down space as Poppler."""
     media = _rectangle(page.mediabox)
@@ -317,6 +384,8 @@ def _drawn_figures(page, layout, keys):
             or _rectangle(page.cropbox) != media or len(keys) > 32
             or (float(layout.attrib["width"]), float(layout.attrib["height"])) != (width, height)):
         return {}
+    if not keys:
+        return _native_drawing(page, media)
     for key in keys:
         image = page["/Resources"]["/XObject"][key]
         if image.get("/Subtype") != "/Image" or any(key in image for key in ("/Mask", "/SMask", "/ImageMask", "/OC")):
@@ -393,7 +462,10 @@ _PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+\d{1,5}[a-z]?(?:[.:](?:\s+.{1,1
 
 def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_number):
     """Map measured diagrams to paragraph gaps, including same-row pairs."""
-    if layout is None or not keys or len(keys) > 32 or len(segments) != len(text.splitlines()):
+    if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
+        return {}
+    native = not keys
+    if native and sum(bool(_PRINTED_CAPTION.fullmatch(s)) for s in text.splitlines()) != 1:
         return {}
     try:
         figures = _drawn_figures(page, layout, keys)
@@ -409,7 +481,7 @@ def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_n
         if len(figures) == 1:
             box, = figures.values()
             overlays = [(s, bounds) for s, bounds in lines if _contains_figure(box, bounds)]
-            if overlays and (len(overlays) > 32 or any(not re.fullmatch(r"[0-9A-Z]{1,3}", s) for s, _ in overlays)):
+            if overlays and (native or len(overlays) > 32 or any(not re.fullmatch(r"[0-9A-Z]{1,3}", s) for s, _ in overlays)):
                 return {}
             lines = [line for line in lines if line not in overlays]
         if not lines or text.splitlines() != [s for s, _ in lines + overlays]:
@@ -446,9 +518,13 @@ def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_n
                         return {}
                     caption = index
                     captions.add(index)
-            crop = _render_labelled_crop(payload, page_number, box) if overlays else None
-            if overlays and not crop:
+            if native and caption is None:
                 return {}
+            crop = None
+            if overlays or native:
+                crop = _render_labelled_crop(payload, page_number, box)
+                if not crop or (native and not _complete_drawing_crop(crop)):
+                    return {}
             slots[key] = (gap, caption, len(overlays), crop)
         return slots
     except Exception:
