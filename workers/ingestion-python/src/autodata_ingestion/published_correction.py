@@ -4,7 +4,9 @@ from . import article_lifecycle_store as store
 from . import held_draft
 from . import procedure_rewrite_auto as auto
 from . import procedure_rewrite_full as full
-from .article_lifecycle_types import PUBLISHED_CORRECTION_PROFILE, PUBLISHED_REWRITE_PROFILE, digest_json
+from .article_lifecycle_types import (
+    PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE, PUBLISHED_REWRITE_PROFILE, digest_json,
+)
 from .authored_procedure_scope import require_authored_procedure_scope
 from .openai_terra import OPENAI_MODEL
 from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
@@ -40,7 +42,7 @@ def _verify_held_candidate(cur, prior, candidate, labels, response, version):
             or prior["checkpoint"].get("validation_hash") != candidate["validation_hash"]):
         raise ValueError(_UNAVAILABLE)
     validation = store.automatic_candidate_validation(
-        cur, prior, candidate, require_current=prior["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE,
+        cur, prior, candidate, require_current=prior["rewrite_profile_version"] in (PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE),
     )
     if not validation.passed or validation.report != candidate["validation_report"]:
         raise ValueError(_UNAVAILABLE)
@@ -78,7 +80,7 @@ def _verify_held_candidate(cur, prior, candidate, labels, response, version):
 def _verified_reply(cur, prior, row, candidate, attempt):
     checkpoint = prior["checkpoint"]
     profile = prior["rewrite_profile_version"]
-    if profile == PUBLISHED_CORRECTION_PROFILE and (
+    if profile in (PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE) and (
         prior["status"] != "needs_review" or prior["error_code"] != WORDING_LOW
         or prior["phase"] != "publishing" or checkpoint.get("rewrite_error_code")
         or prior["next_attempt_at"] is not None

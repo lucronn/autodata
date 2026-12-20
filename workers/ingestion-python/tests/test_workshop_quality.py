@@ -244,7 +244,7 @@ def test_draft_and_publication_reject_changed_figure_targets_even_with_the_same_
         quality.require_workshop_revision(source, document(draft), uuid4())
 
 
-def test_mandatory_recast_can_make_the_wording_minimum_unreachable():
+def test_pump_recast_removes_the_last_unavoidable_overlap():
     source = document("Remove the bolts and the oil pump screen and pickup tube.")
     prompt = json.loads(rewrite.build_rewrite_prompt(
         source, context={}, profile_version=PUBLISHED_REWRITE_PROFILE,
@@ -252,8 +252,10 @@ def test_mandatory_recast_can_make_the_wording_minimum_unreachable():
     [slot] = prompt["slots"]
     fixed = document(slot["required_text"])
     score = quality.assess_workshop_revision(source, fixed, uuid4())
-    assert score["below_minimum"] and score["new_phrases"] < score["phrases"]
-    assert quality.fixed_wording_below_minimum(source, [slot], {})
+    assert not score["below_minimum"] and score["new_phrases"] == score["phrases"] == 9
+    assert not quality.fixed_wording_below_minimum(source, [slot], {})
+    previous = {**slot, "required_text": auto.recast_component_action(slot["text"], pump_actions=False)}
+    assert quality.fixed_wording_below_minimum(source, [previous], {})
 
 
 def test_wording_limit_allows_an_exact_ninety_percent_and_honors_retained_titles():

@@ -193,14 +193,7 @@ def _rebuild(cur, article, prior, *, lock):
     validation = auto.validate_auto(source, document, response=reply, **options)
     if not validation.passed:
         raise ValueError(_INVALID)
-    auto.require_current_publication_checks(source, document, saved_prompt_version=version)
-    rewritten = validation.report["changed_prose_slots"]
-    auto.require_distinct_generated_introduction(source, document, rewritten_paths=rewritten)
-    auto.require_preserved_display_quotations(source, document, rewritten_paths=rewritten)
-    auto.require_required_procedure_actions(source, document, rewritten_paths=rewritten)
-    auto.require_component_installation_modality(source, document, rewritten_paths=rewritten)
-    require_authored_procedure_scope(source, document, rewritten_paths=rewritten)
-    require_workshop_revision(source, document, candidate["canonical_article_revision_id"])
+    _check_recovered_document(source, document, validation, version, candidate["canonical_article_revision_id"])
     evidence = {
         "prior_job_id": str(prior["source_fetch_job_id"]),
         "prior_revision_id": str(candidate["canonical_article_revision_id"]),
@@ -215,15 +208,26 @@ def _rebuild(cur, article, prior, *, lock):
     return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), attempt, reply)
 
 
-def resolve_held_patch_recovery(cur, job, article, candidate, *, publishing=False):
-    """Recreate the exact selection for publication and subsequent evidence reads."""
-    audit = job["checkpoint"].get(CHECKPOINT)
+def _check_recovered_document(source, document, validation, version, revision_id):
+    auto.require_current_publication_checks(source, document, saved_prompt_version=version)
+    rewritten = validation.report["changed_prose_slots"]
+    auto.require_distinct_generated_introduction(source, document, rewritten_paths=rewritten)
+    auto.require_preserved_display_quotations(source, document, rewritten_paths=rewritten)
+    auto.require_required_procedure_actions(source, document, rewritten_paths=rewritten)
+    auto.require_component_installation_modality(source, document, rewritten_paths=rewritten)
+    require_authored_procedure_scope(source, document, rewritten_paths=rewritten)
+    return require_workshop_revision(source, document, revision_id)
+
+
+def _archived_held_parent(cur, job, candidate, *, profile, method, checkpoint, invalid):
+    """A replay has one audited parent and no delivery of its own."""
+    audit = job["checkpoint"].get(checkpoint)
     metadata = candidate["model_metadata"]
     if (not isinstance(audit, dict) or set(audit) != {"actor", "reason", "evidence"}
             or not _valid_audit(audit["actor"], audit["reason"]) or not isinstance(audit["evidence"], dict)
-            or metadata != {"transformation_method": METHOD, "model": OPENAI_MODEL,
-                            "profile_version": PROFILE, CHECKPOINT: audit}
-            or job["source_version"] != METHOD or job["rewrite_profile_version"] != PROFILE
+            or metadata != {"transformation_method": method, "model": OPENAI_MODEL,
+                            "profile_version": profile, checkpoint: audit}
+            or job["source_version"] != method or job["rewrite_profile_version"] != profile
             or job["max_attempts"] != 1 or job["retry_count"] != 0
             or any(candidate[key] != job[key] for key in (
                 "source_revision_id", "canonical_article_id", "normalization_version",
@@ -232,16 +236,24 @@ def resolve_held_patch_recovery(cur, job, article, candidate, *, publishing=Fals
             or cur.execute("""SELECT 1 FROM canonical_article_rewrite_attempts
                 WHERE source_fetch_job_id=%s OR canonical_article_revision_id=%s LIMIT 1""",
                 (job["source_fetch_job_id"], candidate["canonical_article_revision_id"])).fetchone()):
-        raise ValueError(_INVALID)
-    if publishing and (not transform_owner_matches(article, job) or article["current_canonical_revision_id"] is not None):
-        raise ValueError(_STALE)
+        raise ValueError(invalid)
     try:
         prior_id = UUID(audit["evidence"]["prior_job_id"])
     except (ValueError, KeyError, TypeError, AttributeError):
-        raise ValueError(_INVALID) from None
+        raise ValueError(invalid) from None
     prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (prior_id,)).fetchone()
+    return prior, audit["evidence"]
+
+
+def resolve_held_patch_recovery(cur, job, article, candidate, *, publishing=False):
+    """Recreate the exact selection for publication and subsequent evidence reads."""
+    if publishing and (not transform_owner_matches(article, job) or article["current_canonical_revision_id"] is not None):
+        raise ValueError(_STALE)
+    prior, evidence = _archived_held_parent(
+        cur, job, candidate, profile=PROFILE, method=METHOD, checkpoint=CHECKPOINT, invalid=_INVALID,
+    )
     plan = _rebuild(cur, article, prior, lock=publishing)
-    if (plan.evidence != audit["evidence"] or job["request_generation"] != prior["request_generation"] + 1
+    if (plan.evidence != evidence or job["request_generation"] != prior["request_generation"] + 1
             or job["transformation_key"] != plan.key or job["source_revision_id"] != prior["source_revision_id"]
             or job["canonical_article_id"] != prior["canonical_article_id"]
             or candidate["normalized_source_document"] != plan.source or candidate["canonical_document"] != plan.document):

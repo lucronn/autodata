@@ -113,7 +113,15 @@ _COMPONENT_ACTION_VERSIONS = {
 }
 _COMPONENT_ACTION_BASES = {version: base for base, version in _COMPONENT_ACTION_VERSIONS.items()
                            if version != _COMPONENT_ACTION_PROMPT_VERSION}
-_COMPONENT_ACTION_GUARDS = frozenset(_COMPONENT_ACTION_VERSIONS.values())
+# Only pump instructions changed. Belt-only prompts retain their original hashes.
+_PUMP_ACTION_VERSIONS = {
+    _COMPONENT_ACTION_PROMPT_VERSION: "full-prose-auto-prompt-v76",
+    "full-prose-auto-prompt-v73": "full-prose-auto-prompt-v77",
+    "full-prose-auto-prompt-v74": "full-prose-auto-prompt-v78",
+    "full-prose-auto-prompt-v75": "full-prose-auto-prompt-v79",
+}
+_PUMP_ACTION_BASES = {version: base for base, version in _PUMP_ACTION_VERSIONS.items()}
+_COMPONENT_ACTION_GUARDS = frozenset(_PUMP_ACTION_VERSIONS) | _PUMP_ACTION_BASES.keys()
 _COMPONENT_SECTION = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9,/-]* ){1,8}and Components:?", re.I)
 _SERVICE_LABEL = re.compile(
     r"(?:[A-Z][A-Za-z0-9/-]*|and|of|the)"
@@ -2256,29 +2264,40 @@ def _base_auto_prompt(document, *, context, profile_version, include_unique_toke
     )
 
 
-def _apply_component_actions(plan, *, draft=None):
+def _apply_component_actions(plan, *, draft=None, pump_actions=True):
     """Upgrade only exact prescribed rows. A saved patch carries its own wording."""
     version = _COMPONENT_ACTION_VERSIONS.get(plan["prompt_version"])
     if not version:
         return
     changes = {}
+    pumps = {}
     for slot in plan["slots"]:
         if slot["required_action"] != "rewrite" or "required_text" not in slot:
             continue
         text = slot["text"]
-        if (recast := recast_component_action(text)) and slot["required_text"] == (
+        if (recast := recast_component_action(text, pump_actions=False)) and slot["required_text"] == (
             recast_spaced_rotation_removal(text) or recast_short_procedure(text)
         ):
             changes[slot["path"]] = recast
+            if pump_actions and _REMOVE_BOLTS_AND_PUMP_PARTS.fullmatch(text):
+                pumps[slot["path"]] = recast_component_action(text)
     if not changes:
         return
-    if draft is not None:
-        rows = draft.get("replacements") if isinstance(draft, dict) else None
-        if not isinstance(rows, list) or not any(
-            isinstance(row, dict) and isinstance(row.get("path"), str) and row["path"] in changes
-            and row.get("text") == changes[row["path"]] for row in rows
-        ):
-            return
+    # Saved patch rows select the grammar. _patch_rows then checks every
+    # prescribed row, so a mix of historical and current wording cannot pass.
+    rows = draft.get("replacements") if isinstance(draft, dict) else None
+
+    def matches(recasts):
+        return isinstance(rows, list) and any(
+            isinstance(row, dict) and isinstance(row.get("path"), str) and row["path"] in recasts
+            and row.get("text") == recasts[row["path"]] for row in rows
+        )
+
+    if pumps and (draft is None or matches(pumps)):
+        version = _PUMP_ACTION_VERSIONS[version]
+        changes.update(pumps)
+    elif draft is not None and not matches(changes):
+        return
     for slot in plan["slots"]:
         if slot["path"] in changes:
             slot["required_text"] = changes[slot["path"]]
@@ -2368,11 +2387,12 @@ _ACTION_GUIDANCE = (
 )
 
 
-def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True, component_actions=False):
+def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True,
+                     component_actions=False, pump_actions=True):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     if component_actions:
-        _apply_component_actions(payload)
+        _apply_component_actions(payload, pump_actions=pump_actions)
     slots = payload["slots"]
     if not slots:
         return prompt
@@ -2848,6 +2868,10 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
         if profile_version == HELD_REWRITE_PROFILE:
             from .held_draft import build_held_prompt
 
+            if json.loads(prompt)["prompt_version"] in _PUMP_ACTION_BASES:
+                previous = build_held_prompt(document, pump_actions=False)
+                if sha256(previous.encode()).hexdigest() == prompt_hash:
+                    return json.loads(previous)["prompt_version"]
             previous = build_held_prompt(document, component_actions=False)
             if sha256(previous.encode()).hexdigest() == prompt_hash:
                 return json.loads(previous)["prompt_version"]
@@ -2860,6 +2884,10 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
         current = _workshop_prompt(base, component_actions=True)
         if sha256(current.encode()).hexdigest() == prompt_hash:
             return json.loads(current)["prompt_version"]
+        if json.loads(current)["prompt_version"] in _PUMP_ACTION_BASES:
+            previous = _workshop_prompt(base, component_actions=True, pump_actions=False)
+            if sha256(previous.encode()).hexdigest() == prompt_hash:
+                return json.loads(previous)["prompt_version"]
     prompt = _workshop_prompt(base)
     if sha256(prompt.encode()).hexdigest() == prompt_hash:
         return current_version
@@ -3224,10 +3252,12 @@ def recast_spaced_rotation_removal(text):
     return f"Turn the {rotation} counterclockwise, then take off the {removal}."
 
 
-def recast_component_action(text):
+def recast_component_action(text, *, pump_actions=True):
     """Rephrase only complete instructions with unambiguous part relationships."""
     if match := _REMOVE_BOLTS_AND_PUMP_PARTS.fullmatch(text):
         pump, tube = match["parts"].split(" screen and ")
+        if pump_actions:
+            return f"Take out the bolts. Remove both {pump} parts: the screen and the {tube}."
         return f"Take out the bolts. Remove the {pump}’s screen and its {tube}."
     if match := _SPACED_ROTATION_REMOVAL.fullmatch(text):
         belt = match["removal"].casefold()
@@ -4590,6 +4620,7 @@ def _include_cell_blocks(prompt_version):
 
 
 def _component_action_base_version(source, prompt_version):
+    prompt_version = _PUMP_ACTION_BASES.get(prompt_version, prompt_version)
     if prompt_version == _COMPONENT_ACTION_PROMPT_VERSION:
         return _auto_prompt_payload_v67(source, context={})["prompt_version"]
     return _COMPONENT_ACTION_BASES[prompt_version]
@@ -4606,14 +4637,14 @@ def _require_changes(
     bankone_structure=None, verified_color_notes=False, allow_rotation_removal=False, allow_optional_observation=False,
     enforce_spaced_rotation=False, preserve_single_use_parts=False, preserve_filter_preparation=False,
     preserve_service_labels=False, preserve_note_labels=False, historical_brake_errors=False,
-    component_actions=False,
+    component_version=None,
 ):
     # The introduced first block is the only offset in source paths.
     restored = {"blocks": candidate["blocks"][1:]}
     if include_cell_blocks is None:
         include_cell_blocks = _include_cell_blocks(prompt_version)
     if prompt_version in _COMPONENT_ACTION_GUARDS:
-        component_actions = True
+        component_version = prompt_version
         prompt_version = _component_action_base_version(source, prompt_version)
     if prompt_version in _SERVICE_LABEL_PROMPT_VERSIONS:
         preserve_service_labels = True
@@ -4836,7 +4867,9 @@ def _require_changes(
             if replacement != expected:
                 raise ValueError("REWRITE_SINGLE_USE_PARTS_MUTATION")
             return
-        component = recast_component_action(original) if component_actions else None
+        component = None
+        if component_version:
+            component = recast_component_action(original, pump_actions=component_version in _PUMP_ACTION_BASES)
         if slot["path"] in short_actions and replacement != (component or short_actions[slot["path"]]):
             raise ValueError("REWRITE_SHORT_PROCEDURE_MUTATION")
         if verified_color_notes and replacement != original:
@@ -5097,29 +5130,29 @@ def _require_changes(
 
 def require_current_publication_checks(source, candidate, *, saved_prompt_version, bankone_structure=None):
     """Apply current prose rules to the saved prompt's editable slots."""
-    component_actions = saved_prompt_version in _COMPONENT_ACTION_GUARDS
-    if component_actions:
+    component_version = saved_prompt_version if saved_prompt_version in _COMPONENT_ACTION_GUARDS else None
+    if component_version:
         saved_prompt_version = _component_action_base_version(source, saved_prompt_version)
     preserve_service_labels = saved_prompt_version in _SERVICE_LABEL_PROMPT_VERSIONS
     if preserve_service_labels:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         component_actions=component_actions)
+                         component_version=component_version)
         saved_prompt_version = _service_label_base_version(source, saved_prompt_version)
     preserve_single_use_parts = saved_prompt_version == SINGLE_USE_PARTS_PROMPT_VERSION
     preserve_filter_preparation = saved_prompt_version == _FILTER_PREPARATION_PROMPT_VERSION
     if preserve_filter_preparation:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         component_actions=component_actions,
+                         component_version=component_version,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v67(source, context={})["prompt_version"]
     if preserve_single_use_parts:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         component_actions=component_actions,
+                         component_version=component_version,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v67(source, context={})["prompt_version"]
     if saved_prompt_version == _SHORT_ACTION_PROMPT_VERSION:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         component_actions=component_actions,
+                         component_version=component_version,
                          preserve_single_use_parts=preserve_single_use_parts,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v66(source, context={})["prompt_version"]
@@ -5135,7 +5168,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
             if applicability_condition_changed(original[len(source_label):], replacement[len(replacement_label):]):
                 raise ValueError(PROCEDURE_CONDITION_MUTATION)
         if recast := recast_spaced_rotation_removal(original):
-            if component_actions:
+            if component_version:
                 recast = recast_component_action(original) or recast
             if replacement not in (original, recast):
                 raise ValueError("REWRITE_ROTATION_DIRECTION_MUTATION")
@@ -5150,7 +5183,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
     )
     if saved_prompt_version in _PROCEDURE_FIDELITY_PROMPT_VERSIONS:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         component_actions=component_actions,
+                         component_version=component_version,
                          preserve_single_use_parts=preserve_single_use_parts,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v61(source, context={})["prompt_version"]
@@ -5192,7 +5225,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
         include_cell_blocks=_include_cell_blocks(saved_prompt_version),
         bankone_structure=bankone_structure, allow_rotation_removal=allow_rotation_removal,
         allow_optional_observation=allow_optional_observation,
-        component_actions=component_actions, enforce_spaced_rotation=enforce_spaced_rotation,
+        component_version=component_version, enforce_spaced_rotation=enforce_spaced_rotation,
         preserve_single_use_parts=preserve_single_use_parts,
         preserve_filter_preparation=preserve_filter_preparation, preserve_service_labels=preserve_service_labels,
         preserve_note_labels=preserve_note_labels,
@@ -5384,7 +5417,8 @@ def validate_auto(source, candidate, *, response=None, prompt_version=None, prof
             _FILTER_PREPARATION_PROMPT_VERSION: "full-prose-auto-validator-v67",
             _SERVICE_LABEL_PROMPT_VERSION: "full-prose-auto-validator-v68",
             _SERVICE_LABEL_AND_SINGLE_USE_PROMPT_VERSION: "full-prose-auto-validator-v69",
-            **dict.fromkeys(_COMPONENT_ACTION_GUARDS, "full-prose-auto-validator-v70"),
+            **dict.fromkeys(_PUMP_ACTION_VERSIONS, "full-prose-auto-validator-v70"),
+            **dict.fromkeys(_PUMP_ACTION_BASES, "full-prose-auto-validator-v71"),
         }.get(prompt_version, "full-prose-auto-validator-v53")
     if verified_color_notes:
         validator_version = "full-prose-color-note-replay-validator-v1"

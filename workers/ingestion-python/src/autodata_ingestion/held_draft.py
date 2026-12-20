@@ -10,14 +10,14 @@ from .procedure_rewrite_correction import _MAX_REPLY_BYTES, _variants
 from .retained_inline_article_links import _exact_label
 
 
-def _plan(source, published_labels=None, *, component_actions=True, draft=None):
+def _plan(source, published_labels=None, *, component_actions=True, pump_actions=True, draft=None):
     plan = json.loads(auto._base_auto_prompt(
         source, context={"link_labels": published_labels} if published_labels is not None else {},
         profile_version=PUBLISHED_REWRITE_PROFILE if published_labels is not None else auto.PROFILE,
         include_unique_tokens=True,
     ))
     if component_actions:
-        auto._apply_component_actions(plan, draft=draft)
+        auto._apply_component_actions(plan, draft=draft, pump_actions=pump_actions)
     return plan
 
 
@@ -48,8 +48,8 @@ def _passages(plan, targets=None):
     return passages
 
 
-def build_held_prompt(source, *, component_actions=True):
-    plan = _plan(source, component_actions=component_actions)
+def build_held_prompt(source, *, component_actions=True, pump_actions=True):
+    plan = _plan(source, component_actions=component_actions, pump_actions=pump_actions)
     return json.dumps({
         "profile_version": HELD_REWRITE_PROFILE, "prompt_version": plan["prompt_version"],
         "passages": _passages(plan),
@@ -117,7 +117,10 @@ def _held_options(source, response, *, prompt_version=None):
     if len(json.dumps(response, ensure_ascii=False).encode()) > _MAX_REPLY_BYTES:
         raise ValueError("REWRITE_RESPONSE_LIMIT")
     # Ordinal replies omit prescribed rows, so their saved prompt selects the wording.
-    plan = _plan(source, component_actions=prompt_version is None or prompt_version in auto._COMPONENT_ACTION_GUARDS)
+    plan = _plan(
+        source, component_actions=prompt_version is None or prompt_version in auto._COMPONENT_ACTION_GUARDS,
+        pump_actions=prompt_version is None or prompt_version in auto._PUMP_ACTION_BASES,
+    )
     slots = plan["slots"]
     editable = [slot for slot in slots if _editable(slot)]
     choices = _variants({"rewrites": response["rewrites"]}, [None] * len(editable), 3)
