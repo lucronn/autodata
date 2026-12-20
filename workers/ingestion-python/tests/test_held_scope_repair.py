@@ -1,0 +1,175 @@
+"""Recover a legacy held patch using only its proven, scope-preserving alternatives."""
+
+import json
+from uuid import uuid4
+
+import pytest
+
+from autodata_ingestion.article_lifecycle_types import (
+    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
+)
+from autodata_ingestion.held_rewrite import schedule_held_rewrite
+from autodata_ingestion.openai_terra import OPENAI_MODEL
+from autodata_ingestion.retained_held_patch import CHECKPOINT, recover_held_patch
+from autodata_ingestion.source_job_persistence import ensure_article_job
+from autodata_ingestion.workshop_quality import WORDING_LOW
+from lifecycle_support import fresh_database, runtime
+from test_first_draft_recovery_worker import scope_fixture_article
+from test_published_rewrite import _PUBLISHED, _REPLACEMENT, _SOURCE, _TORQUE, _reply
+from test_source_bound_correction_worker import attempt_rows
+from test_source_bound_rewrite_worker import run_job
+from test_source_bound_sentence_worker import WorkerStopped, source_job
+from test_source_revision_reprojection import all_rows
+
+
+_REFERRAL = "Relief valve on the housing of the pump » Remove — Valve Removal Procedure"
+_PRIOR = "Take the pump housing's relief valve off as described in Valve Removal Procedure."
+_OMITTED = "Take the relief valve off the pump housing."
+_INTRO = "This procedure describes pump cover removal."
+
+
+class ReferralDraft:
+    _model = OPENAI_MODEL
+
+    def complete_json(self, prompt):
+        request = json.loads(prompt)
+        if "slots" in request:
+            return _reply(request, _PUBLISHED, extra={_REFERRAL: _PRIOR})
+        assert [item["source"] for item in request["passages"]] == [_SOURCE, _REFERRAL]
+        held = request["profile_version"] == HELD_REWRITE_PROFILE
+        texts = (_PUBLISHED, _PRIOR) if held else (_REPLACEMENT, _OMITTED)
+        reply = {"rewrites": [
+            {"slot": slot, "candidates": [text] * 3} for slot, text in enumerate(texts, 1)
+        ]}
+        if held:
+            reply["introduction"] = _INTRO
+        return reply
+
+
+def _held_patch(runtime, *, legacy=True):
+    scope_fixture_article(runtime)
+    runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_TORQUE}</p><p>{_REFERRAL}</p>".encode())
+    job = ensure_article_job(
+        runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
+        rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE,
+    )
+    assert run_job(runtime, job.job_id, ReferralDraft(), registry=runtime.registry)
+    arguments = {
+        "expected_job_id": job.job_id, "expected_source_revision_id": runtime.read_current()["source_revision_id"],
+        "actor": "fixture", "reason": "Restore the named valve removal procedure.",
+    }
+    for profile in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE):
+        assert source_job(runtime, job.job_id)["error_code"] == WORDING_LOW
+        job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+        if legacy and profile == HELD_PATCH_PROFILE:
+            # Replay the original V6 ranking that preferred fewer shared phrases over a complete referral.
+            with runtime.repo.connect() as conn:
+                conn.execute("""UPDATE source_fetch_jobs SET checkpoint=checkpoint #- '{source_bound_rewrite,draft_format}'
+                                WHERE source_fetch_job_id=%s""", (job.job_id,))
+        assert run_job(runtime, job.job_id, ReferralDraft())
+        arguments["expected_job_id"] = job.job_id
+    if not legacy:
+        return arguments
+    rejected = source_job(runtime, job.job_id)
+    assert rejected["rewrite_profile_version"] == HELD_PATCH_PROFILE
+    assert (rejected["phase"], rejected["error_code"]) == ("publishing", "REWRITE_CLAUSE_MUTATION")
+    assert runtime.read_current()["content_origin"] == "source"
+    [attempt] = attempt_rows(runtime, job.job_id)
+    assert attempt["response"]["rewrites"][1]["candidates"] == [_OMITTED] * 3
+    runtime.reset_counters()
+    return arguments
+
+
+def test_new_held_patch_keeps_service_reference_despite_better_scoring_omissions(runtime):
+    args = _held_patch(runtime, legacy=False)
+    job = source_job(runtime, args["expected_job_id"])
+    assert job["status"] == "completed"
+    current = runtime.read_current()
+    assert current["content_origin"] == "canonical"
+    assert [row["text"] for row in current["document"]["blocks"]] == [_INTRO, _REPLACEMENT, _TORQUE, _PRIOR]
+
+
+def test_recover_held_patch_restores_only_the_missing_referral_without_dispatch(runtime, tmp_path, capsys):
+    from automatic_article_refresh import main
+
+    args = _held_patch(runtime)
+    before = all_rows(runtime.repo)
+    preview = recover_held_patch(runtime.repo, runtime.article_id, **args)
+    assert preview["revision_id"] is None and preview["new_model_dispatches"] == 0
+    assert preview["paths"] == ["/blocks/2/text"]
+    selection = tmp_path / "selection.json"
+    selection.write_text(json.dumps([{
+        "canonical_article_id": str(runtime.article_id),
+        "expected_source_revision_id": str(args["expected_source_revision_id"]),
+    }]))
+    command = [
+        "--selection", str(selection), "--actor", args["actor"], "--reason", args["reason"],
+        "--recover-held-patch-from", str(args["expected_job_id"]),
+    ]
+    assert main(command, repo=runtime.repo) == 0
+    item, = json.loads(capsys.readouterr().out)["items"]
+    assert item["action"] == "would_recover" and item["repaired_document_hash"] == preview["repaired_document_hash"]
+    with pytest.raises(SystemExit):
+        main([*command, "--apply"], repo=runtime.repo)
+    assert all_rows(runtime.repo) == before
+    for wrong_hash in (None, "0" * 64):
+        with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+            recover_held_patch(runtime.repo, runtime.article_id, **args, apply=True, expected_repaired_hash=wrong_hash)
+        assert all_rows(runtime.repo) == before
+
+    def interrupt(stage):
+        assert stage == "inside_publication"
+        assert runtime.read_current()["content_origin"] == "source"
+        raise WorkerStopped
+
+    args.update(apply=True, expected_repaired_hash=preview["repaired_document_hash"])
+    with pytest.raises(WorkerStopped):
+        recover_held_patch(runtime.repo, runtime.article_id, **args, hooks=interrupt)
+    assert all_rows(runtime.repo) == before
+    assert main([*command, "--apply", "--expected-repaired-hash", item["repaired_document_hash"]], repo=runtime.repo) == 0
+    result, = json.loads(capsys.readouterr().out)["items"]
+    assert result["action"] == "published"
+    current = runtime.read_current()
+    assert current["content_origin"] == "canonical"
+    assert current["source_revision_id"] == args["expected_source_revision_id"]
+    assert result["revision_id"] == str(current["canonical_revision_id"])
+    assert result["repaired_document_hash"] == preview["repaired_document_hash"]
+    assert result["new_model_dispatches"] == 0
+    assert [row["text"] for row in current["document"]["blocks"]] == [_INTRO, _REPLACEMENT, _TORQUE, _PRIOR]
+    job = source_job(runtime, current["job_id"])
+    rejected = source_job(runtime, args["expected_job_id"])
+    proof = job["checkpoint"][CHECKPOINT]["evidence"]
+    assert proof["prior_job_id"] == str(args["expected_job_id"])
+    assert proof["prior_revision_id"] == rejected["checkpoint"]["candidate_revision_id"]
+    assert proof["repaired_document_hash"] == preview["repaired_document_hash"]
+    assert proof["paths"] == preview["paths"] and proof["new_model_dispatches"] == 0
+    assert not job["checkpoint"]["workshop_quality"]["below_minimum"]
+    after = all_rows(runtime.repo)
+    for table in ("canonical_article_source_revisions", "canonical_article_source_observations",
+                  "canonical_article_rewrite_attempts", "source_snapshots", "source_artifacts"):
+        assert after[table] == before[table]
+    for table in ("canonical_article_revisions", "publication_events", "source_fetch_jobs"):
+        assert len(after[table]) == len(before[table]) + 1
+        assert all(row in after[table] for row in before[table])
+    assert all(runtime.counters()[key] == 0 for key in ("source", "asset", "model"))
+
+
+def test_recover_held_patch_rechecks_owner_and_provenance_on_apply(runtime):
+    args = _held_patch(runtime)
+    preview = recover_held_patch(runtime.repo, runtime.article_id, **args)
+    args.update(apply=True, expected_repaired_hash=preview["repaired_document_hash"])
+    before = all_rows(runtime.repo)
+    for key in ("expected_job_id", "expected_source_revision_id"):
+        with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_STALE$"):
+            recover_held_patch(runtime.repo, runtime.article_id, **{**args, key: uuid4()})
+        assert all_rows(runtime.repo) == before
+    with runtime.repo.connect() as conn:
+        conn.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(checkpoint,
+                        '{source_bound_rewrite,prior_evidence_hash}',to_jsonb(repeat('0',64)))
+                        WHERE source_fetch_job_id=%s""", (args["expected_job_id"],))
+    forged = all_rows(runtime.repo)
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        recover_held_patch(runtime.repo, runtime.article_id, **args)
+    assert all_rows(runtime.repo) == forged
+    assert runtime.read_current()["content_origin"] == "source"
+    assert runtime.counters()["model"] == 0

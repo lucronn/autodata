@@ -4,7 +4,7 @@ from uuid import UUID
 
 from . import article_lifecycle_store as store
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
+    AUTOMATIC_REWRITE_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json, transformation_key,
 )
 from .held_draft import patch_plan
@@ -210,6 +210,13 @@ def _binding(cur, article, prior, profile):
     return marker, _key(article, source, profile)
 
 
+def _matches_binding(job, expected):
+    marker = job["checkpoint"].get("source_bound_rewrite")
+    if job["rewrite_profile_version"] == HELD_PATCH_PROFILE and isinstance(marker, dict) and "draft_format" in marker:
+        expected = {**expected, "draft_format": HELD_PASSAGE_FORMAT}
+    return marker == expected
+
+
 def _verify_held_binding(cur, job, article):
     checkpoint = job["checkpoint"]
     marker = checkpoint.get("source_bound_rewrite")
@@ -222,7 +229,7 @@ def _verify_held_binding(cur, job, article):
         raise ValueError("HELD_REWRITE_STALE")
     prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (prior_id,)).fetchone()
     expected, key = _binding(cur, article, prior, job["rewrite_profile_version"])
-    if (marker != expected or job["transformation_key"] != key
+    if (not _matches_binding(job, expected) or job["transformation_key"] != key
             or checkpoint.get("normalized_hash") != expected["source_hash"]):
         raise ValueError("HELD_REWRITE_STALE")
 
@@ -259,7 +266,7 @@ def schedule_held_rewrite(
         generation = prior["request_generation"] + 1
         existing = cur.execute("SELECT * FROM source_fetch_jobs WHERE transformation_key=%s", (key,)).fetchone()
         if existing:
-            if (existing["checkpoint"].get("source_bound_rewrite") != marker
+            if (not _matches_binding(existing, marker)
                     or existing["rewrite_profile_version"] != profile
                     or existing["request_generation"] != generation or existing["canonical_article_id"] != article_id
                     or existing["source_revision_id"] != source_id or not transform_owner_matches(article, existing)):
@@ -274,6 +281,8 @@ def schedule_held_rewrite(
             raise ValueError("HELD_REWRITE_BUSY")
         if not apply:
             return None
+        if profile == HELD_PATCH_PROFILE:
+            marker["draft_format"] = HELD_PASSAGE_FORMAT
         checkpoint = {"source_bound_rewrite": marker, "refresh_actor": actor, "refresh_reason": reason}
         job = _insert_source_bound_job(cur, article, source_id, key, generation, profile, checkpoint)
         cur.execute("""

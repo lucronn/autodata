@@ -71,6 +71,15 @@ affected passages to Terra, carries forward the checked introduction and
 accepted wording, and validates the whole article again. One source revision
 can receive one such job.
 
+New v6 corrections rank alternatives only after checking service references
+and location details. For an earlier v6 job rejected at publication for
+dropping a service reference, preview the same selection with
+`--recover-held-patch-from FAILED_V6_JOB_ID`. The preview verifies the saved
+reply and reports which passages can use the previously verified wording.
+Apply the same selection with `--apply --expected-repaired-hash SHA256`,
+using the preview's `repaired_document_hash`. This publishes a separate
+revision from the saved drafts after validation, with zero model requests.
+
 ## Replace a published article below the wording minimum
 
 Use `scripts/dev/automatic_article_refresh.py` with `--actor`, `--reason` and

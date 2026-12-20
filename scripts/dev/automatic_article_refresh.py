@@ -100,6 +100,8 @@ def main(argv=None, *, repo=None, object_store=None):
                           help="preview or stage a new draft for an article below the wording minimum")
     drafting.add_argument("--correct-published-from", type=UUID, metavar="REJECTED_REPLACEMENT_JOB_ID",
                           help="correct overlapping or invalid passages from a rejected replacement draft")
+    drafting.add_argument("--recover-held-patch-from", type=UUID, metavar="FAILED_V6_JOB_ID",
+                          help="restore omitted procedure references from the verified draft without a new request")
     drafting.add_argument("--rewrite-held-from", type=UUID, metavar="PRIOR_JOB_ID",
                           help="preview or stage a fresh Terra draft for a held unpublished article")
     drafting.add_argument("--source-bound-from", type=UUID, metavar="PRIOR_JOB_ID",
@@ -139,7 +141,7 @@ def main(argv=None, *, repo=None, object_store=None):
     repair = args.repair_retained_procedure_from or note_repair
     correction_job = args.correct_from or args.correct_first_draft_from
     publication_job = args.replace_published_from or args.correct_published_from
-    preview_job = publication_job or args.rewrite_held_from
+    preview_job = publication_job or args.rewrite_held_from or args.recover_held_patch_from
     retained_job = (args.source_bound_from or correction_job or args.recover_first_draft_from or args.recover_from
                     or args.recover_staged_media_from or repair or preview_job)
     if preview_job and len(targets) != 1:
@@ -167,7 +169,9 @@ def main(argv=None, *, repo=None, object_store=None):
         parser.error("publication changes require --expected-published-revision-id")
     if repair and not (args.expected_published_hash and args.expected_repaired_hash):
         parser.error("retained publication repairs require both document hashes")
-    if not repair and (args.expected_published_hash or args.expected_repaired_hash):
+    if args.recover_held_patch_from and args.apply and not args.expected_repaired_hash:
+        parser.error("applying a held patch recovery requires --expected-repaired-hash from the preview")
+    if not repair and (args.expected_published_hash or args.expected_repaired_hash and not args.recover_held_patch_from):
         parser.error("document hashes require a retained publication repair")
     if bool(note_repair) != bool(args.expected_descriptor_snapshot_id):
         parser.error("Note repair requires --expected-descriptor-snapshot-id")
@@ -181,7 +185,14 @@ def main(argv=None, *, repo=None, object_store=None):
             actor=args.actor, reason=args.reason,
         )
         article_id = UUID(target["canonical_article_id"])
-        if preview_job:
+        if args.recover_held_patch_from:
+            from autodata_ingestion.retained_held_patch import recover_held_patch
+
+            result = recover_held_patch(
+                repo, article_id, apply=args.apply, expected_repaired_hash=args.expected_repaired_hash, **arguments,
+            )
+            results = [{**target, **result, "action": "published" if args.apply else "would_recover"}]
+        elif preview_job:
             if args.rewrite_held_from:
                 from autodata_ingestion.held_rewrite import schedule_held_rewrite
 

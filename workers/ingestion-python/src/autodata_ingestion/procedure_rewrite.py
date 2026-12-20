@@ -246,7 +246,7 @@ __all__ = [
 # are editable; the rest of the document is an immutable comparison baseline.
 from hashlib import sha256
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, HELD_PATCH_PROFILE, PUBLISHED_CORRECTION_PROFILE,
+    AUTOMATIC_REWRITE_PROFILES, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE, PUBLISHED_CORRECTION_PROFILE,
     PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_REWRITE_PROFILE,
     RewriteResult, ValidationResult, digest_json,
 )
@@ -379,7 +379,11 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
         marker = checkpoint.get("source_bound_rewrite")
         if not isinstance(marker, dict) or not isinstance(marker.get("patch"), dict):
             raise ValueError("HELD_PATCH_INVALID")
-        return marker["patch"]
+        if "draft_format" not in marker:
+            return marker["patch"]
+        if marker["draft_format"] != HELD_PASSAGE_FORMAT:
+            raise ValueError("HELD_PATCH_INVALID")
+        return {"patch": marker["patch"], "publication_scope": True}
     if profile not in PUBLISHED_REWRITE_PROFILES:
         return vehicle
     marker = checkpoint.get("source_bound_rewrite")
@@ -403,6 +407,8 @@ def resolve_rewrite_response(source, response, profile, context):
     from .held_draft import resolve_patch
 
     if profile == HELD_PATCH_PROFILE:
+        if context.get("publication_scope"):
+            return resolve_patch(source, response, context["patch"], publication_scope=True)
         return resolve_patch(source, response, context)
     if profile in PUBLISHED_REWRITE_PROFILES and "publication_patch" in context:
         return resolve_patch(

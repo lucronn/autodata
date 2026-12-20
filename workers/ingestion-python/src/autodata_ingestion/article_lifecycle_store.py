@@ -1965,6 +1965,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     )
     from .retained_procedure_repair import METHOD as RETAINED_PROCEDURE_REPAIR_METHOD, resolve_retained_procedure_repair
     from .retained_required_action_repair import METHOD as REQUIRED_ACTION_METHOD, resolve_retained_required_action_repair
+    from .retained_held_patch import METHOD as HELD_PATCH_RECOVERY, resolve_held_patch_recovery
     from .staged_media_reply_recovery import METHOD, verify_staged_media_reply_recovery
     job=cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s FOR UPDATE",(lease.job_id,)).fetchone()
     if job is None or job["lease_token"]!=lease.token: raise LeaseLost("publication owner changed")
@@ -1984,6 +1985,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     profile = job["rewrite_profile_version"]
     method = row["model_metadata"].get("transformation_method")
     archived_reply_recovery = method in (
+        HELD_PATCH_RECOVERY,
         METHOD, RETAINED_PROCEDURE_REPAIR_METHOD, NOTE_LABEL_REPAIR_METHOD, REQUIRED_ACTION_METHOD, CONDITIONAL_METHOD,
         OPTIONAL_OBSERVATION_METHOD, ROTATION_REMOVAL_METHOD, INTRODUCTION_METHOD, AUTHORED_PROCEDURE_METHOD,
         SPACED_ROTATION_METHOD, PROCEDURE_CONDITION_METHOD, SHORT_ACTION_METHOD, DIAGNOSTIC_WORDING_METHOD,
@@ -1991,6 +1993,8 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     )
     if method == METHOD:
         validation = verify_staged_media_reply_recovery(cur, job, article, row)
+    elif method == HELD_PATCH_RECOVERY:
+        validation = resolve_held_patch_recovery(cur, job, article, row, publishing=True).validation
     elif method == RETAINED_PROCEDURE_REPAIR_METHOD:
         validation = resolve_retained_procedure_repair(cur, job, article, row, publishing=True).validation
     elif method == NOTE_LABEL_REPAIR_METHOD:
@@ -2066,6 +2070,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     if job["rewrite_profile_version"] == "full-prose-review-v1":
         _require_full_approval(cur,job,article,row)
     if profile in AUTOMATIC_REWRITE_PROFILES or method in (
+        HELD_PATCH_RECOVERY,
         NOTE_LABEL_REPAIR_METHOD, REQUIRED_ACTION_METHOD, CONDITIONAL_METHOD, ROTATION_REMOVAL_METHOD,
         SPACED_ROTATION_METHOD, OPTIONAL_OBSERVATION_METHOD, INTRODUCTION_METHOD, AUTHORED_PROCEDURE_METHOD,
         PROCEDURE_CONDITION_METHOD, SHORT_ACTION_METHOD, DIAGNOSTIC_WORDING_METHOD, SERVICE_WORDING_METHOD,

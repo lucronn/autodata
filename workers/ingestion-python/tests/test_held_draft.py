@@ -314,6 +314,27 @@ def test_scoped_selection_skips_an_invented_location_and_checks_the_result_again
         require_authored_procedure_scope(source, old, rewritten_paths=[path])
 
 
+def test_new_held_patch_preserves_referrals_and_replays_legacy_selection():
+    source, old, choices = _published_scope(_REFERRAL)
+    patch = held_draft.publication_patch_plan(source, old, {})
+    marker = {"patch": patch}
+    saved = rewrite.rewrite_prompt_context(HELD_PATCH_PROFILE, {"source_bound_rewrite": marker}, None)
+    original = rewrite.build_rewrite_prompt(source, context=saved, profile_version=HELD_PATCH_PROFILE)
+    assert saved == patch
+    assert rewrite.resolve_rewrite_response(source, choices, HELD_PATCH_PROFILE, saved)["replacements"][0]["text"] != _REFERRAL
+    marker["draft_format"] = "held-passages-v2"
+    scoped = rewrite.rewrite_prompt_context(HELD_PATCH_PROFILE, {"source_bound_rewrite": marker}, None)
+    updated = rewrite.build_rewrite_prompt(source, context=scoped, profile_version=HELD_PATCH_PROFILE)
+    assert "procedure title" in json.loads(updated)["passages"][0]["scope"]
+    assert original != updated
+    result = rewrite.resolve_rewrite_response(source, choices, HELD_PATCH_PROFILE, scoped)
+    assert result["replacements"][0]["text"] == _REFERRAL
+    assert result["replacements"][1]["text"] == "Check for cracks in the seal."
+    marker["draft_format"] = "unknown"
+    with pytest.raises(ValueError, match="HELD_PATCH_INVALID"):
+        rewrite.rewrite_prompt_context(HELD_PATCH_PROFILE, {"source_bound_rewrite": marker}, None)
+
+
 def test_scoped_selection_preserves_a_valid_referral_when_all_alternatives_omit_it():
     source, old, choices = _published_scope(_REFERRAL)
     patch = held_draft.publication_patch_plan(source, old, {}, publication_scope=True)
