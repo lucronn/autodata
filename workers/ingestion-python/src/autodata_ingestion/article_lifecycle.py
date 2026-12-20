@@ -18,10 +18,11 @@ from .article_lifecycle_types import (
     HTML_MULTILINE_FIGURE_CAPTION_LAYOUT, HTML_SECTION_TITLE_LAYOUT, HTML_TABLE_CAPTION_LAYOUT,
     HTML_TABLE_CELL_HEADER_LAYOUT,
     HTML_TABLE_LIST_LAYOUT,
-    PDF_BLANK_PAGE_LAYOUT, PDF_CLIPPED_FIGURE_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT, PDF_FAST_PNG_ENCODING,
+    PDF_BLANK_PAGE_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CLIPPED_FIGURE_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
+    PDF_FAST_PNG_ENCODING,
     PDF_LEGACY_FIGURE_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT,
-    PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_WIRING_DRAWING_LAYOUT,
-    SourceArticleContext,
+    PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_PIN_LABEL_LAYOUT,
+    PDF_WIRING_DRAWING_LAYOUT, SourceArticleContext,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
 )
 from .positioned_figure import FIGURE_LABEL_LAYOUT
@@ -129,11 +130,13 @@ def _capture_context(repo,lease):
         previous_pdf_roots = {previous_body} if previous_body is not None else set()
         legacy_blank_pdf_roots = set()
         reading_layout_roots = set()
+        caption_pair_roots = set()
         drawing_layout_roots = set()
         wiring_layout_roots = set()
         axis_wiring_roots = set()
         pin_label_roots = set()
         mark_layout_roots = set()
+        marked_label_roots = set()
         compact_layout_roots = set()
         clipped_layout_roots = set()
         margin_layout_roots = set()
@@ -190,7 +193,12 @@ def _capture_context(repo,lease):
             if is_pdf or (resource.get("role") == "body" and digest == previous_body):
                 if resource.get("pdf_reading_layout") == PDF_READING_LAYOUT:
                     reading_layout_roots.add(digest)
-                if resource.get("pdf_figure_mark_layout") == PDF_FIGURE_MARK_LAYOUT:
+                if resource.get("pdf_caption_pair_layout") == PDF_CAPTION_PAIR_LAYOUT:
+                    caption_pair_roots.add(digest)
+                marks = resource.get("pdf_figure_mark_layout")
+                if marks == PDF_MARKED_LABEL_LAYOUT:
+                    marked_label_roots.add(digest)
+                if marks in (PDF_FIGURE_MARK_LAYOUT, PDF_MARKED_LABEL_LAYOUT):
                     mark_layout_roots.add(digest)
                 drawing = resource.get("pdf_native_drawing_layout")
                 if drawing == PDF_PIN_LABEL_LAYOUT:
@@ -222,11 +230,13 @@ def _capture_context(repo,lease):
             ),
             published_legacy_pdf_layout_roots=frozenset(legacy_layout_roots) if previous_has_repeats else frozenset(),
             legacy_published_pdf_reading_roots=frozenset(previous_pdf_roots - reading_layout_roots),
+            legacy_published_pdf_caption_pair_roots=frozenset(previous_pdf_roots - caption_pair_roots),
             legacy_published_pdf_drawing_roots=frozenset(previous_pdf_roots - drawing_layout_roots),
             legacy_published_pdf_wiring_roots=frozenset(previous_pdf_roots - wiring_layout_roots),
             legacy_published_pdf_axis_wiring_roots=frozenset(previous_pdf_roots - axis_wiring_roots),
             legacy_published_pdf_pin_label_roots=frozenset(previous_pdf_roots - pin_label_roots),
             legacy_published_pdf_mark_roots=frozenset(previous_pdf_roots - mark_layout_roots),
+            legacy_published_pdf_marked_label_roots=frozenset(previous_pdf_roots - marked_label_roots),
             legacy_published_pdf_compact_roots=frozenset(previous_pdf_roots - compact_layout_roots),
             legacy_published_pdf_clipped_roots=frozenset(previous_pdf_roots - clipped_layout_roots),
             legacy_published_pdf_blank_roots=frozenset(legacy_blank_pdf_roots),

@@ -7,14 +7,15 @@ from io import BytesIO
 import json
 from shutil import which
 
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
-    PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_READING_LAYOUT,
+    PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT, PDF_FIGURE_MARK_LAYOUT,
+    PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_READING_LAYOUT,
     PDF_WIRING_DRAWING_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
@@ -571,6 +572,159 @@ def test_side_by_side_and_reused_figures_follow_visual_order(capture_fixture):
     assert len([r for r in result.resource_manifest if r["role"] == "embedded_asset"]) == 2
 
 
+def _caption_pair(pdf, case="below"):
+    if case != "standalone":
+        pdf.drawString(72, 720, "Compare the plugs.")
+    if case == "reversed-prose":
+        pdf.drawString(72, 400, "Inspect the pins.")
+    # The PDF paints both the pictures and their captions right to left.
+    _picture(pdf, _image(9), x=320, y=505.25)
+    _picture(pdf, _image(8), x=72)
+    baseline = 671 if case == "above" else 486
+    if case != "missing":
+        right = "Fig. 4: Second plug" if case == "duplicate" else "Fig. 5b: Second plug"
+        pdf.drawCentredString(335 if case == "straddle" else 420, 445 if case == "far" else baseline, right)
+    pdf.drawCentredString(172, baseline, "Figure 4: First plug")
+    if case == "extra":
+        pdf.drawCentredString(172, 467, "Figure 6: Another plug")
+    if case == "overlap":
+        pdf.drawString(114, 555, "Do not remove this plug.")
+    if case != "standalone":
+        pdf.drawString(72, 425, "Fit the replacement.")
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("case", ["above", "below"])
+def test_independent_captions_stay_with_their_own_side_by_side_pictures(capture_fixture, container, case):
+    data = _create_pdf(lambda pdf: _caption_pair(pdf, case))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    digest = sha256(root).hexdigest()
+    current = capture_source_article(context, **options)
+    parent, = [r for r in current.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_caption_pair_layout"] == PDF_CAPTION_PAIR_LAYOUT
+    assert parent["pdf_reading_layout"] == PDF_READING_LAYOUT
+    assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
+    before, left, right, after = current.source_document["blocks"]
+    assert before["text"] == "Compare the plugs."
+    assert after["text"] == "Fit the replacement."
+    for block, label, seed in [(left, "Figure 4: First plug", 8), (right, "Fig. 5b: Second plug", 9)]:
+        assert block["type"] == "image" and block["caption"] == label
+        assert current.source_body.count(label) == 1
+        raster, mime = capture_fixture.objects.data[block["storage_key"]]
+        assert mime == "image/png"
+        with Image.open(BytesIO(raster)) as image:
+            assert image.convert("RGB").tobytes() == _image(seed).getRGBData()
+    assert current.source_body.index(left["caption"]) < current.source_body.index(right["caption"])
+    normalized = normalize_procedure_article({
+        "title": "Plug inspection", "normalized_document": current.source_document,
+        "steps": current.source_steps, "body": current.source_body,
+    }, resource_manifest=current.resource_manifest)
+    assert normalized["normalized_document"] == current.source_document
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+
+
+@requires_layout
+def test_previously_published_pairs_replay_with_legacy_layout_on_mixed_pages(capture_fixture):
+    def draw(pdf):
+        _captioned(pdf)
+        pdf.showPage()
+        _caption_pair(pdf)
+
+    context, root, options = _provide_pdf(capture_fixture, "linked", _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_caption_pair_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    parent, = [r for r in prior.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_reading_layout"] == PDF_READING_LAYOUT and "pdf_caption_pair_layout" not in parent
+    assert prior.source_document["blocks"][:3] == current.source_document["blocks"][:3]
+    assert [b["type"] for b in prior.source_document["blocks"][3:]] == ["paragraph"] * 4 + ["image"] * 2
+    assert [b["type"] for b in current.source_document["blocks"][3:]] == ["paragraph", "image", "image", "paragraph"]
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+
+
+@requires_layout
+def test_caption_only_page_retains_both_independent_pictures():
+    result = _read(_create_pdf(lambda pdf: _caption_pair(pdf, "standalone")))
+    left, right = result["blocks"]
+    assert left["caption"] == "Figure 4: First plug"
+    assert right["caption"] == "Fig. 5b: Second plug"
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["missing", "duplicate", "straddle", "far", "extra", "overlap", "reversed-prose"])
+def test_ambiguous_adjacent_captions_keep_the_original_projection(case):
+    data = _create_pdf(lambda pdf: _caption_pair(pdf, case))
+    resource = SourceResource.from_bytes("fixture:pdf", "fixture", data, "application/pdf")
+    prior = adapt_bound_pdf_embed(
+        resource, keep_pdf_figure_order=True, keep_multiple_pdf_figures=True,
+        keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_caption_pairs=False,
+    )
+    assert _read(data) == prior
+
+
+def _sparse_pair(pdf, case="both"):
+    def diagram(color, size=(200, 150)):
+        image = Image.new("RGB", size, "white")
+        pen = ImageDraw.Draw(image)
+        pen.rectangle((12, 15, 188, 135), outline="black", width=2)
+        for y in (48, 95):
+            pen.line((22, y, 171, y), fill=color, width=2)
+            pen.ellipse((10, y - 6, 22, y + 6), outline="black", width=2)
+            pen.ellipse((171, y - 6, 183, y + 6), outline="black", width=2)
+        return ImageReader(image)
+
+    pdf.drawString(72, 720, "Check both leads.")
+    _picture(pdf, diagram("red", (40, 40)) if case == "too-small" else diagram("red"), x=320)
+    _picture(pdf, _image(8) if case == "mixed" else diagram("blue"), x=72)
+    if case != "uncaptioned":
+        pdf.drawCentredString(420, 486, "Figure 5: Second plug")
+    if case not in ("uncaptioned", "missing"):
+        pdf.drawCentredString(172, 486, "Figure 4: First plug")
+    pdf.drawString(72, 425, "Inspect the pins.")
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("case", ["both", "mixed"])
+def test_sparse_caption_pairs_require_both_placements_and_replay(capture_fixture, container, case):
+    from autodata_ingestion.diagram_render import render_diagram
+
+    data = _create_pdf(lambda pdf: _sparse_pair(pdf, case))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_caption_pair_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    assert len(prior.source_images) == (1 if case == "mixed" else 0)
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+    parent, = [r for r in current.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_caption_pair_layout"] == PDF_CAPTION_PAIR_LAYOUT
+    assert parent["pdf_compact_figure_layout"] == PDF_COMPACT_FIGURE_LAYOUT
+    before, left, right, after = current.source_document["blocks"]
+    assert before["text"] == "Check both leads." and after["text"] == "Inspect the pins."
+    assert left["caption"] == "Figure 4: First plug" and right["caption"] == "Figure 5: Second plug"
+    for block, color in [(left, (0, 0, 255)), (right, (255, 0, 0))]:
+        raster, _ = capture_fixture.objects.data[block["storage_key"]]
+        with Image.open(BytesIO(raster)) as image:
+            if case == "mixed" and block is left:
+                assert image.convert("RGB").tobytes() == _image(8).getRGBData()
+                continue
+            assert image.getpixel((100, 48)) == color
+        trace = render_diagram(raster)
+        assert trace and (trace.kind, trace.width, trace.height) == ("trace", 200, 150)
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["uncaptioned", "missing", "too-small"])
+def test_incomplete_sparse_caption_pair_releases_neither_image(case):
+    result = _read(_create_pdf(lambda pdf: _sparse_pair(pdf, case)))
+    assert "pdf_caption_pairs" not in result
+    assert all(block["kind"] == "text" for block in result["blocks"])
+
+
 def _marked_picture(pdf, case="arrow"):
     pdf.drawString(72, 720, "Disconnect the highlighted plug.")
     if case == "before":
@@ -677,6 +831,129 @@ def test_unproven_or_unrenderable_marks_keep_embedded_figure_and_caption(monkeyp
     assert after["text"] == "Inspect the terminal."
     with Image.open(BytesIO(base64.b64decode(figure["url"].split(",", 1)[1]))) as image:
         assert image.size == (240, 160)
+
+
+def _layered_harness(pdf, case="inline"):
+    pdf.drawString(72, 720, "Locate connector A in Figure 4.")
+    bitmap = Image.new("RGB", (400, 300), "white")
+    housings = ImageDraw.Draw(bitmap)
+    for left in (24, 276):
+        housings.rectangle((left, 34, left + 100, 270), outline="black", width=3)
+    _picture(pdf, ImageReader(bitmap))
+
+    def prose():
+        if case != "no-caption":
+            pdf.drawCentredString(282, 486, "Figure 4: Test harness")
+        pdf.drawString(72, 425, "Check the pins for corrosion.")
+
+    if case == "after":
+        prose()
+    rows = [(621, "red"), (580, "blue"), (539, "black")]
+    for pin, (y, color) in enumerate(rows, 1):
+        pdf.setFillColor(color)
+        pdf.setStrokeColor(color)
+        pdf.setLineWidth(2)
+        pdf.drawString(202, y - 4, f"A{pin}")
+        if case == "invisible" and pin == 2:
+            pdf.setFillColor("white")
+        pdf.drawString(348, y - 4, f"B{pin}")
+        pdf.circle(232, y, 5)
+        pdf.circle(332, y, 5)
+        pdf.line(237, y, 327, y)
+    if case == "crossing":
+        pdf.line(100, 621, 222, 621)
+    if case == "overlap":
+        pdf.drawString(203, 616, "C4")
+    if case == "instruction":
+        pdf.drawString(206, 600, "Do not disconnect.")
+    if case != "after":
+        prose()
+    if case == "duplicate":
+        pdf.drawString(72, 380, "A1")
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("case", ["inline", "after"])
+def test_layered_pdf_keeps_the_wires_pin_labels_and_caption_together(capture_fixture, container, case):
+    from autodata_ingestion.diagram_render import _trace_matches, render_diagram
+    from autodata_ingestion.pdf_figure_order import _render_labelled_crop
+
+    data = _create_pdf(lambda pdf: _layered_harness(pdf, case))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_marked_label_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    assert not prior.source_images and "A1" in prior.source_body and "B3" in prior.source_body
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+    parent, = [r for r in current.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_figure_mark_layout"] == PDF_MARKED_LABEL_LAYOUT
+    assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
+    before, figure, after = current.source_document["blocks"]
+    assert before["text"] == "Locate connector A in Figure 4."
+    assert figure["type"] == "image" and figure["caption"] == "Figure 4: Test harness"
+    assert after["text"] == "Check the pins for corrosion."
+    assert "A1" not in current.source_body and current.source_body.count(figure["caption"]) == 1
+    normalized = normalize_procedure_article({
+        "title": "Connector inspection", "normalized_document": current.source_document,
+        "steps": current.source_steps, "body": current.source_body,
+    }, resource_manifest=current.resource_manifest)
+    assert normalized["normalized_document"] == current.source_document
+    raster, mime = capture_fixture.objects.data[figure["storage_key"]]
+    assert mime == "image/png"
+    reference = _render_labelled_crop(data, 1, (182, 137, 382, 287))
+    trace = render_diagram(raster)
+    assert trace and trace.kind == "trace"
+    with Image.open(BytesIO(raster)) as image, Image.open(BytesIO(reference)) as expected:
+        assert image.size == (600, 450)
+        assert image.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
+        assert _trace_matches(expected, trace.svg)
+        for y, color in ((621, (255, 0, 0)), (580, (0, 0, 255)), (539, (0, 0, 0))):
+            row = (655 - y) * 3
+            assert all(image.getpixel((x, row)) == color for x in range(165, 435))
+
+
+@requires_layout
+@requires_rendering
+def test_version_one_figure_marks_replay_on_mixed_pages(capture_fixture):
+    def draw(pdf):
+        _marked_picture(pdf)
+        pdf.showPage()
+        _layered_harness(pdf)
+
+    context, root, options = _provide_pdf(capture_fixture, "linked", _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_marked_label_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for result, version in [(prior, PDF_FIGURE_MARK_LAYOUT), (current, PDF_MARKED_LABEL_LAYOUT)]:
+        parent, = [r for r in result.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_figure_mark_layout"] == version
+    assert prior.source_document["blocks"][:3] == current.source_document["blocks"][:3]
+    assert len(current.source_images) == 2 and len(prior.source_images) == 1
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("case", [
+    "crossing", "overlap", "instruction", "duplicate", "no-caption", "invisible", "renderer-failed",
+])
+def test_unverified_layered_pictures_preserve_the_prior_text_projection(monkeypatch, case):
+    from autodata_ingestion import pdf_figure_order
+
+    data = _create_pdf(lambda pdf: _layered_harness(pdf, case))
+    resource = SourceResource.from_bytes("fixture:pdf", "fixture", data, "application/pdf")
+    prior = adapt_bound_pdf_embed(
+        resource, keep_pdf_figure_order=True, keep_multiple_pdf_figures=True,
+        keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_marked_labels=False,
+    )
+    if case == "renderer-failed":
+        monkeypatch.setattr(pdf_figure_order, "_render_labelled_crop", lambda *_: None)
+    assert _read(data) == prior
+    assert any(b.get("text") == "B2" for b in prior["blocks"])
 
 
 @requires_layout
