@@ -39,6 +39,7 @@ from .article_lifecycle_types import (
     MISSING_TABLE_IMAGE_CAPTION_LAYOUT_V2,
     MISSING_TABLE_IMAGE_CAPTION_LAYOUT_V3,
     PDF_AXIS_WIRING_LAYOUT,
+    PDF_PIN_LABEL_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT,
     PDF_CLIPPED_FIGURE_LAYOUT,
     PDF_COMPACT_FIGURE_LAYOUT,
@@ -504,6 +505,8 @@ def _native_drawing_layout(document):
     """Pin only the newest drawing pass actually needed by this PDF."""
     if not document.get("native_pdf_drawings"):
         return None
+    if document.get("native_pin_labels"):
+        return PDF_PIN_LABEL_LAYOUT
     if document.get("native_axis_wiring"):
         return PDF_AXIS_WIRING_LAYOUT
     if document.get("native_pdf_wiring"):
@@ -785,6 +788,7 @@ def capture_source_article(
                         keep_native_pdf_drawings=payload.content_sha256 not in context.legacy_published_pdf_drawing_roots,
                         keep_pdf_wiring=payload.content_sha256 not in context.legacy_published_pdf_wiring_roots,
                         keep_axis_wiring=payload.content_sha256 not in context.legacy_published_pdf_axis_wiring_roots,
+                        keep_pin_labels=payload.content_sha256 not in context.legacy_published_pdf_pin_label_roots,
                         step_parser=linked_step_parser,
                         on_native_text=native_text if native_ready is not None else None,
                         fast_png=fast_png,
@@ -919,6 +923,7 @@ def capture_source_article(
             keep_native_pdf_drawings=body_digest not in context.legacy_published_pdf_drawing_roots,
             keep_pdf_wiring=body_digest not in context.legacy_published_pdf_wiring_roots,
             keep_axis_wiring=body_digest not in context.legacy_published_pdf_axis_wiring_roots,
+            keep_pin_labels=body_digest not in context.legacy_published_pdf_pin_label_roots,
             keep_html_table_captions=(
                 keep_html_table_captions and body.body["sha256"] != context.legacy_published_html_table_caption_body
             ),

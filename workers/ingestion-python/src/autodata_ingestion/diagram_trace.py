@@ -17,59 +17,52 @@ _MAX_BYTES = 4 * 1024 * 1024
 _PIXEL_RUN = re.compile(rb"(.{4})\1*", re.DOTALL)
 
 
-class _Contours:
-    """Closed orthogonal paths for one color under the even-odd fill rule."""
+def _path(vertices):
+    """Pair corners in original (row, column) order for a stable even-odd path."""
+    # Consecutive corners in a row form horizontal edges. Pair consecutive
+    # corners in each column too, so every vertex has exactly two neighbors.
+    vertical = []
+    open_ends = {}
+    for index, (_, column) in enumerate(vertices):
+        above = open_ends.pop(column, None)
+        vertical.append(above)
+        if above is None:
+            open_ends[column] = index
+        else:
+            vertical[above] = index
+    if open_ends:
+        return None
 
-    def __init__(self):
-        self.vertices = []
-        self.vertical = []
-        self.open_ends = {}
-
-    def add_row(self, y, corners):
-        # Sorted pairs are horizontal edges. Pair consecutive corners in the
-        # same column as well, so every vertex has exactly two neighbors.
-        for x in sorted(corners):
-            index = len(self.vertices)
-            self.vertices.append((x, y))
-            above = self.open_ends.pop(x, None)
-            self.vertical.append(above)
-            if above is None:
-                self.open_ends[x] = index
-            else:
-                self.vertical[above] = index
-
-    def path(self):
-        if self.open_ends:
-            return None
-        commands = []
-        for first in range(0, len(self.vertices), 2):
-            if self.vertical[first] is None:
-                continue
-            left, top = self.vertices[first]
-            commands.append(f"M{left} {top}")
-            index = first
-            while True:
-                # The other end of a horizontal edge is its even/odd neighbor.
-                across = index ^ 1
-                commands.append(f"H{self.vertices[across][0]}")
-                index = self.vertical[across]
-                if index is None:
-                    return None
-                self.vertical[across] = self.vertical[index] = None
-                if index == first:
-                    commands.append("Z")
-                    break
-                commands.append(f"V{self.vertices[index][1]}")
-        return "".join(commands)
+    commands = []
+    for first in range(0, len(vertices), 2):
+        if vertical[first] is None:
+            continue
+        top, left = vertices[first]
+        commands.append(f"M{left} {top}")
+        index = first
+        while True:
+            # The other end of a horizontal edge is its even/odd neighbor.
+            across = index ^ 1
+            commands.append(f"H{vertices[across][1]}")
+            index = vertical[across]
+            if index is None:
+                return None
+            vertical[across] = vertical[index] = None
+            if index == first:
+                commands.append("Z")
+                break
+            commands.append(f"V{vertices[index][0]}")
+    return "".join(commands)
 
 
-def _bands(image, *, transparent):
-    # Normalize invisible RGB without a second full-size allocation. Premultiplying
-    # keeps opaque colors and alpha intact, so partial opacity can still be rejected.
-    width, height = image.size
-    for top in range(0, height, 64):
-        band = image.crop((0, top, width, min(top + 64, height)))
-        yield band.convert("RGBa") if transparent else band
+def _band(image, start, end, *, transparent, columns=False):
+    # Transpose only a narrow strip, never a second full-size sheet.
+    if columns:
+        band = image.crop((start, 0, end, image.height)).transpose(Image.Transpose.TRANSPOSE)
+    else:
+        band = image.crop((0, start, image.width, end))
+    # Premultiplying normalizes invisible RGB and preserves opaque colors.
+    return band.convert("RGBa") if transparent else band
 
 
 def _palette(image):
@@ -79,7 +72,8 @@ def _palette(image):
 
     # A single transparent background can hide thousands of distinct RGB values.
     counts = {}
-    for band in _bands(image, transparent=True):
+    for top in range(0, image.height, 64):
+        band = _band(image, top, min(top + 64, image.height), transparent=True)
         colors = band.getcolors(_MAX_COLORS)
         if not colors:
             return None
@@ -90,9 +84,41 @@ def _palette(image):
     return [(count, color) for color, count in counts.items()]
 
 
-def _scanlines(image, *, transparent):
-    stride = image.width * 4
-    for band in _bands(image, transparent=transparent):
+def _estimate_runs(image, *, transparent, columns):
+    # Count changes in short windows so periodic wires do not always land
+    # between samples. Measure run density on one changed line per window.
+    length = image.width if columns else image.height
+    samples = min(length, 16)
+    window = min(length // samples, 8)
+    runs = 0
+    for sample in range(samples):
+        start = (sample * length + length // 2) // samples - window // 2
+        strip = _band(image, max(0, start - 1), start + window, transparent=transparent, columns=columns)
+        pixels = strip.tobytes()
+        stride = strip.width * 4
+        changed = []
+        for row in range(strip.height - window, strip.height):
+            offset = row * stride
+            if not row or pixels[offset - stride:offset] != pixels[offset:offset + stride]:
+                changed.append(row)
+        if not changed:
+            continue
+        colors = strip.load()
+        row = changed[len(changed) // 2]
+        previous = None
+        for x in range(strip.width):
+            pixel = colors[x, row]
+            if pixel != previous:
+                runs += len(changed)
+            previous = pixel
+    return runs * length // (samples * window)
+
+
+def _scanlines(image, *, transparent, columns):
+    length = image.width if columns else image.height
+    for start in range(0, length, 64):
+        band = _band(image, start, min(start + 64, length), transparent=transparent, columns=columns)
+        stride = band.width * 4
         pixels = band.tobytes()
         for offset in range(0, len(pixels), stride):
             yield pixels[offset:offset + stride]
@@ -100,14 +126,22 @@ def _scanlines(image, *, transparent):
 
 
 def _trace(image, background):
-    paths = defaultdict(_Contours)
+    # A diagonal crossing a bundle of vertical wires can make every row
+    # distinct. Pick the cheaper axis up front, never retry with a fresh budget.
+    transparent = background is None
+    columns = False
+    if image.width * image.height > _MAX_RUNS:
+        row_runs = _estimate_runs(image, transparent=transparent, columns=False)
+        if row_runs > _MAX_RUNS:
+            columns = _estimate_runs(image, transparent=transparent, columns=True) < row_runs
+    paths = defaultdict(list)
     remaining_runs = _MAX_RUNS
     # Include the top and bottom edges of the opaque base in the SVG budget.
     remaining_spans = _MAX_SPANS - (2 if background is not None else 0)
     previous = {}
     empty = frozenset()
     last_line = None
-    for y, line in enumerate(_scanlines(image, transparent=background is None)):
+    for y, line in enumerate(_scanlines(image, transparent=transparent, columns=columns)):
         if line == last_line:
             continue
         last_line = line
@@ -132,8 +166,14 @@ def _trace(image, background):
             if len(corners) % 2 or len(corners) > 2 * remaining_spans:
                 return None
             remaining_spans -= len(corners) // 2
-            paths[color].add_row(y, corners)
+            if columns:
+                paths[color].extend((x, y) for x in corners)
+            else:
+                paths[color].extend((y, x) for x in sorted(corners))
         previous = current
+    if columns:
+        for vertices in paths.values():
+            vertices.sort()
     return paths
 
 
@@ -170,8 +210,8 @@ def trace_diagram(image: Image.Image) -> bytes | None:
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">']
     if background is not None:
         parts.append(f'<path fill="#{background[:3].hex()}" fill-rule="evenodd" d="M0 0H{width}V{height}H0Z"/>')
-    for color, contour in sorted(paths.items()):
-        path = contour.path()
+    for color, vertices in sorted(paths.items()):
+        path = _path(vertices)
         if not path:
             return None
         parts.append(f'<path fill="#{color[:3].hex()}" fill-rule="evenodd" d="{path}"/>')

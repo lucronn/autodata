@@ -14,7 +14,8 @@ from reportlab.pdfgen import canvas
 
 from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
-    PDF_AXIS_WIRING_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT,
+    PDF_AXIS_WIRING_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_READING_LAYOUT,
+    PDF_WIRING_DRAWING_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
@@ -238,7 +239,10 @@ def _pump_wiring(pdf, case="connected"):
     rows = [(610, "red"), (565, "blue"), (520, "black")]
     if case == "single":
         rows = rows[:1]
-    for y, color in rows:
+    for index, (y, color) in enumerate(rows, 1):
+        if case == "labelled":
+            pdf.drawCentredString(140, y - 4, f"A{index}")
+            pdf.drawCentredString(471, y - 4, f"B{index}")
         pdf.setStrokeColor(color)
         pdf.circle(183, y, 8)
         if case != "missing-pin" or y != 565:
@@ -343,7 +347,10 @@ def _stacked_wiring(pdf, case="connected"):
     pdf.setLineWidth(2)
     pdf.rect(231, 244, 150, 96)
     pdf.rect(235 if case == "offset" else 231, 544, 150, 96)
-    for x, color in ((261, "red"), (306, "blue"), (351, "black")):
+    for index, (x, color) in enumerate(((261, "red"), (306, "blue"), (351, "black")), 1):
+        if case == "labelled":
+            pdf.drawCentredString(x, 278, f"A{index}")
+            pdf.drawCentredString(x, 595, f"B{index}")
         pdf.setStrokeColor(color)
         pdf.circle(x, 319, 8)
         if case != "missing-pin" or x != 306:
@@ -401,6 +408,72 @@ def test_stacked_harness_keeps_portrait_orientation_and_terminal_colors(capture_
             assert image.getpixel((column, 213)) == image.getpixel((column, 999)) == color
     trace = render_diagram(raster)
     assert trace and (trace.kind, trace.width, trace.height) == ("trace", 474, 1212)
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("draw", [_pump_wiring, _stacked_wiring])
+def test_labelled_pins_stay_in_the_drawing_across_capture_and_replay(capture_fixture, draw, container):
+    from autodata_ingestion.diagram_render import render_diagram
+
+    data = _create_pdf(lambda pdf: draw(pdf, "labelled"))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_pin_label_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    captured = capture_source_article(context, **options)
+    parent, = [r for r in captured.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_native_drawing_layout"] == PDF_PIN_LABEL_LAYOUT
+    assert not prior.source_images and "A1" in prior.source_body and "B3" in prior.source_body
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == captured.source_fingerprint
+    before, figure, after = captured.source_document["blocks"]
+    assert before["text"].endswith(figure["caption"].split(":")[0] + ".")
+    assert after["text"] == "Connect both plugs."
+    raster, mime = capture_fixture.objects.data[figure["storage_key"]]
+    assert mime == "image/png"
+    # All six identifiers must have visible ink away from the strokes and terminals.
+    if draw is _pump_wiring:
+        labels = [(x - 104, 644 - y + 4) for x in (140, 471) for y in (610, 565, 520)]
+    else:
+        labels = [(x - 227, 644 - y) for x in (261, 306, 351) for y in (278, 595)]
+    with Image.open(BytesIO(raster)) as image:
+        for x, y in labels:
+            area = image.crop(((x - 9) * 3, (y - 11) * 3, (x + 9) * 3, (y + 2) * 3))
+            assert area.getextrema()[0][0] == 0
+    vector = render_diagram(raster)
+    assert vector and vector.kind == "trace"
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("case", ["late", "instruction", "misaligned", "duplicate", "invisible", "ambiguous"])
+def test_labels_painted_after_the_caption_need_a_visible_unique_pin(case):
+    def draw(pdf):
+        _pump_wiring(pdf)
+        if case == "invisible":
+            pdf.setFillColor("white")
+        value = "Unplug first." if case == "instruction" else "A1"
+        pdf.drawCentredString(140, 581 if case == "misaligned" else 606, value)
+        if case == "duplicate":
+            pdf.drawCentredString(162, 606, "A2")
+        if case == "ambiguous":
+            pdf.drawString(72, 380, value)
+
+    data = _create_pdf(draw)
+    result = _read(data)
+    if case == "late":
+        first, image, last = result["blocks"]
+        assert first["text"].endswith("Figure 7.")
+        assert image["caption"] == "Figure 7: Pump harness wiring"
+        assert last["text"] == "Connect both plugs."
+    else:
+        legacy = adapt_bound_pdf_embed(
+            SourceResource.from_bytes("fixture:pdf", "fixture", data, "application/pdf"),
+            keep_pdf_figure_order=True, keep_pdf_reading_order=True, keep_pin_labels=False,
+        )
+        assert result == legacy
 
 
 @requires_layout
