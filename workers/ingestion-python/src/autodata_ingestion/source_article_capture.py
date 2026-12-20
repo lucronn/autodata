@@ -38,6 +38,7 @@ from .article_lifecycle_types import (
     MISSING_TABLE_IMAGE_CAPTION_LAYOUT,
     MISSING_TABLE_IMAGE_CAPTION_LAYOUT_V2,
     MISSING_TABLE_IMAGE_CAPTION_LAYOUT_V3,
+    PDF_AXIS_WIRING_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT,
     PDF_CLIPPED_FIGURE_LAYOUT,
     PDF_COMPACT_FIGURE_LAYOUT,
@@ -499,6 +500,17 @@ def _source_body_preview(
     return document
 
 
+def _native_drawing_layout(document):
+    """Pin only the newest drawing pass actually needed by this PDF."""
+    if not document.get("native_pdf_drawings"):
+        return None
+    if document.get("native_axis_wiring"):
+        return PDF_AXIS_WIRING_LAYOUT
+    if document.get("native_pdf_wiring"):
+        return PDF_WIRING_DRAWING_LAYOUT
+    return PDF_NATIVE_DRAWING_LAYOUT
+
+
 WORKSHOP_CAPTURE_OPTIONS = {
     "keep_embedded_pdf": True,
     "keep_html_headings": True,
@@ -772,6 +784,7 @@ def capture_source_article(
                         keep_pdf_reading_order=retain_pdf_reading_order(payload.content_sha256),
                         keep_native_pdf_drawings=payload.content_sha256 not in context.legacy_published_pdf_drawing_roots,
                         keep_pdf_wiring=payload.content_sha256 not in context.legacy_published_pdf_wiring_roots,
+                        keep_axis_wiring=payload.content_sha256 not in context.legacy_published_pdf_axis_wiring_roots,
                         step_parser=linked_step_parser,
                         on_native_text=native_text if native_ready is not None else None,
                         fast_png=fast_png,
@@ -905,6 +918,7 @@ def capture_source_article(
             keep_pdf_reading_order=retain_pdf_reading_order(body_digest),
             keep_native_pdf_drawings=body_digest not in context.legacy_published_pdf_drawing_roots,
             keep_pdf_wiring=body_digest not in context.legacy_published_pdf_wiring_roots,
+            keep_axis_wiring=body_digest not in context.legacy_published_pdf_axis_wiring_roots,
             keep_html_table_captions=(
                 keep_html_table_captions and body.body["sha256"] != context.legacy_published_html_table_caption_body
             ),
@@ -1192,8 +1206,7 @@ def capture_source_article(
         manifest[0]["article_link_bindings"] = deepcopy(resources[0]["article_link_bindings"])
     if pdf_reading_layout:
         resources[0]["pdf_reading_layout"] = manifest[0]["pdf_reading_layout"] = PDF_READING_LAYOUT
-    if article.get("native_pdf_drawings") is True:
-        layout = PDF_WIRING_DRAWING_LAYOUT if article.get("native_pdf_wiring") else PDF_NATIVE_DRAWING_LAYOUT
+    if layout := _native_drawing_layout(article):
         resources[0]["pdf_native_drawing_layout"] = manifest[0]["pdf_native_drawing_layout"] = layout
     if article.get("retained_pdf_figures_with_margins") is True:
         resources[0]["pdf_figure_layout"] = manifest[0]["pdf_figure_layout"] = PDF_REPEAT_MARGIN_LAYOUT
@@ -1335,10 +1348,8 @@ def capture_source_article(
                 if adapted.get("pdf_reading_layout") is True:
                     pdf_reading_layout = True
                     resource["pdf_reading_layout"] = PDF_READING_LAYOUT
-                if adapted.get("native_pdf_drawings") is True:
-                    resource["pdf_native_drawing_layout"] = (
-                        PDF_WIRING_DRAWING_LAYOUT if adapted.get("native_pdf_wiring") else PDF_NATIVE_DRAWING_LAYOUT
-                    )
+                if layout := _native_drawing_layout(adapted):
+                    resource["pdf_native_drawing_layout"] = layout
                 if adapted.get("positioned_pdf_tables") is True:
                     resource["pdf_table_layout"] = PDF_TABLE_LAYOUT
                 if adapted.get("retained_pdf_document_dates") is True:

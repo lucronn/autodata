@@ -310,6 +310,7 @@ def native_pdf_paragraph_continuations(layout, segments, *, join_instructions=Fa
 
 
 NATIVE_WIRING_KEY = "native-wiring"
+AXIS_WIRING_KEY = "native-axis-wiring"
 
 
 def _wiring_stroke(commands, points, box):
@@ -317,6 +318,14 @@ def _wiring_stroke(commands, points, box):
         return "housing"
     if commands == [b"m", b"l"] and box[1] == box[3]:
         return "wire"
+    # A supplier may use several consecutive line-to operations for a
+    # single wire. A fresh move, bend or reversal cannot prove continuity.
+    if ((box[0] == box[2] or box[1] == box[3]) and 2 <= len(commands) <= 33
+            and commands[0] == b"m" and all(op == b"l" for op in commands[1:])
+            and len(points) == len(commands)):
+        ordered = points if points[0] < points[-1] else points[::-1]
+        if all(start < end for start, end in zip(ordered, ordered[1:])):
+            return "axis-wire"
     # Four cubic arcs must close at the same cardinal points touched by
     # the conductors. A curve's control box alone cannot prove a contact.
     if commands != [b"m", b"c", b"c", b"c", b"c"] or points[0] != points[-1]:
@@ -330,8 +339,15 @@ def _wiring_stroke(commands, points, box):
 
 def _wired_housings(paths, kinds):
     """Prove every painted path belongs to a pair of aligned connectors."""
+    if "axis-wire" in kinds:
+        kinds = ["wire" if kind == "axis-wire" else kind for kind in kinds]
     if None in kinds or kinds.count("housing") != 2 or not 2 <= kinds.count("wire") <= 32:
         return False
+    # Match along and across the wire axis. The crop always uses the
+    # original page coordinates, even for a top-to-bottom harness.
+    first_wire = paths[kinds.index("wire")]
+    if first_wire[0] == first_wire[2]:
+        paths = [(y0, x0, y1, x1) for x0, y0, x1, y1 in paths]
     frames = sorted(box for box, kind in zip(paths, kinds) if kind == "housing")
     left, right = frames
     if (left[2] >= right[0] or left[1] != right[1] or left[3] != right[3]
@@ -416,7 +432,7 @@ def _native_drawing(page, media):
     if any(x1 < left or x0 > right or y1 < bottom or y0 > top for x0, y0, x1, y1 in paths):
         if not solid_strokes or not _wired_housings(paths, kinds):
             return {}
-        key = NATIVE_WIRING_KEY
+        key = AXIS_WIRING_KEY if "axis-wire" in kinds else NATIVE_WIRING_KEY
     # Leave room for stroke widths on every edge.
     x0, y0, x1, y1 = zip(*paths)
     left, bottom, right, top = _rectangle((min(x0) - 4, min(y0) - 4, max(x1) + 4, max(y1) + 4))
@@ -521,7 +537,9 @@ def _render_labelled_crop(payload, page_number, box):
 _PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+\d{1,5}[a-z]?(?:[.:](?:\s+.{1,150})?)?", re.I)
 
 
-def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True):
+def measured_figure_slots(
+    page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
+):
     """Map measured diagrams to paragraph gaps, including same-row pairs."""
     if layout is None or len(keys) > 32 or len(segments) != len(text.splitlines()):
         return {}
@@ -530,8 +548,11 @@ def measured_figure_slots(page, layout, text, segments, keys, *, payload, page_n
         return {}
     try:
         figures = _drawn_figures(page, layout, keys)
-        if not figures or (native and not keep_pdf_wiring and NATIVE_WIRING_KEY in figures):
+        if not figures:
             return {}
+        if native and (NATIVE_WIRING_KEY in figures or AXIS_WIRING_KEY in figures):
+            if not keep_pdf_wiring or (AXIS_WIRING_KEY in figures and not keep_axis_wiring):
+                return {}
         lines = [(_layout_line_text(line), _rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax")))
                  for line in layout.findall(".//{*}line")]
         if not lines or any(a[1][1] >= b[1][1] for a, b in zip(lines, lines[1:])):

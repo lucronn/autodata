@@ -882,6 +882,7 @@ def _adapt_pdf_resource(
     keep_pdf_reading_order: bool = False,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
+    keep_axis_wiring: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -891,7 +892,7 @@ def _adapt_pdf_resource(
     from .ocr import build_ocr_candidates
     from .article_document import segment_plain_article_text
     from .pdf_figure_order import (
-        NATIVE_WIRING_KEY, clipped_figure_text_gap, figure_text_gaps, is_single_wordless_figure,
+        AXIS_WIRING_KEY, NATIVE_WIRING_KEY, clipped_figure_text_gap, figure_text_gaps, is_single_wordless_figure,
         leading_figure_text_gap, native_pdf_document_dates, native_pdf_header_fields, native_pdf_layout,
         measured_figure_slots, native_pdf_paragraph_continuations, normalized_native_pdf_text,
     )
@@ -925,6 +926,7 @@ def _adapt_pdf_resource(
     reading_layout = False
     native_drawings = False
     native_wiring = False
+    axis_wiring = False
     page_errors: list[dict[str, str]] = []
     page_texts: list[tuple[int, str]] = []
     page_image_digests: dict[str, set[int]] = {}
@@ -1007,6 +1009,7 @@ def _adapt_pdf_resource(
             slots = measured_figure_slots(
                 page, layout, text, segments, page_image_keys, payload=resource.payload, page_number=index,
                 keep_pdf_wiring=keep_pdf_wiring,
+                keep_axis_wiring=keep_axis_wiring,
             )
             extracted_by_key = {image["pdf_key"]: image for image in extracted_images}
             for key, (gap, caption, overlays, crop) in slots.items():
@@ -1022,7 +1025,8 @@ def _adapt_pdf_resource(
                         extracted_images.append(image)
                         page_image_keys.append(key)
                         native_drawings = True
-                        native_wiring |= key == NATIVE_WIRING_KEY
+                        native_wiring |= key in (NATIVE_WIRING_KEY, AXIS_WIRING_KEY)
+                        axis_wiring |= key == AXIS_WIRING_KEY
                     else:
                         replacement, = _pdf_page_image_records(index, [
                             (image["pdf_index"], key, image["source_name"], False, converted),
@@ -1261,6 +1265,7 @@ def _adapt_pdf_resource(
         **({"pdf_reading_layout": True} if reading_layout else {}),
         **({"native_pdf_drawings": True} if native_drawings else {}),
         **({"native_pdf_wiring": True} if native_wiring else {}),
+        **({"native_axis_wiring": True} if axis_wiring else {}),
         "page_count": len(pages),
         "text_extractor_status": text_extractor_status,
         "extracted_page_count": len({
@@ -2127,6 +2132,7 @@ def adapt_bound_article(
     keep_pdf_reading_order: bool = False,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
+    keep_axis_wiring: bool = True,
     keep_html_figure_captions: bool = False,
     keep_html_table_captions: bool = False,
     keep_html_media_table_headers: bool = False,
@@ -2371,6 +2377,7 @@ def adapt_bound_article(
                         keep_pdf_reading_order=keep_pdf_reading_order,
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
+                        keep_axis_wiring=keep_axis_wiring,
                         keep_single_line_compact_figures=keep_pdf_reading_order,
                         keep_wordless_pdf_figures=keep_pdf_reading_order,
                         skip_blank_pages=keep_pdf_reading_order,
@@ -2439,6 +2446,7 @@ def adapt_bound_article(
                         keep_pdf_reading_order=keep_pdf_reading_order,
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
+                        keep_axis_wiring=keep_axis_wiring,
                         keep_html_figure_captions=keep_html_figure_captions,
                         keep_html_table_captions=keep_html_table_captions,
                         keep_html_media_table_headers=keep_html_media_table_headers,
@@ -2531,6 +2539,7 @@ def adapt_bound_article(
             keep_pdf_reading_order=keep_pdf_reading_order,
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
+            keep_axis_wiring=keep_axis_wiring,
             keep_single_line_compact_figures=keep_pdf_reading_order,
             keep_wordless_pdf_figures=keep_pdf_reading_order,
             skip_blank_pages=keep_pdf_reading_order,
@@ -2562,6 +2571,7 @@ def adapt_bound_pdf_embed(
     keep_pdf_reading_order: bool = False,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
+    keep_axis_wiring: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2581,6 +2591,7 @@ def adapt_bound_pdf_embed(
         keep_pdf_reading_order=keep_pdf_reading_order,
         keep_native_pdf_drawings=keep_native_pdf_drawings,
         keep_pdf_wiring=keep_pdf_wiring,
+        keep_axis_wiring=keep_axis_wiring,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2593,7 +2604,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
                      keep_typed_pdf_layout=False, keep_pdf_reading_order=False, keep_native_pdf_drawings=True,
-                     keep_pdf_wiring=True, step_parser=None, on_native_text=None, fast_png=False):
+                     keep_pdf_wiring=True, keep_axis_wiring=True, step_parser=None, on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
             or not resource.payload.startswith(b"%PDF-")):
@@ -2615,6 +2626,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_pdf_reading_order=keep_pdf_reading_order,
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
+            keep_axis_wiring=keep_axis_wiring,
             step_parser=step_parser,
             on_native_text=on_native_text,
             fast_png=fast_png,
@@ -2626,14 +2638,10 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
     result = _bound_pdf_blocks(
         artifact, figure_gaps or {}, step_parser=step_parser, keep_pdf_reading_order=keep_pdf_reading_order,
     )
-    if artifact.metadata.get("native_pdf_drawings") is True:
-        result["native_pdf_drawings"] = True
-        if artifact.metadata.get("native_pdf_wiring") is True:
-            result["native_pdf_wiring"] = True
-    if artifact.metadata.get("skipped_blank_pages") is True:
-        result["skipped_blank_pages"] = True
-    if artifact.metadata.get("retained_wordless_pdf_figures") is True:
-        result["retained_wordless_pdf_figures"] = True
+    for flag in ("native_pdf_drawings", "native_pdf_wiring", "native_axis_wiring",
+                 "skipped_blank_pages", "retained_wordless_pdf_figures"):
+        if artifact.metadata.get(flag) is True:
+            result[flag] = True
     return result
 
 

@@ -14,7 +14,7 @@ from reportlab.pdfgen import canvas
 
 from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
-    PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT,
+    PDF_AXIS_WIRING_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
@@ -250,6 +250,13 @@ def _pump_wiring(pdf, case="connected"):
                 pdf.setDash([3, 4])
             if case == "invisible":
                 pdf.setStrokeColor("white")
+        if case == "segments":
+            wire = pdf.beginPath()
+            wire.moveTo(191, y)
+            wire.lineTo(306, y)
+            wire.lineTo(421, y)
+            pdf.drawPath(wire)
+            continue
         right = 415 if case == "gap" and y == 565 else 421
         pdf.line(191, y, right, y + 8 if case == "sloped" else y)
     pdf.setStrokeColor("black")
@@ -329,6 +336,120 @@ def test_ambiguous_wiring_keeps_the_caption_as_text(monkeypatch, case):
     assert [block["text"] for block in result["blocks"]] == [
         "Check the pump harness routing in Figure 7.", "Figure 7: Pump harness wiring", "Connect both plugs.",
     ]
+
+
+def _stacked_wiring(pdf, case="connected"):
+    pdf.drawString(72, 710, "Check the pump supply wiring in Figure 8.")
+    pdf.setLineWidth(2)
+    pdf.rect(231, 244, 150, 96)
+    pdf.rect(235 if case == "offset" else 231, 544, 150, 96)
+    for x, color in ((261, "red"), (306, "blue"), (351, "black")):
+        pdf.setStrokeColor(color)
+        pdf.circle(x, 319, 8)
+        if case != "missing-pin" or x != 306:
+            pdf.circle(x, 565, 8)
+        if x == 306:
+            if case == "disconnected":
+                continue
+            if case == "dashed":
+                pdf.setDash([3, 4])
+            if case in {"segments", "new-move", "reversed", "bend"}:
+                wire = pdf.beginPath()
+                wire.moveTo(x, 557)
+                wire.lineTo(x, 432)
+                if case == "new-move":
+                    wire.moveTo(x, 420)
+                elif case == "reversed":
+                    wire.lineTo(x, 445)
+                elif case == "bend":
+                    wire.lineTo(x + 12, 400)
+                wire.lineTo(x, 327)
+                pdf.drawPath(wire)
+                continue
+        pdf.line(x, 557, x, 335 if case == "gap" and x == 306 else 327)
+    pdf.setStrokeColor("black")
+    pdf.drawCentredString(306, 226, "Figure 8: Pump supply wiring")
+    pdf.drawString(72, 164, "Connect both plugs.")
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_stacked_harness_keeps_portrait_orientation_and_terminal_colors(capture_fixture, container):
+    from autodata_ingestion.diagram_render import render_diagram
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(_stacked_wiring))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_axis_wiring_roots=frozenset({digest}))
+    legacy = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    assert current.source_body == legacy.source_body and not legacy.source_images
+    parent, = [r for r in current.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_native_drawing_layout"] == PDF_AXIS_WIRING_LAYOUT
+    assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
+    first, figure, last = current.source_document["blocks"]
+    assert first["text"] == "Check the pump supply wiring in Figure 8."
+    assert figure["type"] == "image" and figure["caption"] == "Figure 8: Pump supply wiring"
+    assert last["text"] == "Connect both plugs."
+    raster, mime = capture_fixture.objects.data[figure["storage_key"]]
+    assert mime == "image/png"
+    with Image.open(BytesIO(raster)) as image:
+        assert image.size == (474, 1212)
+        for x, color in ((261, (255, 0, 0)), (306, (0, 0, 255)), (351, (0, 0, 0))):
+            column = (x - 227) * 3
+            assert all(image.getpixel((column, y)) == color for y in range(261, 952))
+            assert image.getpixel((column, 213)) == image.getpixel((column, 999)) == color
+    trace = render_diagram(raster)
+    assert trace and (trace.kind, trace.width, trace.height) == ("trace", 474, 1212)
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("draw", [_pump_wiring, _stacked_wiring])
+def test_unbroken_collinear_wire_uses_the_same_pixels_as_a_single_stroke(draw):
+    straight = _read(_create_pdf(draw))
+    segmented = _read(_create_pdf(lambda pdf: draw(pdf, "segments")))
+    assert segmented["native_axis_wiring"]
+    assert segmented["blocks"] == straight["blocks"]
+
+
+@requires_layout
+@pytest.mark.parametrize("case", [
+    "offset", "missing-pin", "disconnected", "gap", "new-move", "reversed", "bend", "dashed",
+])
+def test_ambiguous_stacked_wiring_retains_all_text(monkeypatch, case):
+    def reject(*_):
+        pytest.fail("unproven vertical connection reached the renderer")
+
+    monkeypatch.setattr("autodata_ingestion.pdf_figure_order._render_labelled_crop", reject)
+    result = _read(_create_pdf(lambda pdf: _stacked_wiring(pdf, case)))
+    assert [block["text"] for block in result["blocks"]] == [
+        "Check the pump supply wiring in Figure 8.", "Figure 8: Pump supply wiring", "Connect both plugs.",
+    ]
+
+
+@requires_layout
+@requires_rendering
+def test_mixed_harness_replay_preserves_prior_horizontal_wiring_only(capture_fixture):
+    def draw(pdf):
+        _pump_wiring(pdf)
+        pdf.showPage()
+        _stacked_wiring(pdf)
+
+    context, root, options = _provide_pdf(capture_fixture, "linked", _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_axis_wiring_roots=frozenset({digest}))
+    before = capture_source_article(pinned, **options)
+    after = capture_source_article(context, **options)
+    for capture, layout in ((before, PDF_WIRING_DRAWING_LAYOUT), (after, PDF_AXIS_WIRING_LAYOUT)):
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_native_drawing_layout"] == layout
+    assert before.source_body == after.source_body
+    assert before.source_document["blocks"][:3] == after.source_document["blocks"][:3]
+    assert [b["type"] for b in before.source_document["blocks"][3:]] == ["paragraph"] * 3
+    assert [b["type"] for b in after.source_document["blocks"][3:]] == ["paragraph", "image", "paragraph"]
+    assert capture_source_article(pinned, **options).source_fingerprint == before.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == after.source_fingerprint
 
 
 @requires_layout
