@@ -832,8 +832,8 @@ def _schedule_source_bound_job(
             if by_sentence:
                 from .article_lifecycle_store import _require_source_bound_rewrite_rights
                 from .procedure_rewrite_sentence_correction import (
-                    SENTENCE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
-                    first_draft_sentence_correction_method,
+                    POOLED_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHOD,
+                    TERRA_SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
                 )
                 _require_source_bound_rewrite_rights(cur, prior, article)
             if archived_recovery is not None:
@@ -868,11 +868,13 @@ def _schedule_source_bound_job(
                     legacy_method = first_draft_sentence_correction_method(
                         prior["checkpoint"]["normalized_document"], attempt["guard_version"],
                     ) if first_draft else SENTENCE_CORRECTION_METHOD
-                    binding["correction_method"] = (
-                        TERRA_SENTENCE_CORRECTION_METHOD
-                        if attempt["model"] == OPENAI_MODEL and attempt["provider"] == "openai"
-                        else legacy_method
-                    )
+                    if attempt["model"] == OPENAI_MODEL and attempt["provider"] == "openai":
+                        binding["correction_method"] = (
+                            POOLED_TERRA_SENTENCE_CORRECTION_METHOD if first_draft and prior["error_code"] == WORDING_LOW
+                            else TERRA_SENTENCE_CORRECTION_METHOD
+                        )
+                    else:
+                        binding["correction_method"] = legacy_method
             binding.update(
                 version=2, prior_attempt_id=str(attempt["rewrite_attempt_id"]),
                 prior_response_hash=attempt["response_hash"], model_call_budget=model_call_budget,
@@ -900,9 +902,12 @@ def _schedule_source_bound_job(
             matches_binding = prior_binding == expected_binding
             if by_sentence and archived_recovery is None:
                 # An existing correction keeps its original dispatch and replay method.
+                previous_methods = {SENTENCE_CORRECTION_METHOD, legacy_method}
+                if binding["correction_method"] == POOLED_TERRA_SENTENCE_CORRECTION_METHOD:
+                    previous_methods = {TERRA_SENTENCE_CORRECTION_METHOD}
                 matches_binding |= any(
                     prior_binding == {**expected_binding, "correction_method": method}
-                    for method in {SENTENCE_CORRECTION_METHOD, legacy_method}
+                    for method in previous_methods
                 )
             if (current and current["transformation_key"] == key
                 and current["canonical_article_id"] == canonical_article_id

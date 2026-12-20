@@ -10,7 +10,8 @@ from autodata_ingestion import procedure_rewrite_auto as auto, procedure_rewrite
 from autodata_ingestion.article_lifecycle_types import digest_json
 from autodata_ingestion.procedure_rewrite_correction import correction_recovery_for_method, replay_retained_correction
 from autodata_ingestion.procedure_rewrite_sentence_correction import (
-    MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
+    MAX_SENTENCE_CORRECTION_CALLS, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
+    SENTENCE_CORRECTION_METHOD, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
     SENTENCE_RECOVERY_METHOD, SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
     STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
     _instruction_equivalent, _service_procedure_equivalent, _statement_options,
@@ -113,6 +114,73 @@ def test_terra_repairs_only_overlapping_prose_and_replays_the_best_valid_choice(
     assert replay_retained_correction(
         source, previous, model_call_budget=2, evidence=corrected.evidence, attempts=attempts, method=method,
     ) == corrected
+
+
+@pytest.mark.parametrize("method, defer, calls", [
+    (TERRA_SENTENCE_CORRECTION_METHOD, False, 2),
+    (POOLED_TERRA_SENTENCE_CORRECTION_METHOD, False, 1),
+    (POOLED_TERRA_SENTENCE_CORRECTION_METHOD, True, 2),
+])
+def test_terra_scores_matches_with_other_steps_and_replays_both_methods(method, defer, calls):
+    from autodata_ingestion.workshop_quality import wording_overlaps
+
+    source = document("Remove the cover from the pump.", "Keep the cover off the pump.")
+    prior = response("Take the cover off the pump.", "Leave the pump uncovered.", introduction="Pump cover removal.")
+    saved = deepcopy((source, prior))
+    attempts = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        assert request["method"] == method
+        best = "Take the pump cover off."
+        if defer and "passages" in request:
+            best = "Take the cover off the pump."
+        options = [best, "Take the cover off the pump.", "Install the cover on the pump."]
+        reply = {"rewrites": [{"slot": 1, "candidates": options}]}
+        attempts.append({"prompt_hash": sha256(prompt.encode()).hexdigest(), "response": reply,
+                         "response_hash": digest_json(reply)})
+        return reply
+
+    result = correct_sentence_draft(
+        source, prior, complete_json=complete, model_call_budget=2, preserve_notes=True, correction_method=method,
+    )
+    assert result.error_code is None and len(attempts) == calls
+    rows = result.response["replacements"]
+    assert rows[1] == prior["replacements"][1]
+    changed, total, _ = wording_overlaps(source, rows)
+    if method == TERRA_SENTENCE_CORRECTION_METHOD:
+        # Pin both historical prompts, the draft and all archived exchange hashes.
+        assert digest_json(result.evidence) == "6f11e767c417b7f26234b5f4b0a1bccc95c9262293946c1962438e10b95c7d87"
+        assert rows[0]["text"] == "Take the cover off the pump." and (changed, total) == (3, 6)
+    else:
+        assert rows[0]["text"] == "Take the pump cover off." and (changed, total) == (5, 5)
+    assert replay_retained_correction(
+        source, prior, model_call_budget=2, evidence=result.evidence, attempts=attempts, method=method,
+        preserve_notes=True,
+    ) == result
+    assert (source, prior) == saved
+
+
+def test_pooled_terra_rejects_better_scoring_changes_to_figures_actions_or_literals():
+    source = document("Inspect the seal shown in Figure 7.", "Tighten the bolts to 25 Nm.")
+    prior = response("Check the seal shown in Figure 7.", "Tighten the bolts to 25 Nm.")
+    prior["replacements"][1].update(action="retain", reason="Preserve the torque.")
+    attempts = []
+
+    def complete(prompt):
+        attempts.append(json.loads(prompt))
+        return {"rewrites": [{"slot": 1, "candidates": [
+            "Examine the seal in step 7.", "Install the seal in Figure 7.", "Check the seal in Figure 8.",
+        ]}]}
+
+    result = correct_sentence_draft(
+        source, prior, complete_json=complete, model_call_budget=2, preserve_notes=True,
+        correction_method=POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
+    )
+    assert len(attempts) == 2 and result.error_code is None
+    assert [row["text"] for row in result.response["replacements"]] == [
+        "Check the seal shown in Figure 7.", "Tighten the bolts to 25 Nm.",
+    ]
 
 
 def test_terra_replaces_a_blank_only_with_verified_prose():
