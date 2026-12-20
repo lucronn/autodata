@@ -212,7 +212,7 @@ def trace_diagram(image: Image.Image) -> bytes | None:
     # An opaque base saves tracing every foreground boundary twice. For
     # transparent artwork unpainted cells must stay transparent instead.
     background = None
-    if all(color[3] for _, color in colors):
+    if all(color[3] == 255 for _, color in colors):
         if max(abs(color[i] - dominant[i]) for _, color in colors for i in range(3)) < 96:
             return None
         background = bytes(dominant)

@@ -169,6 +169,15 @@ def test_fractional_alpha_must_preserve_the_straight_color_channels():
     assert trace_diagram(image) is None
 
 
+@pytest.mark.parametrize("background", ["white", (255, 255, 255, 204)])
+def test_translucent_ink_uses_its_own_pixels_even_without_clear_holes(background):
+    image = Image.new("RGBA", (96, 48), background)
+    ImageDraw.Draw(image).line((2, 16, 94, 16), fill=(0, 0, 255, 73))
+    svg = _check_exact(image)
+    assert b'fill-opacity=' in svg
+    assert _trace_matches(image, svg)
+
+
 def test_invisible_colors_do_not_split_the_background_or_consume_run_budget(monkeypatch):
     clean = Image.new("RGBA", (96, 160))
     ImageDraw.Draw(clean).line((10, 4, 10, 150), fill="blue")
