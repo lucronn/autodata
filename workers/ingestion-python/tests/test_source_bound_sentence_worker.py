@@ -252,6 +252,34 @@ def test_terra_correction_binds_prior_attempt_and_resumes_publication(runtime, r
     assert attempt_rows(runtime, job.job_id) == archived
 
 
+def test_terra_recovers_blank_prose_from_a_bound_failed_draft(runtime, retained_job):
+    class IncompleteDraft(CopiedSource):
+        _model = OPENAI_MODEL
+
+        def complete_json(self, prompt):
+            draft = super().complete_json(prompt)
+            first = next(row for row in draft["replacements"] if row["action"] == "rewrite")
+            first["text"] = ""
+            return draft
+
+    _, source_id, prior_id = retained_job
+    assert run_job(runtime, prior_id, IncompleteDraft())
+    [original] = attempt_rows(runtime, prior_id)
+    assert original["error_code"] == "REWRITE_SLOT_MISMATCH"
+    assert runtime.read_current()["content_origin"] == "source"
+    job = schedule(runtime, prior_id, source_id)
+    model = TerraReplies()
+    with pytest.raises(WorkerStopped):
+        run_job(runtime, job.job_id, model, hooks=stop_after_candidate)
+    assert len(model.prompts) == 1
+    runtime.expire_lease(job.job_id)
+    assert run_job(runtime, job.job_id, None)
+    current = runtime.read_current()
+    assert current["content_origin"] == "canonical" and current["source_revision_id"] == source_id
+    assert "Tighten the bolts to 18 N·m." in current["body"]
+    assert attempt_rows(runtime, prior_id) == [original]
+
+
 def test_terra_method_rejects_an_older_provider_draft_before_dispatch(runtime, pump_draft):
     _, prior_id, source = pump_draft
     job = schedule(runtime, prior_id, source["source_revision_id"])
