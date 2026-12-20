@@ -29,7 +29,22 @@ export function selectorLabel(name, item) {
 const mileageTitle = /^(\d+) miles?(?: or (\d+) kilometers?)?$/i;
 const distanceNumber = new Intl.NumberFormat('en-US');
 
-export function displayArticleTitle(title) {
+// These headings recur for distinct components across catalog pages. Qualify
+// them on direct opens too, even when the reader has no index page loaded.
+const componentHeadings = new Set([
+  'Parts and Labor', 'Specifications Quick Reference', 'Procedures (Service and Repair)',
+  'Components (Description and Operation)', 'Mechanical (Specifications)', 'Scan Tool Data Definitions',
+  'System Operation and Component Description', 'Index', 'Diagnostic Starting Point',
+  'Fluid Types and Capacities (Specifications)', 'Adjustments', 'Specifications',
+  'Diagnostic Trouble Codes', 'Service Precautions', 'Description and Operation',
+]);
+
+export function displayArticleTitle(title, component) {
+  if (componentHeadings.has(title) && typeof component === 'string') {
+    const name = component.trim();
+    if (name && !title.toLowerCase().includes(name.toLowerCase()) && !/[:<>]|\/\/|\/api\//i.test(name))
+      return name + ' · ' + title;
+  }
   if (!mileageTitle.test(title)) return title;
   return title.toLowerCase().replace(/\d+/g, number => distanceNumber.format(number));
 }
