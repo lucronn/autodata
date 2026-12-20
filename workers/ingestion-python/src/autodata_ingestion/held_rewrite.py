@@ -1,13 +1,15 @@
-"""Stage one fresh Terra draft against verified, unpublished rewrite evidence."""
+"""Stage a retained Terra draft or one targeted follow-up using verified unpublished evidence."""
 
 from uuid import UUID
 
 from . import article_lifecycle_store as store
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
+    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json, transformation_key,
 )
+from .held_draft import patch_plan
 from .openai_terra import OPENAI_MODEL
+from .procedure_rewrite_auto import _auto_prompt_version, render_auto
 from .procedure_rewrite_correction import rebuild_retained_correction
 from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHOD
 from .source_job_persistence import (
@@ -63,6 +65,68 @@ def _verify_failed_correction(cur, prior, rounds):
         raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
 
 
+def _verify_unchanged(prior, candidate, attempt):
+    """A rejected v5 reply leaves a building copy of the source, not the proposed prose."""
+    checkpoint = prior["checkpoint"]
+    source = checkpoint["normalized_document"]
+    if (prior["status"] != "dead_letter" or prior["phase"] != "validating"
+            or prior["error_code"] != "REWRITE_UNCHANGED"
+            or checkpoint.get("rewrite_error_code") != prior["error_code"]
+            or checkpoint.get("workshop_quality") is not None or checkpoint.get("validation_hash") is not None
+            or attempt["status"] != "failed" or attempt["error_code"] != prior["error_code"]
+            or candidate["status"] != "building" or candidate["published_at"] is not None
+            or candidate["canonical_document"] != source or candidate["rewrite_result_hash"] != checkpoint["normalized_hash"]
+            or candidate["validation_report"] != {} or candidate["validation_hash"] != digest_json({})):
+        raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
+    version = _auto_prompt_version(
+        source, context={}, prompt_hash=attempt["prompt_hash"], profile_version=HELD_REWRITE_PROFILE,
+    )
+    if version is None:
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    try:
+        render_auto(source, attempt["response"], prompt_version=version, profile_version=HELD_REWRITE_PROFILE)
+    except ValueError as error:
+        if str(error) == "REWRITE_UNCHANGED":
+            return
+    raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+
+
+def _patch_binding(cur, prior, candidate, rounds):
+    if candidate is None or len(rounds) != 1 or prior["retry_count"] != 1:
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    attempt = rounds[0]
+    checkpoint = prior["checkpoint"]
+    revision = candidate["canonical_article_revision_id"]
+    metadata = candidate["model_metadata"]
+    if (any(candidate[field] != prior[field] for field in (
+                "canonical_article_id", "source_revision_id", "rewrite_profile_version", "normalization_version",
+                "transformation_key",
+            ))
+            or attempt["canonical_article_revision_id"] != revision or checkpoint.get("candidate_revision_id") != str(revision)
+            or attempt["profile_version"] != HELD_REWRITE_PROFILE or metadata.get("profile_version") != HELD_REWRITE_PROFILE
+            or attempt["attempt_number"] != 1 or not 1 <= attempt["lease_token"] <= prior["lease_token"]
+            or attempt["dispatched_at"] is None or attempt["completed_at"] is None
+            or attempt["completed_at"] < attempt["dispatched_at"]
+            or metadata.get("model") != OPENAI_MODEL or metadata.get("provider") != "openai"
+            or attempt["prompt_hash"] != metadata.get("prompt_hash")
+            or attempt["input_hash"] != checkpoint["normalized_hash"]
+            or candidate["normalized_source_hash"] != checkpoint["normalized_hash"]
+            or candidate["normalized_source_document"] != checkpoint["normalized_document"]):
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    if prior["error_code"] == WORDING_LOW:
+        if attempt["status"] != "succeeded" or attempt["error_code"] is not None:
+            raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+        _verify_wording_hold(cur, prior, candidate)
+    else:
+        _verify_unchanged(prior, candidate, attempt)
+    return {
+        "prior_candidate_revision_id": str(revision),
+        "prior_attempt_id": str(attempt["rewrite_attempt_id"]),
+        "prior_response_hash": attempt["response_hash"],
+        "patch": patch_plan(checkpoint["normalized_document"], attempt["response"]),
+    }
+
+
 def _key(article, source, profile):
     return transformation_key(
         article["canonical_article_id"], source["source_fingerprint"], NORMALIZATION_VERSION, profile,
@@ -70,13 +134,14 @@ def _key(article, source, profile):
     )
 
 
-def _binding(cur, article, prior):
-    """Bind to the observation used by load_source_revision and the prior terminal evidence."""
+def _binding(cur, article, prior, profile):
+    """Bind to the original observation and only the allowed predecessor of each profile."""
+    allowed = (HELD_REWRITE_PROFILE,) if profile == HELD_PATCH_PROFILE else (
+        AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE,
+    )
     if (prior is None or prior["job_kind"] != "article" or prior["retryable"]
             or prior["next_attempt_at"] is not None or prior["lease_owner"] is not None
-            or prior["rewrite_profile_version"] not in (
-                AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE,
-            )
+            or prior["rewrite_profile_version"] not in allowed
             or prior["normalization_version"] != NORMALIZATION_VERSION
             or article["target_normalization_version"] != NORMALIZATION_VERSION
             or prior["canonical_article_id"] != article["canonical_article_id"]
@@ -107,19 +172,27 @@ def _binding(cur, article, prior):
         require_current_observation_scope=True,
     ):
         raise ValueError("HELD_REWRITE_SOURCE_UNAVAILABLE")
-    store._require_source_bound_rewrite_rights(cur, prior, article)
+    if profile == HELD_PATCH_PROFILE:
+        # The v5 job owns its saved evidence after v6 has taken the current pointer.
+        _verify_held_binding(cur, prior, article)
+    else:
+        store._require_source_bound_rewrite_rights(cur, prior, article)
     rounds = cur.execute("""
         SELECT * FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s
         ORDER BY attempt_number, lease_token
     """, (prior["source_fetch_job_id"],)).fetchall()
     if not rounds or any(
-        row["status"] != "succeeded" or row["model"] != OPENAI_MODEL or row["provider"] != "openai"
+        (profile != HELD_PATCH_PROFILE and row["status"] != "succeeded")
+        or row["model"] != OPENAI_MODEL or row["provider"] != "openai" or not isinstance(row["response"], dict)
         or row["response_hash"] != digest_json(row["response"]) for row in rounds
     ):
         raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
     candidate = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s",
                             (prior["transformation_key"],)).fetchone()
-    if candidate is None:
+    patch = {}
+    if profile == HELD_PATCH_PROFILE:
+        patch = _patch_binding(cur, prior, candidate, rounds)
+    elif candidate is None:
         _verify_failed_correction(cur, prior, rounds)
     else:
         _verify_wording_hold(cur, prior, candidate)
@@ -132,27 +205,33 @@ def _binding(cur, article, prior):
             prior["error_code"], checkpoint, store._correction_round_bindings(rounds),
             candidate["rewrite_result_hash"] if candidate else None,
         ]),
+        **patch,
     }
-    return marker, _key(article, source, HELD_REWRITE_PROFILE)
+    return marker, _key(article, source, profile)
 
 
-def require_held_rewrite_rights(cur, job, article):
-    """Recheck source visibility, the prior result and ownership before IO and publication."""
+def _verify_held_binding(cur, job, article):
     checkpoint = job["checkpoint"]
     marker = checkpoint.get("source_bound_rewrite")
     try:
         prior_id = UUID(marker["prior_job_id"])
     except (TypeError, ValueError, KeyError, AttributeError):
         raise ValueError("HELD_REWRITE_STALE") from None
-    if (not transform_owner_matches(article, job) or article["current_canonical_revision_id"] is not None
-            or job["max_attempts"] != 1 or marker.get("prior_generation") != job["request_generation"] - 1
+    if (job["max_attempts"] != 1 or marker.get("prior_generation") != job["request_generation"] - 1
             or STAGED_MEDIA_REFRESH in checkpoint or "new_article_rollout" in checkpoint):
         raise ValueError("HELD_REWRITE_STALE")
     prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (prior_id,)).fetchone()
-    expected, key = _binding(cur, article, prior)
+    expected, key = _binding(cur, article, prior, job["rewrite_profile_version"])
     if (marker != expected or job["transformation_key"] != key
             or checkpoint.get("normalized_hash") != expected["source_hash"]):
         raise ValueError("HELD_REWRITE_STALE")
+
+
+def require_held_rewrite_rights(cur, job, article):
+    """Recheck ownership, source visibility and the full ancestry before dispatch and publication."""
+    if not transform_owner_matches(article, job) or article["current_canonical_revision_id"] is not None:
+        raise ValueError("HELD_REWRITE_STALE")
+    _verify_held_binding(cur, job, article)
 
 
 def schedule_held_rewrite(
@@ -173,14 +252,15 @@ def schedule_held_rewrite(
                             (prior_id,)).fetchone()
         article = cur.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s" + lock,
                               (article_id,)).fetchone()
-        if article is None or article["current_source_revision_id"] != source_id:
+        if prior is None or article is None or article["current_source_revision_id"] != source_id:
             raise ValueError("HELD_REWRITE_STALE")
-        marker, key = _binding(cur, article, prior)
+        profile = HELD_PATCH_PROFILE if prior["rewrite_profile_version"] == HELD_REWRITE_PROFILE else HELD_REWRITE_PROFILE
+        marker, key = _binding(cur, article, prior, profile)
         generation = prior["request_generation"] + 1
         existing = cur.execute("SELECT * FROM source_fetch_jobs WHERE transformation_key=%s", (key,)).fetchone()
         if existing:
             if (existing["checkpoint"].get("source_bound_rewrite") != marker
-                    or existing["rewrite_profile_version"] != HELD_REWRITE_PROFILE
+                    or existing["rewrite_profile_version"] != profile
                     or existing["request_generation"] != generation or existing["canonical_article_id"] != article_id
                     or existing["source_revision_id"] != source_id or not transform_owner_matches(article, existing)):
                 raise ValueError("HELD_REWRITE_STALE")
@@ -195,10 +275,10 @@ def schedule_held_rewrite(
         if not apply:
             return None
         checkpoint = {"source_bound_rewrite": marker, "refresh_actor": actor, "refresh_reason": reason}
-        job = _insert_source_bound_job(cur, article, source_id, key, generation, HELD_REWRITE_PROFILE, checkpoint)
+        job = _insert_source_bound_job(cur, article, source_id, key, generation, profile, checkpoint)
         cur.execute("""
             UPDATE canonical_articles SET current_job_id=%s, request_generation=%s,
                 target_rewrite_profile_version=%s, updated_at=clock_timestamp()
             WHERE canonical_article_id=%s
-        """, (job["source_fetch_job_id"], generation, HELD_REWRITE_PROFILE, article_id))
+        """, (job["source_fetch_job_id"], generation, profile, article_id))
         return _result(cur, article, job, True)

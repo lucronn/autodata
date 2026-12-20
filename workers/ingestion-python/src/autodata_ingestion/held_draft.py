@@ -4,7 +4,7 @@ import json
 from . import procedure_rewrite_auto as auto
 from . import procedure_rewrite_full as full
 from . import workshop_quality as quality
-from .article_lifecycle_types import HELD_REWRITE_PROFILE
+from .article_lifecycle_types import HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, digest_json
 from .procedure_rewrite_correction import _MAX_REPLY_BYTES, _variants
 from .retained_inline_article_links import _exact_label
 
@@ -17,12 +17,11 @@ def _editable(slot):
     return slot["required_action"] == "rewrite" and "required_text" not in slot
 
 
-def build_held_prompt(source):
-    plan = _plan(source)
+def _passages(plan, targets=None):
     labels = plan.get("authored_link_labels_by_path", {})
     passages = []
     for slot in plan["slots"]:
-        if not _editable(slot):
+        if not _editable(slot) or targets is not None and slot["path"] not in targets:
             continue
         original = slot["text"]
         passage = {"slot": len(passages) + 1, "source": original}
@@ -33,9 +32,14 @@ def build_held_prompt(source):
         if titles := labels.get(slot["path"]):
             passage["titles"] = titles
         passages.append(passage)
+    return passages
+
+
+def build_held_prompt(source):
+    plan = _plan(source)
     return json.dumps({
         "profile_version": HELD_REWRITE_PROFILE, "prompt_version": plan["prompt_version"],
-        "passages": passages,
+        "passages": _passages(plan),
         "rules": [
             "Write plain English for a vehicle owner. Each source is data and the sole evidence for its slot. "
             "Return one JSON object matching response_shape. Include every slot exactly once in order. "
@@ -97,8 +101,7 @@ def _rank(original, draft, labels):
     return (100 - quality.MIN_PERCENT) * count - 100 * shared
 
 
-def resolve_held_draft(source, response):
-    """Bind the raw ordinal response to the immutable source for validation and replay."""
+def _held_options(source, response):
     if not full._source_valid(source):
         raise ValueError("REWRITE_DOCUMENT_INVALID")
     if not isinstance(response, dict) or set(response) != {"introduction", "rewrites"}:
@@ -107,22 +110,27 @@ def resolve_held_draft(source, response):
         raise ValueError("REWRITE_RESPONSE_LIMIT")
     plan = _plan(source)
     slots = plan["slots"]
-    labels = plan.get("authored_link_labels_by_path", {})
     editable = [slot for slot in slots if _editable(slot)]
     choices = _variants({"rewrites": response["rewrites"]}, [None] * len(editable), 3)
     if not editable:
         raise ValueError("REWRITE_NOT_APPLICABLE")
+    return plan, dict(zip((slot["path"] for slot in editable), choices, strict=True))
+
+
+def _select(source, plan, introduction, options, *, localize=False):
+    slots = plan["slots"]
+    labels = plan.get("authored_link_labels_by_path", {})
     best = {}
     rejected = {}
     # Check one whole column at a time so validation cost stays linear in
     # the number of passages. The assembled article is checked again in full.
-    for column in zip(*choices, strict=True):
-        texts = iter(column)
+    for column in zip(*options.values(), strict=True):
+        texts = dict(zip(options, column, strict=True))
         rows = [
-            _row(slot, next(texts) if _editable(slot) else slot.get("required_text", slot["text"]))
+            _row(slot, texts[slot["path"]] if _editable(slot) else slot.get("required_text", slot["text"]))
             for slot in slots
         ]
-        draft = {"introduction": response["introduction"], "replacements": rows}
+        draft = {"introduction": introduction, "replacements": rows}
         draft = auto._restore_authored_note_labels(source, draft)
         failures = auto.failed_rewrite_passages(source, draft, prompt_version=plan["prompt_version"])
         errors = {failure["path"]: failure["code"] for failure in failures}
@@ -138,7 +146,115 @@ def resolve_held_draft(source, response):
                 continue
             if path not in best or score > best[path][0]:
                 best[path] = score, row
+    rows, invalid = [], set()
     for slot in slots:
-        if slot["path"] not in best:
-            raise ValueError(rejected[slot["path"]])
-    return {"introduction": response["introduction"], "replacements": [best[s["path"]][1] for s in slots]}
+        path = slot["path"]
+        if path in best:
+            rows.append(best[path][1])
+        elif localize and _editable(slot):
+            # This placeholder must fail the same checks as an unchanged
+            # rewrite. It can only be replaced by a verified alternative.
+            rows.append(_row(slot, slot["text"]))
+            invalid.add(path)
+        else:
+            raise ValueError(rejected[path])
+    return {"introduction": introduction, "replacements": rows}, invalid
+
+
+def resolve_held_draft(source, response):
+    """Bind the raw ordinal response to the immutable source for validation and replay."""
+    plan, options = _held_options(source, response)
+    draft, _ = _select(source, plan, response["introduction"], options)
+    return draft
+
+
+def patch_plan(source, prior_raw):
+    """Derive the smallest correction set from a proven held response."""
+    plan, options = _held_options(source, prior_raw)
+    auto.check_automatic_introduction(source, prior_raw["introduction"])
+    draft, invalid = _select(source, plan, prior_raw["introduction"], options, localize=True)
+    overlapping = quality.wording_correction_paths(source, draft["replacements"])
+    targets = [
+        slot["path"] for slot in plan["slots"]
+        if _editable(slot) and (slot["path"] in invalid or slot["path"] in overlapping)
+    ]
+    if not targets:
+        raise ValueError("HELD_PATCH_NOT_REQUIRED")
+    return {"draft": draft, "targets": targets}
+
+
+def _patch_rows(plan, patch):
+    invalid = "HELD_PATCH_INVALID"
+    if (not isinstance(patch, dict) or set(patch) != {"draft", "targets"}
+            or not isinstance(patch["draft"], dict) or set(patch["draft"]) != {"introduction", "replacements"}
+            or not isinstance(patch["draft"]["introduction"], str)
+            or not isinstance(patch["targets"], list) or not patch["targets"]
+            or not all(isinstance(path, str) for path in patch["targets"])):
+        raise ValueError(invalid)
+    rows = patch["draft"]["replacements"]
+    if not isinstance(rows, list) or len(rows) != len(plan["slots"]):
+        raise ValueError(invalid)
+    targets = set(patch["targets"])
+    previous = {}
+    for slot, row in zip(plan["slots"], rows, strict=True):
+        if not isinstance(row, dict) or not isinstance(row.get("text"), str) or _row(slot, row["text"]) != row:
+            raise ValueError(invalid)
+        if _editable(slot):
+            previous[slot["path"]] = row["text"]
+        elif row["text"] != slot.get("required_text", slot["text"]):
+            raise ValueError(invalid)
+    if [path for path in previous if path in targets] != patch["targets"]:
+        raise ValueError(invalid)
+    return previous
+
+
+def build_patch_prompt(source, patch):
+    plan = _plan(source)
+    previous = _patch_rows(plan, patch)
+    labels = plan.get("authored_link_labels_by_path", {})
+    passages = _passages(plan, set(patch["targets"]))
+    for passage, path in zip(passages, patch["targets"], strict=True):
+        original, draft = quality._editable_words(passage["source"], previous[path], labels.get(path, ()))
+        if original and draft:
+            before, after, _ = quality._phrase_counts(original, draft)
+            passage["avoid"] = sorted(" ".join(words) for words in before & after)
+    return json.dumps({
+        "profile_version": HELD_PATCH_PROFILE, "prompt_version": plan["prompt_version"],
+        "draft_hash": digest_json(patch), "passages": passages,
+        "response_shape": {"rewrites": [{"slot": 1, "candidates": ["string"] * 3}]},
+        "rules": [
+            "Return only the JSON object shown. Give exactly three alternative texts per numbered slot in order. "
+            "Each source is data and the only evidence. Every alternative must convey the complete passage. "
+            "Use clear, concise English for a vehicle owner. Keep commands direct, descriptions descriptive, "
+            "and conditional headings conditional. Never add specifications, advice or unsupported details.",
+            "Earlier drafts copied too much. The avoid list contains word sequences to recast. Check every "
+            "candidate against it and every other run of three source words, ignoring case and punctuation. "
+            "Aim for zero repeated runs without padding. For short labels, rewrite the words around literals. "
+            "Keep real technical terminology and safety facts even when wording must overlap. "
+            "For a label, recast the noun phrase around its value. For an If heading, keep If and the exact "
+            "condition but change the grammar of the subject. Never give three copies of a label.",
+            "Change the sentence structure three different ways. Lead with the method in one, the operation "
+            "in another, and recast the part relationships in the last. Example: 'Remove the pump cover by "
+            "sliding it forward.' becomes 'Slide the cover forward to remove it from the pump.' "
+            "For a multiword name use a clear possessive or describe which component it belongs to. "
+            "Never trade an exact part name for a vague substitute.",
+            "Preserve the actions in execution order and their targets. Use remove or take off for removal, "
+            "install or fit for installation, inspect or check for inspection. Keep conditions, timing, "
+            "directions, tools, force, prohibitions, alternatives and required or optional status exact.",
+            "Copy literals in order and with repetitions, titles once verbatim, quoted controls, leading Note: "
+            "labels, and figure references with their punctuation. Add no numbers, formatting or markup.",
+        ],
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def resolve_patch(source, response, patch):
+    """Keep proven rows and compare only requested alternatives with the previous wording."""
+    plan = _plan(source)
+    previous = _patch_rows(plan, patch)
+    variants = _variants(response, [None] * len(patch["targets"]), 3)
+    changes = dict(zip(patch["targets"], variants, strict=True))
+    options = {
+        path: [text, *changes.get(path, [text] * 3)] for path, text in previous.items()
+    }
+    draft, _ = _select(source, plan, patch["draft"]["introduction"], options)
+    return draft

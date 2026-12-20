@@ -64,6 +64,13 @@ passed review. Add `--apply` to schedule one fresh draft, then run
 Repeating the selection returns the same job. The source stays readable until
 the new draft passes technical validation and both publication thresholds.
 
+If that draft (v5) still falls below 90% or a specific passage is rejected as
+`REWRITE_UNCHANGED`, preview the same selection with `--rewrite-held-from V5_JOB_ID`.
+Apply and run the returned job as above. This final job (v6) sends only the
+affected passages to Terra, carries forward the checked introduction and
+accepted wording, and validates the whole article again. One source revision
+can receive one such job.
+
 ## Replace a published article below the wording minimum
 
 Use `scripts/dev/automatic_article_refresh.py` with `--actor`, `--reason` and

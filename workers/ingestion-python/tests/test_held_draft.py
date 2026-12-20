@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from autodata_ingestion import held_draft, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
-from autodata_ingestion.article_lifecycle_types import HELD_REWRITE_PROFILE as PROFILE
+from autodata_ingestion.article_lifecycle_types import HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE as PROFILE
 from autodata_ingestion.published_media_repair import repair_published_media
 from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
 from autodata_ingestion.workshop_quality import require_workshop_revision
@@ -135,3 +135,71 @@ def test_held_replay_survives_figure_placement_repair():
     assert updated.validation.passed and updated.remapped_response == raw
     assert updated.document["blocks"][2]["type"] == "image"
     assert updated.document["blocks"][-1]["text"] == result.document["blocks"][-2]["text"]
+
+
+@pytest.mark.parametrize("first", ["Check the seal for cracks.", "Inspect the seal for cracks."])
+def test_targeted_correction_carries_verified_passages_and_repairs_only_repeated_words(first):
+    source = document("Inspect the seal for cracks.", "Tighten the bolts to 25 Nm.", "Remove the cover from the pump.")
+    prior = _reply([first] * 3, ["Take the cover off the pump."] * 3)
+    patch = held_draft.patch_plan(source, prior)
+    assert patch["targets"] == ["/blocks/0/text"]
+    reply = {"rewrites": [{"slot": 1, "candidates": [
+        "Check the seal for cracks.", "Remove the seal.", "Check for cracks in the seal.",
+    ]}]}
+    before = deepcopy((source, prior, patch, reply))
+    client = Draft(reply)
+    context = rewrite.rewrite_prompt_context(HELD_PATCH_PROFILE, {"source_bound_rewrite": {"patch": patch}}, {})
+    result = rewrite.rewrite_ordered_document(source, context=context, profile_version=HELD_PATCH_PROFILE, client=client)
+    assert result.error_code is None and result.raw_response == reply and client.calls == 1
+    assert client.prompt["profile_version"] == HELD_PATCH_PROFILE
+    passage, = client.prompt["passages"]
+    assert passage["slot"] == 1 and "seal for cracks" in passage["avoid"]
+    assert "25 Nm" not in json.dumps(client.prompt) and "Take the cover" not in json.dumps(client.prompt)
+    assert (source, prior, patch, reply) == before
+    assert [b["text"] for b in result.document["blocks"]] == [
+        prior["introduction"], "Check for cracks in the seal.", "Tighten the bolts to 25 Nm.", "Take the cover off the pump.",
+    ]
+    require_workshop_revision(source, result.document, uuid4())
+    version = auto._auto_prompt_version(
+        source, context=context, prompt_hash=result.prompt_hash, profile_version=HELD_PATCH_PROFILE,
+    )
+    expanded = held_draft.resolve_patch(source, reply, patch)
+    assert version == client.prompt["prompt_version"]
+    assert auto.validate_auto(
+        source, result.document, response=expanded, prompt_version=version, profile_version=HELD_PATCH_PROFILE,
+    ).passed
+    patch["draft"]["introduction"] = "Pump cover service."
+    assert auto._auto_prompt_version(
+        source, context=patch, prompt_hash=result.prompt_hash, profile_version=HELD_PATCH_PROFILE,
+    ) is None
+
+
+def test_targeted_retry_retains_a_better_prior_choice_but_never_publishes_an_unresolved_placeholder():
+    source = document("Inspect the seal for cracks.")
+    reply = {"rewrites": [{"slot": 1, "candidates": ["Install the seal."] * 3}]}
+    patch = held_draft.patch_plan(source, _reply(["Check the seal for cracks."] * 3))
+    assert held_draft.resolve_patch(source, reply, patch) == patch["draft"]
+    with pytest.raises(ValueError, match="HELD_PATCH_NOT_REQUIRED"):
+        held_draft.patch_plan(source, _reply(["Check for cracks in the seal."] * 3))
+    patch = held_draft.patch_plan(source, _reply(["Inspect the seal for cracks."] * 3))
+    result = rewrite.rewrite_ordered_document(
+        source, context=patch, profile_version=HELD_PATCH_PROFILE, client=Draft(reply),
+    )
+    assert result.error_code == "REWRITE_UNCHANGED" and result.document == source
+    with pytest.raises(ValueError, match="REWRITE_CORRECTION_RESPONSE_INVALID"):
+        held_draft.resolve_patch(source, {**reply, "introduction": "Added by model."}, patch)
+    with pytest.raises(ValueError, match="REWRITE_INTRODUCTION_INSTRUCTION"):
+        held_draft.patch_plan(source, {**_reply(["Inspect the seal for cracks."] * 3), "introduction": "Remove the pump."})
+
+
+def test_patch_rejects_out_of_sequence_targets_and_changes_to_protected_text():
+    source = document("Inspect the seal for cracks.", "Tighten the bolts to 25 Nm.", "Inspect the hose for damage.")
+    prior = _reply(["Check the seal for cracks."] * 3, ["Check the hose for damage."] * 3)
+    patch = held_draft.patch_plan(source, prior)
+    assert patch["targets"] == ["/blocks/0/text", "/blocks/2/text"]
+    for targets in ([], patch["targets"][::-1], ["/blocks/1/text"], ["/blocks/0/text"] * 2):
+        with pytest.raises(ValueError, match="HELD_PATCH_INVALID"):
+            held_draft.build_patch_prompt(source, {**patch, "targets": targets})
+    patch["draft"]["replacements"][1]["text"] = "Tighten the bolts to 32 Nm."
+    with pytest.raises(ValueError, match="HELD_PATCH_INVALID"):
+        held_draft.build_patch_prompt(source, patch)

@@ -14,8 +14,8 @@ import re
 
 from . import procedure_rewrite_full as full
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
-    ValidationResult,
+    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
 )
 from .bankone_brake_recovery import reservoir_preparation_facts
 from .procedure_rewrite_fidelity import (
@@ -2387,6 +2387,10 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
 
 
 def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
+    if profile_version == HELD_PATCH_PROFILE:
+        from .held_draft import build_patch_prompt
+
+        return build_patch_prompt(document, context)
     if profile_version == HELD_REWRITE_PROFILE:
         from .held_draft import build_held_prompt
 
@@ -2729,7 +2733,7 @@ def _build_auto_prompt_v65_with_technical_tokens(document, *, context):
 
 def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROFILE):
     """Identify the rules bound to the saved model attempt."""
-    if profile_version == HELD_REWRITE_PROFILE:
+    if profile_version in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE):
         prompt = build_auto_prompt(document, context=context, profile_version=profile_version)
         if sha256(prompt.encode()).hexdigest() == prompt_hash:
             return json.loads(prompt)["prompt_version"]

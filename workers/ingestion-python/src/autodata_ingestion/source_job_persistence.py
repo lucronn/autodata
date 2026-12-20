@@ -19,7 +19,8 @@ from .article_lifecycle_types import (
     RETAINED_SERVICE_WORDING_REPAIR_PROFILE,
     RETAINED_SHORT_ACTION_REPAIR_PROFILE, RETAINED_SPACED_ROTATION_REPAIR_PROFILE,
     RETAINED_TOOL_LABEL_REPAIR_PROFILE,
-    HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
+    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
     EnsureResult, JobLease, digest_json, transformation_key,
 )
 
@@ -35,7 +36,7 @@ class ProfileRefreshRequired(ValueError):
 ACTIVE = ("pending", "processing", "failed")
 ARTICLE_JOB_CHANNEL = "autodata_article_job"
 _OPERATOR_REWRITE_PROFILES = (
-    HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE,
     SOURCE_BOUND_CORRECTION_PROFILE, RETAINED_NOTE_LABEL_REPAIR_PROFILE, RETAINED_REQUIRED_ACTION_REPAIR_PROFILE,
     RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE, RETAINED_ROTATION_REMOVAL_REPAIR_PROFILE,
     RETAINED_SPACED_ROTATION_REPAIR_PROFILE, RETAINED_PROCEDURE_CONDITION_REPAIR_PROFILE,
@@ -223,9 +224,10 @@ def refresh_article_job(
         reserved = cur.execute("""SELECT rewrite_profile_version FROM source_fetch_jobs
                 WHERE canonical_article_id=%s AND job_kind='article'
                 AND rewrite_profile_version=ANY(%s) AND status=ANY(%s)""",
-                (canonical_article_id, [PUBLISHED_REWRITE_PROFILE, HELD_REWRITE_PROFILE], list(ACTIVE))).fetchone()
+                (canonical_article_id, [PUBLISHED_REWRITE_PROFILE, HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE],
+                 list(ACTIVE))).fetchone()
         if reserved:
-            if reserved["rewrite_profile_version"] == HELD_REWRITE_PROFILE:
+            if reserved["rewrite_profile_version"] in (HELD_REWRITE_PROFILE, HELD_PATCH_PROFILE):
                 raise ValueError("HELD_REWRITE_BUSY")
             raise ValueError("PUBLISHED_REWRITE_BUSY")
         checkpoint = {"refresh_actor": actor, "refresh_reason": reason}
@@ -943,7 +945,16 @@ _PUBLISHED_JOB_BINDING_SQL = f"""(
 )"""
 
 _HELD_JOB_BINDING_SQL = f"""(
-    j.job_kind='article' AND j.rewrite_profile_version='{HELD_REWRITE_PROFILE}'
+    j.job_kind='article' AND (
+        (j.rewrite_profile_version='{HELD_REWRITE_PROFILE}' AND NOT (j.checkpoint->'source_bound_rewrite' ? 'patch'))
+        OR (j.rewrite_profile_version='{HELD_PATCH_PROFILE}'
+            AND j.checkpoint->'source_bound_rewrite'->>'prior_rewrite_profile'='{HELD_REWRITE_PROFILE}'
+            AND j.checkpoint->'source_bound_rewrite'->>'prior_attempt_id' IS NOT NULL
+            AND j.checkpoint->'source_bound_rewrite'->>'prior_candidate_revision_id' IS NOT NULL
+            AND j.checkpoint->'source_bound_rewrite'->>'prior_response_hash' ~ '^[a-f0-9]{{64}}$'
+            AND jsonb_typeof(j.checkpoint #> '{{source_bound_rewrite,patch,draft}}')='object'
+            AND jsonb_typeof(j.checkpoint #> '{{source_bound_rewrite,patch,targets}}')='array')
+    )
     AND j.max_attempts=1 AND j.source_revision_id IS NOT NULL AND j.transformation_key IS NOT NULL
     AND NOT (j.checkpoint ? 'new_article_rollout' OR j.checkpoint ? '{STAGED_MEDIA_REFRESH}')
     AND j.checkpoint @> '{{"source_bound_rewrite":{{"version":1}}}}'::jsonb
@@ -956,7 +967,8 @@ _HELD_JOB_BINDING_SQL = f"""(
 _EXPLICIT_OPERATOR_SQL = f"""(
     (j.rewrite_profile_version IS DISTINCT FROM '{SOURCE_BOUND_CORRECTION_PROFILE}'
      AND j.rewrite_profile_version IS DISTINCT FROM '{PUBLISHED_REWRITE_PROFILE}'
-     AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_REWRITE_PROFILE}')
+     AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_REWRITE_PROFILE}'
+     AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_PATCH_PROFILE}')
     OR (%s::boolean AND ({_CORRECTION_JOB_BINDING_SQL} OR {_PUBLISHED_JOB_BINDING_SQL} OR {_HELD_JOB_BINDING_SQL}))
 )"""
 
