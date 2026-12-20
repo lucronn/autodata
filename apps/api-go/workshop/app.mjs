@@ -2355,25 +2355,27 @@ function jumpToFigure(figure) {
   // A linked article can have a single unnumbered drawing.
   figure.tabIndex = -1;
   figure.focus({ preventScroll: true });
-  const align = () => figure.scrollIntoView({ block: "start", behavior: "instant" });
-  align();
+  alignReaderTarget(figure, () => figure.scrollIntoView({ block: "start", behavior: "instant" }));
+}
 
-  // Older images may have no dimensions until they decode. Keep the chosen
-  // drawing in place until the loading window ends or the reader takes over.
+function alignReaderTarget(target, align) {
+  align();
+  // Older images may have no dimensions until they decode. Keep the focused
+  // drawing or link in place until loading ends or the reader takes over.
   const group = deferredArticleFigures;
   if (typeof ResizeObserver !== "function" ||
       !group?.figures.some(({ img }) => !img.complete || "figurePending" in img.dataset)) return;
-  let top = figure.getBoundingClientRect().top;
+  let top = target.getBoundingClientRect().top;
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, group.signal, AbortSignal.timeout(figureLoadTimeout)]);
   const cancel = () => controller.abort();
   cancelOnReaderInput(cancel, signal);
-  figure.addEventListener("blur", cancel, { signal });
+  target.addEventListener("blur", cancel, { signal });
   const observer = new ResizeObserver(() => {
-    if (signal.aborted || document.activeElement !== figure) return;
-    if (Math.abs(figure.getBoundingClientRect().top - top) < 1) return;
+    if (signal.aborted || document.activeElement !== target) return;
+    if (Math.abs(target.getBoundingClientRect().top - top) < 1) return;
     align();
-    top = figure.getBoundingClientRect().top;
+    top = target.getBoundingClientRect().top;
   });
   signal.addEventListener("abort", () => observer.disconnect(), { once: true });
   observer.observe($("article-content"));
@@ -4868,10 +4870,12 @@ function restoreArticleReference(id) {
     if (left < bounds.left + 8 || right > bounds.right - 8)
       table.scrollLeft += (left + right - bounds.left - bounds.right) / 2;
   }
-  const rect = link.getBoundingClientRect();
-  if (ref.top > 0 && ref.top + rect.height <= window.innerHeight)
-    window.scrollBy({ top: rect.top - ref.top, behavior: "instant" });
-  else link.scrollIntoView({ block: "center", behavior: "instant" });
+  alignReaderTarget(link, () => {
+    const rect = link.getBoundingClientRect();
+    if (ref.top > 0 && ref.top + rect.height <= window.innerHeight)
+      window.scrollBy({ top: rect.top - ref.top, behavior: "instant" });
+    else link.scrollIntoView({ block: "center", behavior: "instant" });
+  });
   return true;
 }
 function readerIndexRow() {

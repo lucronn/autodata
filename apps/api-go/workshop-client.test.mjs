@@ -8257,6 +8257,46 @@ test('returning from a diagram restores nested table scroll and recenters a clip
   assert.equal(restored.focusCalls, 2);
 });
 
+test('returning to an article link holds its place while earlier drawings load until the user scrolls', () => {
+  let resized, disconnected = false;
+  const h = articleMediaHarness({
+    openDemo: true, vehicle: { id: routeConfiguration, region: 'US' },
+    location: new URL('https://cars.example/workshop?demo=1&article=' + routeArticle),
+    scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+    crypto: { randomUUID: () => 'entry-key' },
+    history: { replaceState(state) { this.state = state; } },
+    ResizeObserver: class {
+      constructor(callback) { resized = callback; }
+      observe(target) { assert.equal(target, h.nodes.get('article-content')); }
+      disconnect() { disconnected = true; }
+    },
+  });
+  const source = mediaArticle([
+    { type: 'image', asset_id: 'wiring' },
+    { type: 'link', text: 'Figure 8: Pump', target_article_id: '55555555-5555-4555-8555-555555555555' },
+  ], [{ id: 'wiring', url: mediaURL('wiring') }], { id: routeArticle });
+  const [clicked] = mediaDescendants(h.render(source), 'a');
+  clicked.getBoundingClientRect = () => ({ top: 425 });
+  h.context.rememberArticlePosition(routeArticle, clicked);
+  h.context.resetReaderContent();
+  const [returned] = mediaDescendants(h.render(source), 'a');
+  let top = 1250;
+  returned.getBoundingClientRect = () => ({ top, height: 22 });
+  returned.focus = () => { h.context.document.activeElement = returned; };
+  h.context.window.innerHeight = 850;
+  h.context.window.scrollBy = delta => { top -= delta.top; };
+  assert.equal(h.context.restoreArticleReference(routeArticle), true);
+  assert.equal(top, 425);
+  top += 490;
+  resized();
+  assert.equal(top, 425);
+  h.context.window.dispatchEvent(new Event('wheel'));
+  assert.equal(disconnected, true);
+  top += 140;
+  resized();
+  assert.equal(top, 565);
+});
+
 test('keyboard history restoration focuses the reference without reloading its linked preview', () => {
   const target = '55555555-5555-4555-8555-555555555555';
   const h = articleMediaHarness({
