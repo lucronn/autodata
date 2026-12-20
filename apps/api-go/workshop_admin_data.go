@@ -105,9 +105,30 @@ const adminArticleCountsSQL = `
 
 const adminAttentionSQL = `disposition='current' AND status IN ('dead_letter','needs_review','failed')`
 
-// An article can reuse an older terminal transformation. Its current_job_id
-// is authoritative even if its generation changed. Catalog jobs must still
-// own their exact generation. Keep the raw status available for history.
+// A published article keeps its completed job while a replacement reserves
+// the next generation. Match the worker's staged ownership checks for both
+// the queue and Compare. Other jobs still need the article's current_job_id,
+// even if that job was reused from a different generation.
+const adminArticleJobOwnerSQL = `
+    j.job_kind='article' AND a.membership_status='active' AND a.takedown_status='active'
+    AND (a.current_job_id=j.source_fetch_job_id OR (
+        j.rewrite_profile_version='full-prose-auto-v4'
+        AND j.status IN ('pending','processing','failed','needs_review','dead_letter')
+        AND j.max_attempts=1 AND j.transformation_key IS NOT NULL
+        AND j.request_generation=a.request_generation AND j.request_generation>0
+        AND j.normalization_version=a.target_normalization_version
+        AND j.canonical_vehicle_id=a.vehicle_id AND j.provider_slug=a.provider_slug
+        AND j.source_vehicle_ref=a.source_vehicle_ref AND j.source_article_ref=a.source_article_ref
+        AND j.source_revision_id=a.current_source_revision_id
+        AND a.current_job_id IS NOT NULL AND a.current_canonical_revision_id IS NOT NULL
+        AND NOT (j.checkpoint ? 'new_article_rollout' OR j.checkpoint ? 'staged_media_refresh')
+        AND j.checkpoint->'source_bound_rewrite' @> jsonb_build_object(
+            'version',1, 'source_revision_id',j.source_revision_id::text,
+            'prior_generation',a.request_generation-1, 'prior_job_id',a.current_job_id::text,
+            'prior_canonical_revision_id',a.current_canonical_revision_id::text,
+            'prior_rewrite_profile',a.target_rewrite_profile_version)
+    ))`
+
 const adminJobRowsSQL = `
     SELECT j.source_fetch_job_id AS id, j.job_kind AS kind, j.provider_slug AS provider,
            j.status, j.phase, coalesce(j.error_code,'') AS error,
@@ -119,10 +140,7 @@ const adminJobRowsSQL = `
            END AS rewrite_model,
            CASE
              WHEN j.job_kind='legacy_batch' THEN 'history'
-             WHEN j.job_kind='article' AND (
-                 a.current_job_id IS DISTINCT FROM j.source_fetch_job_id
-                 OR a.membership_status<>'active' OR a.takedown_status<>'active'
-             ) THEN 'history'
+             WHEN j.job_kind='article' AND ownership.article_job IS NOT TRUE THEN 'history'
              WHEN j.job_kind='catalog_index' AND (
                  sc.current_job_id IS DISTINCT FROM j.source_fetch_job_id
                  OR sc.generation IS DISTINCT FROM j.request_generation
@@ -155,14 +173,13 @@ const adminJobRowsSQL = `
            END AS detail,
            coalesce(a.vehicle_configuration_id::text, sc.vehicle_configuration_id::text, '') AS vehicle_id,
            coalesce(l.label, concat_ws(' ', v.model_year, v.make, v.model)) AS vehicle,
-           CASE WHEN j.job_kind='article' AND a.current_job_id=j.source_fetch_job_id
-                     AND a.current_source_revision_id IS NOT NULL
-                     AND a.membership_status='active' AND a.takedown_status='active'
+           CASE WHEN ownership.article_job AND a.current_source_revision_id IS NOT NULL
                 THEN a.canonical_article_id END AS article_id,
            coalesce(a.title,'') AS title, j.updated_at
     FROM source_fetch_jobs j
     JOIN vehicles v ON v.vehicle_id=j.canonical_vehicle_id
     LEFT JOIN canonical_articles a USING (canonical_article_id)
+    CROSS JOIN LATERAL (SELECT ` + adminArticleJobOwnerSQL + ` AS article_job) ownership
     LEFT JOIN catalog_article_provider_scopes sc USING (catalog_provider_scope_id)
     LEFT JOIN labels l ON l.id=coalesce(a.vehicle_configuration_id, sc.vehicle_configuration_id)
     LEFT JOIN (

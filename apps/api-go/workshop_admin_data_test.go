@@ -79,16 +79,24 @@ func TestWorkshopAdminJobDispositions(t *testing.T) {
 	rows, err := pool.Query(context.Background(), `
         WITH labels(id,label) AS (VALUES (1,'Vehicle')),
         vehicles(vehicle_id,model_year,make,model) AS (VALUES (1,2021,'BMW','430i')),
-        canonical_articles(canonical_article_id,current_job_id,request_generation,membership_status,takedown_status,vehicle_configuration_id,title,current_source_revision_id) AS (
-            VALUES (1,2,3,'active','active',1,'Brakes',1), (2,3,0,'retired','active',1,'Oil',2),
+        canonical_articles AS (
+            SELECT fixture.*, 1 AS vehicle_id, 'bankone' AS provider_slug,
+                   1 AS current_canonical_revision_id, 'original' AS target_rewrite_profile_version,
+                   'normal' AS target_normalization_version, 'vehicle' AS source_vehicle_ref, 'article' AS source_article_ref
+            FROM (VALUES (1,2,3,'active','active',1,'Brakes',1), (2,3,0,'retired','active',1,'Oil',2),
                    (3,4,0,'active','active',1,'Tires',3), (4,7,0,'active','active',1,'Battery',4),
                    (5,9,0,'active','active',1,'Oil filter',5), (6,10,0,'active','active',1,'Headlight',6),
                    (7,11,0,'active','active',1,'Battery cable',7)
+            ) fixture(canonical_article_id,current_job_id,request_generation,membership_status,
+                      takedown_status,vehicle_configuration_id,title,current_source_revision_id)
         ), catalog_article_provider_scopes(catalog_provider_scope_id,current_job_id,generation,vehicle_configuration_id) AS (
             VALUES (1,5,0,1), (2,6,1,1)
         ), source_fetch_jobs AS (
             SELECT fixture.*, 1 AS canonical_vehicle_id, 'bankone' AS provider_slug,
                    0 AS request_generation, 1 AS retry_count, 2 AS max_attempts,
+                   'original' AS rewrite_profile_version, 'normal' AS normalization_version,
+                   'vehicle' AS source_vehicle_ref, 'article' AS source_article_ref,
+                   1 AS source_revision_id, NULL::text AS transformation_key,
                    'rewriting' AS phase, now() AS updated_at
             FROM (VALUES
                 (1,'article',1,NULL,'dead_letter','MODEL_TRANSPORT_FAILED',false,NULL,
@@ -154,6 +162,95 @@ func TestWorkshopAdminJobDispositions(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("admin jobs = %#v, want %#v", got, want)
 	}
+}
+
+func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
+	pool := openSelectorTestPool(t)
+	const query = `
+        WITH labels(id,label) AS (VALUES (1,'Vehicle')),
+        vehicles(vehicle_id,model_year,make,model) AS (VALUES (1,2021,'BMW','430i'), (2,2021,'BMW','330i')),
+        canonical_articles AS (
+            SELECT 1 AS canonical_article_id, 1 AS vehicle_configuration_id, 'Brakes' AS title,
+                   1 AS vehicle_id, 'bankone' AS provider_slug,
+                   'active' AS membership_status, 'active' AS takedown_status,
+                   'vehicle' AS source_vehicle_ref, 'article' AS source_article_ref,
+                   3 AS request_generation, 10 AS current_job_id, 20 AS current_source_revision_id,
+                   30 AS current_canonical_revision_id, 'original' AS target_rewrite_profile_version,
+                   'normal' AS target_normalization_version
+        ), catalog_article_provider_scopes(catalog_provider_scope_id,current_job_id,generation,vehicle_configuration_id) AS (
+            VALUES (1,1,0,1)
+        ), source_fetch_jobs AS (
+            SELECT fixture.*, 1 AS canonical_article_id, NULL::int AS catalog_provider_scope_id,
+                   'article' AS job_kind,
+                   'vehicle' AS source_vehicle_ref, 'article' AS source_article_ref, 'normal' AS normalization_version,
+                   'key' AS transformation_key, 1 AS max_attempts, 0 AS retry_count, NULL::timestamptz AS next_attempt_at,
+                   status='failed' AS retryable, CASE WHEN status='failed' THEN 'MODEL_NOT_CONFIGURED' END AS error_code,
+                   'rewriting' AS phase, now() AS updated_at
+            FROM (VALUES
+                (10,'completed',2,20,'original',1,'bankone','{}'::jsonb),
+                (11,$1::text,$2::int,$3::int,$4::text,$7::int,$8::text,
+                    jsonb_build_object('source_bound_rewrite',
+                        '{"version":1,"source_revision_id":"20","prior_generation":2,"prior_job_id":"10",
+                          "prior_canonical_revision_id":"30","prior_rewrite_profile":"original",
+                          "source_observation_id":"observation"}'::jsonb || $5::jsonb)
+                    || $6::jsonb)
+            ) fixture(source_fetch_job_id,status,request_generation,source_revision_id,rewrite_profile_version,
+                      canonical_vehicle_id,provider_slug,checkpoint)
+        ), canonical_article_rewrite_attempts(source_fetch_job_id,provider,model,lease_token,attempt_number,dispatched_at) AS (
+            VALUES (11,'openai','gpt-6.1-terra',1,1,now())
+        ), jobs AS (` + adminJobRowsSQL + `)
+        SELECT published.disposition, published.article_id, staged.disposition, staged.article_id IS NOT NULL, staged.attention
+        FROM jobs published
+        JOIN (SELECT *, ` + adminAttentionSQL + ` AS attention FROM jobs) staged ON staged.id=11
+        WHERE published.id=10`
+	const v4 = "full-prose-auto-v4"
+	type scenario struct {
+		status                                   string
+		generation, source                       int
+		profile, marker, checkpoint, disposition string
+		attention                                bool
+	}
+	check := func(tc scenario, vehicle int, provider string) {
+		t.Helper()
+		var published, staged string
+		var articleID int
+		var compare, attention bool
+		err := pool.QueryRow(context.Background(), query, tc.status, tc.generation, tc.source, tc.profile,
+			tc.marker, tc.checkpoint, vehicle, provider).Scan(&published, &articleID, &staged, &compare, &attention)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if published != "current" || articleID != 1 || staged != tc.disposition || compare != (tc.disposition != "history") || attention != tc.attention {
+			t.Errorf("%+v vehicle=%d provider=%s: published=%s article=%d staged=%s compare=%t attention=%t",
+				tc, vehicle, provider, published, articleID, staged, compare, attention)
+		}
+	}
+	for _, tc := range []scenario{
+		{"pending", 3, 20, v4, "{}", "{}", "current", false},
+		{"processing", 3, 20, v4, "{}", "{}", "current", false},
+		{"failed", 3, 20, v4, "{}", `{"awaiting_model_configuration":true}`, "waiting_model", false},
+		{"failed", 3, 20, v4, "{}", "{}", "current", true},
+		{"needs_review", 3, 20, v4, "{}", "{}", "current", true},
+		{"dead_letter", 3, 20, v4, "{}", "{}", "current", true},
+		{"completed", 3, 20, v4, "{}", "{}", "history", false},
+		{"failed", 2, 20, v4, "{}", "{}", "history", false},
+		{"failed", 3, 21, v4, `{"source_revision_id":"21"}`, "{}", "history", false},
+		{"failed", 3, 20, "full-prose-auto-v3", "{}", "{}", "history", false},
+		{"failed", 3, 20, v4, `{"version":2}`, "{}", "history", false},
+		{"failed", 3, 20, v4, `{"source_revision_id":"21"}`, "{}", "history", false},
+		{"failed", 3, 20, v4, `{"prior_generation":1}`, "{}", "history", false},
+		{"failed", 3, 20, v4, `{"prior_job_id":"9"}`, "{}", "history", false},
+		{"failed", 3, 20, v4, `{"prior_canonical_revision_id":"31"}`, "{}", "history", false},
+		{"failed", 3, 20, v4, `{"prior_rewrite_profile":"stale"}`, "{}", "history", false},
+		{"failed", 3, 20, v4, "{}", `{"staged_media_refresh":{}}`, "history", false},
+		{"failed", 3, 20, v4, "{}", `{"new_article_rollout":{}}`, "history", false},
+		{"failed", 3, 20, v4, "{}", `{"source_bound_rewrite":null}`, "history", false},
+	} {
+		check(tc, 1, "bankone")
+	}
+	mismatch := scenario{"failed", 3, 20, v4, "{}", "{}", "history", false}
+	check(mismatch, 2, "bankone")
+	check(mismatch, 1, "banktwo")
 }
 
 func TestWorkshopAdminRewriteAlert(t *testing.T) {
