@@ -12,7 +12,9 @@ from .held_draft import _held_options, patch_plan
 from .openai_terra import OPENAI_MODEL
 from .procedure_rewrite_auto import _auto_prompt_version, failed_rewrite_passages, render_auto
 from .procedure_rewrite_correction import rebuild_retained_correction
-from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHOD
+from .procedure_rewrite_sentence_correction import (
+    MAX_SENTENCE_CORRECTION_CALLS, TERRA_SENTENCE_CORRECTION_METHOD, prior_statement_overflow,
+)
 from .source_job_persistence import (
     ACTIVE, STAGED_MEDIA_REFRESH, _cursor, _insert_source_bound_job, _result,
     source_bound_rewrite_source_allowed, transform_owner_matches,
@@ -58,6 +60,12 @@ def _verify_failed_correction(cur, prior, rounds):
         rounds, binding=binding, model=OPENAI_MODEL, token=prior["lease_token"],
         input_hash=checkpoint["normalized_hash"], revision=None,
     )
+    if prior["error_code"] == "REWRITE_CORRECTION_INPUT_LIMIT":
+        if binding["model_call_budget"] != MAX_SENTENCE_CORRECTION_CALLS or not prior_statement_overflow(
+            document, original["response"], attempts=rounds, preserve_notes=binding["preserve_notes"],
+        ):
+            raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
+        return
     replay = rebuild_retained_correction(
         document, original["response"], model_call_budget=binding["model_call_budget"], attempts=rounds,
         method=binding["correction_method"], preserve_notes=binding["preserve_notes"],

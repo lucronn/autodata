@@ -524,6 +524,52 @@ def test_sentence_count_limit_blocks_the_second_call():
     assert len(replies.exchanges) == 1
 
 
+def test_terra_keeps_validation_errors_when_repeated_phrases_fill_the_statement_budget(monkeypatch):
+    from autodata_ingestion import procedure_rewrite_sentence_correction as correction
+
+    monkeypatch.setattr(correction, "_MAX_STATEMENTS", 2)
+    source = document("Inspect the seal for cracks.", "Inspect the cover for cracks.", "Install the shield.")
+    previous = response("Check the seal for cracks.", "Check the cover for cracks.", "Install the shield.")
+    attempts = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        if "passages" in request:
+            assert len(request["passages"]) == 3
+            choices = echo_passages(request)
+        else:
+            assert [item["statement"] for item in request["statements"]] == [
+                "Inspect the seal for cracks.", "Install the shield.",
+            ]
+            choices = [["Check for cracks in the seal."] * 3, ["Fit the shield."] * 3]
+        reply = {"rewrites": [{"slot": i, "candidates": row} for i, row in enumerate(choices, 1)]}
+        attempts.append({"prompt_hash": sha256(prompt.encode()).hexdigest(), "response": reply,
+                         "response_hash": digest_json(reply)})
+        return reply
+
+    method = TERRA_SENTENCE_CORRECTION_METHOD
+    result = correct_sentence_draft(source, previous, complete_json=complete, model_call_budget=2,
+                                    correction_method=method)
+    assert len(attempts) == 2
+    assert result.document["blocks"][3]["text"] == "Fit the shield."
+    assert result.document["blocks"][2]["text"] == previous["replacements"][1]["text"]
+    assert replay_retained_correction(
+        source, previous, model_call_budget=2, evidence=result.evidence, attempts=attempts, method=method,
+    ) == result
+    assert correction.prior_statement_overflow(source, previous, attempts=attempts[:1], preserve_notes=False)
+    assert not correction.prior_statement_overflow(source, previous, attempts=attempts, preserve_notes=False)
+
+
+def test_terra_never_splits_a_multi_statement_passage_to_fit(monkeypatch):
+    from autodata_ingestion import procedure_rewrite_sentence_correction as correction
+
+    monkeypatch.setattr(correction, "_MAX_STATEMENTS", 1)
+    slots = [{"text": "Inspect the seal for cracks. Check the housing for damage."}]
+    assert correction._second_round(slots, {0: "REWRITE_WORDING_BELOW_90"}) == {}
+    with pytest.raises(ValueError, match="REWRITE_CORRECTION_INPUT_LIMIT"):
+        correction._second_round(slots, {0: "REWRITE_TECHNICAL_MUTATION"})
+
+
 def test_rejects_malformed_alternative_row():
     text = "Install the shield."
     with pytest.raises(ValueError, match="^REWRITE_CORRECTION_RESPONSE_INVALID$"):

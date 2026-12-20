@@ -7,7 +7,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 import pytest
 
-from autodata_ingestion import held_rewrite
+from autodata_ingestion import held_rewrite, procedure_rewrite_sentence_correction as sentence_correction
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION, digest_json,
 )
@@ -65,7 +65,7 @@ class Draft:
         return reply
 
 
-def _held(runtime, kind="first", *, extra_passages=()):
+def _first_draft(runtime, draft, extra_passages):
     scope_fixture_article(runtime)
     extra = "".join(f"<p>{text}</p>" for text in extra_passages)
     runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_TORQUE}</p>{extra}".encode())
@@ -73,9 +73,13 @@ def _held(runtime, kind="first", *, extra_passages=()):
         runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
         rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE,
     ).job_id
-    draft = Draft(_PUBLISHED if kind == "first" else "Install the cover on the pump.")
     assert run_job(runtime, job_id, draft, registry=runtime.registry)
-    source_id = runtime.read_current()["source_revision_id"]
+    return job_id, runtime.read_current()["source_revision_id"]
+
+
+def _held(runtime, kind="first", *, extra_passages=()):
+    draft = Draft(_PUBLISHED if kind == "first" else "Install the cover on the pump.")
+    job_id, source_id = _first_draft(runtime, draft, extra_passages)
     if kind == "second":
         job_id = schedule_source_bound_rewrite(
             runtime.repo, runtime.article_id, expected_job_id=job_id, expected_source_revision_id=source_id,
@@ -141,6 +145,74 @@ def test_held_rewrite_is_exact_and_resumes_without_repeating_delivery(runtime, k
     for table in ("canonical_article_revisions", "canonical_article_rewrite_attempts", "publication_events"):
         assert len(after[table]) == len(before[table]) + 1
         assert all(row in after[table] for row in before[table])
+
+
+@pytest.fixture
+def overflowed_correction(runtime, monkeypatch):
+    draft = Draft("Install the cover on the pump.")
+    draft.texts[_EXTRA_SOURCE] = _EXTRA_SOURCE
+    first, source_id = _first_draft(runtime, draft, (_EXTRA_SOURCE,))
+    job_id = schedule(runtime, first, source_id, first_draft=True).job_id
+
+    # Both passages still fail after the first reply. Keep the same limit for replay.
+    monkeypatch.setattr(sentence_correction, "_MAX_STATEMENTS", 1)
+    model = Draft(_SOURCE)
+    model.texts[_EXTRA_SOURCE] = _EXTRA_SOURCE
+    assert run_job(runtime, job_id, model)
+    [prompt] = model.prompts
+    assert [item["source"] for item in prompt["passages"]] == [_SOURCE, _EXTRA_SOURCE]
+    failed = source_job(runtime, job_id)
+    assert (failed["status"], failed["phase"], failed["error_code"]) == (
+        "dead_letter", "rewriting", "REWRITE_CORRECTION_INPUT_LIMIT",
+    )
+    [attempt] = attempt_rows(runtime, job_id)
+    assert attempt["status"] == "succeeded" and attempt["canonical_article_revision_id"] is None
+    runtime.reset_counters()
+    return {
+        "expected_job_id": job_id, "expected_source_revision_id": source_id,
+        "actor": "fixture", "reason": "Rewrite a draft that exceeded the statement limit.",
+    }
+
+
+def test_held_rewrite_verifies_the_saved_reply_before_statement_overflow(runtime, overflowed_correction):
+    arguments = overflowed_correction
+    prior_id = arguments["expected_job_id"]
+    prior = source_job(runtime, prior_id)
+    saved = attempt_rows(runtime, prior_id)
+    assert schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments) is None
+    job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    model = Draft(_REPLACEMENT)
+    assert run_job(runtime, job.job_id, model)
+    [prompt] = model.prompts
+    assert prompt["profile_version"] == HELD_REWRITE_PROFILE
+    current = runtime.read_current()
+    assert current["content_origin"] == "canonical", runtime.diagnostics()
+    assert current["source_revision_id"] == arguments["expected_source_revision_id"]
+    assert _REPLACEMENT in current["body"] and _ACCEPTED in current["body"] and _TORQUE in current["body"]
+    assert source_job(runtime, prior_id) == prior and attempt_rows(runtime, prior_id) == saved
+    assert runtime.counters()["source"] == 0
+
+
+@pytest.mark.parametrize("change,error", [
+    ("limit", "HELD_REWRITE_CORRECTION_INVALID"),
+    ("prompt_hash", "REWRITE_CORRECTION_EVIDENCE_INVALID"),
+])
+def test_held_rewrite_rejects_unverified_statement_overflow(
+    runtime, overflowed_correction, monkeypatch, change, error,
+):
+    arguments = overflowed_correction
+    if change == "limit":
+        # Two statements now fit, so replay would require a missing second response.
+        monkeypatch.setattr(sentence_correction, "_MAX_STATEMENTS", 2)
+    else:
+        with runtime.repo.connect() as conn:
+            conn.execute("""UPDATE canonical_article_rewrite_attempts SET prompt_hash=repeat('0', 64)
+                WHERE source_fetch_job_id=%s""", (arguments["expected_job_id"],))
+    before = all_rows(runtime.repo)
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    assert all_rows(runtime.repo) == before
+    assert runtime.read_current()["content_origin"] == "source"
 
 
 def test_held_rewrite_first_draft_preview_cli(runtime, tmp_path, capsys):
