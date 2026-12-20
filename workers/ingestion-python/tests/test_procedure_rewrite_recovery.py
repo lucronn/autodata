@@ -5,7 +5,7 @@ import pytest
 
 from autodata_ingestion.article_lifecycle_types import digest_json
 from autodata_ingestion.bankone_brake_recovery import recast_brake_applicability, recast_reservoir_filling
-from autodata_ingestion.procedure_rewrite_auto import build_auto_prompt, render_auto
+from autodata_ingestion.procedure_rewrite_auto import build_auto_prompt, failed_rewrite_passages, render_auto
 from autodata_ingestion.procedure_rewrite_cooling_recovery import recast_cooling_passage
 from autodata_ingestion.procedure_rewrite_diagnostic_recovery import recast_diagnostic_passage
 from autodata_ingestion.procedure_rewrite_full import prose_slots
@@ -81,26 +81,16 @@ def test_archived_brake_applicability_repairs_only_the_rejected_intro_and_scope(
     assert recover_first_draft(source, unsafe, prompt_version=guard, method=method) is None
 
 
-def test_reservoir_filling_recovery_keeps_conditions_and_step_order():
-    level_check = "If the hydraulic fluid level is at or below the half-full point during routine fluid checks"
-    fill_limit = "the hydraulic fluid may be topped-off up to the maximum-fill level."
+def _reservoir_filling_draft(fluid, system):
+    level_check = f"If the {fluid} fluid level is at or below the half-full point during routine fluid checks"
+    fill_limit = f"the {fluid} fluid may be topped-off up to the maximum-fill level."
     items = [
-        f"{level_check}, the clutch system should be inspected for wear and possible hydraulic fluid leaks.",
-        f"{level_check}, and an inspection of the clutch system did not reveal wear or hydraulic fluid leaks, {fill_limit}",
-        f"If clutch system service was just completed, {fill_limit}",
-        "If the hydraulic fluid level is above the half-full point, adding hydraulic fluid is not recommended under normal conditions.",
-        "If hydraulic fluid is to be added to the clutch master reservoir, clean the outside of the reservoir "
+        f"{level_check}, the {system} system should be inspected for wear and possible {fluid} fluid leaks.",
+        f"{level_check}, and an inspection of the {system} system did not reveal wear or {fluid} fluid leaks, {fill_limit}",
+        f"If {system} system service was just completed, {fill_limit}",
+        f"If the {fluid} fluid level is above the half-full point, adding {fluid} fluid is not recommended under normal conditions.",
+        f"If {fluid} fluid is to be added to the {system} master reservoir, clean the outside of the reservoir "
         "on and around the reservoir cap prior to removing the cap and diaphragm.",
-    ]
-    expected = [
-        "A routine fluid check showing a hydraulic fluid level of half-full or less calls for inspecting "
-        "the clutch system for wear and possible fluid leaks.",
-        "During a routine fluid check, a level of half-full or less permits topping up the hydraulic fluid "
-        "to the maximum-fill level once an inspection finds the clutch system free of wear and hydraulic fluid leaks.",
-        "You may bring the hydraulic fluid up to its maximum-fill level immediately after completing service on the clutch system.",
-        "Under normal conditions, topping up is discouraged when the hydraulic fluid stands higher than half-full.",
-        "To prepare the clutch master reservoir for added hydraulic fluid, clean its outside at the cap "
-        "and around it prior to removing the cap and diaphragm.",
     ]
     specification = "Tighten the fixture bracket screw to 27 N·m."
     source = document("", specification)
@@ -111,11 +101,30 @@ def test_reservoir_filling_recovery_keeps_conditions_and_step_order():
         "introduction": NEUTRAL_INTRODUCTION,
         "replacements": [
             {"block_id": slot["block_id"], "path": slot["path"], "action": "rewrite",
-             "text": slot["text"].replace("If", "When", 1), "reason": ""}
+             "text": slot["text"], "reason": ""}
             for slot in prose_slots(source)
         ],
     }
     raw["replacements"][-1].update(action="retain", reason="Keep the specified value.")
+    return source, raw
+
+
+def test_reservoir_filling_recovery_keeps_conditions_and_step_order():
+    source, raw = _reservoir_filling_draft("hydraulic", "clutch")
+    items = source["blocks"][0]["items"]
+    specification = source["blocks"][1]["text"]
+    for row in raw["replacements"][:-1]:
+        row["text"] = row["text"].replace("If", "When", 1)
+    expected = [
+        "A routine fluid check showing a hydraulic fluid level of half-full or less calls for inspecting "
+        "the clutch system for wear and possible fluid leaks.",
+        "During a routine fluid check, a level of half-full or less permits topping up the hydraulic fluid "
+        "to the maximum-fill level once an inspection finds the clutch system free of wear and hydraulic fluid leaks.",
+        "You may bring the hydraulic fluid up to its maximum-fill level immediately after completing service on the clutch system.",
+        "Under normal conditions, topping up is discouraged when the hydraulic fluid stands higher than half-full.",
+        "To prepare the clutch master reservoir for added hydraulic fluid, clean its outside at the cap "
+        "and around it prior to removing the cap and diaphragm.",
+    ]
     saved = deepcopy(raw)
     guard = json.loads(build_auto_prompt(source, context={}))["prompt_version"]
     method = FIRST_DRAFT_RESERVOIR_FILLING_RECOVERY_METHOD
@@ -139,6 +148,50 @@ def test_reservoir_filling_recovery_keeps_conditions_and_step_order():
     unsafe = deepcopy(raw)
     unsafe["replacements"][-1].update(action="rewrite", reason="", text=specification.replace("27", "28"))
     assert recover_first_draft(source, unsafe, prompt_version=guard, method=method) is None
+
+
+def test_archived_brake_reservoir_replay_restores_all_conditions_and_original_digest():
+    source, raw = _reservoir_filling_draft("brake", "brake")
+    items = source["blocks"][0]["items"]
+    edits = [
+        ("at or below", "below"),
+        ("did not reveal", "did reveal"),
+        ("was just completed", "was completed"),
+        ("If", "When"),
+        ("prior to", "after"),
+    ]
+    for row, (original, change) in zip(raw["replacements"][:-1], edits, strict=True):
+        row["text"] = row["text"].replace(original, change)
+    saved = deepcopy(raw)
+    guard = "full-prose-auto-prompt-v55"
+    method = FIRST_DRAFT_RESERVOIR_FILLING_RECOVERY_METHOD
+    with pytest.raises(ValueError, match="^REWRITE_QUALIFIER_MUTATION$"):
+        render_auto(source, raw, prompt_version=guard)
+    failures = failed_rewrite_passages(source, raw, prompt_version=guard)
+    assert [issue["code"] for issue in failures] == [
+        "REWRITE_QUALIFIER_MUTATION", "REWRITE_QUALIFIER_MUTATION", "REWRITE_PROCEDURE_CONDITION_MUTATION",
+        "REWRITE_PROSE_TOO_SIMILAR", "REWRITE_PROCEDURE_CONDITION_MUTATION",
+    ]
+
+    # The v55 worker rejected all five passages for similarity. Pin the exact
+    # source-derived v1 document it recovered before the extra condition checks.
+    expected_hash = "2f7cd2de152a82f52a31fca8dfe9ead568e10483f1c419db454ad136756752a9"
+    attempt = {
+        "response": raw, "guard_version": guard, "error_code": "REWRITE_PROSE_TOO_SIMILAR",
+        "rewrite_attempt_id": "fixture-attempt", "prompt_hash": "fixture-prompt",
+    }
+    archive = recover_archived_first_draft(source, attempt, method=method, expected_hash=expected_hash)
+    proof = archive.evidence["first_draft_recovery"]
+    assert proof["original_error_code"] == attempt["error_code"] and proof["output_hash"] == expected_hash
+    assert proof["corrected_paths"] == [row["path"] for row in saved["replacements"][:-1]]
+    expected = deepcopy(saved)
+    for row, item in zip(expected["replacements"][:-1], items, strict=True):
+        row["text"] = recast_reservoir_filling(item)
+    assert archive.response == expected and raw == saved
+    assert digest_json(render_auto(source, archive.response, prompt_version=guard)) == expected_hash
+    assert archive.document["blocks"][1]["items"] == [row["text"] for row in expected["replacements"][:-1]]
+    with pytest.raises(ValueError, match="^FIRST_DRAFT_ARCHIVE_RECOVERY_MISMATCH$"):
+        recover_archived_first_draft(source, attempt, method=method, expected_hash="0" * 64)
 
 
 def test_diagnostic_recovery_preserves_conditions_readings_and_referrals():

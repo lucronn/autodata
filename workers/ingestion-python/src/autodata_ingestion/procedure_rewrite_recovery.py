@@ -544,8 +544,12 @@ def recover_structured_bankone_first_draft(
         return None
 
     guard, raw = attempt["guard_version"], attempt["response"]
+    historical_brake_errors = (
+        method == BANKONE_REFERENCED_RECOVERY_METHOD and guard == auto._NOTE_LABEL_PROMPT_VERSION
+        and attempt["error_code"] == "REWRITE_ACTION_MUTATION"
+    )
     try:
-        auto.render_auto(source, raw, prompt_version=guard)
+        auto.render_auto(source, raw, prompt_version=guard, historical_brake_errors=historical_brake_errors)
     except ValueError as error:
         original_error = str(error)
     else:
@@ -660,8 +664,11 @@ def recover_first_draft(source, raw, *, prompt_version, method=None):
                 or row["block_id"] != slot["block_id"] or row["path"] != slot["path"]
                 or row["action"] not in {"retain", "rewrite"} or not row["text"].strip()):
             return None
+    historical_brake_errors = (
+        method == FIRST_DRAFT_RESERVOIR_FILLING_RECOVERY_METHOD and prompt_version == auto._PROSE_PROMPT_VERSION
+    )
     try:
-        auto.render_auto(source, raw, prompt_version=prompt_version)
+        auto.render_auto(source, raw, prompt_version=prompt_version, historical_brake_errors=historical_brake_errors)
     except ValueError as error:
         original_error = str(error)
     else:
@@ -743,7 +750,7 @@ def recover_first_draft(source, raw, *, prompt_version, method=None):
     if method == FIRST_DRAFT_RECOVERY_METHOD:
         return None
     invalid = {issue["path"]: issue["code"] for issue in auto.failed_rewrite_passages(
-        source, raw, prompt_version=prompt_version,
+        source, raw, prompt_version=prompt_version, historical_brake_errors=historical_brake_errors,
     )}
     if method == FIRST_DRAFT_RESERVOIR_FILLING_RECOVERY_METHOD or (
         method is None and original_error == "REWRITE_PROSE_TOO_SIMILAR"

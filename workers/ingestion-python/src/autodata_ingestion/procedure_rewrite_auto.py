@@ -4532,7 +4532,7 @@ def _require_changes(
     source, candidate, *, prompt_version, include_cell_blocks=None, slot_errors=None, introduction_only=False,
     bankone_structure=None, verified_color_notes=False, allow_rotation_removal=False, allow_optional_observation=False,
     enforce_spaced_rotation=False, preserve_single_use_parts=False, preserve_filter_preparation=False,
-    preserve_service_labels=False, preserve_note_labels=False,
+    preserve_service_labels=False, preserve_note_labels=False, historical_brake_errors=False,
 ):
     # The introduced first block is the only offset in source paths.
     restored = {"blocks": candidate["blocks"][1:]}
@@ -4743,10 +4743,9 @@ def _require_changes(
         if introduction_only:
             return
 
-    def check_slot(slot):
+    def check_wording(slot):
         original = slot["text"]
         replacement = full._get(restored, slot["path"])
-        _require_procedure_conditions(original, restored, slot["path"])
         if slot["path"] in service_labels:
             if replacement != original:
                 raise ValueError("REWRITE_SERVICE_LABEL_MUTATION")
@@ -4985,16 +4984,26 @@ def _require_changes(
                     "REWRITE_ACTION_MUTATION" if facts[0] in {"fluid", "repeat"} else "REWRITE_QUALIFIER_MUTATION"
                 )
 
+    def check_slot(slot):
+        # The original brake recoveries were selected by an action or prose
+        # error before the more specific level and preparation checks existed.
+        # Preserve that priority on the rejected draft, still checking every
+        # condition when the wording passes.
+        if not historical_brake_errors:
+            _require_procedure_conditions(slot["text"], restored, slot["path"])
+        check_wording(slot)
+        if historical_brake_errors:
+            _require_procedure_conditions(slot["text"], restored, slot["path"])
+        _require_conditional_service(slot, restored)
+
     for slot in slots:
         if slot_errors is None:
             check_slot(slot)
-            _require_conditional_service(slot, restored)
         elif slot["path"] not in slot_errors:
             try:
                 if guard_assembly_labels:
                     _check_assembly_components((slot,), restored)
                 check_slot(slot)
-                _require_conditional_service(slot, restored)
             except ValueError as error:
                 slot_errors[slot["path"]] = str(error)
     if slot_errors is not None:
@@ -5106,7 +5115,8 @@ def check_automatic_introduction(source, wording):
                      prompt_version=None, introduction_only=True)
 
 
-def failed_rewrite_passages(source, response, *, prompt_version=None, bankone_structure=None):
+def failed_rewrite_passages(source, response, *, prompt_version=None, bankone_structure=None,
+                            historical_brake_errors=False):
     """Locate passage failures in a complete, source-aligned draft for correction.
 
     The introduction and comparisons between passages still require the
@@ -5134,7 +5144,7 @@ def failed_rewrite_passages(source, response, *, prompt_version=None, bankone_st
             full._set(restored, path, row["text"])
     _require_changes(
         source, {"blocks": [None, *restored["blocks"]]}, prompt_version=prompt_version, slot_errors=errors,
-        bankone_structure=bankone_structure,
+        bankone_structure=bankone_structure, historical_brake_errors=historical_brake_errors,
     )
     return [{"path": slot["path"], "code": errors[slot["path"]]} for slot in slots if slot["path"] in errors]
 
@@ -5169,7 +5179,7 @@ def _restore_authored_note_labels(source, response):
 
 
 def render_auto(source, response, *, prompt_version=None, profile_version=PROFILE, bankone_structure=None,
-                verified_color_notes=False):
+                verified_color_notes=False, historical_brake_errors=False):
     if profile_version == HELD_REWRITE_PROFILE:
         from .held_draft import resolve_held_draft
 
@@ -5181,7 +5191,7 @@ def render_auto(source, response, *, prompt_version=None, profile_version=PROFIL
     )
     _require_changes(
         source, candidate, prompt_version=prompt_version, bankone_structure=bankone_structure,
-        verified_color_notes=verified_color_notes,
+        verified_color_notes=verified_color_notes, historical_brake_errors=historical_brake_errors,
     )
     return candidate
 

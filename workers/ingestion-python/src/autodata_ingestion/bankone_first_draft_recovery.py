@@ -148,11 +148,12 @@ def _aligned_reply(raw, slots):
     return True
 
 
-def _failure_paths(source, draft, *, prompt_version, structure=None):
+def _failure_paths(source, draft, *, prompt_version, structure=None, historical_brake_errors=False):
     return {
         row["path"]: row["code"]
         for row in auto.failed_rewrite_passages(
             source, draft, prompt_version=prompt_version, bankone_structure=structure,
+            historical_brake_errors=historical_brake_errors,
         )
     }
 
@@ -174,7 +175,10 @@ def recover_bankone_draft(source, raw, *, prompt_version, structure):
     linked_kinds = STRUCTURE_LINK_KINDS[version]
     referenced = version == REFERENCED_STRUCTURE_VERSION
     prose_errors = _PROSE_ERRORS | {"REWRITE_DIRECTION_MUTATION"} if referenced else _PROSE_ERRORS
-    historical = _failure_paths(source, raw, prompt_version=prompt_version)
+    historical = _failure_paths(
+        source, raw, prompt_version=prompt_version,
+        historical_brake_errors=referenced and prompt_version == auto._NOTE_LABEL_PROMPT_VERSION,
+    )
     if not historical:
         return None
 
