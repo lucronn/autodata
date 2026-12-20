@@ -54,6 +54,68 @@ def test_terra_uses_only_the_openai_key_and_fixed_rewrite_settings(monkeypatch):
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize(("field", "count", "introduction"), [
+    ("passages", 3, False), ("passages", 3, True), ("statements", 3, False), ("passages", 4, False),
+])
+def test_terra_requires_numbered_edits_and_exact_batch_sizes(field, count, introduction):
+    source = "Check the seal for damage."
+    shape = {"rewrites": [{"slot": 1 if field == "passages" else "integer", "candidates": ["string"] * count}]}
+    rows = [{"slot": slot, "source": source} for slot in range(1, 10)]
+    reply = {"rewrites": [{"slot": row["slot"], "candidates": ["Inspect the seal."] * count} for row in rows]}
+    if introduction:
+        shape["introduction"] = "string"
+        reply["introduction"] = "This procedure covers seal inspection."
+    prompt = json.dumps({field: rows, "response_shape": shape})
+
+    def transport(request, timeout):
+        payload = json.loads(request.data)
+        assert payload["messages"][-1]["content"] == prompt and payload["store"] is False
+        formatting = payload["response_format"]
+        assert formatting["type"] == "json_schema" and formatting["json_schema"]["strict"] is True
+        assert source not in json.dumps(formatting)
+        schema = formatting["json_schema"]["schema"]
+        assert set(schema["properties"]) == set(schema["required"]) == set(shape)
+        assert schema["additionalProperties"] is False
+        rewrites = schema["properties"]["rewrites"]
+        assert rewrites["minItems"] == rewrites["maxItems"] == len(rows)
+        row = rewrites["items"]
+        assert row["additionalProperties"] is False and row["required"] == ["slot", "candidates"]
+        assert row["properties"]["slot"] == {"type": "integer", "minimum": 1, "maximum": len(rows)}
+        assert row["properties"]["candidates"] == {
+            "type": "array", "items": {"type": "string"}, "minItems": count, "maxItems": count,
+        }
+        return io.BytesIO(completion(json.dumps(reply)))
+
+    assert OpenAITerraClient(api_key="fixture", transport=transport).complete_json(prompt) == reply
+
+
+def test_terra_does_not_infer_a_slot_from_reply_order():
+    from autodata_ingestion.procedure_rewrite_correction import _variants
+
+    prompt = json.dumps({
+        "passages": [{"slot": 1, "source": "Inspect the seal."}],
+        "response_shape": {"rewrites": [{"slot": 1, "candidates": ["string"] * 3}]},
+    })
+    missing_slot = {"rewrites": [{"candidates": ["Check the seal."] * 3}]}
+    replies = iter([io.BytesIO(completion(json.dumps(missing_slot)))])
+    client = OpenAITerraClient(api_key="fixture", transport=lambda *args, **kwargs: next(replies))
+    with pytest.raises(ValueError, match="REWRITE_CORRECTION_RESPONSE_INVALID"):
+        _variants(client.complete_json(prompt), [None], 3)
+
+
+@pytest.mark.parametrize("task", [
+    {"response_shape": {"introduction": "string", "replacements": []}, "slots": []},
+    {"passages": [{"slot": 1}], "response_shape": {"rewrites": [{"slot": 1, "candidates": ["string"]}]}},
+    {"passages": [{"slot": 1}], "response_shape": {"rewrites": [], "other": "string"}},
+])
+def test_other_terra_tasks_keep_their_existing_response_format(task):
+    def transport(request, timeout):
+        assert json.loads(request.data)["response_format"] == {"type": "json_object"}
+        return io.BytesIO(completion("{}"))
+
+    assert OpenAITerraClient(api_key="fixture", transport=transport).complete_json(json.dumps(task)) == {}
+
+
 def test_prompt_limit_measures_bytes_before_dispatch():
     client = OpenAITerraClient(api_key="fixture", transport=lambda *a, **k: pytest.fail("unexpected dispatch"))
     for invalid in (" ", "é" * (100 * 1024 + 1)):

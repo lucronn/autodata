@@ -104,6 +104,57 @@ class _NoRedirects(HTTPRedirectHandler):
         return None
 
 
+def _response_format(prompt: str) -> dict[str, Any]:
+    """Bind numbered edits to the requested number of passages and alternatives."""
+    generic = {"type": "json_object"}
+    try:
+        task = json.loads(prompt)
+    except (ValueError, RecursionError):
+        return generic
+    if not isinstance(task, dict):
+        return generic
+    rows = task.get("passages", task.get("statements"))
+    shape = task.get("response_shape")
+    if not isinstance(rows, list) or not rows or not isinstance(shape, dict):
+        return generic
+    example = shape.get("rewrites")
+    if not isinstance(example, list) or len(example) != 1 or not isinstance(example[0], dict):
+        return generic
+    candidates = example[0].get("candidates")
+    if (candidates not in (["string"] * 3, ["string"] * 4)
+            or set(example[0]) != {"slot", "candidates"} or set(shape) - {"rewrites", "introduction"}
+            or example[0]["slot"] not in (1, "integer")):
+        return generic
+
+    # Only the two array lengths depend on the task. Keep source material out
+    # of the schema. The worker independently verifies slot order and facts.
+    row = {
+        "type": "object", "additionalProperties": False, "required": ["slot", "candidates"],
+        "properties": {
+            "slot": {"type": "integer", "minimum": 1, "maximum": len(rows)},
+            "candidates": {
+                "type": "array", "items": {"type": "string"},
+                "minItems": len(candidates), "maxItems": len(candidates),
+            },
+        },
+    }
+    properties = {
+        "rewrites": {"type": "array", "items": row, "minItems": len(rows), "maxItems": len(rows)},
+    }
+    if "introduction" in shape:
+        properties["introduction"] = {"type": "string"}
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "workshop_rewrites", "strict": True,
+            "schema": {
+                "type": "object", "additionalProperties": False,
+                "properties": properties, "required": list(properties),
+            },
+        },
+    }
+
+
 class OpenAITerraClient:
     provider = "openai"
     _model = OPENAI_MODEL
@@ -146,7 +197,7 @@ class OpenAITerraClient:
             "store": False,
             "max_completion_tokens": OPENAI_MAX_TOKENS,
             "reasoning_effort": "none",
-            "response_format": {"type": "json_object"},
+            "response_format": _response_format(prompt),
             "messages": [
                 {"role": "developer", "content": "Return only valid JSON."},
                 {"role": "user", "content": prompt},
