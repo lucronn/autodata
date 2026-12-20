@@ -19,7 +19,7 @@ from .article_lifecycle_types import (
     HTML_TABLE_CELL_HEADER_LAYOUT,
     HTML_TABLE_LIST_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_CLIPPED_FIGURE_LAYOUT,
-    PDF_COMPACT_FIGURE_LAYOUT, PDF_FAST_PNG_ENCODING, PDF_WRAPPED_CAPTION_LAYOUT,
+    PDF_COMPACT_FIGURE_LAYOUT, PDF_CONNECTOR_PATH_LAYOUT, PDF_FAST_PNG_ENCODING, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_LEGACY_FIGURE_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT,
     PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_PIN_LABEL_LAYOUT,
     PDF_WIRING_DRAWING_LAYOUT, SourceArticleContext,
@@ -138,6 +138,7 @@ def _capture_context(repo,lease):
         axis_wiring_roots = set()
         pin_label_roots = set()
         grouped_wire_roots = set()
+        connector_path_roots = set()
         mark_layout_roots = set()
         marked_label_roots = set()
         compact_layout_roots = set()
@@ -209,9 +210,11 @@ def _capture_context(repo,lease):
                 if marks in (PDF_FIGURE_MARK_LAYOUT, PDF_MARKED_LABEL_LAYOUT):
                     mark_layout_roots.add(digest)
                 drawing = resource.get("pdf_native_drawing_layout")
-                if drawing == PDF_GROUPED_WIRE_LAYOUT:
+                if drawing == PDF_CONNECTOR_PATH_LAYOUT:
+                    connector_path_roots.add(digest)
+                if drawing == PDF_GROUPED_WIRE_LAYOUT or digest in connector_path_roots:
                     grouped_wire_roots.add(digest)
-                if drawing in (PDF_PIN_LABEL_LAYOUT, PDF_GROUPED_WIRE_LAYOUT):
+                if drawing == PDF_PIN_LABEL_LAYOUT or digest in grouped_wire_roots:
                     pin_label_roots.add(digest)
                 if drawing == PDF_AXIS_WIRING_LAYOUT or digest in pin_label_roots:
                     axis_wiring_roots.add(digest)
@@ -248,6 +251,7 @@ def _capture_context(repo,lease):
             legacy_published_pdf_axis_wiring_roots=frozenset(previous_pdf_roots - axis_wiring_roots),
             legacy_published_pdf_pin_label_roots=frozenset(previous_pdf_roots - pin_label_roots),
             legacy_published_pdf_grouped_wire_roots=frozenset(previous_pdf_roots - grouped_wire_roots),
+            legacy_published_pdf_connector_path_roots=frozenset(previous_pdf_roots - connector_path_roots),
             legacy_published_pdf_mark_roots=frozenset(previous_pdf_roots - mark_layout_roots),
             legacy_published_pdf_marked_label_roots=frozenset(previous_pdf_roots - marked_label_roots),
             legacy_published_pdf_compact_roots=frozenset(previous_pdf_roots - compact_layout_roots),
