@@ -131,13 +131,13 @@ def _wording(source, restored, retained_labels, *, copied_paths=None):
     return max(0, total - copied), total
 
 
-def wording_correction_paths(source, replacements):
+def wording_correction_paths(source, replacements, *, retained_labels=None):
     """Find the editable passages sharing wording when the whole draft misses the target."""
     restored = deepcopy(source)
     for row in replacements:
         full._set(restored, row["path"], row["text"])
     overlaps = set()
-    changed, total = _wording(source, restored, None, copied_paths=overlaps)
+    changed, total = _wording(source, restored, retained_labels, copied_paths=overlaps)
     return overlaps if changed * 100 < MIN_PERCENT * total else set()
 
 

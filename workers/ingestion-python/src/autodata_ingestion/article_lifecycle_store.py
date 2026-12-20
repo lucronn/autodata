@@ -7,7 +7,7 @@ import json
 from uuid import UUID, uuid4
 from .article_document import has_ordered_list_numbering, has_structured_list_items
 from .workshop_tool_evidence import index_tool_evidence
-from .procedure_rewrite import rewrite_provider
+from .procedure_rewrite import resolve_rewrite_response, rewrite_provider
 from .openai_terra import OPENAI_MODEL
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
@@ -1594,11 +1594,7 @@ def automatic_candidate_validation(cur, job, candidate, *, require_current=False
         raise ValueError("automatic saved prompt binding mismatch")
     from .procedure_rewrite_recovery import ARCHIVED_FIRST_DRAFT_RECOVERY_METHODS
 
-    response = attempt["response"]
-    if profile == HELD_PATCH_PROFILE:
-        from .held_draft import resolve_patch
-
-        response = resolve_patch(source, response, prompt_context)
+    response = resolve_rewrite_response(source, attempt["response"], profile, prompt_context)
     bankone_structure = None
     if candidate["model_metadata"].get("transformation_method") in ARCHIVED_FIRST_DRAFT_RECOVERY_METHODS:
         recovery = resolve_first_draft_recovery(
@@ -1842,12 +1838,11 @@ def _store_rewrite_result(repo,lease,result, *, structure_binding=None):
             from .procedure_rewrite_auto import _keeps_authored_note_labels, render_auto, validate_auto
             source = job["checkpoint"]["normalized_document"]
             response = recovered.response if recovered is not None else result.raw_response
-            if result.profile_version == HELD_PATCH_PROFILE:
-                from .held_draft import resolve_patch
+            if result.profile_version in (HELD_PATCH_PROFILE, PUBLISHED_REWRITE_PROFILE):
                 from .procedure_rewrite import rewrite_prompt_context
 
-                patch = rewrite_prompt_context(result.profile_version, job["checkpoint"], None)
-                response = resolve_patch(source, response, patch)
+                context = rewrite_prompt_context(result.profile_version, job["checkpoint"], None)
+                response = resolve_rewrite_response(source, response, result.profile_version, context)
             document = recovered.document if recovered is not None else result.document
             output_hash = digest_json(document) if recovered is not None else result.output_hash
             guard_version = prompt_version if recovered is not None else None
