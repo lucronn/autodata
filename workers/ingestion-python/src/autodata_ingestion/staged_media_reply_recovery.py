@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 from .article_document import project_ordered_document
 from .article_lifecycle_types import AUTOMATIC_REWRITE_PROFILE, digest_json
 from .procedure_normalize import normalize_procedure_article
+from .procedure_rewrite import rewrite_provider
 from .procedure_rewrite_auto import (
     _auto_prompt_version, _include_cell_blocks, check_automatic_introduction, failed_rewrite_passages,
     render_auto, require_current_publication_checks, validate_auto,
@@ -168,7 +169,7 @@ def _rebuild(cur, job, article, candidate, *, prior_source, prior_canonical, loc
         or failed["dispatched_at"] > failed["completed_at"]
         or failed["attempt_number"] != job["retry_count"]
         or failed["profile_version"] != AUTOMATIC_REWRITE_PROFILE
-        or failed["provider"] != "inception"
+        or failed["provider"] != rewrite_provider(failed["model"])
         or failed["input_hash"] != source_hash
         or not isinstance(failed["response"], dict)
         or failed["response_hash"] != digest_json(failed["response"])

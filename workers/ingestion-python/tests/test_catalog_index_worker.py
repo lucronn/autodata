@@ -198,7 +198,7 @@ def configured_environment(monkeypatch):
 def test_main_builds_only_catalog_clients_and_installs_stop_handlers(monkeypatch):
     from autodata_ingestion import worker as runtime, source_connector_client, mercury2
     configured_environment(monkeypatch)
-    monkeypatch.delenv('INCEPTION_API_KEY', raising=False)
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     model = Mock(side_effect=AssertionError('model must not be constructed'))
     monkeypatch.setattr(mercury2.Mercury2Client, 'from_environment', model)
     objects = Mock()

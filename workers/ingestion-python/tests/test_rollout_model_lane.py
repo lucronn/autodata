@@ -134,21 +134,37 @@ def test_actual_dispatch_fence_counts_rebound_jobs_and_ignores_expired_or_prepar
     assert 0 < wait <= 600
 
 
-@pytest.mark.parametrize("resume", ["cooldown", "new_reply"])
-def test_payment_refusal_parks_both_suppliers_until_billing_recovers(fresh_database, monkeypatch, resume):
+@pytest.mark.parametrize("resume, http_status, expected", [
+    ("cooldown", 429, "MODEL_PAYMENT_REQUIRED"),
+    ("new_reply", 401, "MODEL_ACCESS_DENIED"),
+    ("new_reply", 404, "MODEL_ACCESS_DENIED"),
+])
+def test_terra_refusal_parks_both_suppliers_until_recovery(fresh_database, monkeypatch, resume, http_status, expected):
+    from io import BytesIO
     from urllib.error import HTTPError
-    from autodata_ingestion.mercury2 import Mercury2Client
+    from autodata_ingestion.openai_terra import OpenAITerraClient
 
-    def payment_required(request, timeout):
-        raise HTTPError(request.full_url, 402, "Payment required", {}, None)
+    def refusal(request, timeout):
+        body = BytesIO(b'{"error":{"code":"insufficient_quota","message":"private detail"}}')
+        raise HTTPError(request.full_url, http_status, "private detail", {}, body)
 
     repo = fresh_database()
     snapshot = rollout()
     refused, _ = parked_job(repo, snapshot, source_body=LIFT_GATE_SOURCE)
     lease = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
     assert lease.job_id == refused
-    client = Mercury2Client(api_key="fixture", base_url="http://fixture", transport=payment_required)
+    client = OpenAITerraClient(api_key="fixture", transport=refusal)
     run_article_job(repo, lease, registry={}, object_store=None, model_client=client)
+    with repo.connect() as conn:
+        row = conn.execute("""SELECT attempt.*, j.checkpoint, j.error_code AS job_error
+            FROM canonical_article_rewrite_attempts attempt JOIN source_fetch_jobs j USING(source_fetch_job_id)
+            WHERE attempt.source_fetch_job_id=%s""", (refused,)).fetchone()
+        assert (row["provider"], row["model"]) == ("openai", "gpt-6.1-terra")
+        assert row["error_code"] == row["job_error"] == expected
+        assert row["status"] == "failed" and row["response"] is None
+        failure = row["checkpoint"]["rewrite_failure"]
+        assert failure["diagnostics"]["http_status"] == http_status
+        assert "private detail" not in str(failure)
 
     # Reservations, release pins and suppliers can change during an outage.
     snapshot = rollout()
@@ -171,10 +187,23 @@ def test_payment_refusal_parks_both_suppliers_until_billing_recovers(fresh_datab
         add_attempt(repo, recovered, lease_token=1, dispatched_at=datetime.now(timezone.utc))
         with repo.connect() as conn:
             conn.execute("""UPDATE canonical_article_rewrite_attempts SET status='succeeded',
-                response='{}',response_hash=%s,completed_at=clock_timestamp()
+                provider='openai',model='gpt-6.1-terra',response='{}',response_hash=%s,completed_at=clock_timestamp()
                 WHERE source_fetch_job_id=%s""", (digest_json({}), recovered))
     assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()).job_id == waiting
     assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+
+
+def test_inception_account_refusal_does_not_pause_terra(fresh_database):
+    repo = fresh_database()
+    snapshot = rollout()
+    previous, _ = parked_job(repo, snapshot)
+    add_attempt(repo, previous, lease_token=1, dispatched_at=datetime.now(timezone.utc))
+    with repo.connect() as conn:
+        conn.execute("""UPDATE canonical_article_rewrite_attempts SET status='failed',
+            error_code='MODEL_PAYMENT_REQUIRED',completed_at=clock_timestamp()
+            WHERE source_fetch_job_id=%s""", (previous,))
+    waiting, _ = parked_job(repo, snapshot)
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()).job_id == waiting
 
 
 def test_rollout_model_lane_rechecks_source_permission_at_dispatch(fresh_database):

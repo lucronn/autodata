@@ -563,7 +563,7 @@ def test_matching_scoped_applicability_persists_actual_context_for_replay(runtim
 
 
 # Kept local because the immutable v1 fixture server is deliberately unchanged.
-# This real HTTP stub exercises Mercury transport and records both profile prompts.
+# This real HTTP stub exercises Chat Completions and records both profile prompts.
 from contextlib import contextmanager
 
 
@@ -589,7 +589,7 @@ def operation_model():
             response = {"operations": [{key: op[key] for key in ("block_id", "path", "operation_id")}
                                        for op in prompt["plan"]["operations"]]}
             if model.mode == "unsafe": response["operations"][0]["text"] = "invented"
-            raw = json.dumps({"choices": [{"message": {"content": json.dumps(response)}}]}).encode()
+            raw = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(response)}}]}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw))); self.end_headers()
             try: self.wfile.write(raw)
@@ -605,7 +605,7 @@ def target_v2(runtime, body=None):
     from autodata_ingestion.source_job_persistence import refresh_article_job
     model = runtime.stack.enter_context(operation_model())
     runtime.model = model
-    runtime.env["INCEPTION_API_BASE_URL"] = model.url
+    runtime.env["AUTODATA_TEST_OPENAI_URL"] = model.url
     if body is not None: runtime.change_fixture_body(body)
     return refresh_article_job(runtime.repo, runtime.article_id, actor="fixture", reason="explicit v2 target",
                                rewrite_profile_version="technical-prose-v2")
@@ -974,7 +974,7 @@ def automatic_runtime(runtime, provider, *, introduction="This procedure describ
                 else:
                     replacements[1]["text"] = mutation
             result = {"introduction":introduction,"replacements":replacements}
-            raw = json.dumps({"choices":[{"message":{"content":json.dumps(result)}}]}).encode()
+            raw = json.dumps({"choices":[{"finish_reason":"stop","message":{"content":json.dumps(result)}}]}).encode()
             self.send_response(200);self.send_header("Content-Type","application/json")
             self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
     server = ThreadingHTTPServer(("127.0.0.1",0),Handler)
@@ -984,7 +984,7 @@ def automatic_runtime(runtime, provider, *, introduction="This procedure describ
     runtime.stack.callback(close)
     model.url = f"http://127.0.0.1:{server.server_port}/v1"
     runtime.model = model
-    runtime.env["INCEPTION_API_BASE_URL"] = model.url
+    runtime.env["AUTODATA_TEST_OPENAI_URL"] = model.url
     runtime.article_id = runtime.articles[provider]
     with runtime.repo.connect() as conn:
         conn.execute("UPDATE canonical_articles SET target_rewrite_profile_version='full-prose-auto-v1' WHERE canonical_article_id=%s", (runtime.article_id,))
@@ -2327,7 +2327,7 @@ def prepare_new_article_runtime(runtime, tmp_path, monkeypatch, *, continuous=Fa
     runtime.article_id = article; runtime.articles['bankone'] = article
     if continuous:
         with runtime.repo.connect() as conn:conn.execute("UPDATE canonical_articles SET created_at='2000-01-01' WHERE canonical_article_id=%s",(article,))
-    for name,value in {**runtime.env,'INCEPTION_MODEL':'mercury-3','INCEPTION_MAX_TOKENS':'32768','INCEPTION_API_TIMEOUT_SECONDS':'60'}.items():
+    for name,value in runtime.env.items():
         monkeypatch.setenv(name,value)
     return state, job, configured_model()
 
@@ -2476,14 +2476,13 @@ def test_continuous_capture_passes_same_supplier_while_first_rewrite_waits(runti
     runtime.reset_counters()
     state = new_article_rollout(runtime.repo, tmp_path, continuous=True)
     runtime.stack.callback(state.__exit__, None, None, None)
-    for name, value in {**runtime.env, "INCEPTION_MODEL": "mercury-3", "INCEPTION_MAX_TOKENS": "32768",
-                        "INCEPTION_API_TIMEOUT_SECONDS": "60"}.items():
+    for name, value in runtime.env.items():
         monkeypatch.setenv(name, value)
     delegate = configured_model()
     model_entered, release_model, stop = Event(), Event(), Event()
 
     class HeldModel:
-        _model = "mercury-3"
+        _model = delegate._model
         calls = 0
 
         def complete_json(self, prompt):
@@ -2623,7 +2622,7 @@ def new_article_uncertain_delivery_child(repo, directory, env, arrived):
     from urllib.request import urlopen
     from urllib.parse import urlsplit
     from autodata_ingestion.new_article_worker import RolloutState, dispatch_next
-    from autodata_ingestion.mercury2 import Mercury2Client
+    from autodata_ingestion.openai_terra import OpenAITerraClient
     from autodata_ingestion.worker import ArticleObjectStore
     from autodata_ingestion.source_connector_client import source_connector_registry
     os.environ.clear();os.environ.update(env)
@@ -2635,8 +2634,7 @@ def new_article_uncertain_delivery_child(repo, directory, env, arrived):
     parsed=urlsplit(env['AUTODATA_S3_ENDPOINT'])
     objects=ArticleObjectStore(endpoint=parsed.netloc,access_key=env['AUTODATA_S3_ACCESS_KEY'],
         secret_key=env['AUTODATA_S3_SECRET_KEY'],bucket=env['AUTODATA_SOURCE_BUCKET'])
-    model=Mercury2Client(api_key=env['INCEPTION_API_KEY'],base_url=env['INCEPTION_API_BASE_URL'],
-        model='mercury-3',timeout_seconds=60,max_tokens=32768,transport=transport)
+    model=OpenAITerraClient.from_environment(transport=transport)
     with RolloutState(directory,source_sha='a'*40,owner_uid=os.getuid()) as state, state.worker_lock():
         dispatch_next(repo,state,worker_id=uuid4(),registry=source_connector_registry(include_defaults=False),
             object_store=objects,model_client=model)

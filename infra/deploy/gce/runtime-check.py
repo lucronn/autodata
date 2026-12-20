@@ -69,7 +69,7 @@ INTERNAL_SECRET = ('AUTODATA_INGESTION_INTERNAL_TOKEN',)
 SECRET_NAMES = {
     'api': DB_SECRET + S3_SECRETS + INTERNAL_SECRET + ('AUTODATA_IMAGE_URL_KEY',),
     'ingestion-http': DB_SECRET + S3_SECRETS + INTERNAL_SECRET + STRIPE_SECRETS + BANK_SECRETS,
-    'article-worker': DB_SECRET + S3_SECRETS + BANK_SECRETS + ('INCEPTION_API_KEY',),
+    'article-worker': DB_SECRET + S3_SECRETS + BANK_SECRETS + ('OPENAI_API_KEY',),
     'payment-reconciler': DB_SECRET + INTERNAL_SECRET + STRIPE_SECRETS,
     'outbox-relay': DB_SECRET + ('NATS_OUTBOX_USER', 'NATS_OUTBOX_PASSWORD'),
     'postgres': ('POSTGRES_PASSWORD',),
@@ -1080,8 +1080,9 @@ def _service_environments(config):
     result['outbox-relay'].update(AUTODATA_NATS_URL='nats://nats:4222', AUTODATA_OUTBOX_POLL_SECONDS='5',
                                   AUTODATA_OUTBOX_BATCH_SIZE='50', AUTODATA_OUTBOX_MAX_ATTEMPTS='3')
     result['payment-reconciler'].update(stripe)
-    result['article-worker'].update(s3, **bank, INCEPTION_API_BASE_URL=tuning['inception_api_base_url'], INCEPTION_MODEL=tuning['inception_model'],
-                                    INCEPTION_API_TIMEOUT_SECONDS=str(tuning['inception_api_timeout_seconds']))
+    # Host v2 still validates the legacy tuning fields on older configurations.
+    # The rewrite client pins its own OpenAI endpoint, model and request limits.
+    result['article-worker'].update(s3, **bank)
     for key in ('extraction', 'job_plans', 'procedure_composition'):
         result['article-worker']['AUTODATA_MERCURY2_' + key.upper() + '_ENABLED'] = '1' if tuning['mercury2_' + key + '_enabled'] else '0'
     result['postgres'] = {'POSTGRES_DB': 'autodata', 'POSTGRES_USER': 'autodata_admin',

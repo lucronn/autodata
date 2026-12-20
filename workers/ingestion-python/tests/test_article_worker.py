@@ -451,7 +451,7 @@ def article_cli(monkeypatch):
     monkeypatch.setenv("AUTODATA_S3_ACCESS_KEY", "fixture")
     monkeypatch.setenv("AUTODATA_S3_SECRET_KEY", "fixture")
     monkeypatch.setenv("AUTODATA_SOURCE_BUCKET", "fixture")
-    monkeypatch.delenv("INCEPTION_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(worker, "ArticleObjectStore", lambda **_: object())
     monkeypatch.setattr(worker.ArticleRepository, "connect", lambda _: Listener())
 

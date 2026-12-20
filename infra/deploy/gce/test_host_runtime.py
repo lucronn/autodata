@@ -46,7 +46,7 @@ class ContractTests(unittest.TestCase):
         expected_secrets = {
             'api': ('AUTODATA_POSTGRES_PASSWORD', 'AUTODATA_S3_ACCESS_KEY', 'AUTODATA_S3_SECRET_KEY', 'AUTODATA_INGESTION_INTERNAL_TOKEN', 'AUTODATA_IMAGE_URL_KEY'),
             'ingestion-http': ('AUTODATA_POSTGRES_PASSWORD', 'AUTODATA_S3_ACCESS_KEY', 'AUTODATA_S3_SECRET_KEY', 'AUTODATA_INGESTION_INTERNAL_TOKEN', 'AUTODATA_STRIPE_SECRET_KEY', 'AUTODATA_STRIPE_WEBHOOK_SECRET', 'BANKONE_API_TOKEN', 'BANKTWO_API_TOKEN'),
-            'article-worker': ('AUTODATA_POSTGRES_PASSWORD', 'AUTODATA_S3_ACCESS_KEY', 'AUTODATA_S3_SECRET_KEY', 'BANKONE_API_TOKEN', 'BANKTWO_API_TOKEN', 'INCEPTION_API_KEY'),
+            'article-worker': ('AUTODATA_POSTGRES_PASSWORD', 'AUTODATA_S3_ACCESS_KEY', 'AUTODATA_S3_SECRET_KEY', 'BANKONE_API_TOKEN', 'BANKTWO_API_TOKEN', 'OPENAI_API_KEY'),
             'payment-reconciler': ('AUTODATA_POSTGRES_PASSWORD', 'AUTODATA_INGESTION_INTERNAL_TOKEN', 'AUTODATA_STRIPE_SECRET_KEY', 'AUTODATA_STRIPE_WEBHOOK_SECRET'),
             'outbox-relay': ('AUTODATA_POSTGRES_PASSWORD', 'NATS_OUTBOX_USER', 'NATS_OUTBOX_PASSWORD'),
             'postgres': ('POSTGRES_PASSWORD',), 'nats': ('NATS_METRICS_USER', 'NATS_METRICS_PASSWORD', 'NATS_OUTBOX_USER', 'NATS_OUTBOX_PASSWORD'),
@@ -355,7 +355,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(compose['services']['migration']['command'], ['sh', '/release/scripts/dev/migrate_sql.sh', '--migrations-dir', '/release/db/migrations'])
         self.assertEqual(compose['services']['payment-reconciler']['command'], ['python', '/app/scripts/reconcile_payments.py', '--poll-seconds', '15', '--batch-size', '50'])
         self.assertEqual(compose['services']['api']['environment']['AUTODATA_COMMERCE_MODE'], 'stripe_test')
-        self.assertNotIn('INCEPTION_API_KEY', compose['services']['ingestion-http']['environment'])
+        self.assertNotIn('OPENAI_API_KEY', compose['services']['ingestion-http']['environment'])
 
     def test_templates_keep_sensitive_configs_private(self):
         bundle = self.rt.render_bundle(self.manifest, self.config)
@@ -568,7 +568,7 @@ class EntrypointTests(unittest.TestCase):
 
     def test_rejects_ambient_credentials_aliases_and_unknown_service(self):
         self.provision('api')
-        for name in ('AUTODATA_POSTGRES_PASSWORD', 'INCEPTION_API_KEY', 'BANKONE_API_TOKEN',
+        for name in ('AUTODATA_POSTGRES_PASSWORD', 'OPENAI_API_KEY', 'INCEPTION_API_KEY', 'BANKONE_API_TOKEN',
                      'AUTODATA_BANKONE_API_KEY', 'AUTODATA_BANKTWO_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS',
                      'CLOUDSDK_AUTH_ACCESS_TOKEN', 'AUTODATA_READINESS_MODE', 'FIREBASE_AUTH_EMULATOR_HOST',
                      'GOOGLE_API_KEY', 'AWS_SECRET_ACCESS_KEY', 'AUTODATA_STRIPE_SECRET_KEY'):

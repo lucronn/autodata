@@ -1532,7 +1532,7 @@ def article_worker_main(argv=None):
     from urllib.parse import urlsplit
     from .article_lifecycle import run_article_worker_once
     from .source_connector_client import source_connector_registry
-    from .mercury2 import Mercury2Client
+    from .procedure_rewrite import configured_rewrite_client
     parser=argparse.ArgumentParser(description="Durable article/catalog worker")
     parser.add_argument("--once",action="store_true")
     parser.add_argument("--poll-seconds",type=float,default=1)
@@ -1578,7 +1578,7 @@ def article_worker_main(argv=None):
         )
         print(json.dumps({"parent": str(authored), "articles": [str(article) for _, article in entries]}))
         return 0
-    model=Mercury2Client.from_environment() if os.getenv("INCEPTION_API_KEY","").strip() else None
+    model = configured_rewrite_client()
     worker = args.worker_id or uuid4()
     if args.job_id is not None:
         claimed = run_article_worker_once(repo, worker_id=worker, registry=registry, object_store=objects,

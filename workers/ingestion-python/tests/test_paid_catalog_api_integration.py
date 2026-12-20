@@ -175,7 +175,7 @@ def child_case(go_name,provider,fresh_database,monkeypatch,directory):
             runtime=LifecycleRuntime(repo,stack)
             scope=configure_scoped_runtime(runtime,provider)
             bridge=PaidBridge(runtime)
-            model_url=stack.enter_context(serve(bridge.model_handler()));runtime.env['INCEPTION_API_BASE_URL']=model_url+'/v1';runtime.env['INCEPTION_API_TIMEOUT_SECONDS']='60'
+            model_url=stack.enter_context(serve(bridge.model_handler()));runtime.env['AUTODATA_TEST_OPENAI_URL']=model_url+'/v1'
             for key,value in runtime.env.items():monkeypatch.setenv(key,value)
             ensure_url=stack.enter_context(serve(bridge.ensure_handler()));control_url=stack.enter_context(serve(bridge.control_handler()))
             service_probes=probes(runtime)

@@ -110,9 +110,18 @@ def test_fsync_failure_after_reservation_cannot_dispatch_and_consumes_quota(stat
     assert not state.reserve(job, NOW)
 
 
-@pytest.mark.parametrize('env', [{}, {'INCEPTION_API_KEY': 'fixture', 'INCEPTION_MODEL': 'mercury-2'},
-    {'INCEPTION_API_KEY': 'fixture', 'INCEPTION_MODEL': 'mercury-3', 'INCEPTION_MAX_TOKENS': '8192'}])
-def test_model_configuration_must_match_reviewed_limits_before_admission(monkeypatch, env):
+def test_both_article_worker_entrypoints_use_terra(monkeypatch):
+    from autodata_ingestion.procedure_rewrite import configured_rewrite_client
+
+    monkeypatch.setattr(os, 'environ', {'OPENAI_API_KEY': 'fixture', 'INCEPTION_API_KEY': 'legacy'})
+    for model in (worker.configured_model(), configured_rewrite_client()):
+        assert (model.provider, model._model) == ('openai', 'gpt-6.1-terra')
+
+
+@pytest.mark.parametrize('env', [{}, {'OPENAI_API_KEY': '  '},
+    {'INCEPTION_API_KEY': 'fixture', 'INCEPTION_MODEL': 'mercury-3',
+     'INCEPTION_MAX_TOKENS': '32768', 'INCEPTION_API_TIMEOUT_SECONDS': '60'}])
+def test_missing_openai_key_cannot_fall_back_to_inception(monkeypatch, env):
     monkeypatch.setattr(os, 'environ', env)
     with pytest.raises(worker.WorkerBlocked): worker.configured_model()
 
@@ -151,7 +160,7 @@ def test_only_continuous_start_can_capture_without_configured_model(monkeypatch,
         return 0
 
     monkeypatch.setenv("AUTODATA_NEW_ARTICLE_SOURCE_SHA", SHA)
-    monkeypatch.delenv("INCEPTION_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     for name, value in {"AUTODATA_S3_ENDPOINT": "http://minio:9000", "AUTODATA_S3_ACCESS_KEY": "fixture",
                         "AUTODATA_S3_SECRET_KEY": "fixture", "AUTODATA_SOURCE_BUCKET": "fixture"}.items():
         monkeypatch.setenv(name, value)

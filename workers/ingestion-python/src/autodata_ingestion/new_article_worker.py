@@ -564,14 +564,13 @@ def _dispatch_reserved_job(repo, state, job_id, *, worker_id, registry, object_s
 
 
 def configured_model():
-    """Validate reviewed rewrite settings; Mercury transport performs no retries."""
-    if (not os.getenv('INCEPTION_API_KEY', '').strip()
-            or os.getenv('INCEPTION_MODEL') != 'mercury-3'
-            or os.getenv('INCEPTION_MAX_TOKENS') != '32768'
-            or os.getenv('INCEPTION_API_TIMEOUT_SECONDS') != '60'):
+    """Finite runs require a model. Continuous capture can park prose for later."""
+    from .procedure_rewrite import configured_rewrite_client
+
+    client = configured_rewrite_client()
+    if client is None:
         raise WorkerBlocked('MODEL_CONFIGURATION_NOT_APPROVED')
-    from .mercury2 import Mercury2Client
-    return Mercury2Client.from_environment()
+    return client
 
 
 def _subscribe_to_article_jobs(repo):

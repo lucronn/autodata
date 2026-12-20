@@ -26,7 +26,7 @@ func (s *Server) workshopAdminData(ctx context.Context, section string, q url.Va
 		statuses = []string{"indexed", "captured", "published", "below_target", "unscored"}
 	case "jobs":
 		query = adminJobsSQL
-		statuses = []string{"attention", "active", "completed", "dead_letter", "needs_review", "failed", "history"}
+		statuses = []string{"attention", "active", "waiting_model", "completed", "dead_letter", "needs_review", "failed", "history"}
 	default:
 		return nil, ErrCatalogNotFound
 	}
@@ -112,6 +112,12 @@ const adminJobRowsSQL = `
     SELECT j.source_fetch_job_id AS id, j.job_kind AS kind, j.provider_slug AS provider,
            j.status, j.phase, coalesce(j.error_code,'') AS error,
            CASE
+             WHEN attempt.provider='openai' AND attempt.model='gpt-6.1-terra' THEN 'OpenAI GPT-6.1 Terra'
+             WHEN attempt.provider='inception' AND attempt.model='mercury-3' THEN 'Inception Mercury 3'
+             WHEN attempt.provider='inception' THEN 'Inception Mercury'
+             ELSE ''
+           END AS rewrite_model,
+           CASE
              WHEN j.job_kind='legacy_batch' THEN 'history'
              WHEN j.job_kind='article' AND (
                  a.current_job_id IS DISTINCT FROM j.source_fetch_job_id
@@ -130,15 +136,19 @@ const adminJobRowsSQL = `
            END AS disposition,
            CASE
              WHEN j.status NOT IN ('dead_letter','needs_review','failed') THEN ''
-             WHEN j.error_code='MODEL_PAYMENT_REQUIRED' THEN 'MERCURY_HTTP_ERROR HTTP 402'
-             WHEN j.checkpoint #>> '{rewrite_failure,code}'='MERCURY_HTTP_ERROR' THEN
-                 concat_ws(' ', 'MERCURY_HTTP_ERROR',
+             WHEN j.checkpoint #>> '{rewrite_failure,code}' IN (
+                 'MERCURY_HTTP_ERROR','OPENAI_HTTP_ERROR','OPENAI_INSUFFICIENT_QUOTA'
+             ) THEN
+                 concat_ws(' ', j.checkpoint #>> '{rewrite_failure,code}',
                      CASE WHEN j.checkpoint #>> '{rewrite_failure,diagnostics,http_status}' ~ '^[1-5][0-9]{2}$'
                           THEN 'HTTP ' || (j.checkpoint #>> '{rewrite_failure,diagnostics,http_status}') END)
              WHEN j.checkpoint #>> '{rewrite_failure,code}' IN (
                  'MERCURY_TIMEOUT','MERCURY_CONNECTION_ERROR','MERCURY_OUTPUT_TRUNCATED',
                  'MERCURY_WIRE_LIMIT','MERCURY_ENVELOPE_JSON_INVALID','MERCURY_ENVELOPE_INVALID',
                  'MERCURY_CONTENT_INVALID','MERCURY_CONTENT_JSON_INVALID','MERCURY_CONTENT_NOT_OBJECT',
+                 'OPENAI_TIMEOUT','OPENAI_CONNECTION_ERROR','OPENAI_OUTPUT_TRUNCATED','OPENAI_FINISH_INVALID',
+                 'OPENAI_WIRE_LIMIT','OPENAI_ENVELOPE_JSON_INVALID','OPENAI_ENVELOPE_INVALID',
+                 'OPENAI_CONTENT_INVALID','OPENAI_CONTENT_JSON_INVALID','OPENAI_CONTENT_NOT_OBJECT','OPENAI_REFUSAL',
                  'REWRITE_STORAGE_PROJECTION_INVALID','REWRITE_STORAGE_BINDING_INVALID','REWRITE_RESPONSE_LIMIT'
              ) THEN j.checkpoint #>> '{rewrite_failure,code}'
              ELSE ''
@@ -154,7 +164,23 @@ const adminJobRowsSQL = `
     JOIN vehicles v ON v.vehicle_id=j.canonical_vehicle_id
     LEFT JOIN canonical_articles a USING (canonical_article_id)
     LEFT JOIN catalog_article_provider_scopes sc USING (catalog_provider_scope_id)
-    LEFT JOIN labels l ON l.id=coalesce(a.vehicle_configuration_id, sc.vehicle_configuration_id)`
+    LEFT JOIN labels l ON l.id=coalesce(a.vehicle_configuration_id, sc.vehicle_configuration_id)
+    LEFT JOIN (
+        SELECT DISTINCT ON (source_fetch_job_id) source_fetch_job_id, provider, model
+        FROM canonical_article_rewrite_attempts
+        WHERE dispatched_at IS NOT NULL
+        ORDER BY source_fetch_job_id, lease_token DESC, attempt_number DESC
+    ) attempt ON attempt.source_fetch_job_id=j.source_fetch_job_id`
+
+// Match the worker's account cooldown. A subsequent reply clears the alert
+// even when the resulting draft still needs review.
+const adminRewriteAlertSQL = `
+    SELECT CASE WHEN response_hash IS NULL THEN error_code END
+    FROM canonical_article_rewrite_attempts
+    WHERE provider='openai' AND dispatched_at IS NOT NULL
+      AND completed_at>statement_timestamp()-interval '1 hour'
+      AND (error_code IN ('MODEL_PAYMENT_REQUIRED','MODEL_ACCESS_DENIED') OR response_hash IS NOT NULL)
+    ORDER BY completed_at DESC, dispatched_at DESC LIMIT 1`
 
 const adminOverviewSQL = `
 WITH labels AS (` + adminLabelsSQL + `),
@@ -189,9 +215,12 @@ SELECT json_build_object(
     'indexed', (SELECT count(DISTINCT id) FROM counts JOIN labels USING (id)),
     'articles', sum(articles), 'captured', sum(captured), 'published', sum(published),
     'attention', (SELECT count(*) FROM attention),
-    'model_failures', (SELECT count(*) FROM attention WHERE error IN ('MODEL_TRANSPORT_FAILED','MODEL_PAYMENT_REQUIRED')),
-    'payment_required', (SELECT count(*) FROM attention
-                         WHERE error IN ('MODEL_TRANSPORT_FAILED','MODEL_PAYMENT_REQUIRED') AND detail='MERCURY_HTTP_ERROR HTTP 402'),
+    'waiting_model', (SELECT count(*) FROM jobs WHERE disposition='waiting_model'),
+    'rewrite_alert', (` + adminRewriteAlertSQL + `),
+    'model_failures', (SELECT count(*) FROM attention WHERE error IN (
+        'MODEL_TRANSPORT_FAILED','MODEL_PAYMENT_REQUIRED','MODEL_ACCESS_DENIED','MODEL_RATE_LIMITED','MODEL_CONFIGURATION_INVALID')),
+    'payment_required', (SELECT count(*) FROM attention WHERE error='MODEL_PAYMENT_REQUIRED'
+                         OR (error='MODEL_TRANSPORT_FAILED' AND detail='MERCURY_HTTP_ERROR HTTP 402')),
     'sources', json_agg(sources ORDER BY provider),
     'recent', (SELECT coalesce(json_agg(recent), '[]') FROM recent)
 ) FROM sources`
@@ -284,10 +313,11 @@ const adminJobsSQL = `
 WITH labels AS (` + adminLabelsSQL + `), jobs AS (` + adminJobRowsSQL + `),
 matches AS (
     SELECT * FROM jobs
-    WHERE concat_ws(' ',vehicle,title,error,detail,kind,phase) ILIKE ALL ($1::text[])
+    WHERE concat_ws(' ',vehicle,title,error,detail,kind,phase,rewrite_model) ILIKE ALL ($1::text[])
       AND ($2='' OR provider=$2) AND ($3='' OR vehicle_id=$3)
       AND ($4='' OR status=$4 OR ($4='attention' AND ` + adminAttentionSQL + `)
           OR ($4='history' AND disposition='history')
+          OR ($4='waiting_model' AND disposition='waiting_model')
           OR ($4='active' AND (disposition IN ('waiting_model','retry_scheduled')
               OR (disposition='current' AND status IN ('pending','queued','processing')))))
 ), page AS (

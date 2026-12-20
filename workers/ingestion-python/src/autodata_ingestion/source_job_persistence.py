@@ -5,6 +5,7 @@ import re
 from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from .procedure_rewrite import rewrite_provider
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS,
     NORMALIZATION_VERSION, RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE, RETAINED_INTRODUCTION_REPAIR_PROFILE,
@@ -417,7 +418,6 @@ def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False):
           AND c.canonical_article_revision_id::text=%s
           AND c.normalized_source_hash=r.input_hash AND c.normalized_source_document=%s
           AND c.canonical_document=c.normalized_source_document AND c.rewrite_result_hash=r.input_hash
-          AND r.provider='inception'
           AND c.model_metadata->>'provider'=r.provider AND c.model_metadata->>'model'=r.model
           AND c.model_metadata->>'profile_version'=r.profile_version
           AND c.model_metadata->>'prompt_hash'=r.prompt_hash
@@ -426,7 +426,7 @@ def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False):
               prior_job["canonical_article_id"], prior_job["source_revision_id"], prior_job["transformation_key"],
               profile, prior_job["normalization_version"], checkpoint.get("candidate_revision_id"),
               Jsonb(source))).fetchall()
-    if len(attempts) != 1:
+    if len(attempts) != 1 or attempts[0]["provider"] != rewrite_provider(attempts[0]["model"]):
         raise ValueError(rejected)
     attempt = attempts[0]
     response = attempt["response"]
