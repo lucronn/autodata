@@ -251,6 +251,8 @@ class CapturedSource:
     service_schedule: str | None = None
     raster_dimensions: dict[str, tuple[int, int]] = field(default_factory=dict)
     figure_labels: dict[str, str] = field(default_factory=dict)
+    reference_only: bool = False
+    diagram_index_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

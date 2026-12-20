@@ -56,7 +56,7 @@ from .article_lifecycle_types import (
     article_id,
     digest_json,
 )
-from .banktwo_authored_article_links import preserve_guid_index
+from .banktwo_authored_article_links import diagram_index_paths, preserve_guid_index
 from .banktwo_service_schedule import banktwo_service_schedule
 from .figure_references import bankone_figure_labels
 from .source_adapters import adapt_bound_article, adapt_bound_pdf_embed
@@ -1674,6 +1674,15 @@ def capture_source_article(
         # Keep the descriptor title in the required legacy text field. The
         # ordered document still contains only the original source blocks.
         body_text = title
+    index_paths = ()
+    reference_only = False
+    if provider == "banktwo" and not projection_partial and not image_only:
+        if len(resources) == 1:
+            index_paths = diagram_index_paths(body_payload, doc, context.descriptor)
+        reference_only = bool(index_paths)
+        if images:
+            from .banktwo_diagram_legend import is_diagram_legend
+            reference_only = is_diagram_legend(body_payload, doc, context.descriptor)
     if linked_decimal_preserved or (step_parser is not None and step_parser.preserved):
         new_structure = True
         for record in (resources[0], provenance[0], manifest[0]):
@@ -1732,5 +1741,7 @@ def capture_source_article(
         ),
         recovered_legacy_bankone_svg=recover_legacy_bankone_svg,
         image_only=image_only,
+        reference_only=reference_only,
+        diagram_index_paths=index_paths,
         raster_dimensions=raster_dimensions,
     )

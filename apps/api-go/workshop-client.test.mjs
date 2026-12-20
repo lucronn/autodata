@@ -7968,6 +7968,88 @@ test('returning to a repeated article reference restores only its matching, auth
   assert.deepEqual(scrolls, [890]);
 });
 
+test('diagram keys collapse exact repeats while preserving different meanings and any mixed prose', () => {
+  const image = { type: 'image', asset_id: 'sheet', status: 'available' };
+  const labels = ['(G1) Front Ground', '(K2) Relay', '(G1) Front Ground', '(G1) Rear Ground']
+    .map(text => ({ type: 'paragraph', text }));
+  const render = blocks => articleMediaHarness().render(mediaArticle(blocks, [{ id: 'sheet', url: mediaURL('sheet') }]));
+  const content = render([image, ...labels]);
+  assert.deepEqual(mediaIDs(content), ['sheet']);
+  assert.equal(mediaDescendants(content, 'caption')[0].textContent, 'Diagram key');
+  assert.deepEqual(mediaDescendants(content, 'td').map(cell => cell.textContent),
+    ['G1', 'Front Ground', 'K2', 'Relay', 'G1', 'Rear Ground']);
+  for (const blocks of [
+    [image, ...labels, { type: 'paragraph', text: 'Inspect the ground connection.' }],
+    [{ ...image, status: 'unavailable' }, ...labels],
+  ]) assert.deepEqual(articlePresentation(mediaArticle(blocks)).documentBlocks, blocks);
+});
+
+test('diagram links include a standalone figure prefix and preserve protected article navigation', () => {
+  const targets = ['55555555-5555-4555-8555-555555555555', '66666666-6666-4666-8666-666666666666'];
+  const selected = { id: routeConfiguration, region: 'US' };
+  const previews = [], opened = [];
+  const h = articleMediaHarness({
+    vehicle: selected, session: { state: { authenticated: true, mode: 'firebase', csrf: 'first' } },
+    scope: () => ({ configuration_id: selected.id, region: selected.region }),
+    openArticle(id, origin, { referenceTitle }) { opened.push([id, referenceTitle]); },
+  });
+  h.context.showLinkedFigurePreview = (link, id, number, generation, modal) => {
+    previews.push([id, number, modal]);
+  };
+  const labels = ['Diagram (without module)', 'Diagram (with module)'];
+  const paragraphs = labels.map((label, index) => ({
+    type: 'paragraph', text: 'Figure ' + (index + 1) + ': ' + label,
+    article_links: [{ label, target_article_id: targets[index] }],
+  }));
+  const content = h.render(mediaArticle([
+    { type: 'paragraph', text: 'Document ID: 0000000' }, ...paragraphs,
+    { type: 'link', text: 'Fig. 3: Service plug', target_article_id: targets[0] },
+    { ...paragraphs[0], text: 'See ' + paragraphs[0].text },
+    { ...paragraphs[1], text: 'Figure 2: Check the label. See ' + labels[1] },
+  ], [], { id: routeArticle, title: 'Diagrams' }));
+  const links = mediaDescendants(content, 'a');
+  assert.deepEqual(links.map(link => link.textContent),
+    [paragraphs[0].text, paragraphs[1].text, 'Fig. 3: Service plug', ...labels]);
+  assert.doesNotMatch(content.textContent, /Document ID/);
+  assert.deepEqual(previews, []);
+  for (const link of links) link.dispatch('pointerenter', { pointerType: 'mouse' });
+  const tap = { button: 0, pointerType: 'touch', preventDefault() {} };
+  links[1].dispatch('click', tap);
+  assert.deepEqual(previews, [[targets[0], '1', false], [targets[1], '2', false],
+    [targets[0], '3', false], [targets[1], '2', true]]);
+  assert.deepEqual(opened, []);
+  links[0].dispatch('click', { ...tap, pointerType: 'mouse' });
+  assert.deepEqual(opened, [[targets[0], paragraphs[0].text]]);
+  selected.region = 'CA';
+  links[0].dispatch('click', tap);
+  selected.region = 'US';
+  h.context.session.state.csrf = 'second';
+  links[1].dispatch('pointerenter', { pointerType: 'mouse' });
+  assert.equal(previews.length, 4);
+  assert.equal(opened.length, 1);
+});
+
+test('a linked diagram uses a unique, placed, authorized child drawing', () => {
+  const { context } = articleMediaHarness();
+  const drawing = { type: 'image', asset_id: 'sheet' };
+  const images = [{ id: 'unused', url: mediaURL('other') }, { image_id: 'sheet', url: mediaURL('sheet') }];
+  const published = mediaArticle([drawing, { type: 'paragraph', text: '1. Ground' }], images,
+    { availability: 'available', content_origin: 'canonical', canonical_revision_id: routeArticle });
+  const preview = (change = {}) => context.linkedDiagram({ ...published, ...change }, '2');
+  assert.equal(preview().url, 'https://cars.example' + mediaURL('sheet'));
+  assert.equal(preview({ content_origin: 'source', canonical_revision_id: null }).url, preview().url);
+  const other = { type: 'image', asset_id: 'unused', caption: 'Figure 1' };
+  const named = { ...drawing, caption: 'Figure 2', figure_layout: { labels: [] } };
+  assert.equal(preview({ document: { blocks: [other, named] } }).layout, named.figure_layout);
+  for (const blocks of [[], [other], [drawing, other], [named, named], [{ ...drawing, status: 'unavailable' }]])
+    assert.equal(preview({ document: { blocks } }), null);
+  for (const change of [
+    { availability: 'pending' }, { source_body_preview: true }, { canonical_revision_id: null },
+    { images: [images[0]] }, { images: [{ ...images[1], status: 'unavailable' }] },
+    { images: [{ ...images[1], url: 'https://example.invalid/private' }] },
+  ]) assert.equal(preview(change), null);
+});
+
 test('an authored link is inert after its vehicle or session changes', () => {
   for (const change of ['region', 'sign-out', 'account']) {
     const h = articleMediaHarness({

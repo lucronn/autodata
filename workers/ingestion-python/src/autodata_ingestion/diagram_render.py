@@ -130,7 +130,13 @@ def _geometry(image, original):
     if Image.open(BytesIO(source)).convert("RGBA") != image:
         return None
     # Export the renderer's drawing operations, never provider XML or text.
-    result = cairosvg.surface.SVGSurface.convert(bytestring=payload, **options)
+    # Cairo's SVG backend defaults to fractional advances. Match the PNG
+    # renderer's hinted metrics so labels stay over their terminals. These
+    # defaults apply only in this one-render process, never to author overrides.
+    surface = cairosvg.surface
+    surface.TEXT_HINT_METRICS[None] = surface.cairo.HINT_METRICS_ON
+    surface.TEXT_HINT_STYLE[None] = surface.cairo.HINT_STYLE_SLIGHT
+    result = surface.SVGSurface.convert(bytestring=payload, **options)
     if not result or len(result) > MAX_VECTOR_BYTES:
         return None
     svg = result[result.index(b"<svg "):].strip()

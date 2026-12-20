@@ -39,6 +39,20 @@ def test_wiring_trace_preserves_connections_and_refuses_a_changed_conductor():
         assert not _same_ink(original, missing_junction)
 
 
+def test_geometry_keeps_long_wire_labels_over_their_terminals():
+    svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="640" height="260">
+       <rect width="640" height="260" fill="white"/>
+       <path d="M 32 50 H 530 V 185" fill="none" stroke="blue"/>
+       <text x="32" y="40" font-size="22">12V Power Distribution Ground Connection 7255</text>
+       <text x="350" y="210" font-size="22">Instrument Panel Harness</text></svg>"""
+    result = render_diagram(rasterize_svg(svg), svg)
+    assert result is not None and result.kind == "geometry"
+    assert b"<text" not in result.svg and b"<image" not in result.svg
+    with Image.open(BytesIO(rasterize_svg(svg))) as expected:
+        with Image.open(BytesIO(rasterize_svg(result.svg))) as proof:
+            assert _same_ink(expected.convert("RGBA"), proof.convert("RGBA"))
+
+
 def test_geometry_uses_only_rendered_outlines_and_pinned_raster():
     svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="640" height="240">
         <metadata>private</metadata>

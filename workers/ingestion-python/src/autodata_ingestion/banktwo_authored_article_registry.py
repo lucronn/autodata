@@ -9,8 +9,9 @@ from psycopg.types.json import Jsonb
 from .article_lifecycle_store import _upsert_descriptor, persist_resource
 from .article_lifecycle_types import ArticleKey, article_id
 from .banktwo_authored_article_links import (
-    banktwo_article_markup, banktwo_authored_guid_paths, banktwo_inline_article_links,
+    banktwo_article_markup, banktwo_authored_guid_paths, banktwo_inline_article_links, diagram_index_paths,
 )
+from .source_adapters import SourceResource
 from .source_article_capture import upload_envelope
 from .source_connector_client import SourceConnectorError
 from .source_job_persistence import _ensure_locked, source_bound_rewrite_source_allowed
@@ -42,10 +43,11 @@ def _bound_parent(cur, parent_article_id, source_revision_id, *, lock=False):
 
 def register_banktwo_authored_articles(
     repo, parent_article_id, source_revision_id, *, path_digests, connector, object_store, deadline_seconds=30,
+    diagram_index=False,
 ):
     """Persist exact supplier descriptors and queue the ordinary scoped source jobs."""
     selected = frozenset(path_digests)
-    if not selected or len(selected) > 128 or not 0 < deadline_seconds <= 30:
+    if not selected or len(selected) > (1 if diagram_index else 128) or not 0 < deadline_seconds <= 30:
         raise ValueError("BANKTWO_AUTHORED_ARTICLE_LOOKUP_INVALID")
     with repo.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -55,9 +57,18 @@ def register_banktwo_authored_articles(
             WHERE parent_article_id=%s AND parent_source_revision_id=%s
               AND authored_path_sha256=ANY(%s::text[])
         """, (parent_article_id, source_revision_id, list(selected)))}
+    if diagram_index and archived_paths == selected:
+        return []
     original = object_store.get_object(body["object_key"], max_bytes=_MAX_OBJECT_BYTES)
     if sha256(original).hexdigest() != body["sha256"]:
         raise ValueError("BANKTWO_AUTHORED_ARTICLE_BODY_INVALID")
+    if diagram_index:
+        resource = SourceResource.from_bytes(
+            body["locator"], body["source_revision"], original, body["media_type"],
+            metadata={"source_provider": body["provider"], "kind": "article"},
+        )
+        if not selected.issubset(diagram_index_paths(resource, document, parent["descriptor"])):
+            raise ValueError("BANKTWO_DIAGRAM_INDEX_INVALID")
     markup = banktwo_article_markup(original, body["media_type"])
     markup_digest = sha256(markup.encode()).hexdigest()
     ordered = [sha256(path.encode()).hexdigest() for path in banktwo_authored_guid_paths(markup)]
@@ -105,6 +116,8 @@ def register_banktwo_authored_articles(
         for authored, descriptor, key, resource in sorted(targets, key=lambda target: article_id(target[2])):
             target_id = article_id(key)
             inline_slots = [item for item in placements if item["authored_id_sha256"] == authored]
+            if diagram_index and len(inline_slots) != 1:
+                raise ValueError("BANKTWO_DIAGRAM_SLOT_INVALID")
             known = cur.execute("""
                 SELECT target_article_id, proof.takedown_status, inline_slots
                 FROM banktwo_authored_article_referrals
