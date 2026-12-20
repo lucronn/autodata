@@ -2090,26 +2090,21 @@ def test_rewrite_failure_checkpoint_distinguishes_parser_and_storage(runtime, mo
     assert runtime.read_current()["content_origin"] == "source"
 
 
-def _failure_client(runtime, provider, transport):
-    if provider == "openai":
-        return runtime.terra_client(transport=transport)
-    from autodata_ingestion.mercury2 import Mercury2Client
-    return Mercury2Client(api_key="fixture", base_url=runtime.model.url, transport=transport)
-
-
-@pytest.mark.parametrize("provider, code", [
-    ("openai", "OPENAI_HTTP_ERROR"), ("inception", "MERCURY_HTTP_ERROR"),
+@pytest.mark.parametrize("status, body, code", [
+    (402, b"", "OPENAI_HTTP_ERROR"),
+    (429, b'{"error":{"code":"insufficient_quota"}}', "OPENAI_INSUFFICIENT_QUOTA"),
 ])
-def test_model_payment_refusal_records_a_final_failure_without_retry(runtime, provider, code):
+def test_model_payment_refusal_records_a_final_failure_without_retry(runtime, status, body, code):
+    from io import BytesIO
     from urllib.error import HTTPError
     from autodata_ingestion.article_lifecycle import run_article_worker_once
 
     def payment_required(request, timeout):
-        raise HTTPError(request.full_url, 402, "PRIVATE_PROVIDER_BODY", {}, None)
+        raise HTTPError(request.full_url, status, "PRIVATE_PROVIDER_BODY", {}, BytesIO(body))
 
     ensure = automatic_runtime(runtime, "bankone")
     ensure()
-    client = _failure_client(runtime, provider, payment_required)
+    client = runtime.terra_client(transport=payment_required)
     args = dict(worker_id=uuid4(), registry=runtime.registry, object_store=runtime.objects,
                 model_client=client, job_id=runtime.current_job_id())
     assert run_article_worker_once(runtime.repo, **args)
@@ -2123,21 +2118,21 @@ def test_model_payment_refusal_records_a_final_failure_without_retry(runtime, pr
     assert not job["retryable"] and job["next_attempt_at"] is None and job["retry_count"] == 1
     failure = job["checkpoint"]["rewrite_failure"]
     assert failure["attempt_id"] == str(attempt["rewrite_attempt_id"])
-    assert (attempt["provider"], attempt["model"]) == (provider, client._model)
-    assert failure["code"] == code and failure["diagnostics"]["http_status"] == 402
+    assert (attempt["provider"], attempt["model"]) == ("openai", "gpt-6.1-terra")
+    assert failure["code"] == code and failure["diagnostics"]["http_status"] == status
     assert "PRIVATE_PROVIDER_BODY" not in str(failure)
 
 
-@pytest.mark.parametrize("provider, code", [
-    ("openai", "OPENAI_TIMEOUT"), ("inception", "MERCURY_TIMEOUT"),
+@pytest.mark.parametrize("failure, code", [
+    (TimeoutError, "OPENAI_TIMEOUT"), (ConnectionResetError, "OPENAI_CONNECTION_ERROR"),
 ])
-def test_timeout_after_dispatch_keeps_unknown_delivery_consumed(runtime, provider, code):
+def test_timeout_after_dispatch_keeps_unknown_delivery_consumed(runtime, failure, code):
     from autodata_ingestion.article_lifecycle import run_article_worker_once
 
     def timeout(*args, **kwargs):
-        raise TimeoutError("SECRET_PROMPT_LICENSED_SOURCE_BODY")
+        raise failure("SECRET_PROMPT_LICENSED_SOURCE_BODY")
     runtime.ensure()
-    client = _failure_client(runtime, provider, timeout)
+    client = runtime.terra_client(transport=timeout)
     run_article_worker_once(runtime.repo,worker_id=uuid4(),registry=runtime.registry,
         object_store=runtime.objects,model_client=client,job_id=runtime.current_job_id())
     with runtime.repo.connect() as conn:
@@ -2147,7 +2142,7 @@ def test_timeout_after_dispatch_keeps_unknown_delivery_consumed(runtime, provide
     assert attempt["response"] is None and attempt["error_code"] == "MODEL_DELIVERY_AMBIGUOUS"
     assert job["retry_count"] == 1 and job["error_code"] == "MODEL_TRANSPORT_FAILED"
     diagnostic = job["checkpoint"]["rewrite_failure"]
-    assert (attempt["provider"], attempt["model"]) == (provider, client._model)
+    assert (attempt["provider"], attempt["model"]) == ("openai", "gpt-6.1-terra")
     assert diagnostic["code"] == code
     assert diagnostic["diagnostics"]["stage"] == "transport"
     assert diagnostic["attempt_id"] == str(attempt["rewrite_attempt_id"])

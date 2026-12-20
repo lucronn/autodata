@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
+from autodata_ingestion.openai_terra import OPENAI_MODEL, OpenAITerraClient  # noqa: E402
 from autodata_ingestion.worker import run_once  # noqa: E402
 from autodata_ingestion.source_adapters import SourceResource  # noqa: E402
 
@@ -120,7 +121,7 @@ class IngestionWorkerTests(unittest.TestCase):
         ) as fallback:
             with patch.dict(
                 "os.environ",
-                {"AUTODATA_MERCURY2_JOB_PLANS_ENABLED": "0", "AUTODATA_SOURCE_PERSIST": "0"},
+                {"AUTODATA_OPENAI_JOB_PLANS_ENABLED": "0", "AUTODATA_SOURCE_PERSIST": "0"},
                 clear=False,
             ):
                 result = run_job_plan(json.dumps({"vehicle": vehicle, "query": "oil pump replacement"}))
@@ -128,6 +129,74 @@ class IngestionWorkerTests(unittest.TestCase):
         fallback.assert_called_once()
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["selected_articles"], ["oil-1"])
+
+    def test_terra_translates_job_queries_and_composes_only_when_enabled(self):
+        from autodata_ingestion.worker import run_job_plan
+
+        request = json.dumps({
+            "query": "charging fault",
+            "vehicle": {"year": 2019, "make": "Chevrolet", "model": "Cruze", "region": "US"},
+            "catalog": [{
+                "article_id": "charging",
+                "title": "Alternator service",
+                "component": "alternator",
+                "operations": [{
+                    "operation_id": "remove", "action": "Remove the alternator",
+                    "duration_hours": 1.0, "evidence_ids": ["e1"],
+                }],
+                "evidence": [{"evidence_id": "e1"}],
+            }],
+        })
+        translation = {"components": ["alternator"], "source_queries": []}
+        draft = {
+            "title": "Alternator service", "warnings": [],
+            "steps": [{
+                "operation_id": "remove", "action": "Remove the alternator",
+                "components": ["alternator"], "category": "required",
+                "source_article_ids": ["charging"], "evidence_ids": ["e1"],
+            }],
+        }
+        flags = {"AUTODATA_OPENAI_JOB_PLANS_ENABLED": "1", "OPENAI_API_KEY": "test-only"}
+        with patch.dict(os.environ, flags, clear=True), patch.object(
+            OpenAITerraClient, "complete_json", side_effect=[translation, draft],
+        ) as generate:
+            result = run_job_plan(request)
+        self.assertEqual(generate.call_count, 2)
+        self.assertEqual(result["source"]["query_translation"]["generation"], OPENAI_MODEL)
+        self.assertEqual(result["procedure"]["generation"], OPENAI_MODEL)
+        self.assertEqual(result["procedure"]["steps"][0]["source_article_ids"], ["charging"])
+
+        flags["AUTODATA_OPENAI_PROCEDURE_COMPOSITION_ENABLED"] = "0"
+        with patch.dict(os.environ, flags, clear=True), patch.object(
+            OpenAITerraClient, "complete_json", return_value=translation,
+        ) as generate:
+            result = run_job_plan(request)
+        generate.assert_called_once()
+        self.assertEqual(result["selected_articles"], ["charging"])
+        self.assertNotIn("llm_status", result)
+
+    def test_terra_reuses_complete_model_revisions_without_relabeling_them(self):
+        from autodata_ingestion.worker import _cached_derived_job_plan
+
+        vehicle = {"year": 2019, "make": "Chevrolet", "model": "Cruze", "region": "US"}
+        article = {
+            "derived_components": ["alternator"], "contract_version": 5,
+            "source_article_ids": ["charging"], "status": "ready",
+            "procedure": {"steps": [{
+                "components": ["alternator"], "instructions": ["Disconnect the alternator harness."],
+            }]},
+        }
+        flags = {"AUTODATA_OPENAI_PROCEDURE_COMPOSITION_ENABLED": "1", "OPENAI_API_KEY": "test-only"}
+        with patch.dict(os.environ, flags, clear=True):
+            for model in [OPENAI_MODEL, "mercury-2", "mercury-3", "generated"]:
+                article["model"] = article["procedure"]["generation"] = model
+                cached = _cached_derived_job_plan("alternator", vehicle, [article])
+                self.assertEqual(cached["procedure"]["generation"], model)
+            article["model"] = article["procedure"]["generation"] = "deterministic"
+            self.assertIsNone(_cached_derived_job_plan("alternator", vehicle, [article]))
+            del os.environ["OPENAI_API_KEY"]
+            cached = _cached_derived_job_plan("alternator", vehicle, [article])
+            self.assertEqual(cached["procedure"]["generation"], "deterministic")
 
     def test_bankone_job_catalog_uses_source_connector_v1_and_preserves_page_order(self):
         from types import SimpleNamespace
@@ -220,7 +289,7 @@ class IngestionWorkerTests(unittest.TestCase):
         self.assertNotIn("derived_article_persistence", result)
         self.assertFalse(result.get("cache_hit", False))
 
-    def test_unknown_structured_source_can_use_opt_in_mercury_extractor(self):
+    def test_unknown_structured_source_can_use_opt_in_terra_extractor(self):
         from autodata_ingestion.source_adapters import NormalizationCandidate
         from autodata_ingestion.worker import _collect_connector
 
@@ -254,20 +323,20 @@ class IngestionWorkerTests(unittest.TestCase):
         )
         with patch.dict(
             "os.environ",
-            {"AUTODATA_MERCURY2_EXTRACTION_ENABLED": "1"},
+            {"AUTODATA_OPENAI_EXTRACTION_ENABLED": "1"},
             clear=False,
         ):
             with patch(
-                "autodata_ingestion.mercury2.Mercury2Client.from_environment",
+                "autodata_ingestion.openai_terra.OpenAITerraClient.from_environment",
                 return_value=object(),
             ) as client_factory:
                 with patch(
-                    "autodata_ingestion.mercury2.Mercury2SourceExtractor.extract",
+                    "autodata_ingestion.model_tasks.TerraSourceExtractor.extract",
                     return_value=(identity, candidate),
                 ) as extract:
                     artifacts, bundle, quality = _collect_connector(FakeConnector())
 
-        self.assertEqual(artifacts[0].metadata["extraction_mode"], "mercury-2")
+        self.assertEqual(artifacts[0].metadata["extraction_mode"], OPENAI_MODEL)
         self.assertEqual(artifacts[0].metadata["candidate_count"], 2)
         self.assertEqual(bundle.articles[0]["article_id"], "TSB-42")
         self.assertEqual(quality.status, "needs_review")

@@ -2264,7 +2264,17 @@ _FIGURE_PUNCTUATION_RULE = (
 )
 
 
-def _workshop_prompt(prompt, *, figure_punctuation=True):
+_TERRA_DRAFT_CHECK = (
+    "Start the introduction with the name of the part or task as the subject of a descriptive sentence. "
+    "Never start it with a command such as Check, Remove or Use. In the body, keep each condition with "
+    "its action, including the exact timing and equipment wording. For each rewrite, check every run of "
+    "three ordinary words against the source. Recast shared runs by changing the sentence structure. "
+    "For example, 'Check the seal for wear.' can become 'Inspect for wear on the seal.' "
+    "Keep required text, technical terms and safety facts intact."
+)
+
+
+def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     slots = payload["slots"]
@@ -2321,6 +2331,8 @@ def _workshop_prompt(prompt, *, figure_punctuation=True):
         "Check every row against its slot before returning JSON. Correct copied phrases and verify that "
         "no facts, actions or conditions were added, dropped or moved. Valid results publish automatically."
     )
+    if draft_check:
+        rules.append(_TERRA_DRAFT_CHECK)
     payload["rules"] = rules
     # The introduction should never cite IDs from document metadata.
     payload.pop("introduction_allowed_technical_tokens", None)
@@ -2332,6 +2344,9 @@ def _workshop_prompt(prompt, *, figure_punctuation=True):
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     result = encode()
+    if draft_check and len(result.encode()) > _MAX_PROMPT_BYTES:
+        rules.pop()
+        result = encode()
     if figures and figure_punctuation and len(result.encode()) > _MAX_PROMPT_BYTES:
         rules.remove(_FIGURE_PUNCTUATION_RULE)
         result = encode()
@@ -2695,8 +2710,12 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     prompt = _workshop_prompt(base)
     if sha256(prompt.encode()).hexdigest() == prompt_hash:
         return current_version
+    if _TERRA_DRAFT_CHECK in prompt:
+        prompt = _workshop_prompt(base, draft_check=False)
+        if sha256(prompt.encode()).hexdigest() == prompt_hash:
+            return current_version
     if _FIGURE_PUNCTUATION_RULE in prompt:
-        previous = _workshop_prompt(base, figure_punctuation=False)
+        previous = _workshop_prompt(base, figure_punctuation=False, draft_check=False)
         if sha256(previous.encode()).hexdigest() == prompt_hash:
             return current_version
     if profile_version == PUBLISHED_REWRITE_PROFILE:

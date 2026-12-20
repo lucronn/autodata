@@ -1241,7 +1241,7 @@ def run_source_bound_correction(repo, lease, document, *, model_client, hooks=No
     from .procedure_rewrite_correction import _CORRECTION_METHOD, correction_for_method
 
     input_hash = digest_json(document)
-    model = getattr(model_client, "_model", "mercury-2")
+    model = getattr(model_client, "_model", OPENAI_MODEL)
     if not isinstance(model, str) or not model.strip():
         raise ValueError("MODEL_CONFIGURATION_INVALID")
     with repo.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -2093,12 +2093,9 @@ def record_rewrite_failure(repo,lease,*,code,ambiguous=False,failure=None):
             ("ambiguous" if ambiguous else "failed",code,lease.job_id,lease.token))
         attempt=cur.fetchone()
         if failure is not None and attempt is not None:
-            from .mercury2 import MercuryResponseError, MercuryTransportError, _safe_response_diagnostics
             from .openai_terra import OpenAIResponseError, OpenAITransportError, safe_response_diagnostics
             if isinstance(failure, (OpenAIResponseError, OpenAITransportError)):
                 diagnostics = safe_response_diagnostics(failure.diagnostics)
-            elif isinstance(failure, (MercuryResponseError, MercuryTransportError)):
-                diagnostics=_safe_response_diagnostics(failure.diagnostics)
             elif isinstance(failure,RewriteStorageError):
                 diagnostics={"stage":failure.diagnostics["stage"]}
             else:

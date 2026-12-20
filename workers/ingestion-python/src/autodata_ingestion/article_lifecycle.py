@@ -27,8 +27,7 @@ from .positioned_figure import FIGURE_LABEL_LAYOUT
 from .procedure_rewrite import (rewrite_ordered_document, validate_article_rewrite,
                                 build_rewrite_prompt, editable_slots, rewrite_prompt_context)
 from .source_connector_client import SourceConnectorError
-from .mercury2 import MercuryResponseError, MercuryTransportError
-from .openai_terra import OpenAIResponseError, OpenAITransportError
+from .openai_terra import OPENAI_MODEL, OpenAIResponseError, OpenAITransportError
 from .workshop_quality import QualityHold
 
 
@@ -371,7 +370,12 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
                         if not can_dispatch:
                             fail_source_job(repo,lease,code="REWRITE_WORKER_STOPPED",retryable=False)
                             return
-                        attempt=store.prepare_rewrite_attempt(repo,lease,document,context=prompt_context,model=getattr(model_client,"_model","mercury-2"))
+                        # Replacements must explicitly identify their model before dispatch.
+                        default_model = None if profile == PUBLISHED_REWRITE_PROFILE else OPENAI_MODEL
+                        attempt = store.prepare_rewrite_attempt(
+                            repo, lease, document, context=prompt_context,
+                            model=getattr(model_client, "_model", default_model),
+                        )
                         store.mark_rewrite_dispatched(repo,lease,attempt)
                         _hook(hooks,"after_model_dispatch")
                         result=rewrite_ordered_document(document,client=model_client,context=prompt_context,profile_version=profile)
@@ -407,7 +411,7 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
             fail_source_job(repo,lease,code=code,retryable=error.retryable,retry_after_seconds=error.retry_after_seconds)
         except (TimeoutError,OSError) as error:
             # Timeout after dispatch cannot prove whether the upstream model ran.
-            failure = error if isinstance(error, (MercuryTransportError, OpenAITransportError)) else None
+            failure = error if isinstance(error, OpenAITransportError) else None
             status = failure.diagnostics.get("http_status") if failure is not None else getattr(error, "code", None)
             retryable=status not in (400,401,403,404)
             if lease.source_revision_id is None:
@@ -415,7 +419,7 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
             elif failure is not None and (status == 402 or failure.code == "OPENAI_INSUFFICIENT_QUOTA"):
                 store.record_rewrite_failure(repo, lease, code="MODEL_PAYMENT_REQUIRED", failure=failure)
                 fail_source_job(repo, lease, code="MODEL_PAYMENT_REQUIRED", retryable=False)
-            elif isinstance(failure, OpenAITransportError) and status in (400, 401, 403, 404, 422, 429):
+            elif failure is not None and status in (400, 401, 403, 404, 422, 429):
                 # An explicit refusal is a known outcome. Distinguish temporary
                 # rate limits from a bad request and an unusable key or model.
                 if status == 429:
@@ -430,7 +434,7 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
                 store.record_rewrite_failure(repo, lease, code="MODEL_DELIVERY_AMBIGUOUS",
                                              ambiguous=True, failure=failure)
                 fail_source_job(repo,lease,code="MODEL_TRANSPORT_FAILED" if retryable else "MODEL_CONFIGURATION_INVALID",retryable=retryable)
-        except (MercuryResponseError, OpenAIResponseError, store.RewriteStorageError) as error:
+        except (OpenAIResponseError, store.RewriteStorageError) as error:
             code = error.code if isinstance(error, store.RewriteStorageError) else "REWRITE_RESPONSE_INVALID"
             store.record_rewrite_failure(repo,lease,code=code,failure=error)
             fail_source_job(repo,lease,code=code,retryable=False)

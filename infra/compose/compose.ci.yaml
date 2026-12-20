@@ -5,8 +5,15 @@ services:
       AUTODATA_ENV: "test"
       AUTODATA_AUTH_MODE: "local"
       AUTODATA_PUBLIC_ORIGIN: "http://localhost:8080"
+  ingestion-worker:
+    environment: &offline-model
+      OPENAI_API_KEY: ""
+      AUTODATA_OPENAI_EXTRACTION_ENABLED: "0"
+      AUTODATA_OPENAI_JOB_PLANS_ENABLED: "0"
+      AUTODATA_OPENAI_PROCEDURE_COMPOSITION_ENABLED: "0"
   ingestion-http:
     environment:
+      <<: *offline-model
       AUTODATA_COMMERCE_MODE: "disabled"
   payment-reconciler:
     environment:

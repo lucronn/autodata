@@ -238,6 +238,39 @@ def _purchase_config_environment_json(value):
     return wire
 
 
+def _article_model_environment(tuning):
+    """Validate either complete host-v2 shape and emit only Terra worker settings."""
+    require(type(tuning) is dict)
+    shared = ('bankone_base_url', 'banktwo_base_url', 'stripe_account_id', 'stripe_price_id',
+              'source_http_timeout_seconds', 'source_max_bytes')
+    switches = ('extraction_enabled', 'job_plans_enabled', 'procedure_composition_enabled')
+    limits = {'extraction_max_input_bytes': 200000, 'extraction_max_candidates': 500}
+    if 'inception_model' in tuning:
+        # Older releases bind the original host object by its digest. Validate
+        # its former transport fields but never route requests through them.
+        prefix = 'mercury2_'
+        legacy = ('inception_api_base_url', 'inception_model', 'inception_api_timeout_seconds')
+        exact_object(tuning, shared + legacy + tuple(prefix + name for name in switches))
+        _https(tuning['inception_api_base_url'])
+        match(tuning['inception_model'], r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}')
+        timeout = tuning['inception_api_timeout_seconds']
+        require(type(timeout) is int and 1 <= timeout <= 120)
+    else:
+        prefix = 'openai_'
+        exact_object(tuning, shared + tuple(prefix + name for name in (*switches, *limits)))
+        limits = {name: tuning[prefix + name] for name in limits}
+
+    environment = {}
+    for name in switches:
+        enabled = tuning[prefix + name]
+        require(type(enabled) is bool)
+        environment['AUTODATA_OPENAI_' + name.upper()] = '1' if enabled else '0'
+    for name, value in limits.items():
+        require(type(value) is int and value > 0)
+        environment['AUTODATA_OPENAI_' + name.upper()] = str(value)
+    return environment
+
+
 def validate_config(config):
     exact_object(config, ('schema_version', 'environment', 'public_origin', 'firebase', 'resources', 'topology', 'commands', 'tuning', 'workshop_purchase_config'))
     require(type(config['schema_version']) is int and config['schema_version'] == 2)
@@ -268,18 +301,12 @@ def validate_config(config):
     require(type(config['topology']) is dict and canonical_bytes(config['topology']) == canonical_bytes(TOPOLOGY))
     require(type(config['commands']) is dict and config['commands'] == COMMANDS)
     tuning = config['tuning']
-    exact_object(tuning, ('bankone_base_url', 'banktwo_base_url', 'inception_api_base_url', 'inception_model',
-                          'inception_api_timeout_seconds', 'stripe_account_id', 'stripe_price_id',
-                          'source_http_timeout_seconds', 'source_max_bytes', 'mercury2_extraction_enabled',
-                          'mercury2_job_plans_enabled', 'mercury2_procedure_composition_enabled'))
-    for key in ('bankone_base_url', 'banktwo_base_url', 'inception_api_base_url'): _https(tuning[key])
-    match(tuning['inception_model'], r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}')
+    _article_model_environment(tuning)
+    for key in ('bankone_base_url', 'banktwo_base_url'): _https(tuning[key])
     match(tuning['stripe_account_id'], r'acct_[A-Za-z0-9]+')
     match(tuning['stripe_price_id'], r'price_[A-Za-z0-9]+')
-    for key, maximum in (('inception_api_timeout_seconds', 120), ('source_http_timeout_seconds', 120), ('source_max_bytes', 104857600)):
+    for key, maximum in (('source_http_timeout_seconds', 120), ('source_max_bytes', 104857600)):
         require(type(tuning[key]) is int and 1 <= tuning[key] <= maximum)
-    for key in ('mercury2_extraction_enabled', 'mercury2_job_plans_enabled', 'mercury2_procedure_composition_enabled'):
-        require(type(tuning[key]) is bool)
     canonical_bytes(config)
     return sha256(config)
 
@@ -1080,11 +1107,7 @@ def _service_environments(config):
     result['outbox-relay'].update(AUTODATA_NATS_URL='nats://nats:4222', AUTODATA_OUTBOX_POLL_SECONDS='5',
                                   AUTODATA_OUTBOX_BATCH_SIZE='50', AUTODATA_OUTBOX_MAX_ATTEMPTS='3')
     result['payment-reconciler'].update(stripe)
-    # Host v2 still validates the legacy tuning fields on older configurations.
-    # The rewrite client pins its own OpenAI endpoint, model and request limits.
-    result['article-worker'].update(s3, **bank)
-    for key in ('extraction', 'job_plans', 'procedure_composition'):
-        result['article-worker']['AUTODATA_MERCURY2_' + key.upper() + '_ENABLED'] = '1' if tuning['mercury2_' + key + '_enabled'] else '0'
+    result['article-worker'].update(s3, **bank, **_article_model_environment(tuning))
     result['postgres'] = {'POSTGRES_DB': 'autodata', 'POSTGRES_USER': 'autodata_admin',
                           'POSTGRES_PASSWORD_FILE': '/run/autodata/postgres/POSTGRES_PASSWORD', 'PGDATA': '/var/lib/postgresql/data/pgdata'}
     result['migration'] = {'AUTODATA_RUNTIME_SERVICE': 'migration', 'PGHOST': 'postgres', 'PGPORT': '5432',

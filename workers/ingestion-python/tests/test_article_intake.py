@@ -53,8 +53,9 @@ def _html(title, *, article_id="TSB-42", vehicle="2019 Cadillac Escalade ESV"):
 
 
 class VehicleArticleIntakeTests(unittest.TestCase):
-    def test_unknown_json_article_uses_opt_in_mercury_extraction(self):
-        from autodata_ingestion.mercury2 import Mercury2SourceExtractor
+    def test_unknown_json_article_uses_opt_in_terra_extraction(self):
+        from autodata_ingestion.model_tasks import TerraSourceExtractor
+        from autodata_ingestion.openai_terra import OPENAI_MODEL
         from unittest.mock import patch
 
         resource = SourceResource.from_bytes(
@@ -81,12 +82,12 @@ class VehicleArticleIntakeTests(unittest.TestCase):
                 "providerPayload.article",
             ),
         )
-        with patch.dict("os.environ", {"AUTODATA_MERCURY2_EXTRACTION_ENABLED": "1"}, clear=False):
+        with patch.dict("os.environ", {"AUTODATA_OPENAI_EXTRACTION_ENABLED": "1"}, clear=False):
             with patch(
-                "autodata_ingestion.mercury2.Mercury2Client.from_environment",
+                "autodata_ingestion.openai_terra.OpenAITerraClient.from_environment",
                 return_value=object(),
             ):
-                with patch.object(Mercury2SourceExtractor, "extract", return_value=candidates):
+                with patch.object(TerraSourceExtractor, "extract", return_value=candidates):
                     result = ingest_vehicle_article(
                         resource.source_uri,
                         VehicleTarget("Chevy", "Silverado 1500", 1999, "US"),
@@ -95,7 +96,7 @@ class VehicleArticleIntakeTests(unittest.TestCase):
 
         self.assertEqual(result.status, "ready")
         self.assertEqual(result.bundle.articles[0]["article_id"], "TSB-42")
-        self.assertEqual(result.artifacts[0].metadata["extraction_mode"], "mercury-2")
+        self.assertEqual(result.artifacts[0].metadata["extraction_mode"], OPENAI_MODEL)
 
     def test_vehicle_target_canonicalizes_chevy_alias_for_stable_key(self):
         target = VehicleTarget("Chevy", "Silverado 1500", 1999, "US")

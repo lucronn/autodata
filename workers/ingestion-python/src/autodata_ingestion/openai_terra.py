@@ -1,4 +1,4 @@
-"""Single-attempt OpenAI Terra transport for Workshop article rewrites."""
+"""Single-attempt OpenAI Terra transport for AutoData ingestion and Workshop rewrites."""
 
 from __future__ import annotations
 
@@ -7,11 +7,9 @@ import os
 import re
 from http.client import HTTPException
 from time import monotonic
-from typing import Any, Mapping, NoReturn
+from typing import Any, Mapping, NoReturn, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
-
-from .mercury2 import JsonTransport, _decode_response_json, _safe_response_diagnostics
 
 OPENAI_MODEL = "gpt-6.1-terra"
 OPENAI_MAX_TOKENS = 32768
@@ -19,9 +17,45 @@ OPENAI_API_TIMEOUT_SECONDS = 60
 _WIRE_LIMIT = 1024 * 1024
 
 
+class JsonTransport(Protocol):
+    def __call__(self, request: Request, timeout: float) -> Any:
+        ...
+
+
+_RESPONSE_STAGES = frozenset({"transport", "wire", "envelope_json", "envelope", "finish", "content_json", "content"})
+_FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "function_call", "content_filter"})
+
+
 def safe_response_diagnostics(values: Mapping[str, Any]) -> dict[str, str | int]:
-    """Use the existing checkpoint allowlist with the fixed Terra model."""
-    return {**_safe_response_diagnostics(values), "model": OPENAI_MODEL}
+    """Only enum strings and bounded counters may cross the failure boundary."""
+    result: dict[str, str | int] = {}
+    for key in ("max_output_tokens", "raw_bytes", "content_bytes", "json_position", "json_line",
+                "json_column", "prompt_tokens", "completion_tokens", "total_tokens", "elapsed_ms"):
+        value = values.get(key)
+        if type(value) is int and 0 <= value <= 1_000_000_000:
+            result[key] = value
+    if isinstance(values.get("stage"), str) and values["stage"] in _RESPONSE_STAGES:
+        result["stage"] = values["stage"]
+    result["model"] = OPENAI_MODEL
+    finish = values.get("finish_reason")
+    if finish is not None:
+        result["finish_reason"] = finish if isinstance(finish, str) and finish in _FINISH_REASONS else "other"
+    status = values.get("http_status")
+    if type(status) is int and 100 <= status <= 599:
+        result["http_status"] = status
+    return result
+
+
+def _decode_response_json(raw: Any) -> tuple[Any, dict[str, int] | None]:
+    # Return positions only. Raising outside the decoder's except block avoids
+    # retaining JSONDecodeError.doc through an exception context.
+    try:
+        return json.loads(raw), None
+    except json.JSONDecodeError as error:
+        positions = {"json_position": error.pos, "json_line": error.lineno, "json_column": error.colno}
+    except UnicodeDecodeError:
+        positions = {}
+    return None, positions
 
 
 class OpenAIResponseError(ValueError):

@@ -2,7 +2,7 @@
 
 The chat boundary accepts one message, but downstream work needs structured
 vehicle and operation data.  This module performs the cheap, repeatable first
-pass and treats Mercury-2 as an advisory fallback only when the first pass
+pass and treats OpenAI Terra as an advisory fallback only when the first pass
 cannot resolve a value.
 """
 
@@ -13,9 +13,24 @@ import json
 import re
 from typing import Any, Iterable, Mapping
 
-from .mercury2 import Mercury2Client
+from .openai_terra import OPENAI_MODEL, OpenAITerraClient
 from .vehicle_identity import canonicalize_vehicle_observation
 
+
+_MODEL_ORIGINS = {
+    OPENAI_MODEL,
+    "openai_terra",
+    "openai_terra_advisory",
+    "openai_terra_unavailable",
+    "model",
+    "llm",
+    # Older stored suggestions still require human review.
+    "mercury2",
+    "mercury-2",
+    "mercury-3",
+    "mercury2_advisory",
+    "mercury2_unavailable",
+}
 
 _ALLOWED_COMPONENTS = (
     "alternator",
@@ -89,7 +104,8 @@ def interpret_chat_message(
     message: str,
     vehicle_candidates: tuple[Mapping[str, Any], ...],
     *,
-    mercury_client: Mercury2Client | None = None,
+    model_client: OpenAITerraClient | None = None,
+    mercury_client: OpenAITerraClient | None = None,
 ) -> ChatIntent:
     """Interpret one chat message without allowing an LLM to become authoritative."""
 
@@ -100,10 +116,12 @@ def interpret_chat_message(
 
     advisory_error = False
     needs_model = not operations or vehicle.get("status") in {"unmatched", "needs_review"}
-    if needs_model and mercury_client is not None:
+    if model_client is None:
+        model_client = mercury_client
+    if needs_model and model_client is not None:
         try:
             proposal = _advisory_proposal(
-                mercury_client,
+                model_client,
                 normalized_message,
                 vehicle_candidates,
             )
@@ -220,12 +238,10 @@ def derive_supporting_operations(
                     and source_metadata.get("trusted") is False
                 ):
                     classification = "recommended"
-                origin = str(
-                    raw_operation.get("origin")
-                    or raw_operation.get("source")
-                    or ""
-                ).casefold()
-                if origin in {"mercury2", "mercury-2", "model", "llm"}:
+                if basis == "model_advisory" or any(
+                    str(raw_operation.get(key, "")).strip().casefold() in _MODEL_ORIGINS
+                    for key in ("origin", "source")
+                ):
                     classification = "needs_review"
                     operation_basis = "model_advisory"
                 source_article_ids = _collect_ids(
@@ -652,7 +668,7 @@ def _canonical_action(value: str) -> str:
 
 
 def _advisory_proposal(
-    client: "Mercury2Client",
+    client: OpenAITerraClient,
     message: str,
     candidates: tuple[Mapping[str, Any], ...],
 ) -> Mapping[str, Any]:
@@ -672,21 +688,21 @@ def _advisory_proposal(
     )
     response = client.complete_json(prompt)
     if not isinstance(response, Mapping):
-        raise ValueError("Mercury-2 chat response must be an object")
+        raise ValueError("OpenAI Terra chat response must be an object")
     if not isinstance(response.get("components"), list):
-        raise ValueError("Mercury-2 chat response components must be an array")
+        raise ValueError("OpenAI Terra chat response components must be an array")
     selected_key = response.get("selected_candidate_key")
     if selected_key is not None and not isinstance(selected_key, str):
-        raise ValueError("Mercury-2 selected candidate key must be a string or null")
+        raise ValueError("OpenAI Terra selected candidate key must be a string or null")
     return response
 
 
 def _operations_from_proposal(proposal: Mapping[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(proposal, Mapping):
-        raise ValueError("Mercury-2 chat proposal must be an object")
+        raise ValueError("OpenAI Terra chat proposal must be an object")
     proposed = proposal.get("components")
     if not isinstance(proposed, list):
-        raise ValueError("Mercury-2 chat proposal components must be an array")
+        raise ValueError("OpenAI Terra chat proposal components must be an array")
     operations: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for index, raw_component in enumerate(proposed):
@@ -695,10 +711,10 @@ def _operations_from_proposal(proposal: Mapping[str, Any]) -> list[dict[str, Any
             raw_action = str(raw_component.get("action") or raw_component.get("verb") or "replace")
             raw_component = raw_component.get("component") or raw_component.get("component_id") or ""
         elif not isinstance(raw_component, str):
-            raise ValueError(f"Mercury-2 component {index} must be a string or object")
+            raise ValueError(f"OpenAI Terra component {index} must be a string or object")
         raw_component_text = str(raw_component).strip()
         if not raw_component_text:
-            raise ValueError(f"Mercury-2 component {index} must not be empty")
+            raise ValueError(f"OpenAI Terra component {index} must not be empty")
         component_lookup = raw_component_text.casefold().replace("-", " ").replace("_", " ")
         component = _COMPONENT_ALIASES.get(component_lookup, component_lookup.replace(" ", "_"))
         action = _canonical_action(raw_action)
@@ -710,7 +726,7 @@ def _operations_from_proposal(proposal: Mapping[str, Any]) -> list[dict[str, Any
                     "action": "review",
                     "component": raw_component_text,
                     "status": "needs_review",
-                    "source": "mercury2_advisory",
+                    "source": "openai_terra_advisory",
                     "reason": "component_not_allowlisted",
                     "raw_component": raw_component_text,
                 }
@@ -724,7 +740,7 @@ def _operations_from_proposal(proposal: Mapping[str, Any]) -> list[dict[str, Any
                 "action": action,
                 "component": component,
                 "status": "needs_review",
-                "source": "mercury2_advisory",
+                "source": "openai_terra_advisory",
             }
         )
         seen.add((action, component))
@@ -737,7 +753,7 @@ def _advisory_review_operation() -> dict[str, Any]:
         "action": "review",
         "component": None,
         "status": "needs_review",
-        "source": "mercury2_unavailable",
+        "source": "openai_terra_unavailable",
         "reason": "advisory_response_unavailable_or_invalid",
     }
 
@@ -783,7 +799,7 @@ def _apply_advisory_vehicle_selection(
             return dict(vehicle)
         return {**dict(vehicle), "status": "needs_review"}
     if vehicle.get("status") == "ambiguous":
-        # Mercury may point at an option for UI ranking, but a user must still
+        # The model may point at an option for UI ranking, but a user must still
         # make the selection when more than one compatible vehicle remains.
         return {**dict(vehicle), "advisory_candidate_key": selected_key}
     selected_id = str(selected.get("vehicle_id", selected.get("vehicle_key", ""))).strip()

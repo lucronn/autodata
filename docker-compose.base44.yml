@@ -7,7 +7,7 @@
 #
 # The deterministic local path needs no external credentials: sources are fake
 # fixtures and payments use the fake provider. The bank connectors
-# (BANKONE_BASE_URL / BANKTWO_BASE_URL) and the Mercury-2 rewrite paths read
+# (BANKONE_BASE_URL / BANKTWO_BASE_URL) and the OpenAI Terra model paths read
 # their values from the platform-managed secrets file `/run/base44/app.env`,
 # loaded after `.env.base44-defaults` so dashboard values always win.
 name: autodata
@@ -98,7 +98,7 @@ services:
     working_dir: /app
     volumes:
       - .:/app
-    # Provider credentials (INCEPTION_API_KEY, BANKONE_BASE_URL, BANKTWO_BASE_URL)
+    # Provider settings (OPENAI_API_KEY, BANKONE_BASE_URL, BANKTWO_BASE_URL)
     # come from the platform-managed secrets file, which is listed last so the
     # dashboard value always wins. Non-secret tuning stays under `environment:`.
     env_file:
@@ -119,11 +119,11 @@ services:
       BANKTWO_CATALOG_SOURCE_VERSION: ${BANKTWO_CATALOG_SOURCE_VERSION:-autoapitwo-fleet-v1}
       BANKTWO_CATALOG_MAX_ATTEMPTS: ${BANKTWO_CATALOG_MAX_ATTEMPTS:-3}
       AUTODATA_DERIVED_ARTICLE_CACHE_ENABLED: ${AUTODATA_DERIVED_ARTICLE_CACHE_ENABLED:-1}
-      INCEPTION_API_BASE_URL: ${INCEPTION_API_BASE_URL:-https://api.inceptionlabs.ai/v1}
-      INCEPTION_MODEL: ${INCEPTION_MODEL:-mercury-3}
-      INCEPTION_API_TIMEOUT_SECONDS: ${INCEPTION_API_TIMEOUT_SECONDS:-45}
-      AUTODATA_MERCURY2_JOB_PLANS_ENABLED: ${AUTODATA_MERCURY2_JOB_PLANS_ENABLED:-1}
-      AUTODATA_MERCURY2_PROCEDURE_COMPOSITION_ENABLED: ${AUTODATA_MERCURY2_PROCEDURE_COMPOSITION_ENABLED:-1}
+      AUTODATA_OPENAI_EXTRACTION_ENABLED: ${AUTODATA_OPENAI_EXTRACTION_ENABLED:-${AUTODATA_MERCURY2_EXTRACTION_ENABLED:-0}}
+      AUTODATA_OPENAI_JOB_PLANS_ENABLED: ${AUTODATA_OPENAI_JOB_PLANS_ENABLED:-${AUTODATA_MERCURY2_JOB_PLANS_ENABLED:-1}}
+      AUTODATA_OPENAI_PROCEDURE_COMPOSITION_ENABLED: ${AUTODATA_OPENAI_PROCEDURE_COMPOSITION_ENABLED:-${AUTODATA_MERCURY2_PROCEDURE_COMPOSITION_ENABLED:-${AUTODATA_OPENAI_JOB_PLANS_ENABLED:-${AUTODATA_MERCURY2_JOB_PLANS_ENABLED:-1}}}}
+      AUTODATA_OPENAI_EXTRACTION_MAX_INPUT_BYTES: ${AUTODATA_OPENAI_EXTRACTION_MAX_INPUT_BYTES:-${AUTODATA_MERCURY2_EXTRACTION_MAX_INPUT_BYTES:-200000}}
+      AUTODATA_OPENAI_EXTRACTION_MAX_CANDIDATES: ${AUTODATA_OPENAI_EXTRACTION_MAX_CANDIDATES:-${AUTODATA_MERCURY2_EXTRACTION_MAX_CANDIDATES:-500}}
     command: ["python", "-m", "autodata_ingestion.http_service"]
     depends_on:
       postgres:

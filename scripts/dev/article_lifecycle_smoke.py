@@ -25,7 +25,7 @@ REQUIRED = (
     "test_source_bound_sentence_recovery.py",
     "test_bankone_legacy_svg_refresh.py",
     "test_first_draft_recovery_worker.py",
-    "test_procedure_rewrite.py", "test_mercury2.py", "test_openai_terra.py",
+    "test_procedure_rewrite.py", "test_model_tasks.py", "test_openai_terra.py",
     "test_catalog_service.py", "test_http_service.py",
 )
 

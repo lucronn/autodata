@@ -228,6 +228,24 @@ class KnowledgeCatalogTests(unittest.TestCase):
         self.assertEqual(article["labor"]["total_labor_hours"], 4.25)
         self.assertEqual(article["procedure"]["steps"][0]["action"], "Disconnect battery")
 
+    def test_derived_catalog_preserves_model_and_legacy_generation(self):
+        target = VehicleTarget("Toyota", "RAV4", 1997, "US")
+        for model, stored, expected in (
+            ("gpt-6.1-terra", {}, "gpt-6.1-terra"),
+            ("mercury-2", {}, "mercury-2"),
+            ("mercury-3", {}, "mercury-3"),
+            ("generated", {}, "mercury-2"),
+            ("deterministic", {}, "deterministic_fallback"),
+            ("generated", {"generation": "gpt-6.1-terra"}, "gpt-6.1-terra"),
+        ):
+            with self.subTest(model=model, stored=stored):
+                row = (
+                    "combined:brakes", "Brake service", "Bleed brakes.", [], "source-v1",
+                    "ready", "revision-1", {"procedure": stored}, [], {}, "a" * 64, model,
+                )
+                result = _derived_rows_to_catalog([row], target)
+                self.assertEqual(result[0]["article"]["procedure"]["generation"], expected)
+
     def test_derived_catalog_read_preserves_review_warnings_and_exclusions(self):
         result = _derived_rows_to_catalog(
             [(

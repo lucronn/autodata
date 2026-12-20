@@ -34,6 +34,36 @@ class APIRuntimeContractTests(unittest.TestCase):
         self.assertIn('AUTODATA_ENV: "test"', ci)
         self.assertIn('AUTODATA_AUTH_MODE: "local"', ci)
 
+    def test_terra_is_only_available_to_local_ingestion_and_excluded_from_ci(self):
+        import json
+        import yaml
+
+        local = yaml.safe_load(self.read("infra/compose/compose.yaml"))["services"]
+        consumers = {"ingestion-worker", "ingestion-http"}
+        self.assertEqual({name for name, service in local.items()
+                          if "OPENAI_API_KEY" in service.get("environment", {})}, consumers)
+        for name in consumers:
+            self.assertEqual(local[name]["environment"]["OPENAI_API_KEY"], "${OPENAI_API_KEY-}")
+
+        managed = yaml.safe_load(self.read("docker-compose.base44.yml"))["services"]
+        secrets = json.loads(self.read(".base44/environment.json"))["secrets"]
+        self.assertIn("OPENAI_API_KEY", {secret["name"] for secret in secrets})
+        self.assertEqual({name for name, service in managed.items()
+                          if "/run/base44/app.env" in service.get("env_file", [])}, {"ingestion-http"})
+        # The managed key comes from the last env file. A blank environment
+        # override here would silently disable job plans in Base44.
+        self.assertNotIn("OPENAI_API_KEY", managed["ingestion-http"]["environment"])
+
+        class ComposeLoader(yaml.SafeLoader):
+            pass
+
+        ComposeLoader.add_constructor("!reset", lambda loader, node: loader.construct_sequence(node))
+        ci = yaml.load(self.read("infra/compose/compose.ci.yaml"), Loader=ComposeLoader)["services"]
+        for name in consumers:
+            self.assertEqual(ci[name]["environment"]["OPENAI_API_KEY"], "")
+            for feature in ("EXTRACTION", "JOB_PLANS", "PROCEDURE_COMPOSITION"):
+                self.assertEqual(ci[name]["environment"][f"AUTODATA_OPENAI_{feature}_ENABLED"], "0")
+
     def test_catalog_image_storage_key_is_internal_only(self):
         store = self.read("apps/api-go/catalog_store.go")
         self.assertRegex(store, r'(?m)^[ \t]*StorageKey[ \t]+string[ \t]+`json:"-"`[ \t]*$')

@@ -15,6 +15,8 @@ import re
 import uuid
 from typing import Any, Iterable, Mapping
 
+from .openai_terra import OPENAI_MODEL, OpenAITerraClient
+
 
 _ALIASES = {
     "alt": "alternator",
@@ -669,7 +671,8 @@ def build_quote_and_procedure(
     vehicle: Mapping[str, Any],
     articles: Iterable[Mapping[str, Any]],
     *,
-    mercury_client: Any | None = None,
+    model_client: OpenAITerraClient | None = None,
+    mercury_client: OpenAITerraClient | None = None,
     vectorizer: Any | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic quote and an evidence-linked procedure.
@@ -803,27 +806,21 @@ def build_quote_and_procedure(
         labor["operations"],
         title=_quote_title(requested_components, required_supporting, recommended_supporting),
     )
+    if model_client is None:
+        model_client = mercury_client
+    procedure_quote = {**quote, "procedure": deterministic_procedure}
+    selected_articles = [record["article"] for record in selected_records]
     composition_failed = False
-    if mercury_client is None:
+    try:
         procedure = compose_procedure_revision(
-            {**quote, "procedure": deterministic_procedure},
-            [record["article"] for record in selected_records],
+            procedure_quote, selected_articles, model_client=model_client
         )
-    else:
-        try:
-            procedure = compose_procedure_revision(
-                {**quote, "procedure": deterministic_procedure},
-                [record["article"] for record in selected_records],
-                mercury_client=mercury_client,
-            )
-        except Exception:
-            # A model/provider failure must not discard the deterministic quote
-            # and source-bound procedure already calculated by the application.
-            procedure = compose_procedure_revision(
-                {**quote, "procedure": deterministic_procedure},
-                [record["article"] for record in selected_records],
-            )
-            composition_failed = True
+    except Exception:
+        if model_client is None:
+            raise
+        # Keep the source-bound procedure and quote if model composition fails.
+        procedure = compose_procedure_revision(procedure_quote, selected_articles)
+        composition_failed = True
     review_reasons = sorted(set(selection_reasons + labor_reasons))
     review_reasons.extend(parts_review_reasons)
     review_reasons.extend(visual_review_reasons)
@@ -904,7 +901,8 @@ def compose_procedure_revision(
     quote: Mapping[str, Any],
     articles: Iterable[Mapping[str, Any]],
     *,
-    mercury_client: Any | None = None,
+    model_client: OpenAITerraClient | None = None,
+    mercury_client: OpenAITerraClient | None = None,
 ) -> dict[str, Any]:
     """Compose one immutable, reusable procedure revision from a quote."""
 
@@ -964,11 +962,11 @@ def compose_procedure_revision(
         [str(value) for value in quote.get("recommended_supporting_components", [])],
     )
     deterministic = _compose_composed_procedure(records, operations, title=title)
-    if mercury_client is not None:
-        # The legacy helper is kept as the compatibility entry point used by
-        # worker.py.  It now delegates to the same strict validator.
+    if model_client is None:
+        model_client = mercury_client
+    if model_client is not None:
         procedure = compose_procedure_with_llm(
-            mercury_client,
+            model_client,
             "",
             vehicle,
             selected_articles,
@@ -2102,13 +2100,13 @@ __all__ = [
 
 
 def translate_job_query_with_llm(
-    client: Any,
+    client: OpenAITerraClient,
     query: str,
     vehicle: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Translate natural language into safe component intents, not URLs.
 
-    Mercury-2 may identify source terminology, but the connector remains the
+    OpenAI Terra may identify source terminology, but the connector remains the
     only code that constructs AutoAPI paths. This keeps model output bounded
     to an allowlisted component vocabulary and search terms.
     """
@@ -2124,43 +2122,43 @@ def translate_job_query_with_llm(
     )
     response = client.complete_json(prompt)
     if not isinstance(response, Mapping):
-        raise ValueError("Mercury-2 query translation response must be an object")
+        raise ValueError("OpenAI Terra query translation response must be an object")
     raw_components = response.get("components")
     if isinstance(raw_components, str):
         raw_components = [raw_components]
     if not isinstance(raw_components, list):
-        raise ValueError("Mercury-2 query translation components must be an array")
+        raise ValueError("OpenAI Terra query translation components must be an array")
     components: list[str] = []
     for value in raw_components:
         component = str(value).strip()
         if component not in allowed_components:
-            raise ValueError(f"Mercury-2 returned unsupported component: {component}")
+            raise ValueError(f"OpenAI Terra returned unsupported component: {component}")
         if component not in components:
             components.append(component)
     raw_queries = response.get("source_queries", [])
     if not isinstance(raw_queries, list):
-        raise ValueError("Mercury-2 query translation source_queries must be an array")
+        raise ValueError("OpenAI Terra query translation source_queries must be an array")
     source_queries: list[dict[str, Any]] = []
     for index, raw in enumerate(raw_queries):
         if not isinstance(raw, Mapping):
-            raise ValueError(f"Mercury-2 source query {index} must be an object")
+            raise ValueError(f"OpenAI Terra source query {index} must be an object")
         component = str(raw.get("component", "")).strip()
         terms = raw.get("article_terms", [])
         if component not in components or not isinstance(terms, list):
-            raise ValueError(f"Mercury-2 source query {index} is invalid")
+            raise ValueError(f"OpenAI Terra source query {index} is invalid")
         clean_terms = [str(term).strip() for term in terms if str(term).strip()]
         if not clean_terms:
-            raise ValueError(f"Mercury-2 source query {index} requires article_terms")
+            raise ValueError(f"OpenAI Terra source query {index} requires article_terms")
         source_queries.append({"component": component, "article_terms": clean_terms[:8]})
     return {
         "components": components,
         "source_queries": source_queries,
-        "generation": "mercury-2",
+        "generation": OPENAI_MODEL,
     }
 
 
 def compose_procedure_with_llm(
-    client: Any,
+    client: OpenAITerraClient,
     query: str,
     vehicle: Mapping[str, Any],
     selected_articles: Iterable[Mapping[str, Any]],
@@ -2168,10 +2166,10 @@ def compose_procedure_with_llm(
     deterministic_procedure: Mapping[str, Any],
     quote_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Ask Mercury-2 to consolidate only the already validated source steps."""
+    """Ask OpenAI Terra to consolidate only the already validated source steps."""
 
     source_articles = [dict(article) for article in selected_articles]
-    from .mercury2 import compose_procedure_draft
+    from .model_tasks import compose_procedure_draft
 
     article_payload: list[dict[str, Any]] = []
     allowed_article_ids: set[str] = set()
@@ -2182,7 +2180,7 @@ def compose_procedure_with_llm(
     for article in source_articles:
         article_id = str(article.get("article_id", "")).strip()
         if not article_id:
-            raise ValueError("Mercury-2 procedure source article requires article_id")
+            raise ValueError("OpenAI Terra procedure source article requires article_id")
         allowed_article_ids.add(article_id)
         articles_by_id[article_id] = article
         article_components = _article_components(article)
@@ -2277,36 +2275,36 @@ def _validate_llm_procedure(
     deterministic_procedure: Mapping[str, Any],
 ) -> dict[str, Any]:
     if not isinstance(response, Mapping):
-        raise ValueError("Mercury-2 procedure response must be an object")
+        raise ValueError("OpenAI Terra procedure response must be an object")
     if (
         not str(response.get("title", "")).strip()
         or not isinstance(response.get("steps"), list)
         or not isinstance(response.get("warnings"), list)
     ):
-        raise ValueError("Mercury-2 procedure response requires title, steps, and warnings")
+        raise ValueError("OpenAI Terra procedure response requires title, steps, and warnings")
     top_level_allowed = {"title", "steps", "warnings", "requires_review", "excluded_operation_ids"}
     unexpected = set(response) - top_level_allowed
     if unexpected:
-        raise ValueError(f"Mercury-2 procedure response has unsupported fields: {sorted(unexpected)}")
+        raise ValueError(f"OpenAI Terra procedure response has unsupported fields: {sorted(unexpected)}")
 
     raw_excluded = response.get("excluded_operation_ids", [])
     if not isinstance(raw_excluded, list):
-        raise ValueError("Mercury-2 excluded_operation_ids must be an array")
+        raise ValueError("OpenAI Terra excluded_operation_ids must be an array")
     if any(not isinstance(value, str) or not value.strip() for value in raw_excluded):
-        raise ValueError("Mercury-2 excluded_operation_ids must contain non-empty strings")
+        raise ValueError("OpenAI Terra excluded_operation_ids must contain non-empty strings")
     excluded_operation_ids = {value.strip() for value in raw_excluded}
     if "requires_review" in response and not isinstance(response["requires_review"], bool):
-        raise ValueError("Mercury-2 procedure requires_review must be a boolean")
+        raise ValueError("OpenAI Terra procedure requires_review must be a boolean")
     operation_provenance = _operation_provenance(labor, articles_by_id)
     known_operation_ids = set(operation_provenance)
     if not excluded_operation_ids.issubset(known_operation_ids):
-        raise ValueError("Mercury-2 procedure excludes an unsupported labor operation")
+        raise ValueError("OpenAI Terra procedure excludes an unsupported labor operation")
 
     validated_steps: list[dict[str, Any]] = []
     represented_operation_ids: set[str] = set()
     for index, raw_step in enumerate(response["steps"], 1):
         if not isinstance(raw_step, Mapping):
-            raise ValueError(f"Mercury-2 procedure step {index} must be an object")
+            raise ValueError(f"OpenAI Terra procedure step {index} must be an object")
         step_allowed = {
             "operation_id",
             "action",
@@ -2320,41 +2318,41 @@ def _validate_llm_procedure(
         unexpected_step = set(raw_step) - step_allowed
         if unexpected_step:
             raise ValueError(
-                f"Mercury-2 procedure step {index} has unsupported fields: {sorted(unexpected_step)}"
+                f"OpenAI Terra procedure step {index} has unsupported fields: {sorted(unexpected_step)}"
             )
         if not isinstance(raw_step.get("operation_id"), str):
-            raise ValueError(f"Mercury-2 procedure step {index} requires operation provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} requires operation provenance")
         operation_id = raw_step["operation_id"].strip()
         if not operation_id:
-            raise ValueError(f"Mercury-2 procedure step {index} requires operation provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} requires operation provenance")
         if operation_id not in operation_provenance:
-            raise ValueError(f"Mercury-2 procedure step {index} references an unsupported operation")
+            raise ValueError(f"OpenAI Terra procedure step {index} references an unsupported operation")
         if operation_id in represented_operation_ids:
-            raise ValueError(f"Mercury-2 procedure step {index} repeats an operation")
+            raise ValueError(f"OpenAI Terra procedure step {index} repeats an operation")
         expected = operation_provenance[operation_id]
         if not expected.get("source_bound", False):
-            raise ValueError(f"Mercury-2 procedure step {index} is not source-bound")
+            raise ValueError(f"OpenAI Terra procedure step {index} is not source-bound")
         article_ids = _string_list(raw_step.get("source_article_ids"), "source article references", index)
         evidence_ids = _string_list(raw_step.get("evidence_ids"), "evidence references", index)
         if not article_ids:
-            raise ValueError(f"Mercury-2 procedure step {index} has no article provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} has no article provenance")
         if not evidence_ids:
-            raise ValueError(f"Mercury-2 procedure step {index} has no evidence provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} has no evidence provenance")
         if set(article_ids) != set(expected["source_article_ids"]):
-            raise ValueError(f"Mercury-2 procedure step {index} has invalid article provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} has invalid article provenance")
         if not set(article_ids).issubset(allowed_article_ids):
-            raise ValueError(f"Mercury-2 procedure step {index} has invalid article references")
+            raise ValueError(f"OpenAI Terra procedure step {index} has invalid article references")
         if set(evidence_ids) != set(expected["evidence_ids"]):
-            raise ValueError(f"Mercury-2 procedure step {index} has invalid evidence provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} has invalid evidence provenance")
         if not set(evidence_ids).issubset(allowed_evidence_ids):
-            raise ValueError(f"Mercury-2 procedure step {index} has invalid evidence references")
+            raise ValueError(f"OpenAI Terra procedure step {index} has invalid evidence references")
         if any(
             not (evidence_article_ids.get(evidence_id, set()) & set(article_ids))
             for evidence_id in evidence_ids
         ):
-            raise ValueError(f"Mercury-2 procedure step {index} has evidence not bound to its source articles")
+            raise ValueError(f"OpenAI Terra procedure step {index} has evidence not bound to its source articles")
         if not isinstance(raw_step.get("action"), str):
-            raise ValueError(f"Mercury-2 procedure step {index} requires an action")
+            raise ValueError(f"OpenAI Terra procedure step {index} requires an action")
         action = raw_step["action"].strip()
         components = [
             value.strip() for value in raw_step.get("components", [])
@@ -2362,30 +2360,30 @@ def _validate_llm_procedure(
             isinstance(value, str) and value.strip() for value in raw_step.get("components", [])
         ) else []
         if not action or not components:
-            raise ValueError(f"Mercury-2 procedure step {index} is incomplete")
+            raise ValueError(f"OpenAI Terra procedure step {index} is incomplete")
         unsupported_components = set(components) - allowed_components
         if unsupported_components:
             raise ValueError(
-                f"Mercury-2 procedure step {index} has unsupported components: {sorted(unsupported_components)}"
+                f"OpenAI Terra procedure step {index} has unsupported components: {sorted(unsupported_components)}"
             )
         for article_id in article_ids:
             article_vehicle = articles_by_id[article_id].get("vehicle") or articles_by_id[article_id].get("vehicle_identity")
             if isinstance(article_vehicle, Mapping) and not _vehicle_scopes_match(vehicle, article_vehicle):
-                raise ValueError(f"Mercury-2 procedure step {index} has a vehicle scope mismatch")
+                raise ValueError(f"OpenAI Terra procedure step {index} has a vehicle scope mismatch")
         raw_category = raw_step.get("category")
         if not isinstance(raw_category, str):
-            raise ValueError(f"Mercury-2 procedure step {index} requires category provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} requires category provenance")
         category = raw_category.strip().casefold()
         if category not in {"required", "recommended"}:
-            raise ValueError(f"Mercury-2 procedure step {index} has an unsupported category")
+            raise ValueError(f"OpenAI Terra procedure step {index} has an unsupported category")
         if category != expected["category"]:
-            raise ValueError(f"Mercury-2 procedure step {index} has invalid category provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} has invalid category provenance")
         if _normalize_text(action) != _normalize_text(expected["action"]):
-            raise ValueError(f"Mercury-2 procedure step {index} has invalid action provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} has invalid action provenance")
         if set(components) != set(expected["components"]):
-            raise ValueError(f"Mercury-2 procedure step {index} has invalid component provenance")
+            raise ValueError(f"OpenAI Terra procedure step {index} has invalid component provenance")
         if "requires_review" in raw_step and not isinstance(raw_step["requires_review"], bool):
-            raise ValueError(f"Mercury-2 procedure step {index} requires a boolean review flag")
+            raise ValueError(f"OpenAI Terra procedure step {index} requires a boolean review flag")
         represented_operation_ids.add(operation_id)
         step = {
             "sequence": index,
@@ -2404,7 +2402,7 @@ def _validate_llm_procedure(
     missing_operation_ids = known_operation_ids - represented_operation_ids - excluded_operation_ids
     if missing_operation_ids:
         raise ValueError(
-            f"Mercury-2 procedure omits labor operations: {sorted(missing_operation_ids)}"
+            f"OpenAI Terra procedure omits labor operations: {sorted(missing_operation_ids)}"
         )
     expected_warnings = {
         str(warning.get("warning_id")): warning
@@ -2428,7 +2426,7 @@ def _validate_llm_procedure(
     )
     if content_warning is not None:
         # Missing source instructions are an application-owned integrity
-        # warning. Mercury-2 cannot dismiss or rewrite it, and it has no
+        # warning. OpenAI Terra cannot dismiss or rewrite it, and it has no
         # evidence IDs by design because the missing content is the problem.
         warnings.append(dict(content_warning))
     requires_review = bool(response.get("requires_review", False)) or bool(excluded_operation_ids) or any(
@@ -2442,16 +2440,16 @@ def _validate_llm_procedure(
         "requires_review": requires_review,
         "review_state": "UNREVIEWED",
         "review_label": "UNREVIEWED — human review pending",
-        "generation": "mercury-2",
+        "generation": OPENAI_MODEL,
         "excluded_operation_ids": sorted(excluded_operation_ids),
     }
 
 
 def _string_list(value: Any, label: str, index: int) -> list[str]:
     if not isinstance(value, list):
-        raise ValueError(f"Mercury-2 procedure step {index} requires {label} array")
+        raise ValueError(f"OpenAI Terra procedure step {index} requires {label} array")
     if any(not isinstance(item, str) or not item.strip() for item in value):
-        raise ValueError(f"Mercury-2 procedure step {index} requires non-empty string {label}")
+        raise ValueError(f"OpenAI Terra procedure step {index} requires non-empty string {label}")
     return [item.strip() for item in value]
 
 
@@ -2546,12 +2544,12 @@ def _validate_llm_warnings(
     evidence_article_ids: Mapping[str, set[str]],
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_warnings, list):
-        raise ValueError("Mercury-2 procedure warnings must be an array")
+        raise ValueError("OpenAI Terra procedure warnings must be an array")
     warnings: list[dict[str, Any]] = []
     represented_warning_ids: set[str] = set()
     for index, raw_warning in enumerate(raw_warnings, 1):
         if not isinstance(raw_warning, Mapping):
-            raise ValueError(f"Mercury-2 warning {index} must be a structured object")
+            raise ValueError(f"OpenAI Terra warning {index} must be a structured object")
         unexpected = set(raw_warning) - {
             "warning_id",
             "message",
@@ -2560,40 +2558,40 @@ def _validate_llm_warnings(
             "requires_review",
         }
         if unexpected:
-            raise ValueError(f"Mercury-2 warning {index} has unsupported fields: {sorted(unexpected)}")
+            raise ValueError(f"OpenAI Terra warning {index} has unsupported fields: {sorted(unexpected)}")
         warning_id = str(raw_warning.get("warning_id", "")).strip()
         expected = expected_warnings.get(warning_id)
         if expected is None:
-            raise ValueError(f"Mercury-2 warning {index} has unsupported provenance")
+            raise ValueError(f"OpenAI Terra warning {index} has unsupported provenance")
         if not isinstance(raw_warning.get("warning_id"), str) or not isinstance(raw_warning.get("message"), str):
-            raise ValueError(f"Mercury-2 warning {index} requires string identity and message")
+            raise ValueError(f"OpenAI Terra warning {index} requires string identity and message")
         message = raw_warning["message"].strip()
         article_ids = _string_list(raw_warning.get("source_article_ids"), "warning article references", index)
         evidence_ids = _string_list(raw_warning.get("evidence_ids"), "warning evidence references", index)
         if set(article_ids) != set(expected.get("source_article_ids", [])):
-            raise ValueError(f"Mercury-2 warning {index} has invalid article provenance")
+            raise ValueError(f"OpenAI Terra warning {index} has invalid article provenance")
         if set(evidence_ids) != set(expected.get("evidence_ids", [])):
-            raise ValueError(f"Mercury-2 warning {index} has invalid evidence provenance")
+            raise ValueError(f"OpenAI Terra warning {index} has invalid evidence provenance")
         if not set(article_ids).issubset(allowed_article_ids):
-            raise ValueError(f"Mercury-2 warning {index} has invalid article references")
+            raise ValueError(f"OpenAI Terra warning {index} has invalid article references")
         if not set(evidence_ids).issubset(allowed_evidence_ids):
-            raise ValueError(f"Mercury-2 warning {index} has invalid evidence references")
+            raise ValueError(f"OpenAI Terra warning {index} has invalid evidence references")
         if any(
             not (evidence_article_ids.get(evidence_id, set()) & set(article_ids))
             for evidence_id in evidence_ids
         ):
-            raise ValueError(f"Mercury-2 warning {index} has evidence not bound to its source articles")
+            raise ValueError(f"OpenAI Terra warning {index} has evidence not bound to its source articles")
         if _normalize_text(message) != _normalize_text(expected.get("message", "")):
-            raise ValueError(f"Mercury-2 warning {index} has invalid message provenance")
+            raise ValueError(f"OpenAI Terra warning {index} has invalid message provenance")
         if warning_id in represented_warning_ids:
-            raise ValueError(f"Mercury-2 warning {index} repeats a warning")
+            raise ValueError(f"OpenAI Terra warning {index} repeats a warning")
         if not isinstance(raw_warning.get("requires_review"), bool):
-            raise ValueError(f"Mercury-2 warning {index} requires a boolean review flag")
+            raise ValueError(f"OpenAI Terra warning {index} requires a boolean review flag")
         requires_review = raw_warning["requires_review"] or not bool(evidence_ids)
         if expected.get("requires_review") and not requires_review:
-            raise ValueError(f"Mercury-2 warning {index} cannot clear a source review requirement")
+            raise ValueError(f"OpenAI Terra warning {index} cannot clear a source review requirement")
         if not message:
-            raise ValueError(f"Mercury-2 warning {index} is incomplete")
+            raise ValueError(f"OpenAI Terra warning {index} is incomplete")
         represented_warning_ids.add(warning_id)
         warnings.append(
             {
@@ -2606,7 +2604,7 @@ def _validate_llm_warnings(
         )
     missing_warning_ids = set(expected_warnings) - represented_warning_ids
     if missing_warning_ids:
-        raise ValueError(f"Mercury-2 procedure omits safety warnings: {sorted(missing_warning_ids)}")
+        raise ValueError(f"OpenAI Terra procedure omits safety warnings: {sorted(missing_warning_ids)}")
     return warnings
 
 
