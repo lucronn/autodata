@@ -12,6 +12,7 @@ from .article_lifecycle_types import digest_json
 from .procedure_rewrite_correction import (
     CorrectionResult, _MARKER, _MAX_PROMPT_BYTES, _MAX_REPLY_BYTES, _apply_variants,
     _initial_draft, _mask_literals, _passage_errors, _replay_transcript, _validated_document, _variants,
+    rebuild_retained_correction,
 )
 from .procedure_rewrite_recovery import _PART, _REFERENCE, _equivalent_wording, _plain_label
 
@@ -357,12 +358,49 @@ def _combined_options(original, options):
     return [wording for wording in combined if _bound_wording(original, wording)]
 
 
+def _statement_groups(slots, failures):
+    return {index: _sentences(slots[index]["text"]) for index in failures}
+
+
+def _second_round(slots, failures):
+    groups = _statement_groups(slots, failures)
+    # Reserve complete passages for errors that prevent validation. Extra
+    # originality targets may use only the remaining space, in source order.
+    available = _MAX_STATEMENTS - sum(len(parts) for i, parts in groups.items() if failures[i] != quality.WORDING_LOW)
+    if available < 0:
+        raise ValueError("REWRITE_CORRECTION_INPUT_LIMIT")
+    selected = {}
+    for index, parts in groups.items():
+        if failures[index] == quality.WORDING_LOW:
+            if len(parts) > available:
+                continue
+            available -= len(parts)
+        selected[index] = parts
+    return selected
+
+
+def prior_statement_overflow(source, previous, *, attempts, preserve_notes):
+    """Replay a saved Terra passage round before the original all-or-nothing statement limit."""
+    if len(attempts) != 1:
+        return False
+    method = TERRA_SENTENCE_CORRECTION_METHOD
+    first = rebuild_retained_correction(
+        source, previous, attempts=attempts, preserve_notes=preserve_notes, model_call_budget=1, method=method,
+    )
+    _, slots, _ = _initial_draft(
+        source, previous, preserve_notes=preserve_notes, retain_standalone_notes=preserve_notes,
+        allow_blank_rewrites=True,
+    )
+    failures = _correction_targets(source, slots, first.response, method)
+    return sum(map(len, _statement_groups(slots, failures).values())) > _MAX_STATEMENTS
+
+
 def _correct_sentences(source, slots, draft, failures, complete_json, exchanges, *, recover, correction_method):
     groups, texts, literals, statements = [], [], [], []
-    for index in failures:
-        pieces = _sentences(slots[index]["text"])
-        if len(texts) + len(pieces) > _MAX_STATEMENTS:
-            raise ValueError("REWRITE_CORRECTION_INPUT_LIMIT")
+    selected = _second_round(slots, failures)
+    if not selected:
+        return {}
+    for index, pieces in selected.items():
         groups.append((index, len(pieces)))
         texts.extend(pieces)
         for text in pieces:
