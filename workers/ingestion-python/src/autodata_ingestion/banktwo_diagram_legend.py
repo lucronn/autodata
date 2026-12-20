@@ -1,4 +1,4 @@
-"""Recognize Banktwo circuit keys that contain technical labels only."""
+"""Recognize Banktwo circuit keys and numbered sheets without prose."""
 
 import json
 import re
@@ -55,3 +55,39 @@ def is_diagram_legend(resource, document, descriptor):
         return False
     return all(node.tag == "span" and markup.label(node) == block["text"]
                for node, block in zip(visible[1:], blocks[1:], strict=True))
+
+
+def is_numbered_diagram(resource, document, descriptor, manifest, authored_images):
+    """Require one placed, distinct SVG preview for every consecutive page."""
+    if (descriptor.get("category") != "Diagrams" or resource.media_type != "application/hal+json"
+            or resource.metadata.get("source_provider") != "banktwo" or resource.metadata.get("kind") != "article"):
+        return False
+    blocks = document["blocks"]
+    count = len(authored_images)
+    if (not count or len(blocks) != 1 + 2 * count or len(manifest) != len(blocks)
+            or blocks[0].get("type") != "heading" or not descriptor.get("title")
+            or blocks[0].get("text") != descriptor["title"]):
+        return False
+    if any(block.get("images") or block.get("article_links") or block.get("caption") for block in blocks):
+        return False
+
+    # Asset order can differ from placement order. Match by the captured PNG digest.
+    previews = set()
+    for original, preview in zip(manifest[1::2], manifest[2::2], strict=True):
+        if (original["role"] != "asset_original" or original["media_type"] != "image/svg+xml"
+                or preview["role"] != "asset" or preview["media_type"] != "image/png"
+                or preview["opaque_ref"] != original["opaque_ref"]
+                or preview.get("derived_from_sha256") != original["sha256"]):
+            return False
+        previews.add(preview["sha256"])
+    if previews != authored_images:
+        return False
+    for number, (label, image) in enumerate(zip(blocks[1::2], blocks[2::2], strict=True), 1):
+        if (label.get("type") != "paragraph" or label.get("text") != f"Page {number} of {count}"
+                or image.get("type") != "image" or image.get("status") != "available"
+                or image.get("media_type") != "image/png" or image.get("alt") != "Article illustration"
+                or not image.get("asset_id") or not image.get("storage_key")
+                or image.get("image_id") not in previews):
+            return False
+        previews.remove(image["image_id"])
+    return True

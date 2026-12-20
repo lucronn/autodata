@@ -605,6 +605,32 @@ function serviceScheduleBlocks(blocks) {
   return canOmitLegend && expanded ? resolved.filter(block => block !== legend) : resolved;
 }
 
+// Page markers identify sheets only in a complete sequence of marker/image
+// pairs. A page footer in a procedure cannot identify an illustration.
+function diagramSheets(blocks, title) {
+  const first = blocks[0];
+  const start = first?.type === 'heading' ? 1 : 0;
+  const total = (blocks.length - start) / 2;
+  if (!total || !Number.isInteger(total)) return blocks;
+  if (start && (normalizedArticleText(first.text).toLowerCase() !== normalizedArticleText(title).toLowerCase() ||
+      first.images?.length || first.asset_id || first.image_id || first.article_links?.length || first.target_article_id))
+    return blocks;
+  const sheets = blocks.slice(0, start);
+  for (let i = start; i < blocks.length; i += 2) {
+    const marker = blocks[i], image = blocks[i + 1];
+    const number = (i - start) / 2 + 1;
+    if (!plainParagraph(marker) || normalizedArticleText(marker.text).toLowerCase() !== 'page ' + number + ' of ' + total ||
+        image?.type !== 'image' || image.status !== 'available' || !(image.asset_id || image.image_id))
+      return blocks;
+    // The reader uses placement alt text as its caption only when neither the
+    // placement nor the media record supplies an authored caption.
+    const label = total === 1 ? normalizedArticleText(title) || 'Diagram' : 'Diagram sheet ' + number + ' of ' + total;
+    const alt = !image.alt || /^(?:(?:Article|Service) illustration|Image)$/i.test(image.alt) ? label : image.alt;
+    sheets.push({ ...image, alt, [workshopRole]: 'diagram' });
+  }
+  return sheets;
+}
+
 // A circuit sheet may repeat the same code at several points. Present each
 // distinct key once, retaining the authored order and any differing meanings.
 function diagramKey(blocks) {
@@ -626,7 +652,8 @@ function diagramKey(blocks) {
 export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
   const document = workshopBlocks(article.document);
-  const visible = readerBlocks(document, article.title);
+  const pages = article.service_schedule ? document : diagramSheets(document, article.title);
+  const visible = readerBlocks(pages, article.title);
   const procedure = !article.service_schedule && (article.content_origin === 'canonical' ||
     document[0]?.block_id?.startsWith('full-prose:introduction:'));
   const layout = article.service_schedule ? visible : procedureLayout(visible);

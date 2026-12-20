@@ -90,6 +90,91 @@ def test_banktwo_plain_html_uses_resolved_descriptor_context(capture_fixture):
     assert capture_fixture.calls("bankone") == []
 
 
+def _numbered_diagram(fixture, count, *, change=None, last_media="image/svg+xml"):
+    import json
+
+    from autodata_ingestion.source_article_capture import WORKSHOP_CAPTURE_OPTIONS, capture_source_article
+
+    context = fixture.context("banktwo")
+    refs = [f"sheet-{i}" for i in range(1, count + 1)]
+    bindings = [{"source_url": f"/svgs/{ref}", "resource_ref": ref} for ref in refs]
+    html = '<h2><a name="circuit"></a>Pump</h2>'
+    for number, ref in enumerate(refs, 1):
+        html += (
+            f'<p><b>Page {number} of {count}</b></p>'
+            f'<img src="/svgs/{ref}"><br><a class="image">Enlarge</a><br>'
+        )
+        media = last_media if number == count else "image/svg+xml"
+        if media is None:
+            continue
+        raw = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">'
+            f'<rect width="{number * 4}" height="20" fill="red"/></svg>'
+        ).encode()
+        if media == "image/png":
+            from io import BytesIO
+            from PIL import Image
+
+            png = BytesIO()
+            Image.new("RGB", (4, 4), "red").save(png, format="PNG")
+            raw = png.getvalue()
+        fixture.body("banktwo", raw, media, ref=ref, kind="asset")
+    if change:
+        before, after = change
+        assert before in html
+        html = html.replace(before, after)
+    body = {"title": "Pump", "_embedded": {"data": {"article": {"content": html}}}}
+    fixture.body("banktwo", json.dumps(body).encode(), "application/hal+json",
+                 assets=refs[::-1], asset_bindings=bindings)
+
+    def capture(category):
+        return capture_source_article(
+            replace(context, descriptor={**context.descriptor, "category": category}),
+            registry=fixture.registry, object_store=fixture.objects, **WORKSHOP_CAPTURE_OPTIONS,
+        )
+
+    return capture
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_numbered_diagrams_skip_only_the_rewrite(capture_fixture, count):
+    capture = _numbered_diagram(capture_fixture, count)
+    sheets = capture("Diagrams")
+    assert sheets.reference_only and not sheets.image_only and not sheets.diagram_index_paths
+    assert sheets.projection_status == "readable"
+    assert sheets.projection_version == "source-projection-v5"
+    assert len(capture_fixture.calls("banktwo")) == count + 1
+    assert not capture_fixture.calls("bankone")
+
+    control = capture("Removal")
+    assert not control.reference_only
+    assert sheets.source_document == control.source_document
+    assert sheets.source_fingerprint == control.source_fingerprint
+    assert sheets.resource_manifest == control.resource_manifest
+
+
+@pytest.mark.parametrize("change", [
+    ("Pump", "Other circuit"),
+    ("Page 2 of 2", "Page 1 of 2"),
+    ("Page 1 of 2", "Page 1 of 3"),
+    ("Page 1 of 2", "Page 1 of 2. Check the fuse."),
+    ("</h2>", "</h2><p>Inspect the connector.</p>"),
+    ("</h2>", "</h2><p>CAUTION: Switch off power.</p>"),
+    ('<img src="/svgs/sheet-2">', ""),  # Unplaced assets are appended at capture time.
+    ('<img src="/svgs/sheet-2">', '<img src="/svgs/sheet-1">'),
+    ("<img ", '<img alt="Check the fuse." '),
+])
+def test_mixed_or_incomplete_diagrams_stay_in_rewrite(capture_fixture, change):
+    capture = _numbered_diagram(capture_fixture, 2, change=change)
+    assert not capture("Diagrams").reference_only
+
+
+@pytest.mark.parametrize("last_media", ["image/png", None])
+def test_numbered_diagrams_require_all_svg_previews(capture_fixture, last_media):
+    capture = _numbered_diagram(capture_fixture, 2, last_media=last_media)
+    assert not capture("Diagrams").reference_only
+
+
 def test_bankone_capture_preserves_only_connector_bound_authored_link_identity(capture_fixture):
     from autodata_ingestion.article_document import build_ordered_document, validate_ordered_document
     from autodata_ingestion.source_article_capture import capture_source_article

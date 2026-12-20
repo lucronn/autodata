@@ -2356,7 +2356,14 @@ function bindReaderLink(link, navigate, showPreview = null) {
       if (event.pointerType === "mouse") preview();
     });
     link.addEventListener("focus", () => {
-      if (link.matches(":focus-visible")) preview();
+      // A dialog restores focus as it closes. Leave the preview dismissed.
+      const previous = activeFigurePreview;
+      if (!link.matches(":focus-visible") || (previous && (!previous.link || previous.link === link))) return;
+      // Tabbing to an offscreen reference scrolls it into view first.
+      requestAnimationFrame(() => {
+        if (document.activeElement !== link || !link.isConnected) return;
+        if (!activeFigurePreview || activeFigurePreview === previous) preview();
+      });
     });
   }
   link.addEventListener("click", event => {
@@ -2610,7 +2617,7 @@ function articleLinkText(value, tag, g) {
     if (typeof label !== "string" || !label) return [];
     const start = text.indexOf(label);
     if (start < 0 || text.lastIndexOf(label) !== start) return [];
-    const link = articleReferenceLink(label, reference.target_article_id, g);
+    const link = articleReferenceLink(label, reference.target_article_id, g, figureLabel(label, true));
     return link ? [{ start, end: start + label.length, link }] : [];
   }).sort((a, b) => a.start - b.start);
   if (!matches.length || matches.some((match, i) => i && match.start < matches[i - 1].end))

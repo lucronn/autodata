@@ -434,7 +434,8 @@ function rewriteAlert(data) {
   return el("aside", "rewrite-alert",
     el("div", "", strong("Mercury rewrite requests failed"),
       el("p", "", number(data.payment_required) + " of " + number(data.model_failures) +
-        " unresolved model requests returned HTTP 402. Check the account’s billing status and remaining quota.")),
+        " unresolved model requests returned HTTP 402. Check the account’s billing status and remaining quota. " +
+        "After a refusal, automatic rewrites wait up to an hour. Workshop continues to save new articles.")),
     el("div", "stack",
       link("View billing failures", "jobs", { status: "attention", q: "HTTP 402" }), billing),
   );

@@ -134,6 +134,49 @@ def test_actual_dispatch_fence_counts_rebound_jobs_and_ignores_expired_or_prepar
     assert 0 < wait <= 600
 
 
+@pytest.mark.parametrize("resume", ["cooldown", "new_reply"])
+def test_payment_refusal_parks_both_suppliers_until_billing_recovers(fresh_database, monkeypatch, resume):
+    from urllib.error import HTTPError
+    from autodata_ingestion.mercury2 import Mercury2Client
+
+    def payment_required(request, timeout):
+        raise HTTPError(request.full_url, 402, "Payment required", {}, None)
+
+    repo = fresh_database()
+    snapshot = rollout()
+    refused, _ = parked_job(repo, snapshot, source_body=LIFT_GATE_SOURCE)
+    lease = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    assert lease.job_id == refused
+    client = Mercury2Client(api_key="fixture", base_url="http://fixture", transport=payment_required)
+    run_article_job(repo, lease, registry={}, object_store=None, model_client=client)
+
+    # Reservations, release pins and suppliers can change during an outage.
+    snapshot = rollout()
+    waiting, _ = parked_job(repo, snapshot, provider="banktwo")
+    waits = []
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4(), on_budget_wait=waits.append) is None
+    wait, = waits
+    assert 0 < wait <= 3600
+    with repo.connect() as conn:
+        job = conn.execute("""SELECT status,lease_token,checkpoint FROM source_fetch_jobs
+            WHERE source_fetch_job_id=%s""", (waiting,)).fetchone()
+        assert job["status"] == "failed" and job["lease_token"] == 1
+        assert job["checkpoint"]["awaiting_model_configuration"]
+        assert not conn.execute("""SELECT 1 FROM canonical_article_rewrite_attempts
+            WHERE source_fetch_job_id=%s""", (waiting,)).fetchone()
+    if resume == "cooldown":
+        monkeypatch.setattr(rollout_model_lane, "PAYMENT_REFUSAL_COOLDOWN", timedelta(0))
+    else:
+        recovered, _ = parked_job(repo, snapshot)
+        add_attempt(repo, recovered, lease_token=1, dispatched_at=datetime.now(timezone.utc))
+        with repo.connect() as conn:
+            conn.execute("""UPDATE canonical_article_rewrite_attempts SET status='succeeded',
+                response='{}',response_hash=%s,completed_at=clock_timestamp()
+                WHERE source_fetch_job_id=%s""", (digest_json({}), recovered))
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()).job_id == waiting
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+
+
 def test_rollout_model_lane_rechecks_source_permission_at_dispatch(fresh_database):
     repo = fresh_database()
     snapshot = rollout()
