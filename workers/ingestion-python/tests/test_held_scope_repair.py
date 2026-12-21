@@ -1,5 +1,6 @@
 """Recover a legacy held patch using only its proven, scope-preserving alternatives."""
 
+from hashlib import sha256
 import json
 from uuid import uuid4
 
@@ -9,14 +10,17 @@ from autodata_ingestion import procedure_rewrite_auto as auto
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
 )
+from autodata_ingestion.authored_procedure_scope import require_authored_procedure_scope
 from autodata_ingestion.held_rewrite import schedule_held_rewrite
 from autodata_ingestion.openai_terra import OPENAI_MODEL
-from autodata_ingestion.retained_held_patch import CHECKPOINT, _numbered_step, recover_held_patch
+from autodata_ingestion.procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
+from autodata_ingestion.retained_held_patch import CHECKPOINT, _numbered_step, _recast_held_steps, recover_held_patch
 from autodata_ingestion.source_job_persistence import ensure_article_job
 from autodata_ingestion.workshop_quality import WORDING_LOW
 from lifecycle_support import fresh_database, runtime
 from test_first_draft_recovery_worker import scope_fixture_article
 from test_held_rewrite import Draft, _first_draft
+from test_procedure_rewrite_full import document, response
 from test_published_rewrite import (
     _PUBLISHED, _REPLACEMENT, _SOURCE, _TORQUE, _reply, _saved_publication, _set_queued_format,
 )
@@ -323,3 +327,91 @@ def test_held_numbered_steps_replay_only_the_identified_parts(runtime):
     assert [row["text"] for row in reply["replacements"]] == [b["text"] for b in current["document"]["blocks"][1:]]
     assert saved == attempt_rows(runtime, job.job_id)[0]
     assert all_rows(runtime.repo)["canonical_article_rewrite_attempts"] == before["canonical_article_rewrite_attempts"]
+
+
+_SECTION = "82 - Brakes, ABS/Hydraulic/Mechanical"
+_UNIT = "Integrated Control Unit (ICU)"
+_PROCEDURE = f"{_SECTION}/{_UNIT}/Removal and Installation"
+_REPLACE = f"Replace the ABS control unit. (Refer to {_PROCEDURE})."
+_RECAST = (
+    "Replace the control unit for the ABS. For removal and installation, see "
+    "the ICU (integrated control unit) procedure under Hydraulic/Mechanical in section 82 (Brakes, ABS)."
+)
+
+
+def _diagnostic_question():
+    source = document("Is the signal active?", "Yes", _REPLACE, "No", "End the test.")
+    for index in (2, 4):
+        block = source["blocks"][index]
+        block.update(type="unordered_list", items=[block.pop("text")])
+    return source
+
+
+@pytest.mark.parametrize("profile", (auto.PROFILE, auto.SOURCE_BOUND_REWRITE_PROFILE))
+def test_fresh_diagnostic_prompt_binds_the_action_and_answers_but_replays_older_prompts(profile):
+    source = _diagnostic_question()
+    options = {"context": {}, "profile_version": profile}
+    base = auto._base_auto_prompt(source, include_unique_tokens=True, **options)
+    prior = auto._workshop_prompt(base, component_actions=True, phrase_guidance=True)
+    prompt = auto.build_auto_prompt(source, include_unique_tokens=True, **options)
+    assert prompt != prior
+    assert [s.get("required_text") for s in json.loads(prompt)["slots"]] == [
+        None, "If so", _RECAST, "Otherwise", None,
+    ]
+    for saved in (prior, prompt):
+        assert auto._auto_prompt_version(
+            source, prompt_hash=sha256(saved.encode()).hexdigest(), **options,
+        ) == json.loads(saved)["prompt_version"]
+
+
+@pytest.mark.parametrize("original", [
+    _REPLACE.replace("Replace", "Inspect"), _REPLACE.replace("Replace", "Do not replace"),
+    _REPLACE.replace("ABS", "HVAC", 1), _REPLACE.replace("ABS/", "ESC/"),
+    _REPLACE.replace("ICU", "ECU"), _REPLACE.replace("82", ""),
+    _REPLACE.replace("Mechanical", "Electrical"), _REPLACE.replace(" and Installation", ""),
+    "If needed, " + _REPLACE, _REPLACE + " Then test the unit.",
+])
+def test_recast_requires_the_complete_unconditional_replacement_and_its_own_referral(original):
+    assert recast_unit_referral(original) is None
+
+
+def test_answer_labels_need_both_choices_and_their_own_lists():
+    for index, change in [
+        (0, {"text": "Signal test"}), (1, {"text": "No"}), (2, {"items": []}),
+        (3, {"protected_text": True}), (4, {"type": "ordered_list"}),
+    ]:
+        source = _diagnostic_question()
+        source["blocks"][index].update(change)
+        assert diagnostic_answer_labels(source) == {}
+
+
+def test_saved_diagnostic_repair_preserves_branches_and_the_operation_beyond_the_referral():
+    source = _diagnostic_question()
+    partial = f"For ABS control unit removal and installation, see {_SECTION}/{_UNIT}."
+    draft = response("Is this signal active?", "Correct", partial, "Incorrect", "Testing is finished.",
+                     introduction="This procedure covers a signal test.")
+    rows = draft["replacements"]
+    for index in (2, 4):
+        rows[index]["path"] = f"/blocks/{index}/items/0"
+    path = rows[2]["path"]
+    context = {"publication_scope": True, "pooled": True, "patch": {"draft": draft, "targets": [path]}}
+    saved = {"rewrites": [{"slot": 1, "candidates": [partial] * 3}]}
+    reply, changes = _recast_held_steps(source, saved, context)
+    assert changes == ["/blocks/1/text", path, "/blocks/3/text"]
+    assert [r["text"] for r in reply["replacements"]] == [
+        rows[0]["text"], "If so", _RECAST, "Otherwise", rows[4]["text"],
+    ]
+    assert rows[2]["text"] == saved["rewrites"][0]["candidates"][0] == partial
+    version = json.loads(auto.build_auto_prompt(source, context={}))["prompt_version"]
+    candidate = auto.render_auto(source, reply, prompt_version=version)
+    require_authored_procedure_scope(source, candidate, rewritten_paths=changes)
+    body = {"blocks": candidate["blocks"][1:]}
+    for target, wording in [
+        (changes[0], "Otherwise"), (changes[2], "If so"), (path, partial),
+        (path, _RECAST.replace("82", "83")), (path, _RECAST.replace("Replace", "Check")),
+    ]:
+        previous = auto.full._get(body, target)
+        auto.full._set(body, target, wording)
+        with pytest.raises(ValueError, match="^REWRITE_CLAUSE_MUTATION$"):
+            require_authored_procedure_scope(source, candidate, rewritten_paths=changes)
+        auto.full._set(body, target, previous)
