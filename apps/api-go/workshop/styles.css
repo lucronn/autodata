@@ -1640,6 +1640,13 @@ dialog.figure-preview .figure-preview-header {
   }
 }
 
+/* Keep a side preview clear of the links above and below a diagram. */
+@media screen and (any-hover: hover) and (min-width: 640px) {
+  .article-content > [data-layout=reference]:has(> a[href*="#workshop-reference-"], > a.figure-reference) {
+    max-width: 50vw;
+  }
+}
+
 footer {
   border-top: 1px solid var(--rule);
   display: flex;

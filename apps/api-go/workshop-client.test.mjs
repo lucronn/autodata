@@ -8525,6 +8525,45 @@ function figureGestureHarness() {
   return { context, stage, sheet, point, print, reflow };
 }
 
+test('leaving a zoomed drawing keeps arrow navigation available while the next drawing loads or fails', () => {
+  for (const failed of [false, true]) {
+    const { context, stage } = figureGestureHarness();
+    const figures = [true, false].map(loaded => {
+      const viewport = new ArticleMediaNode('div');
+      viewport.getBoundingClientRect = () => ({ height: 400 });
+      viewport.style.removeProperty = name => { delete viewport.style[name]; };
+      const img = new ArticleMediaNode('img');
+      Object.assign(img, { complete: loaded, naturalWidth: 400, naturalHeight: 400, closest: () => null });
+      viewport.append(img);
+      return { querySelector: selector => selector === '.figure-viewport' ? viewport : null };
+    });
+    const sheet = new ArticleMediaNode('div');
+    Object.assign(sheet, { offsetLeft: 0, offsetTop: 0, offsetWidth: 400, offsetHeight: 400 });
+    Object.assign(context, {
+      figures, sheet, AbortController, watchImage: () => () => {}, index: 0, restore: null,
+      title: {}, article: 'Test procedure', printArticle: {}, print: {}, counter: {}, message: {},
+    });
+    context.previous.click = () => context.select(context.index - 1);
+    stage.classList.toggle = (name, enabled) => { stage[name] = enabled; };
+    runInNewContext(appSection('function select(position)', 'function close()', 'figure-viewer.mjs'), context);
+
+    context.select(0);
+    const original = sheet.querySelector('img');
+    context.resize(1.5);
+    assert.equal(context.fit.textContent, '150%');
+    context.select(1);
+    if (failed) figures[1].querySelector('.figure-viewport').querySelector('img').dispatch('figureunavailable');
+    assert.equal(context.message.textContent, failed ? 'Illustration unavailable.' : 'Loading illustration…');
+    assert.equal(context.fit.disabled, true);
+    assert.equal(context.fit.textContent, 'Fit');
+    assert.equal(stage.magnified, false);
+    context.dialog.dispatch('keydown', { key: 'ArrowLeft', preventDefault() {} });
+    assert.equal(context.counter.textContent, '1 / 2');
+    assert.equal(sheet.querySelector('img'), original);
+    assert.equal(context.fit.disabled, false);
+  }
+});
+
 test('a zoomed diagram keeps its focal point across rotation, print and hidden layout', () => {
   const { context, stage, sheet, point, print, reflow } = figureGestureHarness();
   context.resize(3);

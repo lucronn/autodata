@@ -123,6 +123,10 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     setDisabled(previous, index === 0);
     setDisabled(next, index === figures.length - 1);
     ready = false;
+    // Arrow keys should switch drawings even if the new image never loads.
+    scale = 1;
+    stage.classList.toggle("magnified", false);
+    fit.textContent = "Fit";
     for (const control of [print, plus, out, fit]) setDisabled(control, true);
     sheet.hidden = true;
     message.hidden = false;
