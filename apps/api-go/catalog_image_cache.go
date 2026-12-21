@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	tracegzip "github.com/klauspost/compress/gzip"
 )
 
 const (
@@ -285,13 +287,11 @@ func (c *catalogImageCache) fetch(ctx context.Context, reader catalogImageObject
 			return cachedCatalogImage{}, ErrCatalogNotFound
 		}
 		// Encode once per validated diagram, outside the cache lock.
-		level := gzip.DefaultCompression
-		// Large traces frequently arrive together when printing a wiring article.
-		// Limit the deflate search so cold fills finish inside the diagram deadline.
 		if diagram.Kind == "trace" && len(body) >= catalogLargeTraceBytes {
-			level = 5
+			entry.gzip = encodeLargeCatalogTrace(body)
+		} else {
+			entry.gzip, _ = encodeWorkshopGzip(body)
 		}
-		entry.gzip, _ = encodeWorkshopGzipLevel(body, level)
 	}
 	if err := ctx.Err(); err != nil {
 		return cachedCatalogImage{}, err
@@ -303,4 +303,21 @@ func (c *catalogImageCache) fetch(ctx context.Context, reader catalogImageObject
 		return c.put(entry), nil
 	}
 	return entry, nil
+}
+
+// Wiring sheets arrive together on a cold print. Level 7 keeps their transfer
+// size close to the standard encoder while leaving time for the storage read.
+func encodeLargeCatalogTrace(body []byte) []byte {
+	var encoded bytes.Buffer
+	// Dense traces typically compress to about one fifth of the original.
+	encoded.Grow(len(body) / 4)
+	writer, err := tracegzip.NewWriterLevel(&encoded, 7)
+	if err != nil {
+		return nil
+	}
+	_, err = writer.Write(body)
+	if closeErr := writer.Close(); err != nil || closeErr != nil || encoded.Len() >= len(body) {
+		return nil
+	}
+	return encoded.Bytes()
 }
