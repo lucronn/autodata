@@ -374,7 +374,7 @@ def build_patch_prompt(
 
 
 def _select_patch(source, response, patch, *, published_labels, publication_scope, localize, pooled=False,
-                  failures_by_path=None):
+                  failures_by_path=None, brake_level_hash=None):
     plan = _patch_plan(source, published_labels, patch)
     previous = _patch_rows(plan, patch)
     variants = _variants(response, [None] * len(patch["targets"]), 3)
@@ -382,16 +382,26 @@ def _select_patch(source, response, patch, *, published_labels, publication_scop
     options = {
         path: [text, *changes.get(path, [text] * 3)] for path, text in previous.items()
     }
+    if brake_level_hash is not None:
+        from .bankone_brake_recovery import brake_level_alternatives
+
+        choices = brake_level_alternatives(source, patch["targets"])
+        if not choices or digest_json(choices) != brake_level_hash:
+            raise ValueError("PUBLISHED_REWRITE_STALE")
+        # A separate column goes through the same checks as each model alternative.
+        for path, texts in options.items():
+            texts.append(choices.get(path, previous[path]))
     return _select(
         source, plan, patch["draft"]["introduction"], options,
         localize=localize, publication_scope=publication_scope, pooled=pooled, failures_by_path=failures_by_path,
     )
 
 
-def resolve_patch(source, response, patch, *, published_labels=None, publication_scope=False, pooled=False):
+def resolve_patch(source, response, patch, *, published_labels=None, publication_scope=False, pooled=False,
+                  brake_level_hash=None):
     """Keep proven rows and compare only requested alternatives with the previous wording."""
     draft, _ = _select_patch(
         source, response, patch, published_labels=published_labels, publication_scope=publication_scope,
-        localize=False, pooled=pooled,
+        localize=False, pooled=pooled, brake_level_hash=brake_level_hash,
     )
     return draft

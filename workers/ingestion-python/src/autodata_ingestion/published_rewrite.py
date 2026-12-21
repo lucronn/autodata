@@ -166,7 +166,8 @@ def _matches_replacement(article, row, job):
     )
 
 
-def _correction_binding(cur, article, row, generation, *, profile, draft_format=PUBLISHED_PASSAGE_FORMAT):
+def _correction_binding(cur, article, row, generation, *, profile, draft_format=PUBLISHED_PASSAGE_FORMAT,
+                        level_choices=True):
     """Verify the prior reservation against the still-served publication."""
     from .published_correction import correction_evidence
 
@@ -178,12 +179,19 @@ def _correction_binding(cur, article, row, generation, *, profile, draft_format=
             or not transform_owner_matches(owner, prior)
             or not _matches_binding(cur, owner, row, prior)):
         raise ValueError("PUBLISHED_REWRITE_STALE")
-    return {
+    marker = {
         **_binding(article, row, generation),
         "draft_format": draft_format,
         "correction_job_id": str(prior["source_fetch_job_id"]),
         **correction_evidence(cur, prior, row, pooled=draft_format == PUBLISHED_PASSAGE_FORMAT),
     }
+    if level_choices and profile == PUBLISHED_FEEDBACK_PROFILE and article["provider_slug"] == "bankone":
+        from .bankone_brake_recovery import brake_level_alternatives
+
+        choices = brake_level_alternatives(row["normalized_source_document"], marker["publication_patch"]["targets"])
+        if choices:
+            marker["brake_level_hash"] = digest_json(choices)
+    return marker
 
 
 def _matches_binding(cur, article, row, job):
@@ -195,6 +203,7 @@ def _matches_binding(cur, article, row, job):
             return False
         return marker == _correction_binding(
             cur, article, row, job["request_generation"] - 1, profile=profile, draft_format=marker["draft_format"],
+            level_choices="brake_level_hash" in marker,
         )
     return profile == PUBLISHED_REWRITE_PROFILE and _matches_replacement(article, row, job)
 

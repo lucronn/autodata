@@ -433,6 +433,10 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
     if not isinstance(marker, dict) or not isinstance(marker.get("link_labels"), dict):
         raise ValueError("PUBLISHED_REWRITE_LINK_INVALID")
     context = {"link_labels": marker["link_labels"]}
+    if "brake_level_hash" in marker:
+        if profile != PUBLISHED_FEEDBACK_PROFILE or not marker["brake_level_hash"]:
+            raise ValueError("PUBLISHED_REWRITE_STALE")
+        context["brake_level_hash"] = marker["brake_level_hash"]
     draft_format = marker.get("draft_format")
     scoped = draft_format in SCOPED_PUBLISHED_FORMATS
     if "draft_format" in marker and not scoped and draft_format != "published-passages-v1":
@@ -472,6 +476,7 @@ def resolve_rewrite_response(source, response, profile, context):
     if profile in PUBLISHED_REWRITE_PROFILES and "publication_patch" in context:
         return resolve_patch(
             source, response, context["publication_patch"], published_labels=context["link_labels"],
+            brake_level_hash=context.get("brake_level_hash"),
             publication_scope=context.get("publication_scope", False), pooled=context.get("pooled", False),
         )
     return response

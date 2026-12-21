@@ -72,6 +72,40 @@ _CLEAN_BEFORE_OPENING_WORDING = re.compile(
 )
 
 
+_LEVEL_WORDINGS = {
+    ("no_drain_required", "equal"): (
+        "When brake fluid is halfway between its minimum permitted level and its maximum-full mark, "
+        "there is no need to remove any before proceeding."
+    ),
+    ("drain_to_midpoint", "above"): (
+        "When brake fluid stands above the midpoint between its minimum permitted level and its maximum-full mark, "
+        "remove enough fluid to reach that midpoint before proceeding."
+    ),
+}
+
+
+def reviewed_level_facts(text):
+    """Recognize only the complete reviewed condition, action and timing together."""
+    for (action, relation), wording in _LEVEL_WORDINGS.items():
+        if text == wording.casefold():
+            return action, relation, "midpoint_between_limits", False, False, False, True
+    return None
+
+
+def brake_level_alternatives(source, targets):
+    """Bind feedback alternatives to exact source instructions, including both limits."""
+    from .procedure_rewrite_full import _get
+
+    alternatives = {}
+    for path in targets:
+        original = _get(source, path)
+        for syntax, facts in ((_MIDPOINT, ("no_drain_required", "equal")), (_ABOVE_MIDPOINT, ("drain_to_midpoint", "above"))):
+            match = syntax.fullmatch(original)
+            if match and match["fluid"] == "brake fluid" and match["high"] == "maximum-full point":
+                alternatives[path] = _LEVEL_WORDINGS[facts]
+    return alternatives
+
+
 def reservoir_preparation_facts(text):
     """Recognize complete instructions that bind servicing or cleaning order."""
     if text.startswith("When "):

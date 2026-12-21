@@ -362,6 +362,62 @@ def test_targeted_correction_carries_verified_passages_and_repairs_only_repeated
     ) is None
 
 
+def test_brake_level_feedback_binds_reviewed_choices_to_exact_qualified_targets():
+    from autodata_ingestion.article_lifecycle_types import digest_json
+    from autodata_ingestion.bankone_brake_recovery import brake_level_alternatives, recast_brake_passage
+    from autodata_ingestion.procedure_rewrite_fidelity import brake_fluid_level_facts
+
+    limits = "between the maximum-full point and the minimum allowable level"
+    originals = [
+        f"If the brake fluid level is midway {limits}, no brake fluid needs to be removed before proceeding.",
+        f"If the brake fluid level is higher than midway {limits}, remove brake fluid to the midway point before proceeding.",
+    ]
+    source = document(*originals, "Inspect the seal for damage.")
+    old = [recast_brake_passage(text, "REWRITE_ACTION_MUTATION") for text in originals]
+    patch = held_draft.patch_plan(source, _reply(*([text] * 3 for text in old), ["Check for damage at the seal."] * 3))
+    targets = patch["targets"]
+    assert targets == ["/blocks/0/text", "/blocks/1/text"]
+    reply = {"rewrites": _reply(*([text] * 3 for text in old))["rewrites"]}
+    prior = phrase_edit.feedback_plan(source, patch["draft"], reply, {"publication_patch": patch}, labels={})
+    marker = {"publication_patch": prior, "link_labels": {}, "draft_format": PUBLISHED_PASSAGE_FORMAT}
+    profile = PUBLISHED_FEEDBACK_PROFILE
+    legacy = rewrite.rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)
+    original_prompt = rewrite.build_rewrite_prompt(source, context=legacy, profile_version=profile)
+    assert rewrite.resolve_rewrite_response(source, reply, profile, legacy) == patch["draft"]
+
+    choices = brake_level_alternatives(source, targets)
+    assert list(choices) == targets
+    assert brake_level_alternatives(source, targets[:1]) == {targets[0]: choices[targets[0]]}
+    marker["brake_level_hash"] = digest_json(choices)
+    context = rewrite.rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)
+    saved = deepcopy((marker, reply))
+    result = rewrite.rewrite_ordered_document(source, context=context, profile_version=profile, client=Draft(reply))
+    assert result.error_code is None and result.raw_response == reply
+    assert (marker, reply) == saved
+    assert result.prompt_hash != sha256(original_prompt.encode()).hexdigest()
+    assert auto._auto_prompt_version(source, context=legacy, profile_version=profile, prompt_hash=result.prompt_hash) is None
+    expanded = rewrite.resolve_rewrite_response(source, reply, profile, context)
+    replacements = expanded["replacements"]
+    assert [row["text"] for row in replacements[:2]] == list(choices.values())
+    assert replacements[-1] == patch["draft"]["replacements"][-1]
+    require_workshop_revision(source, result.document, uuid4())
+    for original, alternative in zip(originals, choices.values(), strict=True):
+        assert brake_fluid_level_facts(original) == brake_fluid_level_facts(alternative)
+        for wrong in (alternative.replace("before proceeding", "after proceeding"),
+                      alternative.replace("maximum-full", "maximum-fill"), alternative + " Drain the reservoir."):
+            assert brake_fluid_level_facts(wrong) is None
+    swapped = deepcopy(expanded)
+    swapped["replacements"][0]["text"] = choices[targets[1]]
+    assert auto.failed_rewrite_passages(source, swapped, prompt_version=json.loads(original_prompt)["prompt_version"])
+    with pytest.raises(ValueError, match="PUBLISHED_REWRITE_STALE"):
+        rewrite.resolve_rewrite_response(source, reply, profile, {**context, "brake_level_hash": "0" * 64})
+    with pytest.raises(ValueError):
+        rewrite.resolve_rewrite_response(source, {"rewrites": reply["rewrites"][:1]}, profile, context)
+    for invalid in (originals[0].replace("brake fluid", "clutch fluid"), originals[1] + " Check the cap.",
+                    originals[0].replace("maximum-full", "maximum-fill"), originals[1].replace("higher", "lower")):
+        assert not brake_level_alternatives(document(invalid), targets[:1])
+
+
 @pytest.mark.parametrize(("profile", "previous_hash"), [
     (PUBLISHED_FEEDBACK_PROFILE, "2076452204db6125e1d23b07b42c7a9c2edb0856981060bd44dedf80cb126180"),
     (HELD_FEEDBACK_PROFILE, "24c3594892e1dd29bcd41cc28626c6e5ec16418f4b2d26bb641a1ac19731b23f"),

@@ -2,6 +2,8 @@
 
 import re
 
+from .bankone_brake_recovery import reviewed_level_facts
+
 
 _WORD = r"[a-z]+(?:-[a-z]+)*"
 _PHRASE = rf"{_WORD}(?: {_WORD}){{0,11}}"
@@ -391,6 +393,8 @@ def brake_fluid_level_facts(text: str) -> tuple[str, str, str, bool, bool, bool,
     text = " ".join(text.casefold().split())
     if "brake fluid" not in text:
         return None
+    if reviewed := reviewed_level_facts(text):
+        return reviewed
     conditions = list(_BRAKE_LEVEL_CONDITION.finditer(text))
     actions = [action for action, syntax in _BRAKE_LEVEL_ACTIONS if syntax.search(text)]
     if len(conditions) != 1 or len(actions) != 1:
