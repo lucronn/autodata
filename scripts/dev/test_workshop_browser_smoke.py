@@ -1828,6 +1828,37 @@ class API21ObservationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'],'failed')
         self.assertEqual(result['observations']['primary_failure'],'assertion_failed')
 
+    async def test_cancelled_short_preview_requires_a_later_source_response(self):
+        name = smoke.API_CASES[2]
+        original = API21FakePage.emit
+        prefer = 'workshop-short-source-check, workshop-preview-source-check, workshop-short-publication-check'
+
+        def emit(page, url, data, request=None):
+            if page.context._api21.phase == 'source-page-http':
+                url += '?region=US'
+                probe = SimpleNamespace(method='GET', url=url, headers={'prefer': prefer}, failure='cancelled')
+                page.dispatch('request', probe)
+                page.dispatch('requestfailed', probe)
+            original(page, url, data, request)
+
+        for missing in (None, 'source-page-http'):
+            buffer = self.buffer()
+            browser = API21FakeBrowser(name, 'banktwo', missing=missing)
+            with (self.subTest(missing=missing), TemporaryDirectory() as temp,
+                    patch.dict(sys.modules, {'playwright.async_api': SimpleNamespace(expect=lambda value: value)}),
+                    patch.object(API21FakePage, 'emit', emit)):
+                result = await smoke.api_case(browser, 'https://127.0.0.1:32001', name, Path(temp), observations=buffer)
+                reads = [event['payload'] for event in buffer.events if event['phase'] == 'source-page-http']
+                if missing:
+                    self.assertEqual(reads, [])
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertEqual(buffer.primary, 'assertion_failed')
+                else:
+                    self.assertEqual(result['status'], 'passed')
+                    read, = reads
+                    self.assertEqual((read['attempt'], read['status']), (1, 200))
+                    self.assertEqual(read['response']['availability'], 'retained')
+
     async def test_source_observation_ignores_only_the_marked_exact_preparation_miss(self):
         article = f'https://local/v1/catalog/vehicles/{smoke.CONFIG}/articles/{smoke.ARTICLE}'
         prefer = 'workshop-short-source-check, workshop-early-source-check'
@@ -1836,6 +1867,7 @@ class API21ObservationsTests(unittest.IsolatedAsyncioTestCase):
         for name, marker, region, status, error_body in (
             ('optional', prefer, 'US', 503, error),
             ('ordinary', 'workshop-short-source-check', 'US', 503, error),
+            ('short preview', 'workshop-short-source-check, workshop-preview-source-check', 'US', 503, error),
             ('wrong region', prefer, 'CA', 503, error),
             ('wrong article', prefer, 'US', 503, {**error, 'details': {**details, 'article_id': smoke.ORDER}}),
             ('different error', prefer, 'US', 503, {**error, 'code': 'CATALOG_UNAVAILABLE'}),
@@ -1872,20 +1904,27 @@ class API21ObservationsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_source_observation_distinguishes_marked_cancellation_from_network_loss(self):
         url = f'https://local/v1/catalog/vehicles/{smoke.CONFIG}/articles/{smoke.ARTICLE}?region=US'
-        for reason, marked, is_optional in (
-            ('net::ERR_ABORTED', True, True),
-            ('NS_BINDING_ABORTED', True, True),
-            ('cancelled', True, True),
-            ('net::ERR_EMPTY_RESPONSE', True, False),
-            ('NS_ERROR_NET_RESET', True, False),
-            ('The network connection was lost.', True, False),
-            ('cancelled', False, False),
+        early = 'workshop-early-source-check'
+        preview = 'workshop-short-source-check, workshop-preview-source-check'
+        for reason, marker, is_optional in (
+            ('net::ERR_ABORTED', early, True),
+            ('NS_BINDING_ABORTED', early, True),
+            ('cancelled', early, True),
+            ('net::ERR_EMPTY_RESPONSE', early, False),
+            ('NS_ERROR_NET_RESET', early, False),
+            ('The network connection was lost.', early, False),
+            ('cancelled', '', False),
+            ('cancelled', 'workshop-short-source-check', False),
+            ('cancelled', 'workshop-preview-source-check', False),
+            ('cancelled', preview, True),
+            ('The network connection was lost.', preview, False),
+            (None, preview, False),
         ):
-            with self.subTest(reason=reason, marked=marked):
+            with self.subTest(reason=reason, marker=marker):
                 buffer = self.buffer()
                 buffer.phase = 'source-page-http'
                 buffer.scope = {'configuration': smoke.CONFIG, 'article': smoke.ARTICLE}
-                headers = {'prefer': 'workshop-early-source-check'} if marked else {}
+                headers = {'prefer': marker} if marker else {}
                 request = SimpleNamespace(method='GET', url=url, headers=headers, failure=reason)
                 buffer.page_request(request)
                 buffer.page_request_failed(request)
