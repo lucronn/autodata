@@ -18,7 +18,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_ROWWISE_CAPTION_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
-    PDF_PRINT_MARGIN_LAYOUT, PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
+    PDF_PAIRED_DASH_CAPTION_LAYOUT, PDF_PRINT_MARGIN_LAYOUT, PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
@@ -1026,7 +1026,7 @@ def test_side_by_side_and_reused_figures_follow_visual_order(capture_fixture):
     assert len([r for r in result.resource_manifest if r["role"] == "embedded_asset"]) == 2
 
 
-def _caption_pair(pdf, case="below"):
+def _caption_pair(pdf, case="below", *, labels=("Figure 4: First plug", "Fig. 5b: Second plug")):
     if case != "standalone":
         pdf.drawString(72, 720, "Compare the plugs.")
     if case == "reversed-prose":
@@ -1036,9 +1036,10 @@ def _caption_pair(pdf, case="below"):
     _picture(pdf, _image(8), x=72)
     baseline = 671 if case == "above" else 486
     if case != "missing":
-        right = "Fig. 4: Second plug" if case == "duplicate" else "Fig. 5b: Second plug"
-        pdf.drawCentredString(335 if case == "straddle" else 420, 445 if case == "far" else baseline, right)
-    pdf.drawCentredString(172, baseline, "Figure 4: First plug")
+        right = "Fig. 4: Second plug" if case == "duplicate" else labels[1]
+        x = {"straddle": 335, "off-center": 435}.get(case, 420)
+        pdf.drawCentredString(x, 445 if case == "far" else baseline, right)
+    pdf.drawCentredString(172, baseline, labels[0])
     if case == "extra":
         pdf.drawCentredString(172, 467, "Figure 6: Another plug")
     if case == "overlap":
@@ -1118,7 +1119,7 @@ def test_ambiguous_adjacent_captions_keep_the_original_projection(case):
     assert _read(data) == prior
 
 
-def _sparse_pair(pdf, case="both"):
+def _sparse_pair(pdf, case="both", *, labels=("Figure 4: First plug", "Figure 5: Second plug")):
     def diagram(color, size=(200, 150)):
         image = Image.new("RGB", size, "white")
         pen = ImageDraw.Draw(image)
@@ -1133,9 +1134,9 @@ def _sparse_pair(pdf, case="both"):
     _picture(pdf, diagram("red", (40, 40)) if case == "too-small" else diagram("red"), x=320)
     _picture(pdf, _image(8) if case == "mixed" else diagram("blue"), x=72)
     if case != "uncaptioned":
-        pdf.drawCentredString(420, 486, "Figure 5: Second plug")
+        pdf.drawCentredString(420, 486, labels[1])
     if case not in ("uncaptioned", "missing"):
-        pdf.drawCentredString(172, 486, "Figure 4: First plug")
+        pdf.drawCentredString(172, 486, labels[0])
     pdf.drawString(72, 425, "Inspect the pins.")
 
 
@@ -1177,6 +1178,92 @@ def test_incomplete_sparse_caption_pair_releases_neither_image(case):
     result = _read(_create_pdf(lambda pdf: _sparse_pair(pdf, case)))
     assert "pdf_caption_pairs" not in result
     assert all(block["kind"] == "text" for block in result["blocks"])
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_paired_dash_captions_keep_compact_and_full_size_pictures_in_order(capture_fixture, container):
+    from autodata_ingestion.diagram_render import render_diagram
+
+    sparse = ("Figure 4 – First plug", "Figure 5 - Second plug")
+    large = ("Fig. 6: Left socket", "Figure 7b — Right socket")
+
+    def draw(pdf):
+        _sparse_pair(pdf, labels=sparse)
+        pdf.showPage()
+        _caption_pair(pdf, "above", labels=large)
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    current = capture_source_article(context, **options)
+    parent, = [r for r in current.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_caption_pair_layout"] == PDF_PAIRED_DASH_CAPTION_LAYOUT
+    assert parent["pdf_compact_figure_layout"] == PDF_COMPACT_FIGURE_LAYOUT
+    assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
+    blocks = current.source_document["blocks"]
+    assert [b.get("text") or b["caption"] for b in blocks] == [
+        "Check both leads.", *sparse, "Inspect the pins.", "Compare the plugs.", *large, "Fit the replacement.",
+    ]
+    assert len(current.source_images) == 4
+    for index, block in enumerate((blocks[1], blocks[2], blocks[5], blocks[6])):
+        assert current.source_body.count(block["caption"]) == 1
+        raster, _ = capture_fixture.objects.data[block["storage_key"]]
+        with Image.open(BytesIO(raster)) as image:
+            if index < 2:
+                assert image.getpixel((100, 48)) == ((0, 0, 255) if index == 0 else (255, 0, 0))
+                assert render_diagram(raster).kind == "trace"
+            else:
+                assert image.convert("RGB").tobytes() == _image(index + 6).getRGBData()
+    normalized = normalize_procedure_article({
+        "title": "Plug inspection", "normalized_document": current.source_document,
+        "steps": current.source_steps, "body": current.source_body,
+    }, resource_manifest=current.resource_manifest)
+    assert normalized["normalized_document"] == current.source_document
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_previous_caption_layout_keeps_rowwise_pairs_without_recovering_dash_pairs(capture_fixture, container):
+    def draw(pdf):
+        _wrapped_captions(pdf, paint="reverse-tails")
+        pdf.showPage()
+        _sparse_pair(pdf, labels=("Fig. 4 — Socket", "Fig. 5: Connector"))
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_paired_dash_caption_roots=frozenset({digest}))
+    previous = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    assert len(previous.source_images) == 2 and len(current.source_images) == 4
+    assert previous.source_document["blocks"][:4] == current.source_document["blocks"][:4]
+    assert [b["text"] for b in previous.source_document["blocks"][-4:]] == [
+        "Check both leads.", "Fig. 5: Connector", "Fig. 4 — Socket", "Inspect the pins.",
+    ]
+    for capture, layout in [(previous, PDF_ROWWISE_CAPTION_LAYOUT), (current, PDF_PAIRED_DASH_CAPTION_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_caption_pair_layout"] == layout
+    assert capture_source_article(pinned, **options).source_fingerprint == previous.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("invalid", [
+    "Figure 4 – Repeated number", "Fig. 04: Same number", "Fig. 5 - 8", "Figure 5–8", "Figure 5 – 12 Nm",
+    "Fig. 5 - Remove the plug", "Figure 5 — Reinstall the plug", "Fig. 5: Danger: high voltage",
+    "Figure 5 – Plug. Check the pins", "Fig. 5 — Connector and Fig. 6", "Figure 5.2 – Socket",
+])
+def test_misleading_dash_pairs_never_release_compact_images(invalid):
+    data = _create_pdf(lambda pdf: _sparse_pair(pdf, labels=("Figure 4 – Socket", invalid)))
+    result = _read(data)
+    assert result == _read(data, keep_paired_dash_captions=False)
+    assert all(block["kind"] == "text" for block in result["blocks"])
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["off-center", "far", "straddle", "overlap", "missing", "extra", "reversed-prose"])
+def test_unproven_dash_ownership_preserves_existing_text_and_raster_positions(case):
+    data = _create_pdf(lambda pdf: _caption_pair(pdf, case, labels=("Figure 4 – Socket", "Fig. 5: Connector")))
+    assert _read(data) == _read(data, keep_paired_dash_captions=False)
 
 
 def _row_image(number):

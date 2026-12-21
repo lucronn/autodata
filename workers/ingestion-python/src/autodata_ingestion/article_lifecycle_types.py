@@ -95,6 +95,7 @@ PDF_DASH_CAPTION_LAYOUT = "pdf-caption-pair-v5"
 PDF_CAPTION_INSTRUCTION_LAYOUT = "pdf-caption-pair-v6"
 PDF_PAIRED_ACTION_LAYOUT = "pdf-caption-pair-v7"
 PDF_ROWWISE_CAPTION_LAYOUT = "pdf-caption-pair-v8"
+PDF_PAIRED_DASH_CAPTION_LAYOUT = "pdf-caption-pair-v9"
 PDF_NATIVE_DRAWING_LAYOUT = "pdf-native-drawing-v1"
 PDF_WIRING_DRAWING_LAYOUT = "pdf-native-drawing-v2"
 PDF_AXIS_WIRING_LAYOUT = "pdf-native-drawing-v3"
@@ -289,6 +290,7 @@ class SourceArticleContext:
     legacy_published_pdf_paired_action_roots: frozenset[str] = frozenset()
     legacy_published_pdf_rowwise_caption_roots: frozenset[str] = frozenset()
     legacy_published_pdf_print_margin_roots: frozenset[str] = frozenset()
+    legacy_published_pdf_paired_dash_caption_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
