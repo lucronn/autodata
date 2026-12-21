@@ -13,7 +13,9 @@ from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
     HELD_REWRITE_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, digest_json,
 )
-from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
+from .authored_procedure_scope import (
+    authored_replacement_title, require_authored_passage_scope, require_authored_procedure_scope,
+)
 from .held_draft import _select_patch, resolve_patch
 from .held_rewrite import (
     _binding, _key, _rejected_patch_binding, _verify_held_binding, _verify_rejected_candidate, _verify_wording_hold,
@@ -575,7 +577,6 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     validation = auto.validate_auto(source, document, response=reply, **options)
     if not validation.passed:
         raise ValueError(_INVALID)
-    _check_recovered_document(source, document, validation, version, candidate["canonical_article_revision_id"])
     evidence = {
         "prior_job_id": str(prior["source_fetch_job_id"]),
         "prior_revision_id": str(candidate["canonical_article_revision_id"]),
@@ -595,7 +596,21 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         evidence["wording_edits"] = wording_edits
     if version != saved_version:
         evidence["prior_guard_version"] = saved_version
+    _check_recovered_document(
+        source, document, validation, version, candidate["canonical_article_revision_id"],
+        retained_labels=reviewed_labels(source, evidence),
+    )
     return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), attempt, reply)
+
+
+def reviewed_labels(source, evidence):
+    """Count the editable instruction, preserving the original rollout and prompt scores."""
+    if "rollout" not in evidence:
+        return {}
+    return {
+        path: [title] for path in evidence["paths"]
+        if (title := authored_replacement_title(_get(source, path)))
+    }
 
 
 def _check_recovered_document(source, document, validation, version, revision_id, *, retained_labels=None):

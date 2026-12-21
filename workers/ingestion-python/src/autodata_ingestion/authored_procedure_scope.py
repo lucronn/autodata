@@ -78,6 +78,24 @@ def _component_action(original):
     return component, action, _LOCATED_PART.fullmatch(component) if action else None
 
 
+def authored_replacement_title(original):
+    """Recognize a service title only when the source names the same component."""
+    component, action, _ = _component_action(original)
+    if not action or action[1] not in ("Remove", "Install") or not action[2]:
+        return None
+    numbered = _NUMBERED_PART.fullmatch(component)
+    part = numbered[1].strip() if numbered else component
+    match = re.fullmatch(r"([A-Z][A-Za-z0-9-]*(?: [A-Z][A-Za-z0-9-]*)+)( - (?:Right|Left) Side)?", part)
+    if not match:
+        return None
+    name, side = match.groups()
+    title = name + " Replacement"
+    sides = (side,) if side else (" - Right Side", " - Left Side")
+    if action[2] == title or any(action[2] == title + suffix for suffix in sides):
+        return action[2]
+    return None
+
+
 _COOLANT = "Engine Coolant"
 _BLEED = f"{_COOLANT} Air Bleed"
 _PUMP = "Water Pump"

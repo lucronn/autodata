@@ -1975,7 +1975,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     )
     from .retained_procedure_repair import METHOD as RETAINED_PROCEDURE_REPAIR_METHOD, resolve_retained_procedure_repair
     from .retained_required_action_repair import METHOD as REQUIRED_ACTION_METHOD, resolve_retained_required_action_repair
-    from .retained_held_patch import METHOD as HELD_PATCH_RECOVERY, resolve_held_patch_recovery
+    from .retained_held_patch import METHOD as HELD_PATCH_RECOVERY, resolve_held_patch_recovery, reviewed_labels
     from .retained_component_recast import METHOD as COMPONENT_RECAST, resolve_component_recast
     from .retained_published_wording import (
         METHOD as PUBLISHED_WORDING, resolve_published_wording, verify_transferred_links,
@@ -2005,6 +2005,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
         SPACED_ROTATION_METHOD, PROCEDURE_CONDITION_METHOD, SHORT_ACTION_METHOD, DIAGNOSTIC_WORDING_METHOD,
         SERVICE_WORDING_METHOD, FILTER_PREPARATION_METHOD, TOOL_LABEL_METHOD,
     )
+    repair_labels = None
     if method == METHOD:
         validation = verify_staged_media_reply_recovery(cur, job, article, row)
     elif method == PUBLISHED_WORDING:
@@ -2014,7 +2015,9 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     elif method == COMPONENT_RECAST:
         validation = resolve_component_recast(cur, job, article, row, publishing=True).validation
     elif method == HELD_PATCH_RECOVERY:
-        validation = resolve_held_patch_recovery(cur, job, article, row, publishing=True).validation
+        repair = resolve_held_patch_recovery(cur, job, article, row, publishing=True)
+        validation = repair.validation
+        repair_labels = reviewed_labels(repair.source, repair.evidence)
     elif method == RETAINED_PROCEDURE_REPAIR_METHOD:
         validation = resolve_retained_procedure_repair(cur, job, article, row, publishing=True).validation
     elif method == NOTE_LABEL_REPAIR_METHOD:
@@ -2110,7 +2113,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     transfer_links = profile in PUBLISHED_REWRITE_PROFILES or method == PUBLISHED_WORDING
     quality = require_workshop_revision(
         row["normalized_source_document"], row["canonical_document"], revision_id,
-        retained_labels=prior_publication["link_labels"] if transfer_links else None,
+        retained_labels=prior_publication["link_labels"] if transfer_links else repair_labels,
     )
     cur.execute("UPDATE canonical_article_revisions SET status='published',published_at=clock_timestamp() WHERE canonical_article_revision_id=%s",(revision_id,))
     if transfer_links:
