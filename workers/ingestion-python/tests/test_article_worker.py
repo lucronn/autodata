@@ -200,6 +200,79 @@ class FullModel:
             {**slot,'action':'rewrite','text':slot['text'].replace('Remove','Take off'), 'reason':''} for slot in slots]}
 
 
+@pytest.mark.parametrize("failure", ["busy", "lost", "stopping"])
+def test_heartbeat_limits_lock_retries_and_stops_immediately(monkeypatch, failure):
+    from unittest.mock import Mock
+    from autodata_ingestion import article_lifecycle as lifecycle
+
+    stop = Mock()
+    stop.wait.return_value = failure == "stopping"
+    monkeypatch.setattr(lifecycle, "monotonic", Mock(side_effect=[0, 1, 32]))
+    error = lifecycle.LeaseLost if failure == "lost" else lifecycle.LockNotAvailable
+    renew = Mock(side_effect=error)
+    monkeypatch.setattr(lifecycle, "heartbeat_source_job", renew)
+
+    if failure == "stopping":
+        lifecycle._renew_lease(None, None, stop)
+    else:
+        with pytest.raises(error):
+            lifecycle._renew_lease(None, None, stop)
+    assert renew.call_count == (2 if failure == "busy" else 1)
+    assert stop.wait.call_count == (0 if failure == "lost" else 1)
+
+
+@pytest.mark.parametrize("lease_lost", [False, True])
+def test_heartbeat_during_rewrite_never_repeats_dispatch(monkeypatch, lease_lost):
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+    from autodata_ingestion import article_lifecycle as lifecycle, procedure_normalize
+    from autodata_ingestion.article_lifecycle_types import NORMALIZATION_VERSION
+    from test_article_transform import document
+
+    # Run the real renewal loop synchronously at the point the job row is locked.
+    stop, lost, thread = Mock(), Event(), Mock()
+    stop.wait.side_effect = [False, False, True]
+    monkeypatch.setattr(lifecycle, "Event", Mock(side_effect=[stop, lost]))
+    monkeypatch.setattr(lifecycle, "Thread", thread)
+    renew = Mock(side_effect=[lifecycle.LockNotAvailable, lifecycle.LeaseLost if lease_lost else True])
+    monkeypatch.setattr(lifecycle, "heartbeat_source_job", renew)
+
+    repo = object()
+    lease = SimpleNamespace(
+        kind="article", source_revision_id=uuid4(), checkpoint={},
+        normalization_version=NORMALIZATION_VERSION, rewrite_profile_version="full-prose-review-v1",
+    )
+    monkeypatch.setattr(lifecycle, "claim_source_job", lambda *a, **kw: lease)
+    monkeypatch.setattr(lifecycle, "_live", lambda repo, lease: lease)
+    source = document()
+    source["blocks"] = source["blocks"][:1]  # The pump removal step handled by FullModel.
+    monkeypatch.setattr(procedure_normalize, "normalize_procedure_article",
+                        lambda *a, **kw: {"normalized_document": source})
+    storage = Mock(spec=store, RewriteStorageError=store.RewriteStorageError)
+    storage.load_source_revision.return_value.vehicle = {}
+    storage.load_candidate.return_value = None
+    monkeypatch.setattr(lifecycle, "store", storage)
+    model = FullModel()
+
+    def tick(*args, **kwargs):
+        thread.call_args.kwargs["target"]()
+        return "attempt"
+
+    if lease_lost:
+        storage.prepare_rewrite_attempt.side_effect = tick
+    else:
+        storage.mark_rewrite_dispatched.side_effect = tick
+    assert lifecycle.run_article_worker_once(repo, worker_id=uuid4(), registry={}, object_store=None,
+                                             model_client=model)
+    assert renew.call_args_list == [call(repo, lease), call(repo, lease)]
+    storage.prepare_rewrite_attempt.assert_called_once()
+    expected = 0 if lease_lost else 1
+    assert storage.mark_rewrite_dispatched.call_count == expected
+    assert model.calls == expected
+    assert storage.store_rewrite_result.call_count == expected
+
+
 def prepare_full(repo, fixture, *, provider="bankone", body=None):
     from test_article_source_persistence import prepare
     from dataclasses import replace
