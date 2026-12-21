@@ -212,6 +212,7 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
 	const v4 = "full-prose-auto-v4"
 	const v7 = "full-prose-auto-v7"
 	const v8 = "full-prose-auto-v8"
+	const v10 = "full-prose-auto-v10"
 	type scenario struct {
 		status                                   string
 		generation, source                       int
@@ -257,13 +258,13 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
 		check(tc, 1, "bankone", false)
 		if tc.profile == v4 {
 			// All staged profiles must match the same live publication and generation.
-			for _, profile := range []string{v7, v8} {
+			for _, profile := range []string{v7, v8, v10} {
 				tc.profile = profile
 				check(tc, 1, "bankone", true)
 			}
 		}
 	}
-	for _, profile := range []string{v4, v7, v8} {
+	for _, profile := range []string{v4, v7, v8, v10} {
 		mismatch := scenario{"failed", 3, 20, profile, "{}", "{}", "history", false}
 		check(mismatch, 2, "bankone", profile != v4)
 		check(mismatch, 1, "banktwo", profile != v4)
@@ -282,13 +283,15 @@ func TestWorkshopAdminStagedArticleJobs(t *testing.T) {
 		`{"publication_patch":{}}`,
 		`{"publication_patch":{"targets":"/blocks/0/text"}}`,
 	} {
-		for _, profile := range []string{v7, v8} {
+		for _, profile := range []string{v7, v8, v10} {
 			invalid.profile, invalid.marker = profile, marker
 			check(invalid, 1, "bankone", true)
 		}
 	}
-	invalid.profile, invalid.marker = "full-prose-auto-v6", "{}"
-	check(invalid, 1, "bankone", true)
+	for _, profile := range []string{"full-prose-auto-v6", "full-prose-auto-v9", "full-prose-auto-v11"} {
+		invalid.profile, invalid.marker = profile, "{}"
+		check(invalid, 1, "bankone", true)
+	}
 }
 
 func TestWorkshopAdminRewriteAlert(t *testing.T) {
