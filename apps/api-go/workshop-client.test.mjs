@@ -9961,7 +9961,7 @@ test('a figure URL aligns only the requested figure in the current untouched rea
   const article = mediaArticle([{ type: 'image', asset_id: 'pump', caption: 'Figure 2' }],
     [{ id: 'pump', url: mediaURL('pump') }]);
   for (const change of ['valid', 'missing', 'malformed', 'other article', 'reference', 'focus', 'wheel', 'touchmove', 'navigation',
-    'authored', 'ambiguous', 'wrong label', 'bad label', 'interrupted']) {
+    'authored', 'ambiguous', 'wrong label', 'bad label', 'interrupted', 'restored', 'scrolled past', 'before drawing']) {
     const frames = [];
     const h = articleMediaHarness({
       location: new URL('https://cars.example/workshop?article=a' + hash),
@@ -10002,6 +10002,13 @@ test('a figure URL aligns only the requested figure in the current untouched rea
     if (change === 'malformed') h.context.location.hash += ',button';
     if (change === 'other article') h.context.location.search = '?article=b';
     if (change === 'reference') h.context.restoreArticleReference = () => true;
+    const restoredTops = { restored: 130, 'scrolled past': -200, 'before drawing': 900 };
+    if (change in restoredTops) {
+      heading.getBoundingClientRect = () => ({ bottom: -200 });
+      figure.getBoundingClientRect = () => ({ top: restoredTops[change] });
+      h.context.window.innerHeight = 800;
+      h.context.window.scrollBy = ({ top }) => assert.equal(top, 0);
+    }
     if (change === 'focus') h.context.document.activeElement = h.nodes.get('print');
     if (change === 'wheel' || change === 'touchmove') h.context.window.dispatchEvent(new Event(change));
     if (change === 'interrupted') h.context.window.dispatchEvent(new Event('wheel'));
@@ -10010,10 +10017,81 @@ test('a figure URL aligns only the requested figure in the current untouched rea
     frames[0]();
     if (printed) assert.equal(figures[0].focusCalls, undefined);
     const aligned = change === 'valid' || change === 'authored';
-    assert.equal(figure.focusCalls, aligned ? 1 : undefined, change);
+    assert.equal(figure.focusCalls, aligned || change === 'restored' ? 1 : undefined, change);
     assert.equal(figure.lastScroll?.block, aligned ? 'start' : undefined, change);
     const fallback = ['missing', 'malformed', 'other article', 'ambiguous', 'wrong label', 'bad label'].includes(change);
     assert.equal(reader.lastScroll?.block, fallback ? 'start' : undefined, change);
+  }
+});
+
+test('publishing the open source keeps an uninterrupted figure jump on the same drawing', async () => {
+  const changes = ['published', 'before frame', 'unlabelled', 'pending', 'pending scroll', 'wheel', 'touchmove',
+    'pointerdown', 'keydown', 'beforeprint', 'blur', 'focus', 'navigation', 'source', 'label', 'ambiguous',
+    'digest', 'missing digest'];
+  for (const change of changes) {
+    const figure = { type: 'image', asset_id: 'drawing', caption: change === 'unlabelled' ? 'Panel' : 'Figure 3: Panel' };
+    const image = { id: 'drawing', url: mediaURL('first'), content_sha256: 'a'.repeat(64) };
+    const pending = change.startsWith('pending');
+    const source = pending ? mediaArticle([
+      { ...figure, status: 'unavailable', unavailable_reason: 'SOURCE_MEDIA_PENDING' },
+    ], [], { source_body_preview: true, source_revision_id: null, processing: { job_id: 'fetch', state: 'fetching_source' } })
+      : mediaArticle([figure], [image], { processing: { job_id: 'rewrite', state: 'rewriting' } });
+    const moved = { ...figure };
+    if (change === 'label') moved.caption = 'Figure 4: Panel';
+    const blocks = [{ type: 'paragraph', text: 'Read the instructions first.' }, moved];
+    if (change === 'ambiguous') blocks.push({ ...figure });
+    const updated = { ...image, url: mediaURL('second') };
+    if (change === 'digest') updated.content_sha256 = 'b'.repeat(64);
+    if (change === 'missing digest') delete updated.content_sha256;
+    const canonical = mediaArticle(blocks, [updated], { content_origin: 'canonical', view_revision: 'published' });
+    if (change === 'source') canonical.source_revision_id = routeOrder;
+    const available = deferredAuthOperation(), publish = deferredAuthOperation();
+    const frames = [];
+    const h = articleMediaHarness({
+      openDemo: true, stage() {},
+      location: new URL('https://cars.example/workshop?demo=1&article=a#workshop-reference-3'),
+      requestAnimationFrame(callback) { frames.push(callback); },
+      requestArticleJSON: async () => ({ data: { article: source } }),
+      async readArticle(read, { onUpdate }) {
+        onUpdate(await read());
+        available.resolve();
+        await publish.promise;
+        const result = { data: { article: canonical } };
+        onUpdate(result);
+        return result;
+      },
+    });
+    const heading = h.nodes.get('article-title');
+    heading.getBoundingClientRect = () => ({ bottom: 180 });
+    h.context.document.activeElement = heading;
+    runInNewContext(appSection('async function loadArticle(', 'function openArticle('), h.context);
+    const opened = h.context.loadArticle('a', h.g);
+    await available.promise;
+    const content = h.nodes.get('article-content');
+    const target = content.querySelector('figure');
+    target.focus = () => { h.context.document.activeElement = target; };
+    if (change !== 'before frame') {
+      frames.shift()();
+      assert.equal(target.lastScroll?.block, pending ? undefined : 'start', change);
+    }
+    if (change === 'pending scroll') h.context.window.dispatchEvent(new Event('wheel'));
+    if (change === 'blur') target.dispatch('blur');
+    if (change === 'focus') h.context.document.activeElement = h.nodes.get('print');
+    if (change === 'navigation') h.navigation.clear();
+    if (['wheel', 'touchmove', 'pointerdown', 'keydown', 'beforeprint'].includes(change))
+      h.context.window.dispatchEvent(new Event(change));
+    publish.resolve();
+    await opened;
+    if (change === 'before frame' || pending) frames.shift()();
+    if (change === 'navigation') {
+      assert.equal(content.querySelector('figure'), target);
+      continue;
+    }
+    assert.equal(target.isConnected, false);
+    const restored = ['published', 'before frame', 'unlabelled', 'pending'].includes(change);
+    const [replacement] = content.querySelectorAll('figure');
+    assert.equal(replacement.focusCalls, restored ? 1 : undefined, change);
+    assert.equal(replacement.lastScroll?.block, restored ? 'start' : undefined, change);
   }
 });
 
