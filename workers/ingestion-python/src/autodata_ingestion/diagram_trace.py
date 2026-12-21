@@ -282,10 +282,14 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
     max_spans = _MAX_PNG_GIF_SPANS if png_or_gif else _MAX_SPANS
     # Multi-color ruled sheets have many tiny contours around printed labels.
     # Keep the normal limits for gradients, photos and unstructured JPEGs.
+    # A clear margin prevents painting a solid base, but the paper inside
+    # a PNG or GIF can still be opaque white. Count only visible rails.
     clear_sheet = png_or_gif and dominant[3] == 0
-    white_sheet = (png_or_gif or format_name == "JPEG") and background is not None and min(background[:3]) >= 240
+    white_sheet = dominant[3] == 255 and min(dominant[:3]) >= 240 and (
+        png_or_gif or (format_name == "JPEG" and background is not None)
+    )
     if ((clear_sheet or white_sheet) and count * 5 >= width * height * 3 and width * height > max_spans
-            and _has_ruled_lines(rgba, transparent=clear_sheet)):
+            and _has_ruled_lines(rgba, transparent=background is None)):
         max_spans = _MAX_RULED_SPANS
     paths = _trace(rgba, background, max_spans=max_spans)
     if not paths:
