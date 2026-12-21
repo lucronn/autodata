@@ -274,7 +274,7 @@ def _shaded_illustration(image, colors, embedded_png):
     if len(grays) < 56 or 0 not in grays or 255 not in grays:
         return False
     levels = sorted(grays.values(), reverse=True)
-    if sum(levels) * 10 < area * 9 or levels[0] * 16 < area or sum(levels[:8]) * 4 < area:
+    if sum(levels) * 10 < area * 9 or sum(levels[:8]) * 4 < area:
         return False
 
     # Decode a second PNG only for candidates that passed the palette gate.
@@ -326,7 +326,7 @@ def trace_diagram(
     area = width * height
     format_name = source_format or image.format
     if count * 4 < area:
-        if (format_name != "PNG" or not embedded_png
+        if (format_name != "PNG" or not embedded_png or count * 16 < area
                 or not _shaded_illustration(rgba, colors, embedded_png)):
             return None
 

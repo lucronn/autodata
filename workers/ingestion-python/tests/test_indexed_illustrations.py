@@ -63,6 +63,20 @@ def test_shaded_svg_renders_as_exact_contours_only_with_verified_embedded_art(co
     assert _render(raster, _parent(source.convert("RGB"))) is None
 
 
+def test_highlight_can_be_the_largest_solid_fill():
+    # A colored component occupies 7% of the drawing. Individual gray fills
+    # are all smaller, even though more than 90% of the drawing is grayscale.
+    image = Image.new("P", (264, 100))
+    palette = [value for i in range(64) for value in [i * 255 // 63] * 3]
+    image.putpalette(palette + [242, 67, 27])
+    rows = [64] * 7 + [i for i in range(8) for _ in range(4)] + list(range(8, 64)) + [10] * 5
+    for y, color in enumerate(rows):
+        image.paste(color, (0, y, image.width, y + 1))
+    diagram = _render(_png(image), _parent(image))
+    assert diagram is not None and diagram.kind == "trace"
+    assert _trace_matches(image, diagram.svg)
+
+
 def test_nonmatching_grays_photo_gradients_and_transparency_keep_the_raster():
     image = _drawing(colored=False)
     off_grid = image.point([i + 1 if i == 48 else i for i in range(256)])
