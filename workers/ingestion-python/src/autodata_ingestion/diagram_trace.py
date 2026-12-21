@@ -211,7 +211,7 @@ def _translucent_fill(color):
     return "rgb(" + ",".join(f"{value * 100 / alpha:.8f}%" for value in premultiplied) + ")"
 
 
-def _has_ruled_lines(image):
+def _has_ruled_lines(image, *, transparent=False):
     """Find separated long ink strokes in both directions on a light sheet."""
     def separated_lines(plane):
         width = plane.width
@@ -230,7 +230,13 @@ def _has_ruled_lines(image):
             on_line = present
         return False
 
-    ink = image.convert("L").point([0] * 96 + [255] * 160)
+    if transparent:
+        # Test visible ink against white paper without flattening the trace.
+        ink = Image.new("L", image.size, 255)
+        ink.paste(image, mask=image)
+    else:
+        ink = image.convert("L")
+    ink = ink.point([0] * 96 + [255] * 160)
     return separated_lines(ink) and separated_lines(ink.transpose(Image.Transpose.TRANSPOSE))
 
 
@@ -272,12 +278,14 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
     # Diagonal wire bundles create two horizontal edges per row per
     # conductor. Reserve the larger contour budget for PNG and GIF inputs.
     format_name = source_format or image.format
-    max_spans = _MAX_PNG_GIF_SPANS if format_name in ("PNG", "GIF") else _MAX_SPANS
+    png_or_gif = format_name in ("PNG", "GIF")
+    max_spans = _MAX_PNG_GIF_SPANS if png_or_gif else _MAX_SPANS
     # Multi-color ruled sheets have many tiny contours around printed labels.
     # Keep the normal limits for gradients, photos and unstructured JPEGs.
-    if (format_name in ("PNG", "GIF", "JPEG") and background and min(background[:3]) >= 240
-            and count * 5 >= width * height * 3 and width * height > max_spans
-            and _has_ruled_lines(rgba)):
+    clear_sheet = png_or_gif and dominant[3] == 0
+    white_sheet = (png_or_gif or format_name == "JPEG") and background is not None and min(background[:3]) >= 240
+    if ((clear_sheet or white_sheet) and count * 5 >= width * height * 3 and width * height > max_spans
+            and _has_ruled_lines(rgba, transparent=clear_sheet)):
         max_spans = _MAX_RULED_SPANS
     paths = _trace(rgba, background, max_spans=max_spans)
     if not paths:
