@@ -252,23 +252,31 @@ def test_terra_correction_binds_prior_attempt_and_resumes_publication(runtime, r
     assert attempt_rows(runtime, job.job_id) == archived
 
 
-def test_terra_recovers_blank_prose_from_a_bound_failed_draft(runtime, retained_job):
+@pytest.mark.parametrize("text,error,method", [
+    ("", "REWRITE_SLOT_MISMATCH", TERRA_SENTENCE_CORRECTION_METHOD),
+    # A different copied passage can fail first and hide the missing prose at job level.
+    ("...", "REWRITE_UNCHANGED", "source-bound-sentence-correction-v6"),
+])
+def test_terra_recovers_missing_prose_from_a_bound_failed_draft(runtime, retained_job, text, error, method):
     class IncompleteDraft(CopiedSource):
         _model = OPENAI_MODEL
 
         def complete_json(self, prompt):
             draft = super().complete_json(prompt)
             first = next(row for row in draft["replacements"] if row["action"] == "rewrite")
-            first["text"] = ""
+            first["text"] = text
             return draft
 
     _, source_id, prior_id = retained_job
     assert run_job(runtime, prior_id, IncompleteDraft())
     [original] = attempt_rows(runtime, prior_id)
-    assert original["error_code"] == "REWRITE_SLOT_MISMATCH"
+    assert original["error_code"] == error
+    assert original["response"]["replacements"][0]["text"] == text
     assert runtime.read_current()["content_origin"] == "source"
     job = schedule(runtime, prior_id, source_id)
+    assert not schedule(runtime, prior_id, source_id).created
     model = TerraReplies()
+    model.method = method
     with pytest.raises(WorkerStopped):
         run_job(runtime, job.job_id, model, hooks=stop_after_candidate)
     assert len(model.prompts) == 1

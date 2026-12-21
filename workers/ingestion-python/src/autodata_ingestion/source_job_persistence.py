@@ -835,9 +835,9 @@ def _schedule_source_bound_job(
             if by_sentence:
                 from .article_lifecycle_store import _require_source_bound_rewrite_rights
                 from .procedure_rewrite_sentence_correction import (
-                    OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
-                    SENTENCE_CORRECTION_METHOD,
-                    TERRA_SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
+                    MISSING_PROSE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
+                    POOLED_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+                    first_draft_sentence_correction_method, terra_draft_method,
                 )
                 _require_source_bound_rewrite_rights(cur, prior, article)
             if archived_recovery is not None:
@@ -875,7 +875,7 @@ def _schedule_source_bound_job(
                     if attempt["model"] == OPENAI_MODEL and attempt["provider"] == "openai":
                         binding["correction_method"] = (
                             OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD if first_draft and prior["error_code"] == WORDING_LOW
-                            else TERRA_SENTENCE_CORRECTION_METHOD
+                            else terra_draft_method(attempt["response"])
                         )
                     else:
                         binding["correction_method"] = legacy_method
@@ -909,6 +909,8 @@ def _schedule_source_bound_job(
                 previous_methods = {SENTENCE_CORRECTION_METHOD, legacy_method}
                 if binding["correction_method"] == OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD:
                     previous_methods = {TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD}
+                elif binding["correction_method"] == MISSING_PROSE_CORRECTION_METHOD:
+                    previous_methods.add(TERRA_SENTENCE_CORRECTION_METHOD)
                 matches_binding |= any(
                     prior_binding == {**expected_binding, "correction_method": method}
                     for method in previous_methods

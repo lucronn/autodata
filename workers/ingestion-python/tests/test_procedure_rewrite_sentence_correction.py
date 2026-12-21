@@ -297,6 +297,46 @@ def test_oversized_feedback_drops_only_optional_hints_before_the_prompt_limit(mo
         )
 
 
+def test_missing_prose_does_not_hide_overlaps_elsewhere_in_the_draft():
+    from autodata_ingestion.workshop_quality import WORDING_LOW, require_workshop_revision
+
+    source = document("Install the pump (1).", "Inspect the seal for cracks.", "Remove the bracket.")
+    prior = response("(1).", "Check the seal for cracks.", "Take the bracket off.")
+    saved = deepcopy(prior)
+    method = "source-bound-sentence-correction-v6"
+    attempts = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        assert [row["rejection"] for row in request["passages"]] == ["REWRITE_PROSE_MISSING", WORDING_LOW]
+        reply = {"rewrites": [
+            {"slot": 1, "candidates": ["Fit the pump (2).", "Remove the pump (1).", "Fit the pump (1)."]},
+            {"slot": 2, "candidates": ["Check for cracks in the seal."] * 3},
+        ]}
+        attempts.append({"prompt_hash": sha256(prompt.encode()).hexdigest(), "response": reply,
+                         "response_hash": digest_json(reply)})
+        return reply
+
+    result = correct_sentence_draft(source, prior, complete_json=complete, model_call_budget=1,
+                                    correction_method=method)
+    assert prior == saved
+    assert result.document["blocks"][1]["text"] == "Fit the pump (1)."
+    assert result.response["replacements"][2] == prior["replacements"][2]
+    require_workshop_revision(source, result.document, "fixture")
+    assert replay_retained_correction(
+        source, prior, model_call_budget=1, evidence=result.evidence, attempts=attempts, method=method,
+    ) == result
+
+    def original_round(prompt):
+        [passage] = json.loads(prompt)["passages"]
+        assert passage["rejection"] == "REWRITE_PROSE_MISSING"
+        return {"rewrites": [{"slot": 1, "candidates": ["Fit the pump (1)."] * 3}]}
+
+    legacy = correct_sentence_draft(source, prior, complete_json=original_round, model_call_budget=1,
+                                    correction_method=TERRA_SENTENCE_CORRECTION_METHOD)
+    assert legacy.response["replacements"][1] == prior["replacements"][1]
+
+
 def test_terra_replaces_a_blank_only_with_verified_prose():
     source = document("Install the shield.", "Remove the cover.", "Tighten the bolts to 25 Nm.")
     previous = response("", "Take the cover off.", "Tighten the bolts to 25 Nm.")
