@@ -2638,7 +2638,11 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
       if (!box.contains(event.relatedTarget)) close();
     }, { signal });
     window.addEventListener("resize", close, { signal });
-    window.addEventListener("scroll", close, { signal, capture: true });
+    window.addEventListener("scroll", () => {
+      // The scroll that revealed the link can arrive after pointerenter.
+      const current = link.getBoundingClientRect();
+      if (!link.isConnected || current.top !== rect.top || current.left !== rect.left) close();
+    }, { signal, capture: true });
     window.addEventListener("keydown", event => {
       if (event.key === "Escape") close();
     }, { signal });
