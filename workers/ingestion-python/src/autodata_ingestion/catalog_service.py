@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from . import selector_job
 from .catalog_market import NON_US_MODEL_QUALIFIER, explicit_source_region, model_visible_in_market
-from .vehicle_identity import _extract_engine_displacement, engine_variant_for_row
+from .vehicle_identity import _extract_engine_displacement, _normalize_trim, engine_variant_for_row
 
 
 _LOG = logging.getLogger(__name__)
@@ -2014,6 +2014,19 @@ def _read_preferred_models(request, banktwo, control, on_progress):
     return read
 
 
+def _bankone_service_trim(item: Mapping[str, Any]) -> str | None:
+    # Older catalogs also use source_label for descriptions. Only the exact
+    # trim + engine pair identifies a service option before rows are merged.
+    trim, engine = item.get("source_label"), item.get("engine")
+    if not isinstance(trim, str) or trim != trim.strip() or not re.fullmatch(r"[A-Za-z0-9 ./()&+'-]{1,80}", trim):
+        return None
+    if not isinstance(engine, str) or item.get("configuration") != f"{trim} {engine}":
+        return None
+    if engine != "Electric" and not re.fullmatch(r"(?:0\.[1-9]|[1-9][0-9]*\.[0-9])L", engine):
+        return None
+    return _normalize_trim(trim)
+
+
 class _SourceCatalogProvider:
     """Project contract rows into the existing canonical catalog shape."""
 
@@ -2173,6 +2186,8 @@ class _SourceCatalogProvider:
                     row.setdefault("region", item.get("region") or request.region)
                 if scope == "configurations" and "configuration" in item:
                     row["engine_label"] = item["configuration"]
+                    if page.provider == "bankone" and (trim := _bankone_service_trim(item)):
+                        row["trim"] = trim
                 row["provider_mappings"] = [{
                     "provider": page.persisted_provider,
                     "entity_type": "car",
