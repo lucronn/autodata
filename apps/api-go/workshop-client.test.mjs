@@ -8395,6 +8395,81 @@ test('publishing canonical procedures preserves the rewritten steps in the reade
   }
 });
 
+function splitStepArticle() {
+  const blocks = [
+    { type: 'paragraph', text: 'Shaft assembly components.' },
+    { type: 'step', number: 11, text: 'Fit the components in this order:' },
+    { type: 'step', number: 11, text: '1.The fixture shaft spacer' },
+    { type: 'paragraph', text: '11.2. The fixture shaft bearing' },
+    { type: 'paragraph', text: '11.3. The fixture shaft wheel' },
+    { type: 'paragraph', text: '11.4. The large washer and seal' },
+    { type: 'step', number: 12, text: 'Inspect the fixture.' },
+  ].map((block, index) => ({
+    ...block, block_id: index ? 'fixture:block:' + index : 'full-prose:introduction:fixture',
+    source_order: index + 1, evidence_ids: ['fixture'],
+  }));
+  const article = mediaArticle(blocks, [], { content_origin: 'canonical', canonical_revision_id: routeOrder,
+    complete: true, content_status: 'content_complete' });
+  article.document.workshop_layout = ['summary', 'instruction', 'instruction', 'reading', 'reading', 'reading', 'instruction'];
+  return article;
+}
+
+test('the reader and print view display a split first substep with its numbered siblings', () => {
+  for (const cue of ['in this order', 'in this sequence', 'as follows']) {
+    const article = splitStepArticle();
+    article.document.blocks[1].text = 'Fit the components ' + cue + ':';
+    const original = structuredClone(article);
+    const shown = articlePresentation(article).documentBlocks;
+    const { number, ...first } = original.document.blocks[2];
+    assert.equal(number, 11);
+    assert.deepEqual(shown[2], { ...first, type: 'paragraph', text: '11.1. The fixture shaft spacer', [workshopRole]: 'reading' });
+    const content = articleMediaHarness().render(article);
+    assert.deepEqual(mediaTags(content), ['p', 'section', 'p', 'p', 'p', 'p', 'section']);
+    assert.deepEqual(mediaDescendants(content, 'section').map(section => section.children[0].textContent), ['11.', '12.']);
+    assert.deepEqual(content.children.slice(2, 6).map(node => node.textContent), [
+      '11.1. The fixture shaft spacer', '11.2. The fixture shaft bearing',
+      '11.3. The fixture shaft wheel', '11.4. The large washer and seal',
+    ]);
+    assert.equal(content.children[2].dataset.layout, 'reading');
+    assert.deepEqual(article, original);
+  }
+});
+
+test('authentic repeated steps, numbering gaps and attached content survive substep detection', () => {
+  function unchanged(change) {
+    const article = splitStepArticle();
+    change(article.document.blocks, article);
+    assert.deepEqual(structuredClone(articlePresentation(article).documentBlocks), article.document.blocks);
+  }
+
+  for (const parent of ['Fit the components in this order.', 'Install the following parts:', 'Inspect the fixture.'])
+    unchanged(blocks => { blocks[1].text = parent; });
+  for (const first of ['Inspect the shaft.', '1. The shaft spacer', '1.5 mm washer', '1.The shaft must be clean.'])
+    unchanged(blocks => { blocks[2].text = first; });
+  for (const number of ['11', 10, 11.5, 0])
+    unchanged(blocks => { blocks[2].number = number; });
+  unchanged(blocks => { blocks[2].source_order = 20; });
+  unchanged(blocks => { blocks[3].text = '11.3. The fixture shaft bearing'; });
+  unchanged(blocks => { blocks[4].text = '12.3. The fixture shaft wheel'; });
+  unchanged(blocks => { blocks[4].type = 'heading'; });
+  unchanged((blocks, article) => {
+    delete blocks[2].number;
+    blocks[2].type = 'paragraph';
+    article.document.workshop_layout[2] = 'reading';
+    blocks[2].text = '4.1. The fixture shaft spacer';
+    blocks[3].text = '4.3. The fixture shaft bearing';
+  });
+  unchanged((blocks, article) => { article.content_origin = 'source'; });
+  unchanged((blocks, article) => { delete article.document.workshop_layout; });
+  unchanged((blocks, article) => { article.document.workshop_layout[2] = 'reading'; });
+  for (const detail of [
+    { action: 'Fit the spacer' }, { instructions: ['Inspect the spacer.'] }, { images: [{ asset_id: 'fixture' }] },
+    { href: '/guide' }, { article_links: [{ label: 'fixture', target_article_id: routeArticle }] },
+  ]) {
+    for (const index of [1, 2, 3, 4]) unchanged(blocks => Object.assign(blocks[index], detail));
+  }
+});
+
 test('procedure layout tables become numbered tasks with substeps and one figure per image placement', () => {
   const layout = (...rows) => ({ type: 'table', rows });
   const diagram = { asset_id: 'cover', status: 'available', alt: 'Clip positions' };
