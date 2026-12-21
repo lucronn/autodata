@@ -5,6 +5,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { requestArticleJSON, requestInitialYears, startSavedSelectorReads } from './workshop/catalog.mjs';
 import { readSessionBootstrap } from './workshop/auth.mjs';
+import { recoverSavedDemoBody } from './workshop/article-read.mjs';
 const source = name => readFileSync(new URL(`./workshop/${name}`, import.meta.url), 'utf8');
 const assetBase = `https://workshop.example/workshop/assets/${'a'.repeat(64)}/`;
 const bootstrapCode = source('bootstrap.mjs').replaceAll('import(', 'loadModule(')
@@ -458,6 +459,101 @@ test('a confirmed public demo link starts the exact detail without reading the i
     assert.deepEqual(startHeadPicker(search + suffix, true, options).calls, []);
   }
 });
+
+const savedScope = { configuration: { id: 'selected', region: 'US' }, articleId: 'chosen' };
+const savedRevision = 'view-' + 'a'.repeat(64);
+const savedHeaders = { 'Workshop-Article-View': savedRevision };
+const savedData = {
+  configuration: savedScope.configuration,
+  article: { id: savedScope.articleId, view_revision: savedRevision, body: 'Synthetic procedure' },
+};
+
+function stalledDetail(signal) {
+  let stream;
+  const response = new Response(new ReadableStream({ start(controller) { stream = controller; } }), {
+    headers: savedHeaders,
+  });
+  const result = recoverSavedDemoBody(response, '/alternate', { ...savedScope, signal });
+  return { response, result, stream };
+}
+
+test('a saved demo link recovers a stall before the first byte or between chunks', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const read = t.mock.method(globalThis, 'fetch', async () => Response.json(savedData, { headers: savedHeaders }));
+  for (const firstChunk of [false, true]) {
+    const { stream, result } = stalledDetail();
+    t.mock.timers.tick(100);
+    if (firstChunk) {
+      stream.enqueue(new Uint8Array([123]));
+      await new Promise(setImmediate);
+      t.mock.timers.tick(100);
+    }
+    await new Promise(setImmediate);
+    assert.equal(read.mock.callCount(), 0);
+    t.mock.timers.tick(40);
+    await new Promise(setImmediate);
+    assert.equal(read.mock.callCount(), 1);
+    assert.deepEqual(await (await result).json(), savedData);
+    const [path, init] = read.mock.calls[0].arguments;
+    assert.equal(path, '/alternate');
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.cache, 'no-store');
+    read.mock.resetCalls();
+  }
+});
+
+test('a saved demo link skips the alternate for healthy reads, server hints and cancelled navigation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const read = t.mock.method(globalThis, 'fetch', async () => Response.json(savedData, { headers: savedHeaders }));
+  const healthy = stalledDetail();
+  for (const chunk of ['{', '}']) {
+    t.mock.timers.tick(100);
+    healthy.stream.enqueue(new TextEncoder().encode(chunk));
+    await new Promise(setImmediate);
+  }
+  healthy.stream.close();
+  assert.equal(await healthy.result, healthy.response);
+  for (const options of [
+    { status: 202, headers: savedHeaders },
+    { headers: { ...savedHeaders, 'Retry-After': '1' } },
+    { headers: { 'Workshop-Article-View': 'invalid' } },
+  ]) {
+    const response = new Response('{}', options);
+    assert.equal(await recoverSavedDemoBody(response, '/alternate', savedScope), response);
+    assert.equal(response.bodyUsed, false);
+  }
+  const navigation = new AbortController();
+  const { result } = stalledDetail(navigation.signal);
+  t.mock.timers.tick(140);
+  navigation.abort();
+  await assert.rejects(result, { name: 'AbortError' });
+  t.mock.timers.tick(1000);
+  assert.equal(read.mock.callCount(), 0);
+});
+
+test('a stalled saved demo read keeps the primary when the alternate scope or revision differs', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const other = 'view-' + 'b'.repeat(64);
+  for (const [data, headers = savedHeaders] of [
+    [savedData, { 'Workshop-Article-View': other }],
+    [{ ...savedData, configuration: { id: 'other', region: 'US' } }],
+    [{ ...savedData, configuration: { id: 'selected', region: 'CA' } }],
+    [{ ...savedData, article: { ...savedData.article, id: 'other' } }],
+    [{ ...savedData, article: { ...savedData.article, view_revision: other } }],
+  ]) {
+    const read = t.mock.method(globalThis, 'fetch', async () => Response.json(data, { headers }));
+    const { result, stream, response } = stalledDetail();
+    t.mock.timers.tick(140);
+    await new Promise(setImmediate);
+    assert.equal(read.mock.callCount(), 1);
+    stream.enqueue(new TextEncoder().encode(JSON.stringify(savedData)));
+    stream.close();
+    assert.equal(await result, response);
+    read.mock.restore();
+  }
+});
+
 test('sign-in is inert in initial HTML until async app readiness', () => {
   const button = source('index.html').match(/<button\b[^>]*\bid="signin"[^>]*>/)?.[0];
   assert.ok(button, 'the sign-in button must be present');
