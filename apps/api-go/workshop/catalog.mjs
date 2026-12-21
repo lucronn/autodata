@@ -498,7 +498,28 @@ function serviceList(items) {
   return { type: 'unordered_list', items, [workshopRole]: 'checklist' };
 }
 
-function procedureLayout(blocks) {
+const substepFields = new Set(['type', 'number', 'text', 'block_id', 'source_order', 'evidence_ids', 'source_locator']);
+
+function splitFirstSubstep(blocks, index) {
+  const parent = blocks[index - 1], { number } = blocks[index];
+  if (!Number.isSafeInteger(number) || number < 1 || parent?.number !== number ||
+      parent[workshopRole] !== 'instruction' || !/\b(?:order|sequence|as follows)\b[^:\r\n]*:$/i.test(parent.text) ||
+      !Number.isSafeInteger(parent.source_order) || parent.source_order < 1) return false;
+
+  // An older projection split N.1. into another step N and text starting
+  // with "1.". Require adjacent source rows, even after reader filtering.
+  const run = blocks.slice(index - 1, index + 3);
+  if (run.length !== 4 || !run.every((row, offset) =>
+    row?.source_order === parent.source_order + offset && typeof row.text === 'string' &&
+    Object.keys(row).every(key => substepFields.has(key)))) return false;
+  return run.slice(1).every((part, offset) => {
+    const prefix = offset === 0 ? '1.' : `${number}.${offset + 1}. `;
+    return part[workshopRole] === (offset === 0 ? 'instruction' : 'reading') &&
+      part.text.startsWith(prefix) && /^The [A-Za-z0-9][A-Za-z0-9 /-]*$/.test(part.text.slice(prefix.length));
+  });
+}
+
+function procedureLayout(blocks, canonical) {
   const result = [];
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
@@ -518,6 +539,9 @@ function procedureLayout(blocks) {
         const role = block[workshopRole] && blockRoles.get(part?.type);
         result.push(role ? { ...part, [workshopRole]: role } : part);
       }
+    } else if (canonical && block?.type === 'step' && splitFirstSubstep(blocks, i)) {
+      const { number, ...part } = block;
+      result.push({ ...part, type: 'paragraph', text: `${number}.1. ${part.text.slice(2)}`, [workshopRole]: 'reading' });
     } else if (bulletinSearchTerms(blocks, i)) {
       i++;
     } else if (serviceText(block) === '^ Tools Required' && toolLabel(blocks[i + 1]) && toolLabel(blocks[i + 2])) {
@@ -833,7 +857,7 @@ export function articlePresentation(article) {
   const canonical = article.content_origin === 'canonical';
   const procedure = !article.service_schedule && (canonical ||
     document[0]?.block_id?.startsWith('full-prose:introduction:'));
-  const layout = article.service_schedule ? visible : procedureLayout(visible);
+  const layout = article.service_schedule ? visible : procedureLayout(visible, canonical);
   const documentBlocks = procedure ? layout.map(block => procedureBlock(block, canonical)) : layout;
   // A partly empty legacy sequence must not silently discard its missing text.
   const usable = steps.length > 0 && steps.every(step =>
