@@ -111,7 +111,9 @@ def _derivative(objects, approved, resource, deadline, *, compact_traces=False):
         inputs[parent] = approved[parent]
         svg = _read(objects, parent, MAX_INPUT_BYTES)
     raster = _read(objects, digest, RETAINED_MEDIA_REPLAY_MAX_BYTES)
-    diagram = render_diagram(raster, b"" if compact else svg, timeout=deadline - monotonic())
+    # Shaded traces require the embedded PNG to prove the captured pixels
+    # even when revisiting an older trace. Compaction only accepts a smaller trace.
+    diagram = render_diagram(raster, svg, timeout=deadline - monotonic())
     if not diagram or compact and not _smaller_trace(objects, previous, diagram):
         return None
     return inputs, diagram

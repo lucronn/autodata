@@ -17,6 +17,7 @@ _MAX_COLORS = 8_192
 _MAX_RUNS = 500_000
 _MAX_SPANS = 99_000
 _MAX_PNG_GIF_SPANS = 225_000
+_MAX_SHADED_SPANS = 300_000
 _MAX_RULED_SPANS = 330_000
 _MAX_INDEXED_GIF_SPANS = 525_000
 _MAX_DENSE_GIF_SPANS = 675_000
@@ -360,6 +361,10 @@ def trace_diagram(
     # conductor. Reserve the larger contour budget for PNG and GIF inputs.
     png_or_gif = format_name in ("PNG", "GIF")
     max_spans = _MAX_PNG_GIF_SPANS if png_or_gif else _MAX_SPANS
+    # Dense parts drawings have many small shaded areas. The verified
+    # embedded-image path also caps total pixels at the scanline run budget.
+    if paint_order is not None:
+        max_spans = _MAX_SHADED_SPANS
     # Multi-color ruled sheets have many tiny contours around printed labels.
     # Keep the normal limits for gradients, photos and unstructured JPEGs.
     clear_sheet = png_or_gif and dominant[3] == 0

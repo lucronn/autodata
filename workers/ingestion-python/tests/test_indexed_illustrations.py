@@ -117,6 +117,49 @@ def test_ordinary_opaque_artwork_keeps_its_original_contours_with_or_without_a_p
     assert _trace_matches(image, diagram.svg)
 
 
+def test_only_verified_shading_can_use_the_detailed_drawing_budget(monkeypatch):
+    image = _nested_shades()
+    parent = _parent(image)
+    raster = _png(image)
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 10)
+    assert _render(raster, b"") is None
+    diagram = _render(raster, parent)
+    assert diagram and _trace_matches(image, diagram.svg)
+    ordinary = _nested_shades(extra_paper=100)
+    assert _render(_png(ordinary), _parent(ordinary)) is None
+
+
+def test_compacting_shading_needs_the_approved_parent_and_smaller_trace():
+    from hashlib import sha256
+    from time import monotonic
+
+    from autodata_ingestion import diagram_ingestion as ingestion
+    from test_diagram_ingestion import MemoryObjects
+
+    image = _nested_shades()
+    objects = MemoryObjects(_png(image))
+    source = _parent(image)
+    parent = sha256(source).hexdigest()
+    objects.asset["derived_from_sha256"] = parent
+    objects.blobs[ingestion._key(parent)] = source
+    rendered = _render(objects.blobs[objects.key], source)
+    old = rendered.svg.replace(b"</svg>", b" " * 8192 + b"</svg>")
+    vector = dict(version=1, kind="trace", width=image.width, height=image.height, sha256=sha256(old).hexdigest())
+    objects.blobs[ingestion._key(vector["sha256"])] = old
+    approved = {objects.digest: dict(vector=vector, media_type="image/png")}
+
+    def compact():
+        return ingestion._derivative(objects, approved, objects.asset, monotonic() + 6, compact_traces=True)
+
+    assert compact() is None
+    approved[parent] = dict(vector=None, media_type="image/svg+xml")
+    inputs, candidate = compact()
+    assert inputs == approved and candidate == rendered
+    vector["sha256"] = sha256(candidate.svg).hexdigest()
+    objects.blobs[ingestion._key(vector["sha256"])] = candidate.svg
+    assert compact() is None
+
+
 def test_nonmatching_grays_photo_gradients_and_transparency_keep_the_raster():
     image = _drawing(colored=False)
     off_grid = image.point([i + 1 if i == 48 else i for i in range(256)])
@@ -147,9 +190,9 @@ def test_framed_noise_with_the_same_six_bit_palette_keeps_the_raster():
     assert _render(_png(image), _parent(image)) is None
 
 
-@pytest.mark.parametrize("budget", ["_MAX_RUNS", "_MAX_PNG_GIF_SPANS", "_MAX_BYTES"])
+@pytest.mark.parametrize("budget", ["_MAX_RUNS", "_MAX_SHADED_SPANS", "_MAX_BYTES"])
 @pytest.mark.parametrize("drawing", [_drawing, _nested_shades])
-def test_indexed_artwork_remains_inside_the_existing_png_budget(monkeypatch, budget, drawing):
+def test_indexed_artwork_remains_inside_the_shaded_drawing_budget(monkeypatch, budget, drawing):
     source = drawing()
     monkeypatch.setattr(diagram_trace, budget, 10)
     assert _render(_png(source), _parent(source)) is None
