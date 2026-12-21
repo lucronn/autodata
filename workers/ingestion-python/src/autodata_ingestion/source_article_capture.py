@@ -55,6 +55,7 @@ from .article_lifecycle_types import (
     PDF_READING_LAYOUT,
     PDF_SOFT_WRAP_LAYOUT,
     PDF_PRINT_MARGIN_LAYOUT,
+    PDF_BULLETIN_PANEL_LAYOUT,
     PDF_CAPTION_PAIR_LAYOUT,
     PDF_CAPTION_ROW_LAYOUT,
     PDF_WRAPPED_CAPTION_LAYOUT,
@@ -516,6 +517,14 @@ def _source_body_preview(
             or validate_ordered_document(document)):
         return None
     return document
+
+
+def _print_margin_layout(document):
+    if document.get("pdf_bulletin_panel") is True:
+        return PDF_BULLETIN_PANEL_LAYOUT
+    if document.get("pdf_print_margins") is True:
+        return PDF_PRINT_MARGIN_LAYOUT
+    return None
 
 
 def _caption_layout(document):
@@ -1330,8 +1339,8 @@ def capture_source_article(
         manifest[0]["article_link_bindings"] = deepcopy(resources[0]["article_link_bindings"])
     if pdf_reading_layout:
         resources[0]["pdf_reading_layout"] = manifest[0]["pdf_reading_layout"] = PDF_READING_LAYOUT
-    if article.get("pdf_print_margins") is True:
-        resources[0]["pdf_print_margin_layout"] = manifest[0]["pdf_print_margin_layout"] = PDF_PRINT_MARGIN_LAYOUT
+    if layout := _print_margin_layout(article):
+        resources[0]["pdf_print_margin_layout"] = manifest[0]["pdf_print_margin_layout"] = layout
     if article.get("pdf_soft_wraps") is True:
         resources[0]["pdf_soft_wrap_layout"] = manifest[0]["pdf_soft_wrap_layout"] = PDF_SOFT_WRAP_LAYOUT
     if layout := _caption_layout(article):
@@ -1480,8 +1489,8 @@ def capture_source_article(
                 if adapted.get("pdf_reading_layout") is True:
                     pdf_reading_layout = True
                     resource["pdf_reading_layout"] = PDF_READING_LAYOUT
-                if adapted.get("pdf_print_margins") is True:
-                    resource["pdf_print_margin_layout"] = PDF_PRINT_MARGIN_LAYOUT
+                if layout := _print_margin_layout(adapted):
+                    resource["pdf_print_margin_layout"] = layout
                 if adapted.get("pdf_soft_wraps") is True:
                     resource["pdf_soft_wrap_layout"] = PDF_SOFT_WRAP_LAYOUT
                 if layout := _caption_layout(adapted):

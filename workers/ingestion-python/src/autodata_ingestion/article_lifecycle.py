@@ -21,7 +21,8 @@ from .article_lifecycle_types import (
     HTML_TABLE_LIST_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_CLIPPED_FIGURE_LAYOUT,
     PDF_COMPACT_FIGURE_LAYOUT, PDF_CONNECTOR_PATH_LAYOUT, PDF_FAST_PNG_ENCODING, PDF_WRAPPED_CAPTION_LAYOUT,
-    PDF_PAIRED_HOUSING_LAYOUT, PDF_PRINT_MARGIN_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
+    PDF_PAIRED_HOUSING_LAYOUT, PDF_PRINT_MARGIN_LAYOUT, PDF_BULLETIN_PANEL_LAYOUT,
+    PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
     PDF_LEGACY_FIGURE_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT,
     PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_PIN_LABEL_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
@@ -231,7 +232,7 @@ def _capture_context(repo,lease):
                     reading_layout_roots.add(digest)
                 if resource.get("pdf_soft_wrap_layout") == PDF_SOFT_WRAP_LAYOUT:
                     soft_wrap_roots.add(digest)
-                if resource.get("pdf_print_margin_layout") == PDF_PRINT_MARGIN_LAYOUT:
+                if resource.get("pdf_print_margin_layout") in (PDF_PRINT_MARGIN_LAYOUT, PDF_BULLETIN_PANEL_LAYOUT):
                     print_margin_roots.add(digest)
                 captions = resource.get("pdf_caption_pair_layout")
                 if captions == PDF_PAIRED_DASH_CAPTION_LAYOUT:
