@@ -804,6 +804,101 @@ def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
     return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), rounds[-1], reply)
 
 
+def _verify_feedback_checkpoint(job):
+    """Only the original pooled v9 edit and its single v11 follow-up are eligible."""
+    checkpoint = job["checkpoint"]
+    marker = checkpoint.get("source_bound_rewrite")
+    if not isinstance(marker, dict) or marker.get("draft_format") != HELD_PASSAGE_FORMAT:
+        raise ValueError(_INVALID)
+    keys = {"source_bound_rewrite", "refresh_actor", "refresh_reason", "normalized_document", "normalized_hash"}
+    patch_keys = {"draft", "targets"}
+    if job["rewrite_profile_version"] == HELD_EDIT_PROFILE:
+        keys.update(("candidate_revision_id", "rewrite_error_code", "validation_hash", "workshop_quality"))
+        if (job["status"] != "needs_review" or job["phase"] != "publishing" or job["error_code"] != WORDING_LOW
+                or checkpoint.get("rewrite_error_code") is not None or marker.get("prior_rewrite_profile") != HELD_PATCH_PROFILE
+                or not all(marker.get(key) for key in ("wording_paths", "rejected_paths", "rejection_codes"))):
+            raise ValueError(_INVALID)
+    else:
+        patch_keys.add("feedback")
+    if (job["source_version"] != "lifecycle-v1" or job["max_attempts"] != 1 or job["lease_token"] != 1
+            or job["lease_expires_at"] is not None or job["heartbeat_at"] is not None
+            or set(checkpoint) != keys or not _valid_audit(checkpoint["refresh_actor"], checkpoint["refresh_reason"])
+            or type(marker.get("version")) is not int or marker["version"] != 1
+            or type(marker.get("prior_generation")) is not int
+            or not isinstance(marker.get("patch"), dict) or set(marker["patch"]) != patch_keys):
+        raise ValueError(_INVALID)
+    return marker
+
+
+def _verify_feedback_prompt(job, attempt):
+    checkpoint = job["checkpoint"]
+    profile = job["rewrite_profile_version"]
+    context = rewrite_prompt_context(profile, checkpoint, None)
+    version = auto._auto_prompt_version(
+        checkpoint["normalized_document"], context=context, profile_version=profile, prompt_hash=attempt["prompt_hash"],
+    )
+    if (version != auto._PROSE_PROMPT_VERSION or job["created_at"] is None or attempt["created_at"] is None
+            or attempt["dispatched_at"] is None or attempt["completed_at"] is None
+            or not job["created_at"] <= attempt["created_at"] <= attempt["dispatched_at"] <= attempt["completed_at"]):
+        raise ValueError(_INVALID)
+    return version, context
+
+
+def _repair_expired_feedback(cur, article, prior, *, lock, wording_edits):
+    """Keep the no-reply feedback job as audit parent and edit only its verified v9 selection."""
+    marker = _verify_feedback_checkpoint(prior)
+    checkpoint = prior["checkpoint"]
+    if (not wording_edits or marker.get("prior_rewrite_profile") != HELD_EDIT_PROFILE
+            or checkpoint["normalized_hash"] != digest_json(checkpoint["normalized_document"])
+            or cur.execute("SELECT 1 FROM canonical_article_revisions WHERE transformation_key=%s",
+                           (prior["transformation_key"],)).fetchone()):
+        raise ValueError(_INVALID)
+    lost = _single_attempt(cur, prior, lock=lock)
+    if (lost["source_fetch_job_id"] != prior["source_fetch_job_id"] or lost["attempt_number"] != 1
+            or lost["lease_token"] != prior["lease_token"] or lost["profile_version"] != HELD_FEEDBACK_PROFILE
+            or lost["provider"] != "openai" or lost["model"] != OPENAI_MODEL
+            or lost["status"] != "ambiguous" or lost["error_code"] != "MODEL_DELIVERY_AMBIGUOUS"
+            or lost["input_hash"] != checkpoint["normalized_hash"]
+            or any(lost[key] is not None for key in ("response", "response_hash", "canonical_article_revision_id"))):
+        raise ValueError(_INVALID)
+
+    # Recompute the feedback patch, including its draft, from the successful edit and all its ancestors.
+    try:
+        edit = _verify_held_binding(cur, prior, article, lock_prior=lock)
+        _verify_feedback_checkpoint(edit)
+        feedback_version, _ = _verify_feedback_prompt(prior, lost)
+        candidate, attempt = _verified_candidate(cur, edit, lock=lock)
+        version, context = _verify_feedback_prompt(edit, attempt)
+    except ValueError as error:
+        raise ValueError(_INVALID) from error
+    captured = _source_evidence(
+        cur, article, prior["source_revision_id"], article["descriptor_source_snapshot_id"], lock=lock,
+    )
+    source = candidate["normalized_source_document"]
+    binding = _binding_marker(edit, captured, [attempt], candidate)
+    if (source != checkpoint["normalized_document"] or normalize_captured_document(captured) != source
+            or any(marker.get(key) != value for key, value in binding.items())
+            or candidate["model_metadata"] != _archived_metadata(attempt, version)
+            or attempt["completed_at"] > prior["created_at"]):
+        raise ValueError(_INVALID)
+    draft = resolve_rewrite_response(source, attempt["response"], HELD_EDIT_PROFILE, context)
+    if draft != marker["patch"]["draft"]:
+        raise ValueError(_INVALID)
+    reply, paths = _apply_wording_edits(source, draft, wording_edits, invalid=_INVALID)
+    details = {
+        "wording_edits": wording_edits, "prior_draft_hash": digest_json(draft),
+        "archived_edit": {
+            "job_id": marker["prior_job_id"], "checkpoint_hash": digest_json(edit["checkpoint"]),
+            "job_error_code": edit["error_code"], **_delivery_receipt(edit, attempt),
+        },
+        "ambiguous_feedback": {
+            "binding_hash": digest_json(marker), "guard_version": feedback_version,
+            "attempt": store._correction_round_bindings([lost])[0], **_delivery_receipt(prior, lost),
+        },
+    }
+    return _candidate_repair_plan(article, prior, captured, candidate, attempt, reply, paths, version, details)
+
+
 def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     if (not prior or prior["job_kind"] != "article" or prior["retryable"] or prior["retry_count"] != 1
             or prior["lease_owner"] is not None or prior["next_attempt_at"] is not None
@@ -821,6 +916,8 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     if profile == SOURCE_BOUND_CORRECTION_PROFILE:
         return _repair_sentence_draft(cur, article, prior, lock=lock, wording_edits=wording_edits)
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
+    if failure == (HELD_FEEDBACK_PROFILE, "dead_letter", "rewriting", "LEASE_ATTEMPTS_EXHAUSTED"):
+        return _repair_expired_feedback(cur, article, prior, lock=lock, wording_edits=wording_edits)
     rollout = profile == AUTOMATIC_REWRITE_PROFILE
     failed_rollout = (
         rollout and prior["status"] == "dead_letter" and prior["phase"] == "validating"
@@ -947,8 +1044,9 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
 def _candidate_repair_plan(article, prior, captured, candidate, attempt, reply, paths, version, details):
     source = candidate["normalized_source_document"]
     descriptor = article["descriptor_source_snapshot_id"]
+    # Replay the draft's profile even when a later feedback job owns the article.
+    profile = candidate["rewrite_profile_version"]
     # The compact selector has already resolved the ordinal choices into a full reply.
-    profile = prior["rewrite_profile_version"]
     options = {"prompt_version": version, "profile_version": PROFILE if profile == HELD_REWRITE_PROFILE else profile}
     document = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, document, response=reply, **options)
