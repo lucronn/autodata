@@ -3325,7 +3325,7 @@ function articleViewRevision(article) {
   return article.view_revision ||
     `${article.content_origin || "legacy"}:${article.source_revision_id || ""}:${article.canonical_revision_id || ""}`;
 }
-function renderArticle(article, g, redraw = false) {
+function renderArticle(article, g, { redraw = false, configuration } = {}) {
   if (!g.current() || Object.hasOwn($("reader").dataset, "rechecking")) return;
   const revision = articleViewRevision(article);
   const sourceChanged = currentArticle?.id !== article.id ||
@@ -3356,6 +3356,10 @@ function renderArticle(article, g, redraw = false) {
     $("print-status").hidden = true;
     articleImageRefresh = null;
     renderedRevision = revision;
+  } else if (deferredArticleFigures?.signal === g.signal && article.view_revision && configuration &&
+      configuration.id === vehicle?.id && configuration.region === vehicle?.region) {
+    // A verified detail can renew signed URLs without rebuilding this reader.
+    refreshPendingFigures(deferredArticleFigures, indexRenderableImages(imageMap(article)));
   }
   // A retained preview can outlive the job without changing its view revision.
   if (article.source_body_preview && (rebuildArticle || processing !== processingArticle(currentArticle))) {
@@ -3566,7 +3570,7 @@ async function loadArticleView(id, g, order, {
     // replaced by a placeholder needs a new element even on the same revision.
     const redraw = refreshVisibleArticle && !verifiedDetail &&
       (readerGeneration === g || deferredArticleFigures?.figures.some(({ img }) => !img.isConnected));
-    renderArticle(article, readerGeneration, redraw);
+    renderArticle(article, readerGeneration, { redraw, configuration: response.data.configuration });
     rememberIndexArticleReadiness(response, readerGeneration);
     rememberRetainedReader(response);
     refreshVisibleArticle = false;
@@ -3890,8 +3894,10 @@ function recentMediaURLs(issuedAt, now) {
 function refreshPendingFigures(view, images, failed = null) {
   const now = Date.now();
   if (recentMediaURLs(view.imagesRefreshedAt, now)) return false;
+  // Routine checks refresh only the queue. Restart other pending transfers
+  // only when a failed drawing indicates the earlier URLs may have expired.
   const pending = view.figures.filter(({ img }) => "figurePending" in img.dataset && !img.dataset.rasterFallback &&
-    (!failed || img !== failed && (!img.complete || figureWatches.get(img)?.queuedURL)));
+    img !== failed && (figureWatches.get(img)?.queuedURL || failed && !img.complete));
   if (!pending.length) return false;
   // Lazy figures may make their first request after the earlier signed URLs
   // have expired. Leave downloaded figures in place and use the fresh read.
@@ -5571,7 +5577,7 @@ async function recheckReader(g) {
     renderPurchase();
     delete reader.dataset.rechecking;
     show("reader");
-    renderArticle(article, g);
+    renderArticle(article, g, { configuration: checked.data.configuration });
     rememberIndexArticleReadiness(checked, g);
     if (!processingArticle(article) && (articleViewRevision(opened) !== articleViewRevision(article) ||
         opened.processing?.state !== article.processing?.state))

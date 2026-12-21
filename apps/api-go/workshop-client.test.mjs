@@ -10605,6 +10605,68 @@ test('viewport queue honors previews, renewed URLs, and navigation away from a d
   assert.equal(near.targets.size, 0);
 });
 
+test('a verified reader refocus refreshes queued drawings before preview and print without restarting downloads', async () => {
+  const h = viewportHarness(7);
+  const { context, images, near, view } = h;
+  const [decoded, downloading, preview, print] = images;
+  const configuration = { id: routeConfiguration, region: 'US' };
+  const article = {
+    ...context.currentArticle,
+    images: context.currentArticle.images.map(image => ({ ...image, url: mediaURL('fresh-' + image.id) })),
+  };
+  let reads = 0;
+  context.session.matchesCurrentSession = async () => true;
+  Object.assign(context, {
+    vehicle: configuration,
+    scope: () => ({ configuration_id: configuration.id, region: configuration.region }),
+    Date: { now: () => Date.now() + 301_000 },
+    renderPurchase() {},
+    show(id) { h.nodes.get('reader').hidden = id !== 'reader'; },
+    async requestArticleJSON() {
+      reads++;
+      return { status: 200, data: { configuration, article } };
+    },
+  });
+  runInNewContext(appSection('let lifecycleCheck = null;', 'window.addEventListener("pageshow"'), context);
+  decoded.style.removeProperty = () => {};
+  decoded.complete = true;
+  decoded.naturalWidth = 638;
+  decoded.dispatch('load');
+  near.enter(downloading);
+  await context.recheckReader(h.g);
+
+  assert.equal(context.currentArticle, article);
+  assert.ok(decoded.src.endsWith(mediaURL('part-0')));
+  assert.ok(downloading.src.endsWith(mediaURL('part-1')));
+  assert.ok(images.slice(2).every(img => !img.src));
+  context.watchVisibleFigure(preview)();
+  assert.ok(preview.src.endsWith(mediaURL('fresh-part-2')));
+  context.releaseArticleFigures(view);
+  assert.ok(print.src.endsWith(mediaURL('fresh-part-3')));
+  assert.equal(reads, 1);
+});
+
+test('queued drawings ignore missing fitment, a different vehicle or region, and external URLs', () => {
+  const { context, g, images, near, view } = viewportHarness();
+  const vehicle = { id: routeConfiguration, region: 'US' };
+  context.vehicle = vehicle;
+  view.imagesRefreshedAt = 0;
+  const article = {
+    ...context.currentArticle,
+    images: context.currentArticle.images.map(image => ({ ...image, url: mediaURL('other-' + image.id) })),
+  };
+  for (const configuration of [undefined, { ...vehicle, id: previousConfiguration }, { ...vehicle, region: 'CA' }])
+    context.renderArticle(article, g, { configuration });
+  near.enter(images[1]);
+  assert.ok(images[1].src.endsWith(mediaURL('part-1')));
+  article.images[2].url = 'https://other.example' + mediaURL('external');
+  context.renderArticle(article, g, { configuration: vehicle });
+  near.enter(images[2]);
+  assert.ok(images[2].src.endsWith(mediaURL('part-2')));
+  near.enter(images[3]);
+  assert.ok(images[3].src.endsWith(mediaURL('other-part-3')));
+});
+
 test('viewport queue measures signed media lifetime from issue through a late preview', () => {
   const { context, images, near } = viewportHarness();
   const time = Date.now();
