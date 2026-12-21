@@ -5393,7 +5393,11 @@ function needsPrintFigures() {
 function preparePrintTraces(group, figures = group.figures) {
   if (group.clearPrintTraces || group.signal.aborted) return;
   const canvases = [];
-  let pixelsLeft = 16_000_000;
+  // Readback needs a second RGBA buffer for the current drawing. A set of
+  // small sheets needs at most 8 MB for that buffer, so it can retain up to
+  // 80 MB of canvases without the peak allocation of a single large trace.
+  const smallSheets = figures.every(({ img }) => img.naturalWidth * img.naturalHeight <= 2_000_000);
+  let pixelsLeft = smallSheets ? 20_000_000 : 16_000_000;
   for (const { img } of figures) {
     const width = img.naturalWidth, height = img.naturalHeight;
     if (!img.currentSrc || !width || !height || width > 8192 || height > 8192 || width * height > pixelsLeft) continue;
