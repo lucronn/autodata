@@ -638,10 +638,15 @@ function printedBulletin(blocks, title) {
   return visible;
 }
 
-// Some PDF fonts encode bullets and check marks as private-use characters.
-// Keep captions and notices recognizable by starting with their label.
-function pdfParagraph(block) {
+function readerParagraph(block) {
   if (block?.type !== 'paragraph' || typeof block.text !== 'string') return block;
+  if (/^Note:\s/.test(serviceText(block))) {
+    const text = block.text.replace(/\bdissatisfaction\.Not\b/g, 'dissatisfaction. Not')
+      .replace(/\b([Aa] reset procedure) in not necessary\./g, '$1 is not necessary.');
+    if (text !== block.text) return { ...block, text };
+  }
+  // Some PDF fonts encode bullets and check marks as private-use characters.
+  // Keep captions and notices recognizable by starting with their label.
   const marker = /^\s*([\uf0b7\uf0fc])\s*(?=\S)/u.exec(block.text);
   if (!marker) return block;
   const body = block.text.slice(marker[0].length);
@@ -656,9 +661,9 @@ function pdfParagraph(block) {
 }
 
 function publicationMark(block) {
-  if (!plainParagraph(block) || block.href) return false;
-  const text = block.text.trim();
-  return /^(?:Document ID:\s*\d+|Document number(?::\s*|\s+)\d+\.?|Page \d+ of \d+)$/i.test(text) ||
+  const text = serviceText(block).trim();
+  return /^(?:Document ID|Document identifier|Identifier for document|ID of this document):\s*\d+\.?$/i.test(text) ||
+    /^(?:Document number(?::\s*|\s+)\d+\.?|Page \d+ of \d+)$/i.test(text) ||
     /^(?:The\s+)?(?:ID|identifier|number)\s+(?:for|of)\s+this\s+document\s+is\s+\d+\.?$/i.test(text) ||
     /^(?:(?:The\s+)?document|This\s+document['’]s)\s+(?:ID|identifier|number)\s+is\s+\d+\.?$/i.test(text);
 }
@@ -685,7 +690,7 @@ function readerBlocks(blocks, title) {
         text === 'This article describes the service information that follows.' ||
         text === 'This article describes service information.')) return false;
     return !heading || text.toLowerCase() !== heading;
-  }).map(pdfParagraph);
+  }).map(readerParagraph);
 }
 
 function serviceScheduleBlocks(blocks) {

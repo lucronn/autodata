@@ -8693,6 +8693,43 @@ test('reader hides standalone document ID sentences only in plain paragraphs wit
   assert.deepEqual(articlePresentation(preview).blocks, [paragraph('Inspect the seal.')]);
 });
 
+test('document ID labels stay out of articles without hiding service references or summaries', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const labels = ['ID of this document: 1234567', 'Document identifier: 1234567', 'Identifier for document: 1234567.'];
+  const keep = [
+    ...['Record identifier', 'Record number', 'Reference number', 'Article identifier'].map(name => paragraph(name + ': 1234567')),
+    paragraph('Document identifier: 1234567-A'), paragraph('Document identifier: 1234567. Inspect the lead.'),
+    paragraph('Warning: ID of this document: 1234567'), { ...paragraph(labels[0]), caption: 'Figure 1' },
+    { ...paragraph(labels[1]), images: [{ asset_id: 'lead' }] },
+    { ...paragraph(labels[2]), article_links: [{ label: '1234567', target_article_id: routeArticle }] },
+  ];
+  const blocks = [paragraph(labels[0]), ...labels.map(paragraph), ...keep];
+  const article = mediaArticle(blocks, [], { content_origin: 'canonical' });
+  article.document.workshop_layout = blocks.map((_, index) => index ? 'reading' : 'summary');
+  assert.deepEqual(structuredClone(articlePresentation(article).documentBlocks), [blocks[0], ...keep]);
+  assert.deepEqual(articlePresentation(mediaArticle(labels.map(paragraph))).documentBlocks, labels.map(paragraph));
+});
+
+test('plain notes repair the joined sentence and reset typo without changing warnings or linked wording', () => {
+  const text = 'Note: A delay can cause dissatisfaction.Not all parts need replacement, and a reset procedure in not necessary.';
+  const note = { type: 'paragraph', text };
+  const warning = { ...note, text: text.replace('Note:', 'Warning:') };
+  const keep = [warning, { ...note, type: 'callout', label: 'Caution' }, { ...note, images: [{ asset_id: 'tool' }] },
+    { ...note, article_links: [{ label: 'reset procedure', target_article_id: routeArticle }] },
+    { ...note, text: 'Note: A reset procedure is necessary.' }, { ...note, text: 'Note: Check connector A.Notch 2.' }];
+  const article = mediaArticle([note, ...keep], [], { content_origin: 'canonical' });
+  const original = structuredClone(article);
+  const [corrected, ...preserved] = articlePresentation(article).documentBlocks;
+  assert.equal(corrected.text, 'Note: A delay can cause dissatisfaction. Not all parts need replacement, and a reset procedure is not necessary.');
+  assert.deepEqual(preserved, keep);
+  const content = articleMediaHarness().render(article);
+  assert.equal(content.children[0].className, 'notice');
+  assert.equal(content.children[0].textContent, corrected.text);
+  assert.equal(content.children[1].dataset.safety, '');
+  assert.equal(content.children[1].textContent, warning.text);
+  assert.deepEqual(article, original);
+});
+
 test('PDF bullets render as readable text without breaking notices, figure captions or linked procedures', () => {
   const reader = articleMediaHarness({
     openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),

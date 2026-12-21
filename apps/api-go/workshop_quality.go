@@ -1,6 +1,10 @@
 package main
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
 
 // A job can outlive a refresh. Only apply its layout to the exact published
 // revision it measured. Never trust layout instructions in supplier JSON.
@@ -13,6 +17,49 @@ const workshopLayoutSQL = `(
       AND j.checkpoint #>> '{workshop_quality,revision_id}'=view_row.canonical_revision_id::text
       AND view_row.content_origin='canonical'
 )`
+
+// A record or reference number can be a service instruction. Fetch the first
+// original block only for a plausible rewrite in this exact published revision.
+const workshopDocumentLabelPattern = `^(Record identifier|Record number|Reference number|Article identifier): ([0-9]+)[.]?$`
+const workshopDocumentLabelSQL = `CASE WHEN $5 AND view_row.content_origin='canonical' AND view_row.takedown_status='active'
+    AND view_row.availability='available' AND view_row.source_revision_id=a.current_source_revision_id
+    AND view_row.document #>> '{blocks,1,text}' ~ '` + workshopDocumentLabelPattern + `'
+    AND NOT ((view_row.document #> '{blocks,1}') ?| ARRAY['protected_text','href','target_ref_sha256','target_article_id','article_links'])
+    THEN (
+        SELECT r.normalized_source_document #> '{blocks,0}'
+        FROM canonical_article_revisions r
+        WHERE r.canonical_article_revision_id=view_row.canonical_revision_id AND r.canonical_article_id=a.canonical_article_id
+          AND r.source_revision_id=view_row.source_revision_id AND r.status='published'
+          AND NOT ((r.normalized_source_document #> '{blocks,0}') ?| ARRAY['protected_text','href','target_ref_sha256','target_article_id','article_links'])
+    ) END`
+
+var workshopDocumentLabel = regexp.MustCompile(workshopDocumentLabelPattern)
+
+// Restore the recognized publication marker in the reader projection only.
+// Keeping the block in place preserves layout indices and the empty-body fallback.
+func restoreWorkshopDocumentLabel(doc *CatalogDocument, raw []byte) {
+	if len(raw) == 0 || doc == nil || len(doc.Blocks) < 3 {
+		return
+	}
+	intro, label := &doc.Blocks[0], &doc.Blocks[1]
+	if intro.Type != "paragraph" || intro.SourceOrder != 1 || !strings.HasPrefix(intro.BlockID, "full-prose:introduction:") ||
+		label.SourceOrder != 2 || label.BlockID == "" {
+		return
+	}
+	plain := func(block *CatalogDocumentBlock) bool {
+		return block.Type == "paragraph" && block.Label == "" && block.Caption == "" && block.Href == "" &&
+			block.TargetArticleID == "" && len(block.ArticleLinks) == 0 && len(block.Images) == 0 &&
+			block.AssetID == "" && block.ImageID == ""
+	}
+	var source CatalogDocumentBlock
+	if !plain(label) || json.Unmarshal(raw, &source) != nil || !plain(&source) ||
+		source.SourceOrder != 1 || source.BlockID != label.BlockID {
+		return
+	}
+	if match := workshopDocumentLabel.FindStringSubmatch(label.Text); match != nil && source.Text == "Document ID: "+match[2] {
+		label.Text = source.Text
+	}
+}
 
 var workshopRoles = map[string]string{
 	"section": "heading", "reading": "paragraph", "summary": "paragraph",
