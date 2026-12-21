@@ -10952,6 +10952,142 @@ test('retrying a visible article keeps its source and tab title while preparatio
   assert.equal(h.nodes.get('article-content').textContent, 'Check pump.');
 });
 
+function visibleReaderRefreshHarness() {
+  const requests = [];
+  const h = articleRouteHarness('firebase', (path, options) => {
+    const pending = deferredAuthOperation();
+    requests.push({ ...pending, path, ...options });
+    return pending.promise;
+  });
+  const configuration = { id: routeConfiguration, region: 'US' };
+  const url = new URL('https://cars.example/workshop');
+  url.search = new URLSearchParams({ configuration: configuration.id, region: 'US', article: routeArticle });
+  for (const id of ['cancel', 'loading-progress', 'search']) h.nodes.set(id, new ArticleMediaNode('div'));
+  Object.assign(h.context, {
+    vehicle: configuration, location: url, viewGeneration: h.g, names: [], access: 'owned',
+    articlePath: id => '/v1/catalog/vehicles/' + configuration.id + '/articles/' + id,
+    scope: () => ({ configuration_id: configuration.id, region: configuration.region }),
+    renderPurchase() {}, retryOnCancelAction: null,
+  });
+  runInNewContext([
+    appSection('async function operation(', 'function rememberOrderRoute('),
+    appSection('function openArticle(', 'function recentMediaURLs('),
+    appSection('$("cancel").addEventListener(', 'function rememberIndexArticleReadiness('),
+  ].join('\n'), h.context);
+  const source = mediaArticle([
+    { type: 'paragraph', text: 'Inspect the seal.' },
+    { type: 'link', text: 'Pump cover', target_article_id: routeOrder },
+    { type: 'image', asset_id: 'figure', caption: 'Figure 1: Seal location' },
+  ], [{ id: 'figure', url: mediaURL('original') }], { id: routeArticle });
+  const body = h.render(source);
+  const [img] = mediaDescendants(body, 'img');
+  const [size] = mediaDescendants(body, 'button');
+  img.complete = true;
+  img.naturalWidth = 1100;
+  img.dispatch('load');
+  h.context.showArticleReadStatus(routeArticle, source);
+  const { retryText, retry: refresh } = h.statuses.at(-1).options;
+  assert.equal(retryText, 'Check for an update');
+  const reply = changes => ({ status: 200, data: { configuration, article: { ...source, ...changes } } });
+  return { ...h, body, img, size, refresh, requests, reply };
+}
+
+test('Check for an update keeps figure controls and references live through a network failure', async () => {
+  const h = visibleReaderRefreshHarness();
+  const pending = h.refresh();
+  const [request] = h.requests;
+  assert.equal(request.method ?? 'GET', 'GET');
+  assert.equal(request.path, '/v1/catalog/vehicles/' + routeConfiguration + '/articles/' + routeArticle + '?region=US');
+  h.size.dispatch('click');
+  assert.equal(h.size.getAttribute('aria-pressed'), 'true');
+  request.reject(new CatalogRequestError('Connection lost.', { status: 0, code: 'NETWORK_UNAVAILABLE' }));
+  await pending;
+  assert.equal(h.statuses.at(-1).message, 'Connection lost.');
+  assert.equal(h.img.isConnected, true);
+  h.size.dispatch('click');
+  assert.equal(h.size.getAttribute('aria-pressed'), 'false');
+  const actions = [];
+  h.context.openFigureViewer = ({ first }) => { actions.push(first); };
+  h.img.parentNode.dispatch('click');
+  h.context.openArticle = id => actions.push(id);
+  mediaDescendants(h.body, 'a')[0].dispatch('click', { button: 0, preventDefault() {} });
+  assert.deepEqual(actions, [mediaDescendants(h.body, 'figure')[0], routeOrder]);
+});
+
+test('a manual update reuses loaded drawings until a different article revision arrives', async () => {
+  const h = visibleReaderRefreshHarness();
+  const first = h.refresh();
+  h.requests[0].resolve(h.reply({ images: [{ id: 'figure', url: mediaURL('fresh') }] }));
+  await first;
+  assert.equal(mediaDescendants(h.body, 'img')[0], h.img);
+  assert.equal(h.img.src, 'https://cars.example' + mediaURL('original'));
+  const next = h.statuses.at(-1).options.retry();
+  h.requests[1].resolve(h.reply({ view_revision: 'published', content_origin: 'canonical',
+    document: { blocks: [{ type: 'paragraph', text: 'Check the new seal.' }, { type: 'image', asset_id: 'figure' }] } }));
+  await next;
+  assert.equal(h.img.isConnected, false);
+  assert.match(h.body.textContent, /Check the new seal/);
+  const [replacement] = mediaDescendants(h.body, 'img');
+  replacement.naturalWidth = 900;
+  replacement.dispatch('load');
+  const [size] = mediaDescendants(h.body, 'button');
+  size.dispatch('click');
+  assert.equal(size.getAttribute('aria-pressed'), 'true');
+});
+
+test('a manual update retries a missing image even on the same article revision', async () => {
+  const h = visibleReaderRefreshHarness();
+  h.context.showUnavailableImage(h.img);
+  assert.match(h.body.textContent, /Illustration unavailable/);
+  const pending = h.refresh();
+  h.requests[0].resolve(h.reply({ images: [{ id: 'figure', url: mediaURL('fresh') }] }));
+  await pending;
+  assert.doesNotMatch(h.body.textContent, /Illustration unavailable/);
+  assert.equal(mediaDescendants(h.body, 'img')[0].src, 'https://cars.example' + mediaURL('fresh'));
+});
+
+test('an access denial during a manual update clears the article and printing', async () => {
+  const h = visibleReaderRefreshHarness();
+  const pending = h.refresh();
+  h.requests[0].reject(new CatalogRequestError('Access revoked.', { status: 403, code: 'ENTITLEMENT_REVOKED' }));
+  await pending;
+  assert.equal(h.g.signal.aborted, true);
+  assert.equal(h.body.textContent, '');
+  assert.equal(h.nodes.get('reader').hidden, true);
+  assert.equal(h.nodes.get('print').disabled, true);
+  assert.equal(h.context.access, 'revoked');
+});
+
+test('a manual update ends on navigation and cannot restore the old article', async () => {
+  const h = visibleReaderRefreshHarness();
+  const pending = h.refresh();
+  const next = h.navigation.next();
+  h.context.renderArticle(mediaArticle([{ type: 'paragraph', text: 'Other procedure.' }]), next);
+  assert.equal(h.requests[0].signal.aborted, true);
+  h.requests[0].resolve(h.reply({ view_revision: 'late' }));
+  await pending;
+  assert.equal(h.body.textContent, 'Other procedure.');
+});
+
+test('superseding or canceling an update stops only the pending reader request', async () => {
+  const h = visibleReaderRefreshHarness();
+  const first = h.refresh();
+  const second = h.refresh();
+  assert.equal(h.requests[0].signal.aborted, true);
+  h.requests[0].resolve(h.reply({ view_revision: 'stale' }));
+  await first;
+  assert.equal(h.context.renderedRevision, 'view-1');
+  assert.equal(h.requests[1].signal.aborted, false);
+  h.nodes.get('cancel').dispatch('click');
+  assert.equal(h.requests[1].signal.aborted, true);
+  h.requests[1].reject(new Error('Canceled.'));
+  await second;
+  assert.equal(h.g.current(), true);
+  assert.equal(h.statuses.at(-1).options.retryText, 'Check for an update');
+  h.size.dispatch('click');
+  assert.equal(h.size.getAttribute('aria-pressed'), 'true');
+});
+
 test('opening another article clears the previous procedure and disables printing until it loads', async () => {
   let resolvePrepare;
   const h = articleRouteHarness('firebase', path => {
