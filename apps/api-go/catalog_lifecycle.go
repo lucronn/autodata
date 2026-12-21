@@ -237,7 +237,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 	if !commerceUUID(id) {
 		return CatalogArticleView{}, ErrCatalogNotFound
 	}
-	var raw, preview, linkedPreview, authoredLinkSlots, layout, figureLabels, documentLabel []byte
+	var raw, preview, linkedPreview, authoredLinkSlots, layout, figureLabels, documentLabel, pdfPanel []byte
 	var correctionCheck bool
 	var serviceSchedule string
 	var originalRevision *string
@@ -267,7 +267,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 			THEN `+banktwoAuthoredArticleLinkSlotsSQL+` END, `+workshopLayoutSQL+`,
 		CASE WHEN $5 AND view_row.takedown_status='active' AND view_row.availability='available'
 			AND view_row.source_revision_id=a.current_source_revision_id THEN `+workshopFigureLabelsSQL+` END,
-		`+workshopDocumentLabelSQL+`
+		`+workshopDocumentLabelSQL+`, `+workshopPDFPanelSQL+`
 		FROM canonical_articles a
 		JOIN LATERAL (
 			SELECT * FROM catalog_article_current WHERE canonical_article_id=a.canonical_article_id LIMIT 1
@@ -286,7 +286,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 		ORDER BY (a.canonical_article_id=$2::uuid) DESC LIMIT 1`, v, id, paid && !scope.openDemo,
 		paid && scope.identity != nil && scope.identity.ProviderSlug == "banktwo", paid && scope.identity != nil).Scan(
 		&raw, &preview, &linkedPreview, &serviceSchedule, &originalRevision, &originalSnapshot, &originalHash, &originalVersion, &correctionCheck,
-		&authoredLinkSlots, &layout, &figureLabels, &documentLabel,
+		&authoredLinkSlots, &layout, &figureLabels, &documentLabel, &pdfPanel,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		legacy, e := s.legacyArticle(ctx, p, v, id)
@@ -407,6 +407,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 	if scopedReader && row.Availability == "available" {
 		if article.Complete {
 			restoreWorkshopDocumentLabel(article.Document, documentLabel)
+			applyWorkshopPDFPanel(article.Document, row.SourceRevisionID, pdfPanel)
 		}
 		labelWheelHubTool(scope.configuration, article.Document)
 		applyWorkshopFigureLabels(article.Images, figureLabels)
