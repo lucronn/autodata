@@ -138,6 +138,16 @@ def test_equivalent_or_unscoped_wording_is_preserved(source, wording):
         [("when", "whether or not"), ("Applicable Warranties", "Service History")],
     ),
     (
+        "Use the labor operation below when bumper-to-bumper coverage (Canada Base Warranty coverage) applies "
+        "to the repair. For coverage information, see the Applicable Warranties section of Investigate Vehicle History (IVH).",
+        "Use the labor operation below when Bumper-to-Bumper coverage applies to the repair "
+        "(Canada Base Warranty coverage in Canada). To check coverage in Investigate Vehicle History (IVH), "
+        "consult Applicable Warranties.",
+        [("when", "unless"), ("below", "above"), ("Bumper-to-Bumper", "Powertrain"),
+         ("Canada Base Warranty coverage in Canada", "Base Warranty coverage in the US"),
+         ("Investigate Vehicle History (IVH)", "Service History"), ("Applicable Warranties", "Claims")],
+    ),
+    (
         "If serial data communication is lost between any LIN devices on the LIN bus, the master control module "
         "will set a no communication code for the non-communicating LIN device.",
         "A loss of serial data communication between any LIN devices on the LIN bus triggers a no communication code. "

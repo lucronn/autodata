@@ -65,7 +65,10 @@ _SERVICE_STEPS = (
         rf"(?:use the following labor operation\. reference the {_WARRANTY_REFERENCE} for coverage information"
         rf"|apply the labor operation shown below\. consult the {_WARRANTY_REFERENCE} to confirm coverage)"
         rf"|use the labor operation below when {_COVERAGE} applies to the repair\. "
-        rf"for coverage information, see the {_WARRANTY_REFERENCE})\.?"
+        rf"for coverage information, see the {_WARRANTY_REFERENCE}"
+        r"|use the labor operation below when bumper-to-bumper coverage applies to the repair "
+        r"\(canada base warranty coverage in canada\)\. to check coverage in investigate vehicle history \(ivh\), "
+        r"consult applicable warranties)\.?"
     )),
     ("set code for non-communicating LIN device", re.compile(
         rf"(?:if {_SERIAL_DATA} is lost between any (?:of the )?lin devices on the (?:lin bus(?: network)?|network), "
