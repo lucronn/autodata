@@ -176,24 +176,28 @@ def _recast_held_steps(source, raw, context):
 
 def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits):
     """Bind each edit to the exact selected passage, including any failed source placeholders."""
-    if not isinstance(wording_edits, dict) or not wording_edits:
-        raise ValueError(_INVALID)
     source = prior["checkpoint"]["normalized_document"]
     rejected = set()
     if prior["error_code"] == _UNCHANGED:
         binding = _rejected_patch_binding(cur, prior, candidate, attempt)
         draft = binding["patch"]["draft"]
         rejected = set(binding["rejected_paths"])
-        if (not rejected <= wording_edits.keys()
-                or any(_UNCHANGED not in context["feedback"].get(path, ()) for path in rejected)):
+        if any(_UNCHANGED not in context["feedback"].get(path, ()) for path in rejected):
             raise ValueError(_INVALID)
     else:
         draft = resolve_rewrite_response(source, attempt["response"], HELD_FEEDBACK_PROFILE, context)
 
-    plan = held_draft._plan(source, draft=draft)
+    return _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
+
+
+def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=frozenset(), retained_labels=None):
+    """Apply only source-bound changes on editable overlaps and required placeholders."""
+    if not isinstance(wording_edits, dict) or not wording_edits or not rejected <= wording_edits.keys():
+        raise ValueError(invalid)
+    plan = held_draft._plan(source, retained_labels, draft=draft)
     paths = [slot["path"] for slot in plan["slots"] if held_draft._editable(slot) and slot["path"] in wording_edits]
     if set(paths) != wording_edits.keys():
-        raise ValueError(_INVALID)
+        raise ValueError(invalid)
     selected = held_draft._patch_rows(plan, {"draft": draft, "targets": paths})
     for path in paths:
         original = _get(source, path)
@@ -202,7 +206,7 @@ def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
                 or not isinstance(edit["text"], str) or edit["text"] in (original, selected[path])
                 or sha256(original.encode()).hexdigest() != edit["source_sha256"]
                 or sha256(selected[path].encode()).hexdigest() != edit["prior_sha256"]):
-            raise ValueError(_INVALID)
+            raise ValueError(invalid)
         selected[path] = edit["text"]
 
     # Only reopen accepted passages if the actual placeholder repairs still leave a wording hold.
@@ -212,8 +216,8 @@ def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
             {**row, "text": selected[row["path"]]} if row["path"] in rejected else row
             for row in draft["replacements"]
         ]
-        if not additional <= wording_correction_paths(source, fixed):
-            raise ValueError(_INVALID)
+        if not additional <= wording_correction_paths(source, fixed, retained_labels=retained_labels):
+            raise ValueError(invalid)
 
     # One exact column goes through the same checks as the archived alternatives.
     reply, _ = held_draft._select(
@@ -221,7 +225,7 @@ def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
         publication_scope=True, pooled=True,
     )
     if any(row["text"] != selected[row["path"]] for row in reply["replacements"] if row["path"] in selected):
-        raise ValueError(_INVALID)
+        raise ValueError(invalid)
     return reply, paths
 
 
@@ -376,7 +380,7 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), attempt, reply)
 
 
-def _check_recovered_document(source, document, validation, version, revision_id):
+def _check_recovered_document(source, document, validation, version, revision_id, *, retained_labels=None):
     auto.require_current_publication_checks(source, document, saved_prompt_version=version)
     rewritten = validation.report["changed_prose_slots"]
     auto.require_distinct_generated_introduction(source, document, rewritten_paths=rewritten)
@@ -384,7 +388,7 @@ def _check_recovered_document(source, document, validation, version, revision_id
     auto.require_required_procedure_actions(source, document, rewritten_paths=rewritten)
     auto.require_component_installation_modality(source, document, rewritten_paths=rewritten)
     require_authored_procedure_scope(source, document, rewritten_paths=rewritten)
-    return require_workshop_revision(source, document, revision_id)
+    return require_workshop_revision(source, document, revision_id, retained_labels=retained_labels)
 
 
 def _archived_held_parent(cur, job, candidate, *, profile, method, checkpoint, invalid):

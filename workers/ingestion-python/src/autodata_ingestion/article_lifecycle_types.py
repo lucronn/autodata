@@ -32,6 +32,7 @@ SCOPED_PUBLISHED_FORMATS = ("published-passages-v2", PUBLISHED_PASSAGE_FORMAT)
 SCOPED_HELD_FORMATS = ("held-passages-v2", HELD_PASSAGE_FORMAT)
 RETAINED_HELD_PATCH_PROFILE = "full-prose-held-patch-repair-v1"
 RETAINED_COMPONENT_RECAST_PROFILE = "full-prose-component-recast-v1"
+RETAINED_PUBLISHED_WORDING_PROFILE = "full-prose-published-wording-repair-v1"
 RETAINED_NOTE_LABEL_REPAIR_PROFILE = "full-prose-note-label-repair-v1"
 RETAINED_OPTIONAL_OBSERVATION_REPAIR_PROFILE = "full-prose-optional-observation-repair-v1"
 RETAINED_CONDITIONAL_NOTE_REPAIR_PROFILE = "full-prose-conditional-note-repair-v1"
