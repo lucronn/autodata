@@ -59,6 +59,14 @@ def held_component_edit(runtime, monkeypatch):
     with monkeypatch.context() as legacy:
         legacy.setattr(auto, "_apply_component_actions",
                        lambda plan, *, draft=None, **kw: apply_actions(plan, draft=draft, pump_actions=False))
+        # The v72 request predates the per-passage phrase list. Build the
+        # original bytes here so replay has to verify the actual legacy hash.
+        workshop_prompt = auto._workshop_prompt
+
+        def original_prompt(prompt, *, phrase_guidance=False, **options):
+            return workshop_prompt(prompt, phrase_guidance=False, **options)
+
+        legacy.setattr(auto, "_workshop_prompt", original_prompt)
         args = _seed_publication(runtime, legacy, extra={_PUMP: _PREVIOUS, _INSPECTION: _ACCEPTED})
         for profile in (PUBLISHED_REWRITE_PROFILE, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE):
             job_id = _schedule(runtime, {
