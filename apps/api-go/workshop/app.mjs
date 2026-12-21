@@ -624,6 +624,11 @@ async function refreshPicker(name, { followDiscovery = false, waitForDiscovery =
         if (!data.items.length) return;
         picker.incomplete = data.complete !== true;
         rememberSelector(picker.path, name, data);
+        if (name === "configuration" && rows[name].some(item => item.serviceFallback)) {
+          // Preserve the exact service ID once the driver has chosen it.
+          if (!select.value && pickerHasChoices(name, data.items)) populate(name, data.items);
+          return;
+        }
         const refreshParentChoices = name === "make" || name === "model";
         if (refreshParentChoices || (name === "configuration" && rows[name].some(configurationChoiceDisabled))) {
           const refreshed = new Map(data.items.map((item) => [String(item.id), item]));
@@ -709,6 +714,8 @@ async function loadOptions(name, g, desired = "", initial = null, {
   function engineOptions(items) {
     if (!variants.length) return items;
     const direct = pickerHasChoices(name, items) ? items : [];
+    if (direct.length && variants[0].serviceFallback)
+      return variants.some(item => item.id === $(name).value) ? variants : direct;
     return [...direct, ...variants];
   }
   function showChoices(data) {
@@ -719,6 +726,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
       const selection = { year: $("year").value, make: $("make").value, model: $("model").value };
       variantLookup = loadModelVariants(selection, {
         makes: rows.make, models: rows.model, signal: g.signal, request: requestJSON,
+        directAvailable: pickerHasChoices(name, directItems),
         // A recorded engine may cover just one trim. Keep the other stored
         // drives available on repeat visits without starting more discovery.
         storedOnly: directItems.some(item => !configurationChoiceDisabled(item) &&
@@ -730,6 +738,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
         },
         onChoices(items) {
           if (!g.current() || pickerStates.get(name) !== picker) return;
+          if (items[0].serviceFallback && pickerHasChoices(name, directItems)) return;
           variants.push(...items);
           populate(name, engineOptions(directItems));
           status(variantPrompt);
@@ -831,7 +840,7 @@ async function loadOptions(name, g, desired = "", initial = null, {
     await variantLookup;
     if (!g.current()) return;
   }
-  if (variants.length) {
+  if (variants.length && rows[name].some(item => item.selector)) {
     status(variantPrompt);
     return;
   }
