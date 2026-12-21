@@ -8590,7 +8590,7 @@ function figureGestureHarness() {
   return { context, stage, sheet, point, print, reflow };
 }
 
-test('leaving a zoomed drawing keeps arrow navigation available while the next drawing loads or fails', () => {
+test('leaving a zoomed drawing allows arrow navigation and blocks printing while the next drawing loads or fails', () => {
   for (const failed of [false, true]) {
     const { context, stage } = figureGestureHarness();
     const figures = [true, false].map(loaded => {
@@ -8612,6 +8612,12 @@ test('leaving a zoomed drawing keeps arrow navigation available while the next d
     stage.classList.toggle = (name, enabled) => { stage[name] = enabled; };
     runInNewContext(appSection('function select(position)', 'function close()', 'figure-viewer.mjs'), context);
 
+    function printPrevented(modifiers) {
+      const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'p' }, modifiers);
+      context.dialog.dispatchEvent(event);
+      return event.defaultPrevented;
+    }
+
     context.select(0);
     const original = sheet.querySelector('img');
     context.resize(1.5);
@@ -8622,10 +8628,17 @@ test('leaving a zoomed drawing keeps arrow navigation available while the next d
     assert.equal(context.fit.disabled, true);
     assert.equal(context.fit.textContent, 'Fit');
     assert.equal(stage.magnified, false);
+    assert.equal(printPrevented({ ctrlKey: true }), true);
+    assert.equal(printPrevented({ metaKey: true, key: 'P' }), true);
+    assert.equal(printPrevented({ ctrlKey: true, shiftKey: true }), false);
+    assert.equal(printPrevented({ metaKey: true, altKey: true }), false);
+    assert.equal(printPrevented({ ctrlKey: true, key: 's' }), false);
     context.dialog.dispatch('keydown', { key: 'ArrowLeft', preventDefault() {} });
     assert.equal(context.counter.textContent, '1 / 2');
     assert.equal(sheet.querySelector('img'), original);
     assert.equal(context.fit.disabled, false);
+    assert.equal(printPrevented({ ctrlKey: true }), false);
+    assert.equal(printPrevented({ metaKey: true }), false);
   }
 });
 
