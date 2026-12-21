@@ -915,6 +915,10 @@ _COOLANT_STATE = re.compile(
     rf"|with the (?P<postfix>{_COOLANT_SUBJECT}) cold"
     rf"|when the (?P<temporal>{_COOLANT_SUBJECT}) is cold)\b", re.I,
 )
+_PLAIN_COOLANT_FILL = re.compile(
+    r"add coolant to (?:the fill line on the radiator surge tank|reach the fill mark in the radiator['’]s surge tank)"
+)
+_COLD_SYSTEM_FILL = ("cold", "system", ("add", "coolant", "radiator surge tank", "fill line"))
 _HAZARD_PREDICATE = re.compile(rf"{_TARGET_WORD}(?:\s+{_TARGET_WORD}){{1,11}}")
 _HAZARD_COMPOUND = re.compile(r"\b(?:and|or|but|except|unless|then)\b")
 _OPEN_CLOSE_DIRECTIVE = re.compile(rf"(?P<verb>open|close)\s+{_SIMPLE_TARGET}")
@@ -2470,7 +2474,7 @@ _PHRASE_GUIDANCE = (
 )
 
 
-def _bind_coolant_conditions(plan, *, preserve_ordinals=False):
+def _bind_coolant_conditions(plan, *, preserve_ordinals=False, retain_plain_fill=False):
     """Keep the saved passage order when selecting among numbered alternatives."""
     bound = False
     for slot in plan["slots"]:
@@ -2480,7 +2484,7 @@ def _bind_coolant_conditions(plan, *, preserve_ordinals=False):
         bound = True
         if preserve_ordinals:
             continue
-        if condition is None:
+        if condition is None or (retain_plain_fill and condition == _COLD_SYSTEM_FILL):
             slot["required_action"] = "retain"
         else:
             # The original timing grammar cannot parse an add directive.
@@ -2494,7 +2498,7 @@ def _bind_coolant_conditions(plan, *, preserve_ordinals=False):
 
 def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True,
                      component_actions=False, pump_actions=True, phrase_guidance=False, diagnostic_source=None,
-                     coolant_conditions=False, complete_passages=False):
+                     coolant_conditions=False, complete_passages=False, retain_plain_fill=False):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     if component_actions:
@@ -2539,7 +2543,7 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
         "Copy spans listed in technical_tokens_by_path literally at their original path, including spaces. "
         "Keep each span with the same part and rephrase the surrounding prose.",
     ]
-    if coolant_conditions and _bind_coolant_conditions(payload):
+    if coolant_conditions and _bind_coolant_conditions(payload, retain_plain_fill=retain_plain_fill):
         rules.append(
             "Keep the cold prerequisite with the same component and operation. "
             "Use 'when the system is cold' for 'with a cold system' only when the subject is clear."
@@ -3052,18 +3056,25 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     plan = json.loads(base)
     current_version = plan["prompt_version"]
-    if _passage_changes(plan["slots"]):
+    passage_changes = _passage_changes(plan["slots"])
+    if passage_changes:
         current = build_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
         if sha256(current.encode()).hexdigest() == prompt_hash:
             return json.loads(current)["prompt_version"]
-    if any(_cold_coolant_condition(slot["text"]) != () for slot in plan["slots"]):
+    conditions = [_cold_coolant_condition(slot["text"]) for slot in plan["slots"]]
+    if any(condition != () for condition in conditions):
         guided = profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE)
-        current = _workshop_prompt(
-            base, component_actions=True, phrase_guidance=guided, diagnostic_source=document if guided else None,
-            coolant_conditions=True,
-        )
+        options = dict(component_actions=True, phrase_guidance=guided,
+                       diagnostic_source=document if guided else None, coolant_conditions=True)
+        current = _workshop_prompt(base, **options)
         if sha256(current.encode()).hexdigest() == prompt_hash:
             return json.loads(current)["prompt_version"]
+        if _COLD_SYSTEM_FILL in conditions:
+            # Earlier full prompts prescribed retention for this previously ambiguous fill.
+            for complete in ((True, False) if passage_changes else (False,)):
+                previous = _workshop_prompt(base, **options, retain_plain_fill=True, complete_passages=complete)
+                if sha256(previous.encode()).hexdigest() == prompt_hash:
+                    return json.loads(previous)["prompt_version"]
     if profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE):
         # Previous guided drafts left diagnostic labels and referrals to the model.
         for diagnostic_source in (document, None):
@@ -4078,6 +4089,8 @@ def _cold_coolant_condition(text):
     # A bare 'system' needs exactly one unambiguous cooling operation.
     if not _COOLANT_COMPONENT.search(action) or _HAZARD_COMPOUND.search(action):
         return None
+    if subject == "system" and _PLAIN_COOLANT_FILL.fullmatch(action):
+        return _COLD_SYSTEM_FILL
     directive = _condition_directive(action)
     if action in ("add coolant", "add the coolant", "add the coolant mixture"):
         directive = ("add", action.removeprefix("add ").removeprefix("the "))
@@ -5295,7 +5308,8 @@ def _require_changes(
                 )
             ):
                 raise ValueError("REWRITE_QUALIFIER_MUTATION")
-            if original_condition is None:
+            # Archived prompts retained the exact fill instruction before its operation was recognized.
+            if original_condition is None or (original == replacement and original_condition == _COLD_SYSTEM_FILL):
                 return
         if guard_qualitative_rotation:
             source_rotations = _qualitative_rotations(original, allow_removal=allow_rotation_removal)
