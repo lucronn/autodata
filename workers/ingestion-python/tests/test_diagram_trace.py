@@ -210,12 +210,14 @@ def test_ruled_harness_with_dense_terminal_labels_fits_the_compact_trace_budget(
     assert trace_diagram(image, source_format="GIF") is None
 
 
-def test_transparent_terminal_sheet_keeps_its_original_ink_and_clear_background():
-    image = Image.new("RGBA", (1840, 1350))
+@pytest.mark.parametrize("paper,height", [((0, 0, 0, 0), 1350), ("white", 878)], ids=["clear", "bordered"])
+def test_transparent_terminal_sheet_keeps_its_original_ink_and_clear_edges(paper, height):
+    image = Image.new("RGBA", (1840, height), paper)
     draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, image.width - 1, height - 1), outline=(0, 0, 0, 0))
     for x in range(10, 1828, 150):
-        draw.line((x, 10, x, 1342), fill="black", width=2)
-    for y in range(10, 1345, 36):
+        draw.line((x, 10, x, height - 8), fill="black", width=2)
+    for y in range(10, height - 5, 36):
         draw.line((10, y, 1830, y), fill="black", width=2)
         for x in range(10, 1828, 150):
             draw.text((x + 4, y + 3), "C14  A-01  GND", font_size=15, fill="black")
@@ -227,15 +229,18 @@ def test_transparent_terminal_sheet_keeps_its_original_ink_and_clear_background(
     assert diagram and diagram.kind == "trace"
     spans = _command_count(diagram.svg, "h")
     assert diagram_trace._MAX_PNG_GIF_SPANS < spans <= diagram_trace._MAX_RULED_SPANS
-    assert b"fill-opacity=" in diagram.svg
+    if paper != "white":
+        assert b"fill-opacity=" in diagram.svg
     assert _trace_matches(image, diagram.svg)
 
 
 @pytest.mark.parametrize("format_name", ["PNG", "GIF"])
-def test_transparent_frame_requires_a_visible_third_rail_on_both_axes(monkeypatch, format_name):
+@pytest.mark.parametrize("paper", [(255, 255, 255, 0), "white"])
+def test_transparent_frame_requires_a_visible_third_rail_on_both_axes(monkeypatch, format_name, paper):
     monkeypatch.setattr(diagram_trace, "_MAX_SPANS", 6)
     monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
-    image = Image.new("RGBA", (192, 160), (255, 255, 255, 0))
+    image = Image.new("RGBA", (192, 160), paper)
+    image.putpixel((0, 0), (255, 255, 255, 0))
     draw = ImageDraw.Draw(image)
     draw.rectangle((4, 4, 187, 155), outline="black", width=2)
     draw.line((96, 4, 96, 155), fill="black")
@@ -244,6 +249,7 @@ def test_transparent_frame_requires_a_visible_third_rail_on_both_axes(monkeypatc
     assert trace_diagram(image, source_format=format_name) is None
     draw.line((4, 80, 187, 80), fill="black")
     assert trace_diagram(image, source_format=format_name) is not None
+    assert trace_diagram(image, source_format="JPEG") is None
     assert trace_diagram(image, source_format="WEBP") is None
 
 
