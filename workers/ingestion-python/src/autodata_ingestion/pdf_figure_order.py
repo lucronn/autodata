@@ -891,7 +891,7 @@ def _render_labelled_crop(payload, page_number, box):
 
 
 _PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+(\d{1,5}[a-z]?)(?:[.:](?:\s+.{1,150})?)?", re.I)
-_DASH_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+[0-9]{1,5}[a-z]?\s+[-–—]\s+(.{1,150})", re.I)
+_DASH_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+([0-9]{1,5}[a-z]?)\s+[-–—]\s+(.{1,150})", re.I)
 
 
 class _CaptionInstruction(NamedTuple):
@@ -975,22 +975,38 @@ _CAPTION_PROSE = re.compile(
 )
 
 
-def _dash_caption_line(source, layout):
-    """Accept one isolated descriptive label, never a range or repair instruction."""
-    matches = [match for line in source if (match := _DASH_CAPTION.fullmatch(line))]
-    if len(matches) != 1:
-        return None
-    match, = matches
-    description = match[1]
-    if (not description[0].isalpha() or _STRUCTURED_LINE.match(description)
-            or _CAPTION_INSTRUCTION.match(description) or _CAPTION_PROSE.search(description)
-            or re.search(r"[.!?;]\s|\bfig(?:ure)?\.?\s*#?\s*\d", description, re.I)):
-        return None
+def _descriptive_caption(description):
+    return (description[0].isalpha() and not _STRUCTURED_LINE.match(description)
+            and not _CAPTION_INSTRUCTION.match(description) and not _CAPTION_PROSE.search(description)
+            and not re.search(r"[.!?;]\s|\bfig(?:ure)?\.?\s*#?\s*\d", description, re.I))
+
+
+def _dash_caption_labels(source, layout, *, pair=False):
+    """Require isolated descriptions for every label in a dash or mixed pair."""
+    labels = {}
+    dashed = False
+    expected = 2 if pair else 1
+    for text in source:
+        if match := _DASH_CAPTION.fullmatch(text):
+            dashed = True
+            description = match[2]
+        elif pair and (match := _PRINTED_CAPTION.fullmatch(text)):
+            description = text[match.end(1):].lstrip(".: ")
+        else:
+            continue
+        if text in labels or len(labels) == expected:
+            return {}
+        if description and (not _descriptive_caption(description) or pair and _PAIRED_ACTION.match(description)):
+            return {}
+        labels[text] = match[1].lower().lstrip("0")
+    if not dashed or len(labels) != expected:
+        return {}
+    isolated = set()
     for block in layout.findall(".//{*}block"):
         lines = block.findall("{*}line")
-        if len(lines) == 1 and _layout_line_text(lines[0]) == match[0]:
-            return match[0]
-    return None
+        if len(lines) == 1:
+            isolated.add(_layout_line_text(lines[0]))
+    return labels if labels.keys() <= isolated else {}
 
 
 def _single_wrapped_caption(layout, lines, rows, segments, picture, gap):
@@ -1052,13 +1068,17 @@ def _rowwise_caption_tails(labels, wraps, source):
     return tails
 
 
-def _paired_captions(lines, source, segments, figures, wraps, actions=(), *, keep_rowwise_captions=False):
+def _paired_captions(lines, source, segments, figures, wraps, actions=(), *, keep_rowwise_captions=False,
+                     dash_labels=None):
     """Match printed captions to rows of pictures, independently of PDF paint order."""
     labels, prose = [], []
     continuations = set(wraps.values())
     numbers = set()
     for text, box in lines:
-        if match := _PRINTED_CAPTION.fullmatch(text):
+        if dash_labels and text in dash_labels:
+            labels.append((text, box))
+            numbers.add(dash_labels[text])
+        elif match := _PRINTED_CAPTION.fullmatch(text):
             labels.append((text, box))
             numbers.add(match[1].lower())
         elif (text, box) not in continuations:
@@ -1092,6 +1112,9 @@ def _paired_captions(lines, source, segments, figures, wraps, actions=(), *, kee
                 return None
             x0, y0, x1, y1 = bounds
             line_height = y1 - y0
+            if dash_labels and (segments[index].get("kind") != "text"
+                                or abs((x0 + x1) / 2 - (picture[0] + picture[2]) / 2) > 2):
+                return None
             captions[key] = (index,)
             if continuation := wraps.get((text, bounds)):
                 tail, (left, _, right, y1) = continuation
@@ -1172,6 +1195,7 @@ def _distinct_pin_labels(overlays):
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
     keep_single_captions=True, keep_dash_captions=True, keep_paired_actions=True, keep_rowwise_captions=True,
+    keep_paired_dash_captions=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
     keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True, keep_wiring_terminals=True,
 ):
@@ -1181,14 +1205,13 @@ def measured_figure_slots(
         return {}
     native = not keys
     try:
-        # Preserve established caption placements. Dash labels are only a
-        # fallback for a single picture with no conventional printed label.
-        dash_caption = None
+        # Try established placements before considering a dash caption.
+        dash_labels = {}
         if len(keys) <= 1:
             printed = sum(bool(_PRINTED_CAPTION.fullmatch(line)) for line in source)
             if keep_dash_captions and not printed:
-                dash_caption = _dash_caption_line(source, layout)
-            if native and printed != 1 and not dash_caption:
+                dash_labels = _dash_caption_labels(source, layout)
+            if native and printed != 1 and not dash_labels:
                 return {}
         lines = [(_layout_line_text(line), _rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax")))
                  for line in layout.findall(".//{*}line")]
@@ -1226,6 +1249,14 @@ def measured_figure_slots(
                     )
             if not paired:
                 paired = _paired_captions(lines, source, segments, figures, {})
+            if not paired and keep_dash_captions and keep_paired_dash_captions and len(figures) == 2:
+                # Require a complete row. Partial matches must not authorize
+                # recovery of compact images or consume unrelated instructions.
+                candidates = _dash_caption_labels(source, layout, pair=True)
+                if candidates:
+                    paired = _paired_captions(lines, source, segments, figures, {}, dash_labels=candidates)
+                    if paired:
+                        dash_labels = candidates
         captions_by_key = {}
         instructions = {}
         try:
@@ -1280,7 +1311,7 @@ def measured_figure_slots(
                 # A centered label can extend slightly past a narrow portrait diagram.
                 height = y1 - y0
                 center = (x0 + x1) / 2
-                centered_dash = (line == dash_caption and segments[rows[index]].get("kind") == "text"
+                centered_dash = (line in dash_labels and segments[rows[index]].get("kind") == "text"
                                  and left - height <= x0 < x1 <= right + height and abs(center - (left + right) / 2) <= 2)
                 if (0 <= distance <= 2 * height and left <= center <= right
                         and (centered_dash or _PRINTED_CAPTION.fullmatch(line))
@@ -1307,7 +1338,7 @@ def measured_figure_slots(
             if gap < len(rows):
                 insertion = rows[gap]
             slots[key] = _FigureSlot(insertion, caption_lines, consumed, crop, marked_labels, bool(paired),
-                                     dash_caption=bool(dash_caption and caption_lines),
+                                     dash_caption=any(source[i] in dash_labels for i in caption_lines),
                                      instruction=instructions.get(key))
         return slots
     except Exception:
