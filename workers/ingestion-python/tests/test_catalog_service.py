@@ -544,6 +544,88 @@ from lifecycle_support import fresh_database
 import pytest
 
 
+def _service_configuration_rows(provider, configurations):
+    from autodata_ingestion.catalog_service import _SourceCatalogProvider
+    from autodata_ingestion.source_connector_client import SourceConnectorClient
+    from test_source_connector_client import _Response, _envelope
+
+    def read(request, timeout):
+        items = [
+            {"year": 2018, "make": "Fiat", "model": "500 (FF)", "region": "US",
+             "opaque_ref": f"car-{index}", "label": f"Service option {index}", **fields}
+            for index, fields in enumerate(configurations)
+        ]
+        page = _envelope(provider, scope="configurations", items=items, complete=True)
+        return _Response(page, url=request.full_url)
+
+    client = SourceConnectorClient("https://catalog.test", provider=provider, opener=read)
+    service = CacheFirstCatalogService(cache_reader=lambda _: None, providers=[_SourceCatalogProvider(client)])
+    result = service.resolve(CatalogRequest(2018, "Fiat", "500 (FF)", scope="configurations"))
+    assert result.complete
+    return result.rows
+
+
+def test_bankone_service_trims_keep_distinct_configuration_keys_and_source_references():
+    from autodata_ingestion.vehicle_identity import build_vehicle_configuration, canonicalize_vehicle_observation
+
+    rows = _service_configuration_rows("bankone", [
+        {"source_label": "Pop", "engine": "1.4L", "configuration": "Pop 1.4L"},
+        {"source_label": "Lounge", "engine": "1.4L", "configuration": "Lounge 1.4L"},
+        {"source_label": "Pop Plus", "engine": "1.4L", "configuration": "Pop Plus 1.4L"},
+        {"source_label": "Pop-Plus", "engine": "1.4L", "configuration": "Pop-Plus 1.4L"},
+        {"source_label": "Sport", "engine": "Electric", "configuration": "Sport Electric"},
+    ])
+    assert len({row["catalog_id"] for row in rows}) == 4
+    configurations = [build_vehicle_configuration(canonicalize_vehicle_observation(row)) for row in rows]
+    assert len({config.configuration_key for config in configurations}) == 4
+    assert [(config.trim, config.engine_displacement_l, config.engine_variant) for config in configurations] == [
+        ("POP", 1.4, None), ("LOUNGE", 1.4, None), ("POPPLUS", 1.4, None), ("SPORT", None, "ELECTRIC"),
+    ]
+    assert [[mapping["provider_id"] for mapping in row["provider_mappings"]] for row in rows] == [
+        ["car-0"], ["car-1"], ["car-2", "car-3"], ["car-4"],
+    ]
+
+
+@pytest.mark.parametrize("trim,engine,expected", [
+    ("A" * 80, "0.9L", "A" * 80),
+    ("R/T (S)-Line + D.E. & O'Brien", "10.2L", "RTSLINEDEOBRIEN"),
+])
+def test_bankone_service_trim_uses_vehicle_identity_normalization(trim, engine, expected):
+    row, = _service_configuration_rows("bankone", [
+        {"source_label": trim, "engine": engine, "configuration": f"{trim} {engine}"},
+    ])
+    assert row["trim"] == expected
+    assert row["engine_label"] == f"{trim} {engine}"
+
+
+@pytest.mark.parametrize("provider,trim,engine,configuration", [
+    ("banktwo", "Pop", "1.4L", "Pop 1.4L"),
+    ("bankone", None, "1.4L", "Pop 1.4L"),
+    ("bankone", "Pop", None, "Pop 1.4L"),
+    ("bankone", "Pop", "1.4L", None),
+    ("bankone", "Pop", "1.4L", "Lounge 1.4L"),
+    ("bankone", "Pop", "1.4L", "Pop 1.6L"),
+    ("bankone", "Pop", "1.4L", "Pop  1.4L"),
+    ("bankone", "Pop", "0.0L", "Pop 0.0L"),
+    ("bankone", "Pop", "1.40L", "Pop 1.40L"),
+    ("bankone", "Pop", "1.4L Turbo", "Pop 1.4L Turbo"),
+    ("bankone", "Pop", "EV", "Pop EV"),
+    ("bankone", "Pop", "electric", "Pop electric"),
+    ("bankone", "Pöp", "1.4L", "Pöp 1.4L"),
+    ("bankone", "A" * 81, "1.4L", "A" * 81 + " 1.4L"),
+    ("bankone", "Pop\nBase", "1.4L", "Pop\nBase 1.4L"),
+    ("bankone", "Pop:Base", "1.4L", "Pop:Base 1.4L"),
+    ("bankone", "---", "1.4L", "--- 1.4L"),
+])
+def test_service_trim_requires_explicit_bankone_label_and_engine(provider, trim, engine, configuration):
+    fields = {"source_label": trim, "engine": engine, "configuration": configuration}
+    row, = _service_configuration_rows(provider, [{key: value for key, value in fields.items() if value is not None}])
+    assert "trim" not in row
+    assert row.get("engine") == engine
+    assert row.get("engine_label") == configuration
+    assert row["provider_mappings"][0]["provider_id"] == "car-0"
+
+
 @pytest.mark.parametrize("scope", ["models", "configurations"])
 def test_local_peer_is_visible_before_slower_supplier_finishes(scope, monkeypatch):
     from threading import Event
