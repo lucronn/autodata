@@ -15,6 +15,8 @@ _MAX_PIXELS = 16_000_000
 # accepts one trace path per color up to diagramMaxTracePaths.
 _MAX_COLORS = 8_192
 _MAX_RUNS = 500_000
+_MAX_DENSE_GIF_RUNS = 675_000
+_MAX_HARNESS_PIXELS = 2_000_000
 _MAX_SPANS = 99_000
 _MAX_PNG_GIF_SPANS = 225_000
 _MAX_SHADED_SPANS = 300_000
@@ -148,19 +150,19 @@ def _scanlines(image, *, transparent, columns):
     yield b""  # Close components touching the bottom of the sheet.
 
 
-def _trace(image, background, *, max_spans, paint_order=None):
+def _trace(image, background, *, max_runs, max_spans, paint_order=None):
     # A diagonal crossing a bundle of vertical wires can make every row
     # distinct. Pick the cheaper axis up front, never retry with a fresh budget.
     transparent = background is None
     columns = False
-    if image.width * image.height > _MAX_RUNS:
+    if image.width * image.height > max_runs:
         row_runs = _estimate_runs(image, transparent=transparent, columns=False)
         # Sampling can miss the ends of a diagonal. Compare axes before
         # reaching the cap, but avoid sorting column vertices on sparse sheets.
-        if row_runs > _MAX_RUNS * 3 // 4:
+        if row_runs > max_runs * 3 // 4:
             columns = _estimate_runs(image, transparent=transparent, columns=True) < row_runs
     paths = defaultdict(list)
-    remaining_runs = _MAX_RUNS
+    remaining_runs = max_runs
     # Include the top and bottom edges of the opaque base in the SVG budget.
     remaining_spans = max_spans - (2 if background is not None else 0)
     previous = {}
@@ -235,7 +237,7 @@ def _white_paper(color):
     return color[3] == 255 and min(color[:3]) >= 240
 
 
-def _ruled_bands(image, *, transparent=False, limit=3):
+def _ruled_bands(image, *, transparent=False, limit=3, cutoff=96):
     """Count separated long strokes shared by both axes, capped at the required density."""
     def separated_lines(plane, target):
         width = plane.width
@@ -260,7 +262,7 @@ def _ruled_bands(image, *, transparent=False, limit=3):
         ink.paste(image, mask=image)
     else:
         ink = image.convert("L")
-    ink = ink.point([0] * 96 + [255] * 160)
+    ink = ink.point([0] * cutoff + [255] * (256 - cutoff))
     horizontal = separated_lines(ink, limit)
     if not horizontal:
         return 0
@@ -340,14 +342,11 @@ def trace_diagram(
     count, dominant = max(colors)
     area = width * height
     format_name = source_format or image.format
-    paint_order = None
-    if count * 4 < area:
+    layered = count * 4 < area
+    if layered:
         if (format_name != "PNG" or not embedded_png or count * 16 < area
                 or not _shaded_illustration(rgba, colors, embedded_png)):
             return None
-        # Only verified opaque shading can be layered. Paint larger fills
-        # first, breaking ties by color so palette order cannot affect output.
-        paint_order = {bytes(color): rank for rank, (_, color) in enumerate(sorted(colors, reverse=True))}
 
     # An opaque base saves tracing every foreground boundary twice. For
     # transparent artwork unpainted cells must stay transparent instead.
@@ -360,10 +359,11 @@ def trace_diagram(
     # Diagonal wire bundles create two horizontal edges per row per
     # conductor. Reserve the larger contour budget for PNG and GIF inputs.
     png_or_gif = format_name in ("PNG", "GIF")
+    max_runs = _MAX_RUNS
     max_spans = _MAX_PNG_GIF_SPANS if png_or_gif else _MAX_SPANS
     # Dense parts drawings have many small shaded areas. The verified
     # embedded-image path also caps total pixels at the scanline run budget.
-    if paint_order is not None:
+    if layered:
         max_spans = _MAX_SHADED_SPANS
     # Multi-color ruled sheets have many tiny contours around printed labels.
     # Keep the normal limits for gradients, photos and unstructured JPEGs.
@@ -383,13 +383,27 @@ def trace_diagram(
                      and len(colors) <= 256 and count * 25 >= area * 8)
     if (indexed_sheet or ruled_sheet) and area > max_spans:
         bands = _ruled_bands(rgba, transparent=background is None, limit=8 if indexed_sheet else 3)
+        # Compact only opaque indexed sheets with ample paper under the
+        # pixel cap. Gray rails can establish a grid but never a larger run budget.
+        harness = indexed_sheet and area <= _MAX_HARNESS_PIXELS and count * 5 >= area * 2
+        if harness and bands < 3:
+            bands = _ruled_bands(rgba, cutoff=144)
+        if harness and bands >= 3:
+            layered = True
         if indexed_sheet and bands >= 8:
             max_spans = _MAX_DENSE_GIF_SPANS
+            if harness:
+                max_runs = _MAX_DENSE_GIF_RUNS
         elif indexed_sheet and bands >= 3 and count * 3 >= area:
             max_spans = _MAX_INDEXED_GIF_SPANS
         elif ruled_sheet and bands >= 3:
             max_spans = _MAX_RULED_SPANS
-    paths = _trace(rgba, background, max_spans=max_spans, paint_order=paint_order)
+    # Paint larger fills first. Only opaque, verified panels and shading
+    # can cover an earlier layer completely.
+    paint_order = None
+    if layered:
+        paint_order = {bytes(color): rank for rank, (_, color) in enumerate(sorted(colors, reverse=True))}
+    paths = _trace(rgba, background, max_runs=max_runs, max_spans=max_spans, paint_order=paint_order)
     if not paths:
         return None
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">']
