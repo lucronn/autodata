@@ -432,3 +432,103 @@ def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_
     assert run([objects.asset, original]) == 0
     render.assert_not_called()
     update.assert_called_once()
+
+
+@pytest.mark.parametrize("expires_in_render", [False, True])
+def test_capture_records_first_unfinished_diagram_only_at_deadline(monkeypatch, expires_in_render):
+    first, second, photo = [MemoryObjects(data) for data in (b"one", b"two", b"three")]
+    photo.asset["media_type"] = "image/jpeg"
+    objects = [photo, first, second, first]
+    clock = [0]
+    attempted = []
+    saved = MagicMock()
+    repo = MagicMock()
+
+    def derivative(store, approved, asset, deadline, **kwargs):
+        attempted.append(asset["sha256"])
+        if len(attempted) == 2:
+            clock[0] = deadline
+        return None
+
+    monkeypatch.setattr(ingestion, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ingestion, "_eligible", lambda *args: {})
+    monkeypatch.setattr(ingestion, "_derivative", derivative)
+    monkeypatch.setattr(ingestion.diagram_queue, "advance", saved)
+    assert ingestion.enrich_diagrams(
+        repo, first, [o.image for o in objects], [o.asset for o in objects],
+        stopped=lambda: False, budget=12 if expires_in_render else 0, source_revision_id="revision",
+    ) == 0
+    assert attempted == ([first.digest, second.digest] if expires_in_render else [])
+    unfinished = second if expires_in_render else first
+    saved.assert_called_once_with(repo.connect.return_value.__enter__.return_value,
+                                  "revision", None, {"version": 1, "digest": unfinished.digest})
+
+
+def test_deferred_diagrams_resume_one_at_a_time_and_recheck_rights(monkeypatch):
+    drawing, photo = MemoryObjects(wiring()), MemoryObjects(b"photo")
+    photo.asset["media_type"] = "image/jpeg"
+    repo = MagicMock()
+    conn = repo.connect.return_value.__enter__.return_value
+    row = {
+        "source_revision_id": "revision",
+        "cursor": {"version": 1, "digest": drawing.digest},
+        "source_images": [photo.image, drawing.image, drawing.image],
+        "resource_manifest": [photo.asset, drawing.asset],
+        "resource_provenance": [photo.asset, drawing.asset],
+    }
+    monkeypatch.setattr(ingestion.diagram_queue, "next_pending", lambda *args: row)
+    allowed = MagicMock(side_effect=[True, False, True, True])
+    monkeypatch.setattr(ingestion.diagram_queue, "allowed", allowed)
+    saved = MagicMock(return_value=True)
+    monkeypatch.setattr(ingestion.diagram_queue, "advance", saved)
+    approved = {drawing.digest: {"media_type": "image/png", "vector": None}}
+    monkeypatch.setattr(ingestion, "_eligible", lambda *args, **kwargs: approved)
+
+    def resume():
+        return ingestion.resume_diagram(repo, drawing, ["bankone"], stopped=lambda: False)
+
+    assert resume()
+    conn.execute.assert_not_called()
+    next_cursor = {"version": 1, "digest": photo.digest}
+    saved.assert_called_once_with(conn, "revision", row["cursor"], next_cursor)
+    assert resume()
+    conn.execute.assert_called_once()
+    row["cursor"] = next_cursor
+    allowed.side_effect = None
+    allowed.return_value = True
+    assert resume()
+    saved.assert_called_with(conn, "revision", next_cursor, None)
+    conn.execute.assert_called_once()
+
+
+def test_deferred_diagram_cancellation_and_io_retry_are_bounded(monkeypatch):
+    diagram = MemoryObjects(b"one")
+    repo = MagicMock()
+    conn = repo.connect.return_value.__enter__.return_value
+    row = {
+        "source_revision_id": "revision",
+        "cursor": {"version": 1, "digest": diagram.digest},
+        "source_images": [diagram.image],
+        "resource_manifest": [diagram.asset],
+        "resource_provenance": [diagram.asset],
+    }
+    monkeypatch.setattr(ingestion.diagram_queue, "next_pending", lambda *args: row)
+    monkeypatch.setattr(ingestion.diagram_queue, "allowed", lambda *args: True)
+    saved = MagicMock(return_value=True)
+    monkeypatch.setattr(ingestion.diagram_queue, "advance", saved)
+    monkeypatch.setattr(ingestion, "_eligible", lambda *args: {})
+
+    def fail(*args):
+        raise OSError("offline")
+
+    monkeypatch.setattr(ingestion, "_derivative", fail)
+    assert not ingestion.resume_diagram(repo, diagram, ["banktwo"], stopped=lambda: True)
+    stopping = MagicMock(side_effect=[False, False, True])
+    assert not ingestion.resume_diagram(repo, diagram, ["banktwo"], stopped=stopping)
+    saved.assert_not_called()
+    assert ingestion.resume_diagram(repo, diagram, ["banktwo"], stopped=lambda: False)
+    retried = {**row["cursor"], "retried": True}
+    saved.assert_called_once_with(conn, "revision", row["cursor"], retried)
+    row["cursor"] = retried
+    assert ingestion.resume_diagram(repo, diagram, ["banktwo"], stopped=lambda: False)
+    saved.assert_called_with(conn, "revision", retried, None)
