@@ -1117,7 +1117,7 @@ html:has(.figure-viewer[open]) {
   color: var(--quiet);
   margin: auto;
 }
-.viewer-sheet img, .viewer-sheet .positioned-figure {
+.viewer-sheet img, .viewer-sheet canvas.print-trace, .viewer-sheet .positioned-figure {
   display: block;
   width: 100%;
   height: 100%;
@@ -1277,7 +1277,7 @@ dialog.figure-preview .figure-preview-header {
   margin-inline: auto;
 }
 @media not print {
-  .article-content canvas.print-trace {
+  :is(.article-content, .viewer-sheet) canvas.print-trace {
     display: none;
   }
 }
@@ -2245,7 +2245,7 @@ footer a {
     --figure-height: 90vh;
     break-before: page;
   }
-  .article-content canvas.print-trace + img {
+  :is(.article-content, .viewer-sheet) canvas.print-trace + img {
     display: none;
   }
   .article-content .figure-viewport, .article-content .table-scroll {
@@ -2299,7 +2299,7 @@ footer a {
     width: 100% !important;
     height: auto !important;
   }
-  .viewer-sheet > img {
+  .viewer-sheet > :is(img, canvas.print-trace) {
     height: auto;
     max-height: 100cqh;
     object-fit: contain;
