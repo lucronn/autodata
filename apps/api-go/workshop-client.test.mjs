@@ -10536,6 +10536,91 @@ test('leaving the reader cancels pending drawings and keeps completed ones intac
   assert.ok(!img.src);
 });
 
+function viewportHarness(count = 6) {
+  const observers = [];
+  const h = articleMediaHarness({
+    session: { state: { mode: 'firebase', authenticated: true } },
+    IntersectionObserver: class {
+      constructor(callback, options) {
+        this.callback = callback;
+        this.options = options;
+        this.targets = new Set();
+        observers.push(this);
+      }
+      observe(img) { this.targets.add(img); }
+      unobserve(img) { this.targets.delete(img); }
+      disconnect() { this.targets.clear(); }
+      enter(target) { this.callback([{ target, isIntersecting: true, boundingClientRect: { top: 0 } }]); }
+    },
+    setTimeout: () => 1,
+  });
+  const assets = Array.from({ length: count }, (_, i) => ({
+    id: 'part-' + i, url: mediaURL('part-' + i), raster_dimensions: { width: 638, height: 435 },
+  }));
+  const root = h.render(mediaArticle(assets.map(a => ({ type: 'image', asset_id: a.id })), assets));
+  const images = mediaDescendants(root, 'img');
+  return {
+    ...h, images, view: runInNewContext('deferredArticleFigures', h.context),
+    near: observers.find(o => o.options?.rootMargin),
+    visible: observers.find(o => !o.options?.rootMargin),
+  };
+}
+
+test('viewport queue reserves the original dimensions and starts only requested drawings', () => {
+  for (const count of [3, 6, 9]) {
+    const { images, near, visible, context, view } = viewportHarness(count);
+    const [first, second, third] = images;
+    assert.ok(first.src.endsWith(mediaURL('part-0')));
+    assert.ok(images.slice(1).every(img => !img.src && img.width === 638 && img.height === 435));
+    assert.equal(near.targets.size, count - 1);
+    near.enter(second);
+    assert.ok(second.src.endsWith(mediaURL('part-1')));
+    assert.equal(near.targets.has(second), false);
+    assert.ok(!third.src);
+    visible.enter(third);
+    assert.ok(third.src.endsWith(mediaURL('part-2')));
+    context.releaseArticleFigures(view);
+    assert.ok(images.every(img => img.src && img.loading !== 'lazy'));
+    assert.equal(near.targets.size, 0);
+  }
+  assert.ok(viewportHarness(2).images.every(img => img.src));
+});
+
+test('viewport queue honors previews, renewed URLs, and navigation away from a drawing', () => {
+  const { context, images, view, near, navigation } = viewportHarness();
+  const [, preview, renewed, abandoned] = images;
+  context.watchVisibleFigure(preview)();
+  assert.ok(preview.src.endsWith(mediaURL('part-1')));
+  assert.equal(preview.loading, 'eager');
+  view.imagesRefreshedAt = 0;
+  renewed.complete = true; // An img without a src reports complete before its first request.
+  const fresh = new Map([['part-2', { url: mediaURL('fresh') }]]);
+  assert.ok(context.refreshPendingFigures(view, fresh, preview));
+  assert.ok(!renewed.src);
+  near.enter(renewed);
+  assert.ok(renewed.src.endsWith(mediaURL('fresh')));
+  navigation.clear();
+  near.enter(abandoned);
+  assert.ok(!abandoned.src);
+  assert.equal(near.targets.size, 0);
+});
+
+test('viewport queue measures signed media lifetime from issue through a late preview', () => {
+  const { context, images, near } = viewportHarness();
+  const time = Date.now();
+  context.Date = { now: () => time + 301_000 };
+  const requests = [];
+  context.renewMedia = (g, img, reason) => requests.push([img, reason]);
+  const target = images[4];
+  near.enter(target);
+  assert.equal(requests.length, 0);
+  const stop = context.watchVisibleFigure(target);
+  assert.deepEqual(requests, [[target, 'expiry']]);
+  stop();
+  context.watchVisibleFigure(target)();
+  assert.equal(requests.length, 1);
+});
+
 test('large paid documents eagerly load the first figure and keep placeholders until decode', () => {
   for (const origin of ['canonical', 'source']) {
     const h = warmFigureHarness({ origin });
