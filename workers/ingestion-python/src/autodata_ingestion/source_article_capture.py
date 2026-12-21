@@ -59,6 +59,7 @@ from .article_lifecycle_types import (
     PDF_SINGLE_CAPTION_LAYOUT,
     PDF_DASH_CAPTION_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT,
+    PDF_PAIRED_ACTION_LAYOUT,
     PDF_REPEAT_MARGIN_LAYOUT,
     PDF_SINGLE_LINE_FIGURE_LAYOUT,
     PDF_WIRING_DRAWING_LAYOUT,
@@ -514,6 +515,8 @@ def _source_body_preview(
 
 
 def _caption_layout(document):
+    if document.get("pdf_paired_actions") is True:
+        return PDF_PAIRED_ACTION_LAYOUT
     if document.get("pdf_caption_instructions") is True:
         return PDF_CAPTION_INSTRUCTION_LAYOUT
     if document.get("pdf_dash_captions") is True:
@@ -834,6 +837,9 @@ def capture_source_article(
                         keep_single_captions=(
                             payload.content_sha256 not in context.legacy_published_pdf_single_caption_roots
                         ),
+                        keep_paired_actions=(
+                            payload.content_sha256 not in context.legacy_published_pdf_paired_action_roots
+                        ),
                         keep_caption_instructions=(
                             payload.content_sha256 not in context.legacy_published_pdf_caption_instruction_roots
                         ),
@@ -1009,6 +1015,7 @@ def capture_source_article(
             keep_wrapped_captions=body_digest not in context.legacy_published_pdf_wrapped_caption_roots,
             keep_single_captions=body_digest not in context.legacy_published_pdf_single_caption_roots,
             keep_dash_captions=body_digest not in context.legacy_published_pdf_dash_caption_roots,
+            keep_paired_actions=body_digest not in context.legacy_published_pdf_paired_action_roots,
             keep_caption_instructions=body_digest not in context.legacy_published_pdf_caption_instruction_roots,
             keep_html_table_captions=(
                 keep_html_table_captions and body.body["sha256"] != context.legacy_published_html_table_caption_body

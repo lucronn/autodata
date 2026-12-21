@@ -19,7 +19,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
     PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
-    PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
+    PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
@@ -41,11 +41,11 @@ def _create_pdf(draw):
     return stream.getvalue()
 
 
-def _read(payload):
+def _read(payload, **options):
     resource = SourceResource.from_bytes("fixture:pdf", "fixture", payload, "application/pdf")
     return adapt_bound_pdf_embed(
         resource, keep_pdf_figure_order=True, keep_multiple_pdf_figures=True,
-        keep_compact_pdf_figures=True, keep_pdf_reading_order=True,
+        keep_compact_pdf_figures=True, keep_pdf_reading_order=True, **options,
     )
 
 
@@ -1491,15 +1491,70 @@ def test_published_caption_rows_replay_without_joining_wraps(capture_fixture):
 
 
 @requires_layout
-@pytest.mark.parametrize("case", ["warning", "instruction", "action", "prohibition", "offset", "far", "reversed"])
-def test_unproven_wrapped_captions_preserve_the_previous_projection(case):
+@pytest.mark.parametrize("case", ["warning", "instruction", "action", "prohibition"])
+def test_repeated_actions_stay_beside_their_paired_pictures(case):
     data = _create_pdf(lambda pdf: _wrapped_captions(pdf, case=case))
-    resource = SourceResource.from_bytes("fixture:pdf", "fixture", data, "application/pdf")
-    prior = adapt_bound_pdf_embed(
-        resource, keep_pdf_figure_order=True, keep_multiple_pdf_figures=True,
-        keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_wrapped_captions=False,
-    )
-    assert _read(data) == prior
+    assert _read(data, keep_paired_actions=False) == _read(data, keep_wrapped_captions=False)
+    current = _read(data)
+    assert current["pdf_paired_actions"]
+    before, left, first, right, second, after = current["blocks"]
+    assert before["text"] == "Compare the terminals." and after["text"] == "Seat the plugs."
+    assert left["caption"] == "Figure 1: Alternator harness"
+    assert right["caption"] == "Figure 2: Starter harness"
+    single = _read(_create_pdf(lambda pdf: _wrapped_captions(pdf, 1, case)))
+    assert first == second == single["blocks"][2] and first["kind"] == "text"
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("side", ["above", "below"])
+def test_paired_actions_keep_their_columns_and_replay(capture_fixture, container, side):
+    actions = ["tighten bolts to 20 Nm", "wear gloves"]
+
+    def draw(pdf):
+        _wrapped_captions(pdf, 2, side, tails=actions)
+        pdf.showPage()
+        _wrapped_captions(pdf, 3, side, image_start=1,
+                          tails=["connector at pin 1", "reinstall the battery", "torque bolts to 10 Nm"])
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    current = capture_source_article(context, **options)
+    assert len(current.source_images) == 5
+    blocks = current.source_document["blocks"]
+    assert "_pdf_instruction" not in repr(blocks)
+    pictures = [block for block in blocks if block["type"] == "image"]
+    for picture, number in zip(pictures, [5, 6, 1, 2, 3], strict=True):
+        raster, _ = capture_fixture.objects.data[picture["storage_key"]]
+        with Image.open(BytesIO(raster)) as image:
+            assert image.convert("RGB").tobytes() == _row_image(number).getRGBData()
+    assert blocks[7]["caption"] == "Figure 1: Alternator harness connector at pin 1"
+    for start, label, action in [(1, "1: Alternator", actions[0]), (3, "2: Starter", actions[1]),
+                                 (8, "2: Starter", "reinstall the battery"),
+                                 (10, "3: Battery", "torque bolts to 10 Nm")]:
+        first, second = blocks[start:start + 2]
+        text, picture = (first, second) if side == "above" else (second, first)
+        assert picture["caption"] == f"Figure {label} harness"
+        assert text["type"] == "paragraph" and text["text"] == action
+        assert current.source_body.count(action) == 1
+    pinned = replace(context, legacy_published_pdf_paired_action_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    assert len(prior.source_images) == 4
+    assert any(b.get("caption", "").endswith(" harness reinstall the battery")
+               for b in prior.source_document["blocks"])
+    for capture, layout in [(prior, PDF_CAPTION_INSTRUCTION_LAYOUT), (current, PDF_PAIRED_ACTION_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_caption_pair_layout"] == layout
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["offset", "far", "reversed"])
+@pytest.mark.parametrize("tails", [None, ["tighten bolts to 20 Nm", "disconnect the battery"]])
+def test_unproven_wrapped_captions_preserve_the_previous_projection(case, tails):
+    data = _create_pdf(lambda pdf: _wrapped_captions(pdf, case=case, tails=tails))
+    assert _read(data) == _read(data, keep_wrapped_captions=False)
 
 
 def _marked_picture(pdf, case="arrow"):

@@ -789,6 +789,11 @@ _PRINTED_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+(\d{1,5}[a-z]?)(?:[.:](?:\s+.{1
 _DASH_CAPTION = re.compile(r"Fig(?:ure)?\.?\s+[0-9]{1,5}[a-z]?\s+[-–—]\s+(.{1,150})", re.I)
 
 
+class _CaptionInstruction(NamedTuple):
+    above: bool
+    paired_action: bool
+
+
 class _FigureSlot(NamedTuple):
     gap: int
     caption_lines: tuple[int, ...]
@@ -797,7 +802,7 @@ class _FigureSlot(NamedTuple):
     marked_labels: bool = False
     caption_pair: bool = False
     dash_caption: bool = False
-    instruction_above: bool | None = None
+    instruction: _CaptionInstruction | None = None
 
 
 def _visual_rows(items):
@@ -820,18 +825,30 @@ _CAPTION_INSTRUCTION = re.compile(
 )
 
 
-def _wrapped_caption_lines(layout):
-    """Accept a close, centered continuation in the same two-line text block."""
+_PAIRED_ACTION = re.compile(r"^(?:(?:reinstall|refit)\b|(?:warning|caution|danger|important|notice):)", re.I)
+
+
+def _wrapped_caption_lines(layout, *, keep_paired_actions=False):
+    """Find centered continuations, tracking instructions separately for picture rows."""
     wraps = {}
+    actions = set()
     for block in layout.findall(".//{*}block"):
         lines = block.findall("{*}line")
         if len(lines) != 2:
             continue
         first, second = map(_layout_line_text, lines)
         if (not _PRINTED_CAPTION.fullmatch(first) or not _PRINTED_CAPTION.fullmatch(first + " " + second)
-                or first.endswith((".", "!", "?")) or not second[:1].islower()
-                or _STRUCTURED_LINE.match(second) or _CAPTION_INSTRUCTION.match(second)
-                or second.endswith((".", "!", "?"))):
+                or first.endswith((".", "!", "?"))):
+            continue
+        # A standalone command can prove its column without becoming part
+        # of the caption. Preserve the old rules for single figures and replay.
+        continuation = (second[:1].islower() and not second.endswith((".", "!", "?"))
+                        and not _STRUCTURED_LINE.match(second) and not _CAPTION_INSTRUCTION.match(second))
+        action = keep_paired_actions and " " in second and (
+            _PAIRED_ACTION.match(second) or _CAPTION_INSTRUCTION.match(second)
+            or (not continuation and not _STRUCTURED_LINE.match(second) and _CAPTION_PROSE.search(second))
+        )
+        if not (continuation or action):
             continue
         head, tail = [_rectangle(line.attrib[axis] for axis in ("xMin", "yMin", "xMax", "yMax"))
                       for line in lines]
@@ -840,7 +857,9 @@ def _wrapped_caption_lines(layout):
         if (0 <= tail[1] - head[3] <= height / 2 and abs(tail[3] - tail[1] - height) <= 0.5
                 and abs(center - (tail[0] + tail[2]) / 2) <= 2):
             wraps[(first, head)] = (second, tail)
-    return wraps
+            if action:
+                actions.add((second, tail))
+    return wraps, actions
 
 
 _CAPTION_PROSE = re.compile(
@@ -877,7 +896,8 @@ def _single_wrapped_caption(layout, lines, rows, segments, picture, gap):
     index, = heads
     if index not in (gap - 2, gap) or index + 1 >= len(lines):
         return ()
-    if _wrapped_caption_lines(layout).get(lines[index]) != lines[index + 1]:
+    wraps, _ = _wrapped_caption_lines(layout)
+    if wraps.get(lines[index]) != lines[index + 1]:
         return ()
     tail, bounds = lines[index + 1]
     if _CAPTION_PROSE.search(tail):
@@ -903,7 +923,7 @@ def _single_wrapped_caption(layout, lines, rows, segments, picture, gap):
     return first, second
 
 
-def _paired_captions(lines, source, segments, figures, wraps):
+def _paired_captions(lines, source, segments, figures, wraps, actions=()):
     """Match printed captions to rows of pictures, independently of PDF paint order."""
     labels, prose = [], []
     continuations = set(wraps.values())
@@ -923,7 +943,7 @@ def _paired_captions(lines, source, segments, figures, wraps):
         return None
 
     captions = {}
-    instruction_sides = {}
+    instructions = {}
     bands = []
     for pictures, labels in zip(picture_rows, label_rows):
         if len(pictures) != len(labels):
@@ -952,8 +972,9 @@ def _paired_captions(lines, source, segments, figures, wraps):
                 captions[key] = (index, next_index)
                 # Preserve the measured pair even if the second line is an
                 # instruction. Rejecting the wrap loses the picture's column.
-                if _CAPTION_PROSE.search(tail):
-                    instruction_sides[key] = above
+                action = continuation in actions
+                if action or _CAPTION_PROSE.search(tail):
+                    instructions[key] = _CaptionInstruction(above, action)
                 x0, x1 = min(x0, left), max(x1, right)
             distance = picture[1] - y1 if above else y0 - picture[3]
             if not (picture[0] <= x0 < x1 <= picture[2] and 0 <= distance <= 2 * line_height):
@@ -971,7 +992,7 @@ def _paired_captions(lines, source, segments, figures, wraps):
             or any(box[1] < bottom and box[3] > top for _, box in prose for top, bottom in bands)
             or any(a[1][3] > b[1][1] for a, b in zip(prose, prose[1:]))):
         return None
-    return captions, prose, rows, instruction_sides
+    return captions, prose, rows, instructions
 
 
 def _figure_text_rows(lines, source, figures, native, *, match_labels):
@@ -1020,7 +1041,7 @@ def _distinct_pin_labels(overlays):
 
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
-    keep_single_captions=True, keep_dash_captions=True,
+    keep_single_captions=True, keep_dash_captions=True, keep_paired_actions=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
     keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True, keep_wiring_terminals=True,
 ):
@@ -1067,15 +1088,17 @@ def measured_figure_slots(
         marked_labels = False
         paired = None
         if keep_caption_pairs and len(figures) >= 2:
-            if keep_wrapped_captions and (wraps := _wrapped_caption_lines(layout)):
-                paired = _paired_captions(lines, source, segments, figures, wraps)
+            if keep_wrapped_captions:
+                wraps, actions = _wrapped_caption_lines(layout, keep_paired_actions=keep_paired_actions)
+                if wraps:
+                    paired = _paired_captions(lines, source, segments, figures, wraps, actions)
             if not paired:
                 paired = _paired_captions(lines, source, segments, figures, {})
         captions_by_key = {}
-        instruction_sides = {}
+        instructions = {}
         try:
             if paired:
-                captions_by_key, lines, rows, instruction_sides = paired
+                captions_by_key, lines, rows, instructions = paired
                 overlays = consumed = ()
             else:
                 lines, rows, overlays, consumed = _figure_text_rows(lines, source, figures, native, match_labels=pins)
@@ -1153,7 +1176,7 @@ def measured_figure_slots(
                 insertion = rows[gap]
             slots[key] = _FigureSlot(insertion, caption_lines, consumed, crop, marked_labels, bool(paired),
                                      dash_caption=bool(dash_caption and caption_lines),
-                                     instruction_above=instruction_sides.get(key))
+                                     instruction=instructions.get(key))
         return slots
     except Exception:
         # Geometry is optional. Preserve the unmodified figure and text if
