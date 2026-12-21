@@ -51,6 +51,18 @@ func configuredCatalogImageReader() catalogImageObjectReader {
 }
 
 func (reader *minioCatalogImageReader) ReadImage(ctx context.Context, key string) ([]byte, string, error) {
+	payload, mediaType, err := reader.readObject(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	if !validCatalogImageMedia(payload, mediaType) {
+		return nil, "", errors.New("catalog image media type is invalid")
+	}
+	return payload, mediaType, nil
+}
+
+// readObject checks the storage key and bounds the payload. Its caller validates the image format.
+func (reader *minioCatalogImageReader) readObject(ctx context.Context, key string) ([]byte, string, error) {
 	if reader == nil || reader.client == nil || !localCatalogImageKeyPattern.MatchString(key) {
 		return nil, "", errors.New("invalid catalog image reference")
 	}
@@ -68,15 +80,14 @@ func (reader *minioCatalogImageReader) ReadImage(ctx context.Context, key string
 		return nil, "", errors.New("catalog image could not be read")
 	}
 	// Read one extra byte to detect a body longer than its advertised size.
-	payload, err := io.ReadAll(io.LimitReader(object, info.Size+1))
-	if err != nil || int64(len(payload)) != info.Size {
+	var payload bytes.Buffer
+	payload.Grow(int(info.Size) + bytes.MinRead)
+	n, err := payload.ReadFrom(io.LimitReader(object, info.Size+1))
+	if err != nil || n != info.Size {
 		return nil, "", errors.New("catalog image could not be read")
 	}
 	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(info.ContentType, ";")[0]))
-	if !validCatalogImageMedia(payload, mediaType) {
-		return nil, "", errors.New("catalog image media type is invalid")
-	}
-	return payload, mediaType, nil
+	return payload.Bytes(), mediaType, nil
 }
 
 // MIME claims are checked against immutable stored bytes. SVG is XML with an

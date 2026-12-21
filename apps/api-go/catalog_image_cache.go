@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"container/list"
 	"context"
 	"crypto/sha256"
@@ -153,7 +154,13 @@ func (c *catalogImageCache) read(ctx context.Context, reader catalogImageObjectR
 }
 
 func (c *catalogImageCache) fetch(ctx context.Context, reader catalogImageObjectReader, key string, diagram catalogDiagram) (cachedCatalogImage, error) {
-	body, media, err := reader.ReadImage(ctx, key)
+	read := reader.ReadImage
+	if store, ok := reader.(*minioCatalogImageReader); ok && diagram.Version != 0 {
+		// The strict diagram check below validates the full XML document.
+		// Avoid decoding large path attributes twice on a cold cache miss.
+		read = store.readObject
+	}
+	body, media, err := read(ctx, key)
 	if err := ctx.Err(); err != nil {
 		return cachedCatalogImage{}, err
 	}
@@ -181,7 +188,13 @@ func (c *catalogImageCache) fetch(ctx context.Context, reader catalogImageObject
 		}
 		// Encode once per validated diagram, outside the cache lock. Keep
 		// identity bytes available for clients that decline compression.
-		entry.gzip, _ = encodeWorkshopGzip(body)
+		level := gzip.DefaultCompression
+		// Large traces frequently arrive together when printing a wiring article.
+		// Limit the deflate search so cold fills finish inside the diagram deadline.
+		if diagram.Kind == "trace" && len(body) >= 1<<20 {
+			level = 5
+		}
+		entry.gzip, _ = encodeWorkshopGzipLevel(body, level)
 	}
 	if err := ctx.Err(); err != nil {
 		return cachedCatalogImage{}, err
