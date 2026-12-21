@@ -5302,11 +5302,11 @@ function needsPrintFigures() {
 
 // Exact traces encode the original pixel grid as many paths. Printing the paths
 // individually can turn a short procedure into a very large, slow PDF.
-function preparePrintTraces(group) {
+function preparePrintTraces(group, figures = group.figures) {
   if (group.clearPrintTraces || group.signal.aborted) return;
   const canvases = [];
   let pixelsLeft = 16_000_000;
-  for (const { img } of group.figures) {
+  for (const { img } of figures) {
     const width = img.naturalWidth, height = img.naturalHeight;
     if (!img.currentSrc || !width || !height || width > 8192 || height > 8192 || width * height > pixelsLeft) continue;
     const transfer = globalThis.performance?.getEntriesByName?.(img.currentSrc, "resource")?.at(-1);
@@ -5379,8 +5379,11 @@ window.addEventListener("beforeprint", () => {
   delete reader.dataset.printIncomplete;
   const group = deferredArticleFigures;
   if (document.body.dataset.printable !== "true" || !group) return;
-  if (document.querySelector(".figure-viewer[open]")) {
+  const viewer = document.querySelector(".figure-viewer[open]");
+  if (viewer) {
     if (needsPrintFigures()) suspendOffscreenFigures(group);
+    const img = viewer.querySelector("img");
+    if (img) preparePrintTraces(group, [{ img }]);
     return;
   }
   if (needsPrintFigures()) {

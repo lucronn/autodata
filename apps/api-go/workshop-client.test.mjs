@@ -10378,12 +10378,12 @@ test('article print draws only the latest successful traces at full size beside 
   assert.deepEqual(images.map(img => img.src), originals);
 });
 
-test('trace printing requires a printable, complete article outside the illustration viewer', () => {
+test('print skips traces for a nonprintable or incomplete article, an empty viewer and missing timing data', () => {
   const { context, images, canvases, beforePrint } = tracePrintHarness(2);
   context.document.body.dataset.printable = 'false';
   beforePrint();
   context.document.body.dataset.printable = 'true';
-  context.document.querySelector = () => ({});
+  context.document.querySelector = () => new ArticleMediaNode('dialog');
   beforePrint();
   context.document.querySelector = () => null;
   images[1].complete = false;
@@ -10392,6 +10392,32 @@ test('trace printing requires a printable, complete article outside the illustra
   context.performance = {};
   beforePrint();
   assert.equal(canvases.length, 0);
+});
+
+test('viewer print converts only the open trace even when another drawing is pending', () => {
+  const { context, images, canvases, beforePrint, window } = tracePrintHarness(3);
+  const viewer = new ArticleMediaNode('dialog');
+  const placement = new ArticleMediaNode('div');
+  context.document.body.append(viewer);
+  context.document.querySelector = () => viewer;
+  viewer.append(placement);
+  const [hidden, selected, pending] = images;
+  placement.append(selected);
+  for (const [index, complete] of [false, true].entries()) {
+    pending.complete = complete;
+    beforePrint();
+    beforePrint();
+    assert.equal(canvases.length, index + 1);
+    const canvas = canvases.at(-1);
+    assert.equal(selected.previousElementSibling, canvas);
+    assert.deepEqual(canvas.drawn, [selected, 0, 0]);
+    assert.equal(hidden.previousElementSibling, null);
+    assert.equal(pending.previousElementSibling, null);
+    window.dispatchEvent(new Event('afterprint'));
+    window.dispatchEvent(new Event('afterprint'));
+    assert.deepEqual(placement.children, [selected]);
+    assert.deepEqual([canvas.width, canvas.height], [0, 0]);
+  }
 });
 
 test('trace printing caps each side and fits whole drawings within the shared pixel budget', () => {
@@ -10510,7 +10536,7 @@ test('print shortcuts wait for every illustration and leave ready articles to th
 test('native print handles incomplete articles separately from an open illustration', async () => {
   const h = warmFigureHarness();
   const reader = h.nodes.get('reader');
-  let viewer = {};
+  let viewer = new ArticleMediaNode('dialog');
   h.context.document.querySelector = () => viewer;
   const urls = h.images.map(img => img.src);
   h.images[1].currentSrc = urls[1];
@@ -10531,7 +10557,7 @@ test('native print handles incomplete articles separately from an open illustrat
   h.window.dispatchEvent(new Event('afterprint'));
   assert.equal(reader.dataset.printIncomplete, undefined);
   const pending = h.context.printArticle();
-  viewer = {};
+  viewer = new ArticleMediaNode('dialog');
   for (const img of h.images) {
     img.complete = true;
     img.naturalWidth = 200;
