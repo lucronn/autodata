@@ -139,9 +139,9 @@ def _publication(cur, article, prior, captured, *, lock, replay, repair):
     return row, delivery
 
 
-def _verified_draft(cur, article, prior, *, lock, replay, repair):
+def _draft_evidence(cur, article, prior, *, lock, replay, repair):
+    """Load the bound publication, its proposed successor and the sole archived attempt."""
     if (not prior or prior["rewrite_profile_version"] != repair.draft_profile
-            or prior["status"] != "needs_review" or prior["error_code"] != WORDING_LOW
             or prior["retryable"] or prior["retry_count"] != 1 or prior["lease_owner"] is not None
             or prior["lease_expires_at"] is not None or prior["next_attempt_at"] is not None
             or prior["source_revision_id"] != article["current_source_revision_id"]):
@@ -161,7 +161,15 @@ def _verified_draft(cur, article, prior, *, lock, replay, repair):
                 "images": candidate["canonical_images"],
             }):
         raise ValueError(repair.invalid)
-    attempt = rounds[0]
+    return captured, publication, delivery, candidate, rounds[0]
+
+
+def _verified_draft(cur, article, prior, *, lock, replay, repair):
+    if not prior or prior["status"] != "needs_review" or prior["error_code"] != WORDING_LOW:
+        raise ValueError(repair.invalid)
+    captured, publication, delivery, candidate, attempt = _draft_evidence(
+        cur, article, prior, lock=lock, replay=replay, repair=repair,
+    )
     saved, version = _verified_reply_with_version(cur, prior, publication, candidate, attempt)
     return captured, publication, delivery, candidate, attempt, saved, version
 

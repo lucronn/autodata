@@ -83,16 +83,10 @@ def _verified_reply(cur, prior, row, candidate, attempt):
     return response
 
 
-def _verified_reply_with_version(cur, prior, row, candidate, attempt):
+def _verified_prompt(prior, row, candidate, attempt):
+    """Bind the stored reply to its source, revision and exact dispatched prompt."""
     checkpoint = prior["checkpoint"]
     profile = prior["rewrite_profile_version"]
-    if profile in _WORDING_PROFILES and (
-        prior["status"] != "needs_review" or prior["error_code"] != WORDING_LOW
-        or prior["phase"] != "publishing" or checkpoint.get("rewrite_error_code")
-        or prior["next_attempt_at"] is not None
-        or attempt["status"] != "succeeded" or attempt["error_code"] is not None
-    ):
-        raise ValueError(_UNAVAILABLE)
     source = row["normalized_source_document"]
     revision = candidate["canonical_article_revision_id"]
     metadata = candidate["model_metadata"]
@@ -122,6 +116,20 @@ def _verified_reply_with_version(cur, prior, row, candidate, attempt):
     )
     if version is None:
         raise ValueError(_UNAVAILABLE)
+    return context, version
+
+
+def _verified_reply_with_version(cur, prior, row, candidate, attempt):
+    profile = prior["rewrite_profile_version"]
+    if profile in _WORDING_PROFILES and (
+        prior["status"] != "needs_review" or prior["error_code"] != WORDING_LOW
+        or prior["phase"] != "publishing" or prior["checkpoint"].get("rewrite_error_code")
+        or prior["next_attempt_at"] is not None
+        or attempt["status"] != "succeeded" or attempt["error_code"] is not None
+    ):
+        raise ValueError(_UNAVAILABLE)
+    context, version = _verified_prompt(prior, row, candidate, attempt)
+    source = row["normalized_source_document"]
     try:
         response = resolve_rewrite_response(source, attempt["response"], profile, context)
     except ValueError as error:
