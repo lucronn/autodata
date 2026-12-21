@@ -8,12 +8,14 @@ from time import monotonic
 
 from psycopg.types.json import Jsonb
 
+from . import diagram_queue
 from .article_lifecycle_types import RETAINED_MEDIA_REPLAY_MAX_BYTES
 from .diagram_render import MAX_VECTOR_BYTES, render_diagram
 from .source_media_replay import _key
 from .svg_rasterization import MAX_INPUT_BYTES
 
 _log = logging.getLogger(__name__)
+_CAPTURE_BUDGET_SECONDS = 12.0
 _GEOMETRY_INK_CHECK = 4
 _RASTER_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
 
@@ -46,7 +48,7 @@ def _read(objects, digest, limit):
     return data
 
 
-def _publish(repo, objects, inputs, digest, diagram):
+def _publish(repo, objects, inputs, digest, diagram, *, pending=None):
     # Object keys are immutable. A retry can safely reuse bytes uploaded before
     # an interrupted transaction. Only expose the pointer after read-back.
     vector = sha256(diagram.svg).hexdigest()
@@ -58,6 +60,8 @@ def _publish(repo, objects, inputs, digest, diagram):
         metadata["ink_check"] = _GEOMETRY_INK_CHECK
     previous = inputs[digest]["vector"]
     with repo.connect() as conn:
+        if pending is not None and not diagram_queue.allowed(conn, pending):
+            return False
         if _eligible(conn, inputs, lock=True) != inputs:
             return False
         result = conn.execute("""
@@ -119,11 +123,7 @@ def _derivative(objects, approved, resource, deadline, *, compact_traces=False):
     return inputs, diagram
 
 
-def enrich_diagrams(repo, objects, images, provenance, *, stopped, budget=12.0, compact_traces=False):
-    """Run after committing the readable source. A missing vector never blocks publication."""
-    if not images or not callable(getattr(objects, "get_replay_asset", None)):
-        return 0
-    deadline = monotonic() + budget
+def _ordered_assets(images, provenance):
     visible = {item["content_sha256"] for item in images if item.get("status") == "available"
                and item.get("content_sha256") and item.get("storage_key") == _key(item["content_sha256"])}
     assets = {
@@ -131,23 +131,97 @@ def enrich_diagrams(repo, objects, images, provenance, *, stopped, budget=12.0, 
         if r.get("role") in {"asset", "embedded_asset"} and r.get("media_type") in _RASTER_TYPES
         and r.get("sha256") in visible and r.get("object_key") == _key(r["sha256"])
     }
-    if not assets:
-        return 0
-    parents = {a["derived_from_sha256"] for a in assets.values() if a.get("derived_from_sha256")}
     originals = {r["sha256"] for r in provenance if r.get("role") == "asset_original"
                  and r.get("media_type") == "image/svg+xml" and r.get("object_key") == _key(r["sha256"])}
+    # Prefer genuine geometry and lossless diagrams over photographs.
+    bound = [asset for asset in assets.values()
+             if not asset.get("derived_from_sha256") or asset["derived_from_sha256"] in originals]
+    return sorted(bound, key=lambda asset: asset["media_type"] == "image/jpeg")
+
+
+def _digests(assets):
+    return {digest for asset in assets for digest in (asset["sha256"], asset.get("derived_from_sha256")) if digest}
+
+
+def enrich_diagrams(repo, objects, images, provenance, *, stopped, budget=_CAPTURE_BUDGET_SECONDS,
+                    compact_traces=False, source_revision_id=None):
+    """Run after committing the readable source. A missing vector never blocks publication."""
+    if not images or not callable(getattr(objects, "get_replay_asset", None)):
+        return 0
+    deadline = monotonic() + budget
+    assets = _ordered_assets(images, provenance)
+    if not assets:
+        return 0
     with repo.connect() as conn:
-        approved = _eligible(conn, assets.keys() | (parents & originals))
+        approved = _eligible(conn, _digests(assets))
     count = 0
-    # Prefer genuine geometry and lossless diagrams when an article also contains photos.
-    for digest, asset in sorted(assets.items(), key=lambda pair: pair[1]["media_type"] == "image/jpeg"):
-        if stopped() or monotonic() >= deadline:
+    for asset in assets:
+        if stopped():
+            return count
+        if monotonic() >= deadline:
             break
         try:
             result = _derivative(objects, approved, asset, deadline, compact_traces=compact_traces)
-            if result and monotonic() < deadline and not stopped():
+            if stopped():
+                return count
+            if monotonic() >= deadline:
+                break
+            if result:
                 inputs, diagram = result
-                count += _publish(repo, objects, inputs, digest, diagram)
+                count += _publish(repo, objects, inputs, asset["sha256"], diagram)
         except Exception as error:
             _log.warning("Workshop diagram skipped (%s)", type(error).__name__)
+    else:
+        return count
+    # A renderer can hit the remainder of the budget and return None.
+    # Resume at this image with a fresh render timeout.
+    if source_revision_id is not None:
+        with repo.connect() as conn:
+            diagram_queue.advance(conn, source_revision_id, None, {"version": 1, "digest": asset["sha256"]})
     return count
+
+
+def _resume_diagram(repo, objects, providers, stopped):
+    with repo.connect() as conn:
+        row = diagram_queue.next_pending(conn, providers)
+        if row is None or stopped():
+            return False
+        revision, cursor = row["source_revision_id"], row["cursor"]
+        manifest, provenance = row["resource_manifest"], row["resource_provenance"]
+        if (not diagram_queue.allowed(conn, row) or not provenance or len(manifest) != len(provenance)
+                or any(not isinstance(entry, dict) or not isinstance(resource, dict)
+                       or not entry.items() <= resource.items() for entry, resource in zip(manifest, provenance))):
+            return diagram_queue.advance(conn, revision, cursor, None)
+        assets = _ordered_assets(row["source_images"], provenance)
+        index = next((i for i, asset in enumerate(assets) if asset["sha256"] == cursor.get("digest")), None)
+        if index is None:
+            return diagram_queue.advance(conn, revision, cursor, None)
+        asset = assets[index]
+        approved = _eligible(conn, _digests([asset]))
+    following = None
+    if index + 1 < len(assets):
+        following = {"version": 1, "digest": assets[index + 1]["sha256"]}
+    try:
+        result = _derivative(objects, approved, asset, monotonic() + _CAPTURE_BUDGET_SECONDS)
+        if result and not stopped():
+            inputs, diagram = result
+            _publish(repo, objects, inputs, asset["sha256"], diagram, pending=row)
+    except Exception as error:
+        _log.warning("Deferred Workshop diagram skipped (%s)", type(error).__name__)
+        if not cursor.get("retried"):
+            following = {**cursor, "retried": True}
+    if stopped():
+        return False
+    with repo.connect() as conn:
+        return diagram_queue.advance(conn, revision, cursor, following)
+
+
+def resume_diagram(repo, objects, providers, *, stopped):
+    """Run at most one retained image per idle turn, without holding locks during IO."""
+    if stopped():
+        return False
+    try:
+        return _resume_diagram(repo, objects, providers, stopped)
+    except Exception as error:
+        _log.warning("Workshop diagram continuation paused (%s)", type(error).__name__)
+        return False

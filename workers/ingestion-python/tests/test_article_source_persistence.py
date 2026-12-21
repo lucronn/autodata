@@ -699,3 +699,51 @@ def test_unchanged_published_refresh_reuses_revision_and_observes_new_revision_s
         ).fetchone()
         assert current["transformation_key"] is None
         assert current["checkpoint"]["reused_published_revision_id"] == str(revision)
+
+
+def test_over_budget_diagrams_resume_from_retained_source_once_per_image(fresh_database, capture_fixture):
+    from autodata_ingestion import diagram_ingestion, diagram_queue
+    from autodata_ingestion.article_lifecycle_store import store_captured_source
+    from autodata_ingestion.article_lifecycle_types import AUTOMATIC_REWRITE_PROFILE
+    from lifecycle_support import seed_configuration
+    from test_source_article_capture import _numbered_diagram
+
+    repo = fresh_database()
+    vehicle = seed_vehicle(repo)
+    captured = _numbered_diagram(capture_fixture, 2)("Diagrams")
+    key = replace(captured.context.key, vehicle_id=vehicle, vehicle_configuration_id=seed_configuration(repo, vehicle))
+    context = replace(captured.context, key=key, descriptor_snapshot_id=seed_snapshot(repo),
+                      resolution_snapshot_id=seed_snapshot(repo, b"resolution"))
+    article = insert_descriptor(repo, key, descriptor=context.descriptor,
+                                rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE)
+    job = ensure_article_job(repo, article, normalization_version=NORMALIZATION_VERSION,
+                             rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE)
+    lease = claim_source_job(repo, worker_id=uuid.uuid4(), job_id=job.job_id)
+    revision = store_captured_source(repo, lease, replace(captured, context=context))
+    objects = capture_fixture.objects
+
+    def read(key, *, max_bytes):
+        data = objects.data[key][0]
+        assert len(data) <= max_bytes
+        return data
+
+    objects.get_replay_asset = read
+    assert diagram_ingestion.enrich_diagrams(
+        repo, objects, captured.source_images, captured.resource_provenance,
+        stopped=lambda: False, budget=0, source_revision_id=revision,
+    ) == 0
+    with repo.connect() as conn:
+        assert diagram_queue.next_pending(conn, ["bankone"]) is None
+        first = diagram_queue.next_pending(conn, ["banktwo"])
+        assert first["source_revision_id"] == revision
+        assert not diagram_queue.advance(conn, revision, None, first["cursor"])
+
+    for completed in (1, 2):
+        assert diagram_ingestion.resume_diagram(repo, objects, ["banktwo"], stopped=lambda: False)
+        with repo.connect() as conn:
+            assert not diagram_queue.advance(conn, revision, first["cursor"], None)
+            assert conn.execute("""
+                SELECT count(*) AS total FROM source_artifacts WHERE metadata ? 'diagram_vector'
+            """).fetchone()["total"] == completed
+    assert not diagram_ingestion.resume_diagram(repo, objects, ["banktwo"], stopped=lambda: False)
+    assert len(capture_fixture.calls("banktwo")) == 3

@@ -404,19 +404,19 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
                 if lost.is_set():raise LeaseLost("heartbeat lost during source IO")
                 _hook(hooks,"before_source_commit")
                 try:
-                    store.store_captured_source(repo,lease,captured)
+                    source_revision_id = store.store_captured_source(repo, lease, captured)
                 except (ConnectionTimeout, LockNotAvailable, QueryCanceled):
                     if lost.is_set():
                         raise LeaseLost("heartbeat lost during source storage")
                     # The failed transaction rolled back. Retry the same capture
                     # under the same lease without fetching or writing media again.
-                    store.store_captured_source(repo,lease,captured)
+                    source_revision_id = store.store_captured_source(repo, lease, captured)
                 _hook(hooks,"after_source_commit")
                 if captured.source_images:
                     try:
                         from .diagram_ingestion import enrich_diagrams
                         enrich_diagrams(repo, object_store, captured.source_images, captured.resource_provenance,
-                                        stopped=lost.is_set)
+                                        stopped=lost.is_set, source_revision_id=source_revision_id)
                     except Exception as error:
                         logging.getLogger(__name__).warning("Workshop diagram pass skipped (%s)", type(error).__name__)
                 # Refresh inspection can have completed by reusing an existing

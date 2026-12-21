@@ -30,6 +30,7 @@ CONTINUOUS_MAX_RESERVATIONS = 10000
 WINDOW = timedelta(hours=24)
 PAID_SOURCE_INTERVAL = timedelta(seconds=30)
 ARTICLE_ACTIVITY_POLL_SECONDS = 2
+DIAGRAM_IDLE_POLL_SECONDS = 60
 
 
 class WorkerBlocked(RuntimeError):
@@ -645,14 +646,19 @@ def _dispatch_parked_model(repo, lease, *, model_client, read_retained_object):
 
 def _run_continuous_articles(repo, state, *, registry, object_store, model_client, stop):
     """Capture per supplier and resume admitted model work on a separate lane."""
+    from .diagram_ingestion import resume_diagram
     from .rollout_model_lane import claim_rollout_model_job
 
     in_flight = {}
     model_future = None
+    diagram_future = None
+    next_diagram_poll = 0
+    can_resume = callable(getattr(object_store, "get_replay_asset", None))
     listener = None
     completions, wake = socketpair()
     with (completions, wake, ThreadPoolExecutor(max_workers=2) as captures,
-          ThreadPoolExecutor(max_workers=1) as rewrites):
+          ThreadPoolExecutor(max_workers=1) as rewrites,
+          ThreadPoolExecutor(max_workers=1) as diagrams):
         wake.setblocking(False)
         next_model_slot = None
 
@@ -668,10 +674,15 @@ def _run_continuous_articles(repo, state, *, registry, object_store, model_clien
 
         try:
             while not stop.is_set():
+                if diagram_future is not None and diagram_future.done():
+                    progressed = diagram_future.result()
+                    next_diagram_poll = 0 if progressed else monotonic() + DIAGRAM_IDLE_POLL_SECONDS
+                    diagram_future = None
                 for provider, future in tuple(in_flight.items()):
                     if future.done():
                         future.result()
                         del in_flight[provider]
+                        next_diagram_poll = 0
                 if model_future is not None and model_future.done():
                     model_future.result()
                     model_future = None
@@ -715,7 +726,14 @@ def _run_continuous_articles(repo, state, *, registry, object_store, model_clien
                         model_future.add_done_callback(completed)
                 if stop.is_set():
                     break
-                has_active_job = bool(in_flight) or model_future is not None
+                # A single retained image may use an idle turn. Keep listening
+                # for foreground requests even while its renderer is running.
+                has_active_job = bool(in_flight) or model_future is not None or diagram_future is not None
+                if can_resume and not has_active_job and monotonic() >= next_diagram_poll:
+                    diagram_future = diagrams.submit(resume_diagram, repo, object_store, snapshot["providers"],
+                                                     stopped=stop.is_set)
+                    diagram_future.add_done_callback(completed)
+                    has_active_job = True
                 try:
                     timeout = (_paid_source_poll_timeout(repo, available, eligibility_started_at=now)
                                if paid_overflow and available
@@ -733,6 +751,8 @@ def _run_continuous_articles(repo, state, *, registry, object_store, model_clien
                 future.result()
             if model_future is not None:
                 model_future.result()
+            if diagram_future is not None:
+                diagram_future.result()
         except BaseException:
             stop.set()
             raise

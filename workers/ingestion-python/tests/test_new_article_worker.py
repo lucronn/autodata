@@ -618,3 +618,58 @@ def test_continuous_disabled_at_quota_stops_without_dispatch(continuous_state,mo
     monkeypatch.setattr(worker,'database_now',lambda repo:NOW)
     monkeypatch.setattr(worker,'_reserve_next_article',lambda *a,**k:pytest.fail('disabled reserved'))
     assert worker.run_new_article_worker(None,state,registry={},object_store=None,model_client=object())==0
+
+
+def test_continuous_diagrams_yield_to_capture_and_model_and_throttle_empty_polls(
+        continuous_state, monkeypatch):
+    from threading import Event
+    from autodata_ingestion import diagram_ingestion, rollout_model_lane
+
+    continuous_state.set_enabled(True)
+    stop = Event()
+    clock = [100.0]
+    calls = []
+    class Objects:
+        def get_replay_asset(self, *args, **kwargs):
+            raise AssertionError("Only the retained diagram task should open an asset")
+
+    objects = Objects()
+    jobs = iter([(uuid4(), "bankone")])
+    lease = object()
+
+    def reserve(*args, **kwargs):
+        return next(jobs, None)
+
+    def claim(*args, **kwargs):
+        if calls == ["capture"]:
+            return lease
+
+    def resume(repo, store, providers, *, stopped):
+        assert not stopped()
+        assert store is objects and providers == ["bankone", "banktwo"]
+        calls.append(("diagram", clock[0]))
+        return len(calls) == 3
+
+    def wait(listener, completions, active, event, *, timeout=2):
+        if active:
+            completions.settimeout(2)
+            completions.recv(4096)
+        elif clock[0] < 160:
+            clock[0] += 30
+        else:
+            event.set()
+
+    monkeypatch.setattr(worker, "database_now", lambda _: NOW)
+    monkeypatch.setattr(worker, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker, "_subscribe_to_article_jobs", lambda _: None)
+    monkeypatch.setattr(worker, "_reserve_next_article", reserve)
+    monkeypatch.setattr(worker, "_dispatch_reserved_job", lambda *args, **kw: calls.append("capture"))
+    monkeypatch.setattr(worker, "_dispatch_parked_model", lambda *args, **kw: calls.append("model"))
+    monkeypatch.setattr(worker, "_wait_for_article_activity", wait)
+    monkeypatch.setattr(rollout_model_lane, "claim_rollout_model_job", claim)
+    monkeypatch.setattr(diagram_ingestion, "resume_diagram", resume)
+    assert worker.run_new_article_worker(
+        None, continuous_state, registry={}, object_store=objects, model_client=object(), stop=stop,
+    ) == 0
+    assert calls == ["capture", "model", ("diagram", 100), ("diagram", 100), ("diagram", 160)]
+    assert continuous_state.read()["reservations"] == []
