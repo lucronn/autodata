@@ -872,7 +872,7 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
     from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
     from .procedure_rewrite_sentence_correction import (
         MAX_SENTENCE_CORRECTION_CALLS, POOLED_TERRA_SENTENCE_CORRECTION_METHODS, SENTENCE_CORRECTION_METHOD,
-        SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+        SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD, TERRA_DRAFT_METHODS,
         TERRA_SENTENCE_CORRECTION_METHODS, first_draft_sentence_correction_method,
     )
     from .source_job_persistence import source_bound_correction_prior_attempt
@@ -922,7 +922,7 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
         raise ValueError(_CORRECTION_EVIDENCE_INVALID)
     elif "correction_method" in binding or first_draft:
         allowed = SENTENCE_CORRECTION_METHODS if first_draft else (
-            SENTENCE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
+            SENTENCE_CORRECTION_METHOD, *TERRA_DRAFT_METHODS,
         )
         if method not in allowed or budget > MAX_SENTENCE_CORRECTION_CALLS:
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)

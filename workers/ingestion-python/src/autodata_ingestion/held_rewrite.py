@@ -17,7 +17,7 @@ from .procedure_rewrite_auto import (
 )
 from .procedure_rewrite_correction import rebuild_retained_correction
 from .procedure_rewrite_sentence_correction import (
-    MAX_SENTENCE_CORRECTION_CALLS, TERRA_SENTENCE_CORRECTION_METHOD, prior_statement_overflow,
+    MAX_SENTENCE_CORRECTION_CALLS, TERRA_DRAFT_METHODS, TERRA_SENTENCE_CORRECTION_METHOD, prior_statement_overflow,
 )
 from .source_job_persistence import (
     ACTIVE, STAGED_MEDIA_REFRESH, _cursor, _insert_source_bound_job, _result,
@@ -58,16 +58,18 @@ def _verify_failed_correction(cur, prior, rounds):
         raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
     document = checkpoint["normalized_document"]
     binding, original = store._bound_correction_draft(cur, prior, document)
-    if binding.get("correction_method") != TERRA_SENTENCE_CORRECTION_METHOD:
+    if binding.get("correction_method") not in TERRA_DRAFT_METHODS:
         raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
     store._validate_correction_rounds(
         rounds, binding=binding, model=OPENAI_MODEL, token=prior["lease_token"],
         input_hash=checkpoint["normalized_hash"], revision=None,
     )
     if prior["error_code"] == "REWRITE_CORRECTION_INPUT_LIMIT":
-        if binding["model_call_budget"] != MAX_SENTENCE_CORRECTION_CALLS or not prior_statement_overflow(
-            document, original["response"], attempts=rounds, preserve_notes=binding["preserve_notes"],
-        ):
+        if (binding["correction_method"] != TERRA_SENTENCE_CORRECTION_METHOD
+                or binding["model_call_budget"] != MAX_SENTENCE_CORRECTION_CALLS
+                or not prior_statement_overflow(
+                    document, original["response"], attempts=rounds, preserve_notes=binding["preserve_notes"],
+                )):
             raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
         return
     replay = rebuild_retained_correction(

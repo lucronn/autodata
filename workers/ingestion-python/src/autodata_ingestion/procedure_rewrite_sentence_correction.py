@@ -22,10 +22,12 @@ STANDALONE_NOTE_CORRECTION_METHOD = "source-bound-sentence-correction-v2"
 TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v3"
 POOLED_TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v4"
 OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v5"
+MISSING_PROSE_CORRECTION_METHOD = "source-bound-sentence-correction-v6"
+TERRA_DRAFT_METHODS = (TERRA_SENTENCE_CORRECTION_METHOD, MISSING_PROSE_CORRECTION_METHOD)
 POOLED_TERRA_SENTENCE_CORRECTION_METHODS = (
     POOLED_TERRA_SENTENCE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
 )
-TERRA_SENTENCE_CORRECTION_METHODS = (TERRA_SENTENCE_CORRECTION_METHOD, *POOLED_TERRA_SENTENCE_CORRECTION_METHODS)
+TERRA_SENTENCE_CORRECTION_METHODS = (*TERRA_DRAFT_METHODS, *POOLED_TERRA_SENTENCE_CORRECTION_METHODS)
 SENTENCE_CORRECTION_METHODS = (
     SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD, *TERRA_SENTENCE_CORRECTION_METHODS,
 )
@@ -188,13 +190,32 @@ def _remaining_passage_errors(source, slots, draft):
     return dict(sorted(failures.items()))
 
 
+def terra_draft_method(response):
+    """Pin the scoring plan before dispatch so older correction transcripts still replay."""
+    for row in response["replacements"]:
+        if isinstance(row, dict) and row.get("action") == "rewrite":
+            text = row.get("text")
+            if isinstance(text, str) and text.strip() and not quality._words(text):
+                return MISSING_PROSE_CORRECTION_METHOD
+    return TERRA_SENTENCE_CORRECTION_METHOD
+
+
 def _correction_targets(source, slots, draft, method):
     failures = _remaining_passage_errors(source, slots, draft)
     if method not in TERRA_SENTENCE_CORRECTION_METHODS:
         return failures
     rows = draft["replacements"]
+    scoring_rows = rows
+    if method == MISSING_PROSE_CORRECTION_METHOD:
+        # A bare number or punctuation has no phrases. Count its source as
+        # copied for planning only. It must still pass the original rejection.
+        scoring_rows = list(rows)
+        for index in failures:
+            row = rows[index]
+            if not quality._words(row["text"]):
+                scoring_rows[index] = {**row, "text": slots[index]["text"]}
     try:
-        copied = quality.wording_correction_paths(source, rows)
+        copied = quality.wording_correction_paths(source, scoring_rows)
     except ValueError as error:
         # A missing prose passage must be repaired before it can be scored.
         if not failures or str(error) != "REWRITE_SLOT_MISMATCH":
@@ -354,7 +375,7 @@ def _correct_passages(source, slots, draft, failures, complete_json, exchanges, 
             wording if _bound_wording(original, wording) else None
             for wording in (_equivalent_wording(original), *variants)
         ]
-        if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
+        if correction_method in TERRA_DRAFT_METHODS:
             options = _rank_alternatives(slots[index], options, draft["replacements"][index], failures[index])
         proposals.append(options)
     if correction_method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS:
@@ -538,7 +559,7 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
         if bounded and correction_method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS:
             pooled[index] = bounded
         elif bounded:
-            if correction_method == TERRA_SENTENCE_CORRECTION_METHOD:
+            if correction_method in TERRA_DRAFT_METHODS:
                 bounded = _rank_alternatives(slots[index], bounded, draft["replacements"][index], failures[index])
             _apply_variants(source, slots, draft, [index], [bounded])
         if recover:
@@ -581,7 +602,7 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
         raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
     version, slots, draft = _initial_draft(
         source, previous, preserve_notes=preserve_notes,
-        allow_blank_rewrites=correction_method == TERRA_SENTENCE_CORRECTION_METHOD,
+        allow_blank_rewrites=correction_method in TERRA_DRAFT_METHODS,
         retain_standalone_notes=preserve_notes and correction_method in (
             STANDALONE_NOTE_CORRECTION_METHOD, *TERRA_SENTENCE_CORRECTION_METHODS,
         ),
@@ -590,7 +611,7 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
     recovery = {}
     failures = _correction_targets(source, slots, draft, correction_method)
     if failures:
-        revise_intro = correction_method == TERRA_SENTENCE_CORRECTION_METHOD and (
+        revise_intro = correction_method in TERRA_DRAFT_METHODS and (
             draft["introduction"] != previous["introduction"]
         )
         passage_choices = _correct_passages(
@@ -720,7 +741,7 @@ def _recover_sentence_passages(source, previous, baseline, *, preserve_notes, er
 
     version, slots, _ = _initial_draft(
         source, previous, preserve_notes=preserve_notes,
-        allow_blank_rewrites=correction_method == TERRA_SENTENCE_CORRECTION_METHOD,
+        allow_blank_rewrites=correction_method in TERRA_DRAFT_METHODS,
         retain_standalone_notes=preserve_notes and correction_method in (
             STANDALONE_NOTE_CORRECTION_METHOD, *TERRA_SENTENCE_CORRECTION_METHODS,
         ),
