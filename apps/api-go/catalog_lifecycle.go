@@ -441,8 +441,10 @@ func publicProcessingError(code *string, retryable bool) *string {
 		if retryable {
 			safe = "CATALOG_REWRITE_PENDING"
 		}
-	case "CATALOG_SOURCE_UNAVAILABLE":
-		safe = *code
+	case "CATALOG_SOURCE_UNAVAILABLE", "ASSET_STORAGE_UNAVAILABLE", "CAPTURE_DEADLINE",
+		"UPSTREAM_UNAVAILABLE", "RATE_LIMITED", "INVALID_UPSTREAM_RESPONSE", "INVALID_ARTICLE_BODY",
+		"PROSE_CANARY_CAPTURE_STOP":
+		safe = "CATALOG_SOURCE_UNAVAILABLE"
 	case "CATALOG_REWRITE_REJECTED":
 		safe = *code
 	default:

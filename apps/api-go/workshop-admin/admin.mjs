@@ -272,7 +272,9 @@ function renderComparison(data) {
   if (!data.workshop) {
     const status = data.state === "failed" ? "Rewrite failed"
       : data.state === "needs_review" ? "Needs review" : "No published rewrite yet";
-    const notice = el("div", "copy-notice", strong(status), sub(jobReasons[data.error]));
+    const notice = data.state === "waiting_model"
+      ? el("div", "copy-notice", jobStatus({ disposition: data.state }))
+      : el("div", "copy-notice", strong(status), sub(jobReasons[data.error]));
     copies.replaceChildren(...metrics, notice, source.panel);
     return;
   }

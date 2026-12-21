@@ -318,3 +318,32 @@ func TestWorkshopAdminRewriteAlert(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkshopAdminComparisonQueueState(t *testing.T) {
+	pool := openSelectorTestPool(t)
+	const query = `
+		SELECT ` + adminComparisonStateSQL + `
+		FROM (SELECT $1::text AS processing_state) c
+		CROSS JOIN (SELECT 'article' AS job_kind, 'failed' AS status, $2::boolean AS retryable,
+			$3::text AS error_code, $4::jsonb AS checkpoint) j`
+	const waiting = `{"awaiting_model_configuration":true}`
+	for _, tc := range []struct {
+		state                  string
+		retryable              bool
+		code, checkpoint, want string
+	}{
+		{"failed", true, "MODEL_NOT_CONFIGURED", waiting, "waiting_model"},
+		{"failed", false, "MODEL_NOT_CONFIGURED", waiting, "failed"},
+		{"failed", true, "MODEL_NOT_CONFIGURED", "{}", "failed"},
+		{"failed", true, "MODEL_TRANSPORT_FAILED", waiting, "failed"},
+		{"needs_review", true, "MODEL_NOT_CONFIGURED", waiting, "needs_review"},
+	} {
+		var got string
+		if err := pool.QueryRow(context.Background(), query, tc.state, tc.retryable, tc.code, tc.checkpoint).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != tc.want {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+}
