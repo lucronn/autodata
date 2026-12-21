@@ -52,6 +52,10 @@ export async function recoverSavedDemoBody(response, direct, { configuration, ar
   const backupSignal = AbortSignal.any([backupController.signal, ...(signal ? [signal] : [])]);
   let timer, startBackup, backupStarted = false, reading = true;
   const start = new Promise(resolve => { startBackup = resolve; });
+  const onBodyIdle = () => {
+    backupStarted = true;
+    startBackup(true);
+  };
   const cancelPrimary = () => {
     if (reading) void reader.cancel().catch(() => {});
   };
@@ -59,15 +63,12 @@ export async function recoverSavedDemoBody(response, direct, { configuration, ar
   const primary = (async () => {
     try {
       for (;;) {
+        // Headers can arrive before any article bytes. Reset the idle window on each chunk.
+        if (!backupStarted) timer = setTimeout(onBodyIdle, 140);
         const { done } = await reader.read();
+        clearTimeout(timer);
         signal?.throwIfAborted();
         if (done) break;
-        if (backupStarted) continue;
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          backupStarted = true;
-          startBackup(true);
-        }, 140);
       }
       return response;
     } finally {
@@ -79,6 +80,7 @@ export async function recoverSavedDemoBody(response, direct, { configuration, ar
   })();
   const backup = start.then(async needed => {
     if (!needed) throw new TypeError("The primary demo read finished.");
+    backupSignal.throwIfAborted();
     const reply = await fetch(direct, {
       signal: AbortSignal.any([backupSignal, AbortSignal.timeout(2000)]),
       credentials: "omit", cache: "no-store", redirect: "error",
