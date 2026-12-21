@@ -462,6 +462,41 @@ test('a confirmed public demo link starts the exact detail without reading the i
   }
 });
 
+test('a saved demo warms the first drawing as a reusable image until startup hands it to the reader', async () => {
+  const configuration = 'cf544dfd-4570-589f-b3b4-23487d14e591';
+  const article = '1cae3450-955a-5807-b72f-91010d396008';
+  const search = `?demo=1&configuration=${configuration}&region=US&article=${article}`;
+  const path = '/v1/catalog/images/v2.lead-drawing';
+  for (const scenario of ['ready', 'external', 'unavailable', 'aborted', 'navigated']) {
+    const response = Response.json({}, {
+      status: scenario === 'unavailable' ? 503 : 200,
+      headers: { 'Workshop-Lead-Image': scenario === 'external' ? 'https://other.example' + path : path },
+    });
+    const { context, hints } = startHeadPicker(search, true, {
+      entry: { workshopOpenDemo: 'true' }, reply: () => response,
+    });
+    const images = [];
+    context.document.createElement = tag => {
+      const element = { removeAttribute(name) { delete this[name]; } };
+      if (tag === 'img') images.push(element);
+      return element;
+    };
+    const startup = context.workshopDemoIndex;
+    if (scenario === 'aborted') startup.abort();
+    if (scenario === 'navigated') context.location.search = '?demo=1';
+    assert.equal(await startup.detail.response, response);
+    assert.equal(images.length, scenario === 'ready' ? 1 : 0, scenario);
+    assert.ok(!hints.includes(path));
+    if (scenario === 'ready') {
+      assert.equal(images[0].src, path);
+      assert.equal(images[0].referrerPolicy, 'no-referrer');
+      assert.equal(images[0].decoding, 'async');
+      startup.abort();
+      assert.equal(images[0].src, undefined);
+    }
+  }
+});
+
 const savedScope = { configuration: { id: 'selected', region: 'US' }, articleId: 'chosen' };
 const savedRevision = 'view-' + 'a'.repeat(64);
 const savedHeaders = { 'Workshop-Article-View': savedRevision };

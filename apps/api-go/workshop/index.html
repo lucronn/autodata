@@ -55,12 +55,13 @@
             if (reply?.status === 200 && !controller.signal.aborted && location.search === savedArticleSearch) {
               const path = reply.headers.get('Workshop-Lead-Image');
               if (/^\/v1\/catalog\/images\/v2\.[a-zA-Z0-9_-]{1,6000}$/.test(path || '')) {
-                const hint = document.createElement('link');
-                hint.rel = 'preload';
-                hint.as = 'image';
+                // A completed no-store link preload can serve just one placement.
+                // Keep a matching image alive until the reader takes over.
+                const hint = document.createElement('img');
                 hint.referrerPolicy = 'no-referrer';
-                hint.href = path;
-                document.head.append(hint);
+                hint.decoding = 'async';
+                controller.signal.addEventListener('abort', () => hint.removeAttribute('src'), { once: true });
+                hint.src = path;
               }
             }
             return reply;
