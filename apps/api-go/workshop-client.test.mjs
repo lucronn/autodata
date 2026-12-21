@@ -8143,6 +8143,13 @@ class ArticleMediaNode {
     this._text = '';
     this.append(...nodes);
   }
+  before(node) {
+    if (!this.parentNode) return;
+    node.remove();
+    node.parentNode = this.parentNode;
+    const siblings = this.parentNode.children;
+    siblings.splice(siblings.indexOf(this), 0, node);
+  }
   replaceWith(node) {
     if (!this.parentNode) return;
     if (typeof node === 'string') {
@@ -10009,6 +10016,129 @@ function warmFigureHarness({ count = 7, origin = 'canonical', repeated = false }
   runInNewContext(appSection('async function printArticle()', 'window.addEventListener("popstate"'), h.context);
   return { ...h, window, timeout, printed, images, timers };
 }
+
+function tracePrintHarness(count, contextFor = canvas => ({ drawImage(...args) { canvas.drawn = args; } })) {
+  const h = warmFigureHarness({ count });
+  const entries = new Map(), canvases = [];
+  const trace = { serverTiming: [{ name: 'workshop-figure-trace' }] };
+  for (const [index, img] of h.images.entries()) {
+    // A retained drawing can still display a previously issued URL.
+    img.currentSrc = new URL(mediaURL('loaded-' + index), h.context.location.origin).href;
+    img.complete = true;
+    img.naturalWidth = 1200;
+    img.naturalHeight = 750;
+    img.alt = 'Illustration ' + (index + 1);
+    img.dispatch('load');
+    entries.set(img.currentSrc, [trace]);
+  }
+  h.context.performance = { getEntriesByName: (url, type) => type === 'resource' ? entries.get(url) || [] : [] };
+  const create = h.context.document.createElement;
+  h.context.document.createElement = tag => {
+    const node = create(tag);
+    if (tag === 'canvas') {
+      canvases.push(node);
+      node.getContext = type => {
+        const ctx = type === '2d' && contextFor(node);
+        if (!ctx) return null;
+        return {
+          getImageData(...bounds) { return { bounds }; },
+          putImageData(pixels, x, y) { node.written = [pixels.bounds, x, y]; },
+          ...ctx,
+        };
+      };
+    }
+    return node;
+  };
+  return { ...h, entries, trace, canvases, beforePrint: () => h.window.dispatchEvent(new Event('beforeprint')) };
+}
+
+test('article print draws only the latest successful traces at full size beside their original images', () => {
+  const { images, entries, trace, canvases, beforePrint } = tracePrintHarness(8);
+  const svg = { contentType: 'image/svg+xml', serverTiming: [{ name: 'workshop-figure-svg' }] };
+  const raster = { contentType: 'image/png' };
+  const transfers = [
+    [raster, { ...trace, responseStatus: 200 }], [trace], [svg], [raster],
+    [trace, svg], [{ ...trace, responseStatus: 503 }], [{ ...trace, responseStatus: 0 }], [],
+  ];
+  for (const [index, img] of images.entries()) entries.set(img.currentSrc, transfers[index]);
+  const originals = images.map(img => img.src);
+  assert.equal(canvases.length, 0);
+  beforePrint();
+  beforePrint();
+  assert.equal(canvases.length, 2);
+  for (const [index, canvas] of canvases.entries()) {
+    const img = images[index];
+    assert.equal(img.previousElementSibling, canvas);
+    assert.equal(canvas.className, 'print-trace');
+    assert.equal(canvas.getAttribute('role'), 'img');
+    assert.equal(canvas.getAttribute('aria-label'), img.alt);
+    assert.deepEqual([canvas.width, canvas.height], [img.naturalWidth, img.naturalHeight]);
+    assert.deepEqual(canvas.drawn, [img, 0, 0]);
+    assert.deepEqual(canvas.written, [[0, 0, img.naturalWidth, img.naturalHeight], 0, 0]);
+  }
+  assert.ok(images.every(img => img.isConnected));
+  assert.deepEqual(images.map(img => img.src), originals);
+});
+
+test('trace printing requires a printable, complete article outside the illustration viewer', () => {
+  const { context, images, canvases, beforePrint } = tracePrintHarness(2);
+  context.document.body.dataset.printable = 'false';
+  beforePrint();
+  context.document.body.dataset.printable = 'true';
+  context.document.querySelector = () => ({});
+  beforePrint();
+  context.document.querySelector = () => null;
+  images[1].complete = false;
+  beforePrint();
+  images[1].complete = true;
+  context.performance = {};
+  beforePrint();
+  assert.equal(canvases.length, 0);
+});
+
+test('trace printing caps each side and fits whole drawings within the shared pixel budget', () => {
+  const sizes = [[8193, 1], [1, 8193], [4001, 4000], [8192, 1000], [8000, 1000], [7808, 1000], [1, 1]];
+  const { images, canvases, beforePrint } = tracePrintHarness(sizes.length);
+  for (const [index, img] of images.entries()) [img.naturalWidth, img.naturalHeight] = sizes[index];
+  beforePrint();
+  assert.deepEqual(canvases.map(canvas => [canvas.width, canvas.height]), [[8192, 1000], [7808, 1000]]);
+});
+
+test('failed trace canvases release their storage and leave the remaining drawings printable', () => {
+  const contexts = [
+    null,
+    { drawImage() { throw new Error('decode failed'); } },
+    { drawImage() {}, isContextLost: () => true },
+    { drawImage() {}, getImageData() { throw new Error('readback failed'); } },
+    { drawImage() {} },
+  ];
+  const { images, canvases, beforePrint } = tracePrintHarness(contexts.length, () => contexts.shift());
+  beforePrint();
+  assert.equal(canvases.length, 5);
+  for (const canvas of canvases.slice(0, 4)) {
+    assert.equal(canvas.parentNode, null);
+    assert.deepEqual([canvas.width, canvas.height], [0, 0]);
+  }
+  assert.ok(images.every(img => img.isConnected));
+  assert.equal(images[4].previousElementSibling, canvases[4]);
+});
+
+test('trace canvases are detached and zeroed after printing, navigating away or replacing the article', () => {
+  for (const finish of ['afterprint', 'navigate', 'rerender']) {
+    const h = tracePrintHarness(2);
+    h.beforePrint();
+    assert.equal(h.canvases.length, 2);
+    if (finish === 'afterprint') h.window.dispatchEvent(new Event('afterprint'));
+    else if (finish === 'navigate') h.navigation.clear();
+    else h.render(mediaArticle([{ type: 'paragraph', text: 'New procedure' }], [], { view_revision: 'new' }));
+    for (const canvas of h.canvases) {
+      assert.equal(canvas.parentNode, null, finish);
+      assert.deepEqual([canvas.width, canvas.height], [0, 0], finish);
+    }
+    h.beforePrint();
+    assert.equal(h.canvases.length, finish === 'afterprint' ? 4 : 2, finish);
+  }
+});
 
 test('leaving the reader cancels pending drawings and keeps completed ones intact', () => {
   for (const count of [6, 7]) {

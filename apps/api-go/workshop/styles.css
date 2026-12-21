@@ -1267,7 +1267,7 @@ dialog.figure-preview .figure-preview-header {
 .article-content figure {
   margin: 1.2em 0 1.55em;
 }
-.article-content img {
+.article-content :is(img, canvas.print-trace) {
   display: block;
   max-width: 100%;
   height: auto;
@@ -1275,6 +1275,11 @@ dialog.figure-preview .figure-preview-header {
   object-fit: contain;
   background: white;
   margin-inline: auto;
+}
+@media not print {
+  .article-content canvas.print-trace {
+    display: none;
+  }
 }
 /* Reserve the fitted width while tall raster images are still decoding. */
 .article-content img[data-raster-pending] {
@@ -1290,7 +1295,7 @@ dialog.figure-preview .figure-preview-header {
   inline-size: min(100%, var(--figure-width), calc(var(--figure-height) * var(--figure-ratio)));
   margin-inline: auto;
 }
-.article-content .positioned-figure img {
+.article-content .positioned-figure :is(img, canvas.print-trace) {
   inline-size: 100%;
   block-size: 100%;
   max-height: none;
@@ -1431,7 +1436,7 @@ dialog.figure-preview .figure-preview-header {
 .article-table :is(td, th) :is(figure, .table-scroll) {
   margin: 0 0 8px;
 }
-.article-table :is(td, th) img {
+.article-table :is(td, th) :is(img, canvas.print-trace) {
   max-width: 130px;
   max-height: 130px;
 }
@@ -2239,6 +2244,9 @@ footer a {
   .article-content > figure[data-page] + figure[data-page] {
     --figure-height: 90vh;
     break-before: page;
+  }
+  .article-content canvas.print-trace + img {
+    display: none;
   }
   .article-content .figure-viewport, .article-content .table-scroll {
     overflow: visible;

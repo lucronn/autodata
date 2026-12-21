@@ -2198,6 +2198,7 @@ function startArticleFigures(figures, g, loaded = null, { loadSecond = false } =
     stopWatching() {
       stopWatching?.();
       this.printing?.abort();
+      this.clearPrintTraces?.();
     },
   };
 }
@@ -5272,6 +5273,56 @@ function needsPrintFigures() {
   return document.body.dataset.printable === "true" && deferredArticleFigures?.figures.some(missingPrintFigure);
 }
 
+// Exact traces encode the original pixel grid as many paths. Printing the paths
+// individually can turn a short procedure into a very large, slow PDF.
+function preparePrintTraces(group) {
+  if (group.clearPrintTraces || group.signal.aborted) return;
+  const canvases = [];
+  let pixelsLeft = 16_000_000;
+  for (const { img } of group.figures) {
+    const width = img.naturalWidth, height = img.naturalHeight;
+    if (!img.currentSrc || !width || !height || width > 8192 || height > 8192 || width * height > pixelsLeft) continue;
+    const transfer = globalThis.performance?.getEntriesByName?.(img.currentSrc, "resource")?.at(-1);
+    if (!transfer?.serverTiming?.some(metric => metric.name === "workshop-figure-trace") ||
+        (transfer.responseStatus != null && transfer.responseStatus !== 200)) continue;
+    const canvas = element("canvas", undefined, "print-trace");
+    canvas.width = width;
+    canvas.height = height;
+    try {
+      const context = canvas.getContext("2d");
+      if (!context) continue;
+      context.drawImage(img, 0, 0);
+      if (context.isContextLost?.()) continue;
+      // During beforeprint Chromium can keep drawImage as SVG commands. Replace
+      // that recording with its native pixels so the PDF embeds one bitmap.
+      const pixels = context.getImageData(0, 0, width, height);
+      canvas.width = width;
+      context.putImageData(pixels, 0, 0);
+      if (context.isContextLost?.()) continue;
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", img.alt);
+      img.before(canvas);
+      canvases.push(canvas);
+      pixelsLeft -= width * height;
+    } catch {
+      // Keep the original SVG if the browser cannot allocate or draw this bitmap.
+    } finally {
+      if (!canvas.isConnected) canvas.width = canvas.height = 0;
+    }
+  }
+  if (!canvases.length) return;
+  const clear = () => {
+    group.signal.removeEventListener("abort", clear);
+    for (const canvas of canvases) {
+      canvas.remove();
+      canvas.width = canvas.height = 0;
+    }
+    group.clearPrintTraces = null;
+  };
+  group.clearPrintTraces = clear;
+  group.signal.addEventListener("abort", clear, { once: true });
+}
+
 function suspendOffscreenFigures(group) {
   // Browsers start lazy images during print, even in the hidden article behind the viewer.
   const suspended = new Map();
@@ -5299,16 +5350,22 @@ window.addEventListener("beforeprint", () => {
   // The browser menu opens a synchronous preview. Never present a partial procedure.
   const reader = $("reader");
   delete reader.dataset.printIncomplete;
-  if (!needsPrintFigures()) return;
+  const group = deferredArticleFigures;
+  if (document.body.dataset.printable !== "true" || !group) return;
   if (document.querySelector(".figure-viewer[open]")) {
-    suspendOffscreenFigures(deferredArticleFigures);
+    if (needsPrintFigures()) suspendOffscreenFigures(group);
     return;
   }
-  reader.dataset.printIncomplete = "";
-  releaseArticleFigures(deferredArticleFigures);
+  if (needsPrintFigures()) {
+    reader.dataset.printIncomplete = "";
+    releaseArticleFigures(group);
+    return;
+  }
+  preparePrintTraces(group);
 });
 window.addEventListener("afterprint", () => {
   delete $("reader").dataset.printIncomplete;
+  deferredArticleFigures?.clearPrintTraces?.();
 });
 window.addEventListener("popstate", () => void restoreHistoryEntry());
 window.addEventListener("pagehide", () => invalidate());
