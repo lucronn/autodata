@@ -1,3 +1,20 @@
+// A pinch-zoomed page can extend beyond the area where the reader can tap.
+// Size the dialog before showModal so autofocus doesn't pan to a hidden button.
+export function fitFigureDialog(dialog, signal) {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  const update = () => {
+    if (!viewport.width || !viewport.height) return;
+    dialog.style.setProperty("--visual-width", viewport.width + "px");
+    dialog.style.setProperty("--visual-height", viewport.height + "px");
+    dialog.style.setProperty("--visual-left", viewport.offsetLeft + "px");
+    dialog.style.setProperty("--visual-top", viewport.offsetTop + "px");
+  };
+  update();
+  viewport.addEventListener("resize", update, { signal });
+  viewport.addEventListener("scroll", update, { signal });
+}
+
 // Keep the authorized, decoded image alive across zoom, navigation and print.
 // Moving the drawing also keeps labels aligned with their original coordinates.
 export function openFigureViewer({ first, returnTo, signal, article, vehicle, watchImage, onClose }) {
@@ -276,10 +293,18 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
   // document scroll. Restore it before focus returns to the opener.
   let readerScroll;
   listen(window, "beforeprint", () => {
-    readerScroll = { left: window.scrollX, top: window.scrollY, behavior: "instant" };
+    const viewport = window.visualViewport;
+    readerScroll = { left: viewport?.pageLeft ?? window.scrollX, top: viewport?.pageTop ?? window.scrollY };
   });
   listen(window, "afterprint", () => {
-    if (readerScroll) window.scrollTo(readerScroll);
+    if (!readerScroll) return;
+    // A zoomed browser can redistribute the scroll between the two viewports.
+    const viewport = window.visualViewport;
+    window.scrollTo({
+      left: readerScroll.left - (viewport?.offsetLeft ?? 0),
+      top: readerScroll.top - (viewport?.offsetTop ?? 0),
+      behavior: "instant",
+    });
     readerScroll = null;
   });
   listen(window, "pagehide", close);
@@ -290,6 +315,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
       positionSheet(center);
   });
   document.body.append(dialog);
+  fitFigureDialog(dialog, controls.signal);
   dialog.showModal();
   observer.observe(stage);
   select(index);

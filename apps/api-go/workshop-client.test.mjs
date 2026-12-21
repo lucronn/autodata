@@ -8629,6 +8629,16 @@ test('printing in the illustration viewer restores the underlying reader positio
     window.dispatchEvent(new Event('afterprint'));
   }
   assert.deepEqual(moves, [4275, 5361].map(top => ({ top, left: 0, behavior: 'instant' })));
+
+  // At 2× zoom Chromium can change the viewport offset during print while
+  // keeping the same visible point. Restoring scrollY alone would move it again.
+  window.scrollY = 102;
+  window.visualViewport = { pageLeft: 59, pageTop: 230, offsetLeft: 59, offsetTop: 128 };
+  window.dispatchEvent(new Event('beforeprint'));
+  window.scrollY = 0;
+  window.visualViewport.offsetTop = 230;
+  window.dispatchEvent(new Event('afterprint'));
+  assert.deepEqual(moves.at(-1), { top: 0, left: 0, behavior: 'instant' });
 });
 
 test('held Enter and Space activate a figure once across the change in focus to the viewer', () => {
@@ -9160,6 +9170,56 @@ function linkedPreviewHarness() {
   }
   return Object.assign(h, { open, close: () => dialog.abort(), reads, decodes, response, image, article });
 }
+
+test('pinch-zoomed previews use the visible part of the page for keyboard, mouse and touch', () => {
+  const h = articleMediaHarness();
+  const viewport = Object.assign(new EventTarget(), { width: 410, height: 550, offsetLeft: 160, offsetTop: 180 });
+  h.context.window.visualViewport = viewport;
+  Object.assign(h.context, { innerWidth: 820, innerHeight: 1100 });
+  runInNewContext(appSection('function fitFigureDialog(', 'export function openFigureViewer(', 'figure-viewer.mjs'), h.context);
+  h.context.document.addEventListener = () => {};
+  const create = h.context.document.createElement;
+  h.context.document.createElement = tag => {
+    const node = create(tag);
+    if (tag === 'div') node.offsetWidth = 386;
+    if (tag === 'dialog') node.showModal = () => {
+      // The browser scrolls the autofocus button into view as soon as the dialog opens.
+      assert.equal(node.style['--visual-left'], '160px');
+      assert.equal(node.style['--visual-top'], '180px');
+      assert.equal(node.style['--visual-width'], '410px');
+      assert.equal(node.style['--visual-height'], '550px');
+    };
+    return node;
+  };
+  const link = new ArticleMediaNode('a');
+  link.closest = () => null;
+  link.getBoundingClientRect = () => ({ top: 540, bottom: 560, left: 175, right: 235, width: 60 });
+  h.context.document.body.append(link);
+  const preview = modal => h.context.createFigurePreview(link, 'Test', h.g, modal, () => {});
+  const hover = preview(false);
+  const box = hover.body.parentNode;
+  assert.equal(box.style.bottom, '568px', 'there is more visible space above the link');
+  assert.equal(box.style.left, '172px');
+  assert.equal(box.style.maxWidth, '386px');
+  viewport.dispatchEvent(new Event('scroll'));
+  assert.equal(hover.signal.aborted, false);
+  viewport.offsetTop += 20;
+  viewport.dispatchEvent(new Event('scroll'));
+  assert.equal(hover.signal.aborted, true);
+  viewport.offsetTop = 180;
+
+  const dialog = preview(true).body.parentNode;
+  viewport.offsetLeft = 40;
+  viewport.dispatchEvent(new Event('scroll'));
+  assert.equal(dialog.style['--visual-left'], '40px');
+  Object.assign(viewport, { width: 550, height: 410 });
+  viewport.dispatchEvent(new Event('resize'));
+  assert.equal(dialog.style['--visual-height'], '410px');
+  h.navigation.clear();
+  viewport.height = 600;
+  viewport.dispatchEvent(new Event('resize'));
+  assert.equal(dialog.style['--visual-height'], '410px');
+});
 
 test('a queued scroll notification keeps a new hover open until the link moves', async () => {
   for (const axis of ['top', 'left']) {

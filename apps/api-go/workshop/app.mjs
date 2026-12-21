@@ -1,5 +1,5 @@
 import * as catalog from "./catalog.mjs";
-import { openFigureViewer } from "./figure-viewer.mjs";
+import { fitFigureDialog, openFigureViewer } from "./figure-viewer.mjs";
 import { createSession } from "./auth.mjs";
 import * as commerce from "./commerce.mjs";
 import {
@@ -2599,21 +2599,27 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
       if (event.target === box) close();
     });
     box.addEventListener("close", close, { signal });
+    fitFigureDialog(box, signal);
     box.showModal();
   } else {
     box.setAttribute("aria-hidden", "true");
     const rect = link.getBoundingClientRect();
     const row = link.closest('[data-layout="reference"]');
-    const room = innerWidth - rect.right - 20;
+    const viewport = window.visualViewport;
+    const leftEdge = viewport?.offsetLeft ?? 0;
+    const topEdge = viewport?.offsetTop ?? 0;
+    const rightEdge = leftEdge + (viewport?.width ?? innerWidth);
+    const bottomEdge = topEdge + (viewport?.height ?? innerHeight);
+    const room = rightEdge - rect.right - 20;
     if (row && room >= 260) {
       // A stacked diagram index needs all its links to stay under the pointer.
-      const top = Math.max(12, Math.min(rect.top, innerHeight - 530));
+      const top = Math.max(topEdge + 12, Math.min(rect.top, bottomEdge - 530));
       box.style.width = Math.min(room, 440) + "px";
       box.style.left = rect.right + 8 + "px";
       box.style.top = top + "px";
-      box.style.setProperty("--figure-height", Math.min(430, Math.max(60, innerHeight - top - 100)) + "px");
+      box.style.setProperty("--figure-height", Math.min(430, Math.max(60, bottomEdge - top - 100)) + "px");
     } else {
-      const above = rect.top, below = innerHeight - rect.bottom;
+      const above = rect.top - topEdge, below = bottomEdge - rect.bottom;
       const next = row?.nextElementSibling?.matches('[data-layout="reference"]');
       const previous = row?.previousElementSibling?.matches('[data-layout="reference"]');
       let useBelow = below >= above;
@@ -2622,8 +2628,9 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
       const space = useBelow ? below : above;
       box.style.setProperty("--figure-height", Math.min(430, Math.max(60, space - 100)) + "px");
       box.style[useBelow ? "top" : "bottom"] = (useBelow ? rect.bottom : innerHeight - rect.top) + 8 + "px";
+      if (viewport) box.style.maxWidth = viewport.width - 24 + "px";
       const left = rect.left + (rect.width - box.offsetWidth) / 2;
-      box.style.left = Math.max(12, Math.min(left, innerWidth - box.offsetWidth - 12)) + "px";
+      box.style.left = Math.max(leftEdge + 12, Math.min(left, rightEdge - box.offsetWidth - 12)) + "px";
     }
     const stay = () => {
       clearTimeout(leaveTimer);
@@ -2640,11 +2647,15 @@ function createFigurePreview(link, title, g, modal, navigate, expand = null) {
       if (!box.contains(event.relatedTarget)) close();
     }, { signal });
     window.addEventListener("resize", close, { signal });
-    window.addEventListener("scroll", () => {
+    const closeIfMoved = () => {
       // The scroll that revealed the link can arrive after pointerenter.
       const current = link.getBoundingClientRect();
-      if (!link.isConnected || current.top !== rect.top || current.left !== rect.left) close();
-    }, { signal, capture: true });
+      if (!link.isConnected || current.top !== rect.top || current.left !== rect.left ||
+          (viewport && (viewport.offsetLeft !== leftEdge || viewport.offsetTop !== topEdge))) close();
+    };
+    window.addEventListener("scroll", closeIfMoved, { signal, capture: true });
+    viewport?.addEventListener("scroll", closeIfMoved, { signal });
+    viewport?.addEventListener("resize", close, { signal });
     window.addEventListener("keydown", event => {
       if (event.key === "Escape") close();
     }, { signal });
