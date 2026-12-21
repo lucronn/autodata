@@ -439,6 +439,23 @@ function workshopBlocks(document) {
   });
 }
 
+function serviceBullet(block) {
+  return plainParagraph(block) && !block.href && block[workshopRole] !== 'summary' &&
+    /^\^ [A-Za-z]/.test(block.text);
+}
+
+function serviceList(items) {
+  // Some indexes repeat the item name at the end of a shared menu path.
+  // Only collapse exact duplicates across a complete run of plain bullets.
+  const menuEntry = /^([A-Za-z][A-Za-z ,/&-]*) See: ([A-Za-z &-]+, [A-Za-z &/-]+ > [A-Za-z ,/&-]+) > \1$/;
+  const references = items.map(text => menuEntry.exec(text));
+  const path = references[0]?.[2];
+  if (path && !/\b(?:if|when|only|except|before|after|without|unless|warning|danger|caution)\b/i.test(path) &&
+      references.every(match => match?.[2] === path))
+    items = references.map(match => match[1]);
+  return { type: 'unordered_list', items, [workshopRole]: 'checklist' };
+}
+
 function procedureLayout(blocks) {
   const result = [];
   for (let i = 0; i < blocks.length; i++) {
@@ -459,6 +476,13 @@ function procedureLayout(blocks) {
         const role = block[workshopRole] && blockRoles.get(part?.type);
         result.push(role ? { ...part, [workshopRole]: role } : part);
       }
+    } else if (serviceBullet(block) && serviceBullet(blocks[i + 1])) {
+      const items = [block.text.slice(2)];
+      while (serviceBullet(blocks[i + 1])) {
+        i++;
+        items.push(blocks[i].text.slice(2));
+      }
+      result.push(serviceList(items));
     } else if (plainParagraph(block)) {
       result.push(guideParagraph(block));
     } else {

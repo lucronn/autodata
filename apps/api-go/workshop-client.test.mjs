@@ -8069,6 +8069,50 @@ test('inline notes and bullet tables stay with their step, including separate sa
   assert.equal(reconnect.children[1].dataset.safety, '');
 });
 
+test('service bullets present duplicate navigation labels once and keep warnings and values intact', () => {
+  const path = 'Powertrain, Sensors/Switches > Component testing and information';
+  const paragraph = text => ({ type: 'paragraph', text });
+  const blocks = [
+    paragraph('^ WARNING: Disconnect power.'), paragraph('^ Leave a 5 mm gap.'),
+    paragraph('Check the following parts.'),
+    paragraph('^ Pump relay See: ' + path + ' > Pump relay'),
+    paragraph('^ Starter switch See: ' + path + ' > Starter switch'),
+  ];
+  const article = mediaArticle(blocks);
+  article.document.workshop_layout = blocks.map(() => 'reading');
+  const original = JSON.stringify(article);
+  const content = articleMediaHarness().render(article);
+  assert.deepEqual(mediaTags(content), ['ul', 'p', 'ul']);
+  assert.equal(content.children[2].dataset.layout, 'checklist');
+  assert.deepEqual(mediaDescendants(content, 'li').map(item => item.textContent),
+    ['WARNING: Disconnect power.', 'Leave a 5 mm gap.', 'Pump relay', 'Starter switch']);
+  assert.equal(mediaDescendants(content, 'p')[0].dataset.safety, '');
+  assert.equal(mediaDescendants(content, 'span').some(part => part.textContent === '5 mm'), true);
+  assert.equal(mediaDescendants(content, 'a').length, 0);
+  assert.equal(JSON.stringify(article), original);
+});
+
+test('service lists preserve different paths, qualifiers, bound links, media, and standalone carets', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const first = '^ Switch See: Body, Sensors/Switches > Component testing > Switch';
+  const second = '^ Relay See: Body, Sensors/Switches > Component testing > Relay';
+  for (const other of [second + ' (except hybrid)', second.replace('Body', 'Cabin'),
+    second.replace('> Relay', '> Harness'), second.replace('Component testing', 'Models after 2022')]) {
+    const [list] = articlePresentation(mediaArticle([paragraph(first), paragraph(other)])).documentBlocks;
+    assert.deepEqual(list.items, [first.slice(2), other.slice(2)]);
+  }
+  const scoped = [first, second].map(text => text.replace('Component testing', 'Only with alarm'));
+  const [qualified] = articlePresentation(mediaArticle(scoped.map(paragraph))).documentBlocks;
+  assert.deepEqual(qualified.items, scoped.map(text => text.slice(2)));
+  const blocks = [
+    paragraph(first),
+    { ...paragraph(second), article_links: [{ label: 'Relay', target_article_id: 'a' }] },
+    paragraph('^ 2'), { ...paragraph('^ Diagram'), images: [{ asset_id: 'wire' }] },
+    paragraph('^ Disconnect'), paragraph('^4 mm'),
+  ];
+  assert.deepEqual(articlePresentation(mediaArticle(blocks)).documentBlocks, blocks);
+});
+
 test('bulletin labels and publication marks are removed only from plain text, keeping restricted fitment tables', () => {
   const paragraph = text => ({ type: 'paragraph', text });
   const grid = { type: 'table', rows: [
