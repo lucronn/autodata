@@ -8446,6 +8446,57 @@ test('bulletin labels and publication marks are removed only from plain text, ke
   assert.deepEqual(articlePresentation({ document: { blocks: [blocks[0]] } }).documentBlocks, [blocks[0]]);
 });
 
+test('reader hides standalone document numbers while preserving numbered instructions, links and media', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const marks = ['Document number: 7654321', 'Document number 7654321.', 'DOCUMENT NUMBER:7654321.'].map(paragraph);
+  const meaningful = [
+    paragraph('Refer to document number 7654321.'), paragraph('Document number 7654321. Check the seal.'),
+    paragraph('Document number: 7654321-A'), paragraph('Page 2 of 3: Figure 9.'),
+    { ...marks[0], article_links: [{ label: '7654321', target_article_id: routeArticle }] },
+    { ...marks[0], href: '/guide' }, { ...marks[0], target_article_id: routeArticle },
+    { ...marks[1], images: [{ asset_id: 'drawing' }] }, { ...marks[1], type: 'heading' },
+  ];
+  const input = mediaArticle([...marks, ...meaningful], [], { content_origin: 'canonical' });
+  const original = structuredClone(input);
+  assert.deepEqual(articlePresentation(input).documentBlocks, meaningful);
+  assert.deepEqual(input, original);
+  assert.deepEqual(articlePresentation(mediaArticle(marks)).documentBlocks, marks);
+});
+
+test('PDF bullets render as readable text without breaking notices, figure captions or linked procedures', () => {
+  const reader = articleMediaHarness({
+    openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+  });
+  const target = '55555555-5555-4555-8555-555555555555';
+  const paragraph = text => ({ type: 'paragraph', text });
+  const ref = label => ({ label, target_article_id: target });
+  const page = { asset_id: 'pump', status: 'available', alt: 'Figure from page 2' };
+  const follow = '\uf0b7See seal replacement.';
+  const article = mediaArticle([
+    paragraph('Document number 7654321.'), paragraph('\uf0b7   Check the pump.'),
+    paragraph(' \uf0b7\u00a0Warning: Allow the engine to cool.'),
+    { ...paragraph('\uf0b7 Figure 12A: Pump'), images: [page] },
+    { ...paragraph('\uf0b7 Figure 14: Relay diagram'), article_links: [ref('Relay diagram')] },
+    { ...paragraph(follow), article_links: [ref(follow)] },
+    { ...paragraph('\uf0b7 See Pump service.'), article_links: [ref('Pump service')] },
+  ], [{ id: 'pump', url: mediaURL('pump') }], {
+    id: routeArticle, content_origin: 'canonical', availability: 'available', canonical_revision_id: routeOrder,
+  });
+  const original = structuredClone(article);
+  const content = reader.render(article);
+  assert.doesNotMatch(content.textContent, /Document number|\uf0b7/i);
+  assert.match(content.textContent, /• Check the pump\./);
+  assert.equal(content.children[1].className, 'notice');
+  assert.deepEqual(mediaIDs(content), ['pump']);
+  assert.equal(reader.context.linkedDiagram(article, '12A').url, reader.context.location.origin + mediaURL('pump'));
+  assert.equal(reader.context.linkedDiagram(article, '14'), null);
+  assert.deepEqual(mediaDescendants(content, 'a').map(link => link.textContent),
+    ['Figure 14: Relay diagram', '• See seal replacement.', 'Pump service']);
+  assert.deepEqual(article, original);
+  const literal = [paragraph('Code A\uf0b7 at terminal 3.'), paragraph('\uf0b7'), paragraph('\uf0b8 Check the seal.')];
+  assert.deepEqual(articlePresentation(mediaArticle(literal)).documentBlocks, literal);
+});
+
 test('printed bulletin pages keep one numbered title, the final copyright and all service content', () => {
   const paragraph = text => ({ type: 'paragraph', text });
   const copyright = 'Copyright ©2025 Example of North America, Inc.';

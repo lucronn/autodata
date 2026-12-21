@@ -599,13 +599,29 @@ function printedBulletin(blocks, title) {
   return visible;
 }
 
+// Some PDF fonts encode a bullet as a private-use character. Captions and
+// notices need to start with their label for the reader to recognize them.
+function pdfParagraph(block) {
+  if (block?.type !== 'paragraph' || typeof block.text !== 'string') return block;
+  const marker = /^\s*\uf0b7\s*(?=\S)/u.exec(block.text);
+  if (!marker) return block;
+  const body = block.text.slice(marker[0].length);
+  const prefix = /^(?:fig(?:ure)?\b|(?:warning|danger|caution|important|notice|note|hint):)/i.test(body) ? '' : '• ';
+  const visible = { ...block, text: prefix + body };
+  if (Array.isArray(block.article_links)) {
+    visible.article_links = block.article_links.map(link => typeof link?.label === 'string' && link.label.startsWith(marker[0])
+      ? { ...link, label: prefix + link.label.slice(marker[0].length) } : link);
+  }
+  return visible;
+}
+
 // Only collapse text-only title repeats in the introduction. Titles elsewhere
 // can identify sections, and even a repeated heading can carry a diagram.
 function readerBlocks(blocks, title) {
   if (!blocks.length) return blocks;
   const heading = normalizedArticleText(title).toLowerCase();
-  const publicationMark = block => plainParagraph(block) &&
-    /^(?:Document ID:\s*\d+|Page \d+ of \d+)$/i.test(block.text.trim());
+  const publicationMark = block => plainParagraph(block) && !block.href &&
+    /^(?:Document ID:\s*\d+|Document number(?::\s*|\s+)\d+\.?|Page \d+ of \d+)$/i.test(block.text.trim());
   const substantive = blocks.some(block => !publicationMark(block) &&
     (!['paragraph', 'heading'].includes(block?.type) || normalizedArticleText(block.text).toLowerCase() !== heading));
   return blocks.filter((block, index) => {
@@ -623,7 +639,7 @@ function readerBlocks(blocks, title) {
         text === 'This article describes the service information that follows.' ||
         text === 'This article describes service information.')) return false;
     return !heading || text.toLowerCase() !== heading;
-  });
+  }).map(pdfParagraph);
 }
 
 function serviceScheduleBlocks(blocks) {
