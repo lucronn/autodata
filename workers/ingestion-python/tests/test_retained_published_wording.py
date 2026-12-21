@@ -1,18 +1,22 @@
 """Replay verified published correction and feedback holds, keeping the reader and retained links intact."""
 
+from copy import deepcopy
 from hashlib import sha256
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
 from autodata_ingestion import held_draft, procedure_rewrite_auto as auto, workshop_quality
+from autodata_ingestion import procedure_rewrite as rewrite, published_correction, published_rewrite
 from autodata_ingestion import retained_component_recast as recast, retained_published_wording as wording
 from autodata_ingestion.article_document import project_ordered_document
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, PUBLISHED_CORRECTION_PROFILE,
     PUBLISHED_EDIT_PROFILE, PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_REWRITE_PROFILE,
-    RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, digest_json,
+    RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE, RETAINED_SERVICE_WORDING_REPAIR_PROFILE,
+    SOURCE_BOUND_CORRECTION_PROFILE, digest_json,
 )
 from autodata_ingestion.openai_terra import OPENAI_MODEL
 from autodata_ingestion.retained_held_patch import _apply_wording_edits, _check_recovered_document
@@ -65,6 +69,32 @@ def test_published_edits_bind_the_selected_text_and_exclude_link_labels_from_sco
     assert validation.passed
     quality = _check_recovered_document(source, candidate, validation, version, uuid4(), retained_labels=labels)
     assert quality["new_phrases"] == quality["phrases"] == phrases
+
+
+def _archive_replay(monkeypatch, publication, prior, candidate, attempt, prior_profiles):
+    marker = prior["checkpoint"]["source_bound_rewrite"]
+    article = {
+        "canonical_article_id": prior["canonical_article_id"], "descriptor_source_snapshot_id": uuid4(),
+        "current_source_revision_id": prior["source_revision_id"],
+    }
+    captured = {
+        "source_observation_id": uuid4(), "source_fingerprint": "fixture", "projection_version": "source-projection-v1",
+    }
+
+    def verified_publication(*args, repair, **kwargs):
+        assert repair.prior_profiles == prior_profiles
+        return publication, {"delivery": marker["prior_rewrite_profile"]}
+
+    monkeypatch.setattr(recast, "_source_evidence", lambda *args, **kwargs: captured)
+    monkeypatch.setattr(recast, "_publication", verified_publication)
+
+    def rebuild(changes, *, replay=False):
+        cur = Mock()
+        cur.execute.return_value.fetchone.side_effect = [candidate, None]
+        cur.execute.return_value.fetchall.return_value = [attempt]
+        return wording._rebuild(cur, article, prior, lock=False, replay=replay, wording_edits=changes)
+
+    return rebuild
 
 
 @pytest.mark.parametrize("published_profile,published_prompt", [
@@ -125,34 +155,16 @@ def test_v7_replays_the_scoped_selection_and_its_own_guard(monkeypatch, publishe
         "status": "needs_review", "phase": "publishing", "error_code": workshop_quality.WORDING_LOW,
         "retryable": False, "retry_count": 1, "next_attempt_at": None, "lease_owner": None, "lease_expires_at": None,
     }
-    article = {
-        "canonical_article_id": binding["canonical_article_id"], "descriptor_source_snapshot_id": uuid4(),
-        "current_source_revision_id": binding["source_revision_id"],
-    }
-    captured = {
-        "source_observation_id": uuid4(), "source_fingerprint": "fixture", "projection_version": "source-projection-v1",
-    }
-
-    def verified_publication(*args, repair, **kwargs):
-        assert repair.prior_profiles == (SOURCE_BOUND_CORRECTION_PROFILE, RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE)
-        return publication, {"delivery": published_profile}
 
     def verified_candidate(*args, require_current):
         assert require_current
         return validation
 
-    monkeypatch.setattr(recast, "_source_evidence", lambda *args, **kwargs: captured)
-    monkeypatch.setattr(recast, "_publication", verified_publication)
     monkeypatch.setattr(recast.store, "automatic_candidate_validation", verified_candidate)
-
-    def rebuild(replay=False):
-        cur = Mock()
-        cur.execute.return_value.fetchone.side_effect = [candidate, None]
-        cur.execute.return_value.fetchall.return_value = [attempt]
-        return wording._rebuild(cur, article, prior, lock=False, replay=replay,
-                                wording_edits={_COVER: _edit(_SOURCE, _SELECTED, _REPLACEMENT)})
-
-    plan = rebuild()
+    profiles = (SOURCE_BOUND_CORRECTION_PROFILE, RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE)
+    rebuild = _archive_replay(monkeypatch, publication, prior, candidate, attempt, profiles)
+    edits = {_COVER: _edit(_SOURCE, _SELECTED, _REPLACEMENT)}
+    plan = rebuild(edits)
     assert plan.validation.passed and plan.validation.report["profile_version"] == profile
     assert plan.reply["replacements"][0]["text"] == _REPLACEMENT
     assert plan.evidence["guard_version"] == version and plan.evidence["new_model_dispatches"] == 0
@@ -161,7 +173,7 @@ def test_v7_replays_the_scoped_selection_and_its_own_guard(monkeypatch, publishe
         "attempt_id": str(attempt["rewrite_attempt_id"]), "prompt_hash": metadata["prompt_hash"],
         "response_hash": attempt["response_hash"],
     }
-    assert plan.evidence == rebuild(replay=True).evidence
+    assert plan.evidence == rebuild(edits, replay=True).evidence
     for row, key, changed in (
         (prior, "rewrite_profile_version", PUBLISHED_EDIT_PROFILE), (prior, "status", "dead_letter"),
         (prior, "error_code", "REWRITE_UNCHANGED"), (marker, "draft_format", "published-passages-v3"),
@@ -170,7 +182,168 @@ def test_v7_replays_the_scoped_selection_and_its_own_guard(monkeypatch, publishe
     ):
         with monkeypatch.context() as altered, pytest.raises(ValueError):
             altered.setitem(row, key, changed)
-            rebuild(replay=True)
+            rebuild(edits, replay=True)
+
+
+_REFERRAL = "Panel Clip » Install — Clip Guide"
+_RESTORED = "Install the panel clip as described in Clip Guide."
+_REFERRAL_PATH = "/blocks/2/text"
+_NOTE = "Note: Check for cracks in the seal."
+
+
+def _failed_publication(profile):
+    introduction = "This procedure describes pump cover removal."
+    inspection = "Note: Inspect the seal for cracks."
+    omitted = "Fit the panel clip."
+    inline = []
+    if profile == PUBLISHED_CORRECTION_PROFILE:
+        published_profile = RETAINED_SERVICE_WORDING_REPAIR_PROFILE
+        source = document(_SOURCE, inspection, _REFERRAL)
+        original = response(_PUBLISHED, _NOTE, omitted, introduction=introduction)
+        for block, label in (("p0", "cover"), ("p1", "seal")):
+            inline.append({
+                "block_id": block, "item_index": -1, "label": label, "label_sha256": sha256(label.encode()).hexdigest(),
+                "authored_id_sha256": digest_json(block), "target_ref_sha256": digest_json(label),
+            })
+    else:
+        published_profile = SOURCE_BOUND_CORRECTION_PROFILE
+        source = document(_SOURCE, inspection)
+        original = response(_PUBLISHED, _NOTE, introduction=introduction)
+
+    published = auto.render_auto(source, original, prompt_version="full-prose-auto-prompt-v61",
+                                 profile_version=SOURCE_BOUND_CORRECTION_PROFILE)
+    publication = {
+        "canonical_article_revision_id": uuid4(), "canonical_document": published,
+        "rewrite_result_hash": digest_json(published), "normalized_source_document": source,
+        "normalized_source_hash": digest_json(source), "links": [], "inline": inline,
+    }
+    publication["link_labels"] = published_rewrite._check_links(publication, source)
+    if profile == PUBLISHED_CORRECTION_PROFILE:
+        patch = held_draft.bind_selection(published_correction._plan(publication, original, pooled=True))
+        raw = {"rewrites": [
+            {"slot": 1, "candidates": [_REPLACEMENT] * 3},
+            {"slot": 2, "candidates": [omitted] * 3},
+        ]}
+        edits = {_REFERRAL_PATH: _edit(_REFERRAL, _REFERRAL, _RESTORED)}
+    else:
+        patch = {"draft": response(_SELECTED, _NOTE, introduction=introduction), "targets": [_COVER]}
+        raw = {"rewrites": [{"candidates": [_PUBLISHED] * 3}]}
+        edits = {_COVER: _edit(_SOURCE, _SELECTED, _REPLACEMENT)}
+    marker = {
+        "prior_rewrite_profile": published_profile, "draft_format": "published-passages-v3",
+        "link_labels": publication["link_labels"], "publication_patch": patch,
+    }
+    return publication, marker, raw, edits
+
+
+@pytest.fixture(params=(PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE))
+def failed_publication(request, monkeypatch):
+    profile = request.param
+    publication, marker, raw, edits = _failed_publication(profile)
+    source = publication["normalized_source_document"]
+    context = rewrite.rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)
+    client = SimpleNamespace(_model=OPENAI_MODEL, complete_json=lambda prompt: raw)
+    failed = rewrite.rewrite_ordered_document(source, client=client, context=context, profile_version=profile)
+    assert failed.error_code and failed.document == source
+    binding = {
+        "canonical_article_id": uuid4(), "source_revision_id": uuid4(), "transformation_key": "fixture",
+        "rewrite_profile_version": profile, "normalization_version": NORMALIZATION_VERSION,
+    }
+    revision, job = uuid4(), uuid4()
+    attempt = {
+        **failed.model_metadata, "rewrite_attempt_id": uuid4(), "canonical_article_revision_id": revision,
+        "source_fetch_job_id": job, "attempt_number": 1, "lease_token": 1, "dispatched_at": 1, "completed_at": 2,
+        "status": "failed", "error_code": failed.error_code, "input_hash": failed.input_hash,
+        "response": raw, "response_hash": digest_json(raw),
+    }
+    candidate = {
+        **binding, "canonical_article_revision_id": revision, "canonical_document": failed.document,
+        "model_metadata": failed.model_metadata, "normalized_source_document": source,
+        "normalized_source_hash": failed.input_hash, "rewrite_result_hash": failed.output_hash,
+        "status": "building", "review_status": "UNREVIEWED", "published_at": None,
+        "validation_report": {}, "validation_hash": digest_json({}),
+        **{f"canonical_{key}": value for key, value in project_ordered_document(source).items()},
+    }
+    checkpoint = {
+        "source_bound_rewrite": marker, "candidate_revision_id": str(revision), "normalized_document": source,
+        "normalized_hash": failed.input_hash, "rewrite_error_code": failed.error_code,
+    }
+    prior = {
+        **binding, "checkpoint": checkpoint, "source_fetch_job_id": job, "lease_token": 1,
+        "status": "dead_letter", "phase": "validating", "error_code": failed.error_code,
+        "retryable": False, "retry_count": 1, "next_attempt_at": None, "lease_owner": None, "lease_expires_at": None,
+    }
+    rebuild = _archive_replay(monkeypatch, publication, prior, candidate, attempt, (marker["prior_rewrite_profile"],))
+    return rebuild, prior, candidate, attempt, edits
+
+
+def test_failed_publication_rechecks_the_draft_and_replays_only_bound_edits(failed_publication):
+    rebuild, prior, candidate, attempt, edits = failed_publication
+    profile = prior["rewrite_profile_version"]
+    marker = prior["checkpoint"]["source_bound_rewrite"]
+    original = deepcopy((prior, candidate, attempt))
+    plan = rebuild(edits)
+    assert plan.validation.passed and plan.validation.report["profile_version"] == profile
+    assert plan.evidence == rebuild(edits, replay=True).evidence
+    assert plan.evidence["prior_error_code"] == attempt["error_code"]
+    assert plan.evidence["archived_attempt"]["response_hash"] == digest_json(attempt["response"])
+    assert plan.evidence["prior_validation_hash"] == digest_json({}) and plan.evidence["new_model_dispatches"] == 0
+    texts = [row["text"] for row in plan.reply["replacements"]]
+    if profile == PUBLISHED_CORRECTION_PROFILE:
+        assert texts == [_REPLACEMENT, _NOTE, _RESTORED]
+        assert plan.evidence["rejected_paths"] == [_REFERRAL_PATH] and len(plan.publication["inline"]) == 2
+        with pytest.raises(ValueError, match="^PUBLISHED_WORDING_INVALID$"):
+            rebuild({_COVER: _edit(_SOURCE, _REPLACEMENT, _SELECTED)})
+        with pytest.raises(ValueError, match="^REWRITE_CLAUSE_MUTATION$"):
+            rebuild({_REFERRAL_PATH: _edit(_REFERRAL, _REFERRAL, "Fit the panel clip.")})
+    else:
+        assert texts == [_REPLACEMENT, _NOTE] and plan.evidence["rejected_paths"] == []
+        assert plan.evidence["prior_draft_hash"] == digest_json(marker["publication_patch"]["draft"])
+        with pytest.raises(ValueError, match="^PUBLISHED_WORDING_INVALID$"):
+            rebuild({_COVER: _edit(_SOURCE, _PUBLISHED, _REPLACEMENT)})
+    with pytest.raises(ValueError, match="^PUBLISHED_CORRECTION_UNAVAILABLE$"):
+        published_correction._verified_reply(None, prior, plan.publication, candidate, attempt)
+    assert (prior, candidate, attempt) == original
+
+
+@pytest.mark.parametrize("rows", [
+    [], [{"slot": 2, "candidates": [_REPLACEMENT] * 3}], [{"candidates": [_REPLACEMENT]}],
+    [{"candidates": ["", _REPLACEMENT, _REPLACEMENT]}], [{"candidates": [_REPLACEMENT] * 3}] * 2,
+])
+def test_failed_edit_requires_the_exact_missing_ordinal_failure(rows):
+    publication, marker, _, _ = _failed_publication(PUBLISHED_EDIT_PROFILE)
+    context = rewrite.rewrite_prompt_context(PUBLISHED_EDIT_PROFILE, {"source_bound_rewrite": marker}, None)
+    with pytest.raises(ValueError, match="^PUBLISHED_WORDING_INVALID$"):
+        wording._failed_selection(publication["normalized_source_document"], {"rewrites": rows},
+                                  PUBLISHED_EDIT_PROFILE, context)
+
+
+def test_failed_publication_rejects_changed_bindings_and_different_failures(failed_publication, monkeypatch):
+    rebuild, prior, candidate, attempt, edits = failed_publication
+    checkpoint = prior["checkpoint"]
+    marker = checkpoint["source_bound_rewrite"]
+    for row, key, changed in (
+        (prior, "status", "needs_review"), (prior, "phase", "publishing"), (prior, "lease_token", 2),
+        (prior, "retry_count", 2), (prior, "error_code", "REWRITE_TECHNICAL_MUTATION"),
+        (marker, "draft_format", "published-passages-v2"), (checkpoint, "validation_hash", digest_json({})),
+        (attempt, "source_fetch_job_id", uuid4()), (attempt, "response_hash", "0" * 64),
+        (attempt, "status", "succeeded"), (attempt, "input_hash", "0" * 64),
+        (candidate, "status", "validated"), (candidate, "validation_hash", "0" * 64),
+        (candidate["model_metadata"], "prompt_version", "full-prose-auto-prompt-v55"),
+    ):
+        with monkeypatch.context() as altered, pytest.raises(ValueError):
+            altered.setitem(row, key, changed)
+            rebuild(edits, replay=True)
+
+    # Even a matching replacement hash must reproduce the exact selection failure.
+    rows = attempt["response"]["rewrites"]
+    if prior["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE:
+        rows[1]["candidates"] = [_RESTORED] * 3
+    else:
+        rows[0]["slot"] = 1
+    attempt["response_hash"] = digest_json(attempt["response"])
+    with pytest.raises(ValueError, match="^PUBLISHED_WORDING_INVALID$"):
+        rebuild(edits, replay=True)
 
 
 def _links(runtime):
