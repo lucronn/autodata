@@ -64,8 +64,11 @@ def _guided_passage(passage):
     return guided
 
 
-def build_held_prompt(source, *, component_actions=True, pump_actions=True, phrase_guidance=True):
+def build_held_prompt(source, *, component_actions=True, pump_actions=True, phrase_guidance=True,
+                      coolant_conditions=True):
     plan = _plan(source, component_actions=component_actions, pump_actions=pump_actions)
+    if coolant_conditions:
+        auto._bind_coolant_conditions(plan, preserve_ordinals=True)
     payload = {
         "profile_version": HELD_REWRITE_PROFILE, "prompt_version": plan["prompt_version"],
         "passages": _passages(plan),
@@ -150,10 +153,14 @@ def _held_options(source, response, *, prompt_version=None):
     if len(json.dumps(response, ensure_ascii=False).encode()) > _MAX_REPLY_BYTES:
         raise ValueError("REWRITE_RESPONSE_LIMIT")
     # Ordinal replies omit prescribed rows, so their saved prompt selects the wording.
+    coolant_conditions = prompt_version is None or prompt_version in auto._COOLANT_BASES
+    prompt_version = auto._COOLANT_BASES.get(prompt_version, prompt_version)
     plan = _plan(
         source, component_actions=prompt_version is None or prompt_version in auto._COMPONENT_ACTION_GUARDS,
         pump_actions=prompt_version is None or prompt_version in auto._PUMP_ACTION_BASES,
     )
+    if coolant_conditions:
+        auto._bind_coolant_conditions(plan, preserve_ordinals=True)
     slots = plan["slots"]
     editable = [slot for slot in slots if _editable(slot)]
     choices = _variants({"rewrites": response["rewrites"]}, [None] * len(editable), 3)

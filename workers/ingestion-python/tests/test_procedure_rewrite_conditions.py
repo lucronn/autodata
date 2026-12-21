@@ -6,9 +6,14 @@ import json
 import pytest
 
 from autodata_ingestion import procedure_rewrite_auto as auto
-from autodata_ingestion.article_lifecycle_types import digest_json
+from autodata_ingestion.article_lifecycle_types import (
+    HELD_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json,
+)
+from autodata_ingestion.authored_procedure_scope import require_authored_passage_scope
+from autodata_ingestion.procedure_rewrite import build_rewrite_prompt, rewrite_ordered_document
 from autodata_ingestion.procedure_rewrite_full import render_full
 from test_procedure_rewrite_auto import PROFILE, _scoped_prose_response, _scoped_prose_source, run
+from test_procedure_rewrite_full import Draft, document
 
 
 RESERVOIR = "Open the coolant reservoir when the engine has cooled."
@@ -153,3 +158,136 @@ def test_v51_replay_preserves_saved_prompt_document_and_validation(in_cell, prom
     current = auto.validate_auto(source, candidate, response=payload)
     assert current.error_codes == ("REWRITE_QUALIFIER_MUTATION",)
     assert current.report["validator_version"] == "full-prose-auto-validator-v53"
+
+
+COLD_RESERVOIR = "With a cold system, open the coolant reservoir."
+COLD_FILL = "With a cold system, add the coolant mixture to the fill line on the radiator surge tank."
+REWRITTEN_FILL = (
+    "When the system is cold, add enough coolant mixture to bring the level in the radiator surge tank "
+    "up to its fill line."
+)
+
+
+@PLACEMENTS
+@pytest.mark.parametrize("profile", [PROFILE, SOURCE_BOUND_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILE])
+@pytest.mark.parametrize("original,draft", [
+    (COLD_RESERVOIR, "Open the coolant reservoir when the system is cold."),
+    ("Open the coolant reservoir when the system is cold.", COLD_RESERVOIR),
+    ("With a cold engine, open the radiator cap.", "Open the radiator cap when the engine is cold."),
+    (COLD_FILL, REWRITTEN_FILL),
+    (COLD_FILL, "Add to the fill line on the radiator surge tank the coolant mixture when the system is cold."),
+    (REWRITTEN_FILL, COLD_FILL),
+])
+def test_cold_prerequisite_survives_current_drafting_and_publication(in_cell, profile, original, draft):
+    source = _scoped_prose_source(original, in_cell=in_cell)
+    prompt = build_rewrite_prompt(source, context={}, profile_version=profile)
+    assert json.loads(prompt)["slots"][-1]["required_action"] == "rewrite"
+    response = _scoped_prose_response(prompt, draft)
+    result = rewrite_ordered_document(source, client=Draft(response), context={}, profile_version=profile)
+    assert result.error_code is None
+    version = auto._auto_prompt_version(source, context={}, prompt_hash=result.prompt_hash, profile_version=profile)
+    assert version == result.model_metadata["prompt_version"] == "full-prose-auto-prompt-v55-coolant-v1"
+    validation = auto.validate_auto(
+        source, result.document, response=response, prompt_version=version, profile_version=profile,
+    )
+    assert validation.passed
+    assert validation.report["validator_version"] == "full-prose-auto-validator-v53-coolant-v1"
+    auto.require_current_publication_checks(source, result.document, saved_prompt_version=version)
+    require_authored_passage_scope(original, draft)
+
+
+@PLACEMENTS
+@pytest.mark.parametrize("original,draft", [
+    (COLD_RESERVOIR, "With a hot system, open the coolant reservoir."),
+    (COLD_RESERVOIR, "Carefully open the coolant reservoir."),
+    (COLD_RESERVOIR, "Open the coolant reservoir before the system is cold."),
+    (COLD_RESERVOIR, "When the system is not cold, open the coolant reservoir."),
+    (COLD_RESERVOIR, "When the system is cold, close the coolant reservoir."),
+    (COLD_RESERVOIR, "Open the coolant reservoir when the engine is cold."),
+    (COLD_RESERVOIR, "When the system is cold, open the radiator cap."),
+    (COLD_RESERVOIR, "When the system is cold and the fan has stopped, open the coolant reservoir."),
+    (COLD_FILL, REWRITTEN_FILL.replace("cold", "warm")),
+    (COLD_FILL, REWRITTEN_FILL.replace("up to", "above")),
+    (COLD_FILL, REWRITTEN_FILL.replace("coolant mixture", "water")),
+    (COLD_FILL, REWRITTEN_FILL.replace("radiator surge tank", "expansion tank")),
+])
+def test_cold_prerequisite_holds_unsafe_rewrites_and_locates_the_failed_passage(in_cell, original, draft):
+    source = _scoped_prose_source(original, in_cell=in_cell)
+    prompt = build_rewrite_prompt(source, context={}, profile_version=PROFILE)
+    response = _scoped_prose_response(prompt, draft)
+    result = run(source, response)
+    expected = "REWRITE_SAFETY_MUTATION" if "not cold" in draft else "REWRITE_QUALIFIER_MUTATION"
+    assert result.error_code == expected
+    assert result.document == source
+    with pytest.raises(ValueError, match="REWRITE_(CLAUSE|QUALIFIER)_MUTATION"):
+        require_authored_passage_scope(original, draft)
+    errors = auto.failed_rewrite_passages(source, response, prompt_version=json.loads(prompt)["prompt_version"])
+    assert errors == [{"path": response["replacements"][-1]["path"], "code": result.error_code}]
+
+
+@PLACEMENTS
+def test_ambiguous_cold_system_actions_are_retained(in_cell):
+    original = "With a cold system, open the coolant reservoir and close the bleed valve."
+    source = _scoped_prose_source(original, in_cell=in_cell)
+    prompt = build_rewrite_prompt(source, context={}, profile_version=PROFILE)
+    assert json.loads(prompt)["slots"][-1]["required_action"] == "retain"
+    response = _scoped_prose_response(prompt, COLD_RESERVOIR)
+    assert run(source, response).error_code == "REWRITE_QUALIFIER_MUTATION"
+    response["replacements"][-1].update(action="retain", text=original, reason="Two cooling operations.")
+    assert run(source, response).error_code is None
+
+
+def test_cold_system_replay_keeps_historical_decision_but_blocks_new_publication():
+    source = _scoped_prose_source(COLD_RESERVOIR, in_cell=False)
+    previous = "8bf099c0e9330ae8b22885d0c369942e3aed19c5d51ecac8f65f49298e0841ab"
+    version = auto._auto_prompt_version(source, context={}, prompt_hash=previous)
+    assert version == "full-prose-auto-prompt-v55"
+    prompt = build_rewrite_prompt(source, context={}, profile_version=PROFILE)
+    response = _scoped_prose_response(prompt, "With a hot system, open the coolant reservoir.")
+    old = auto.render_auto(source, response, prompt_version=version)
+    historical = auto.validate_auto(source, old, response=response, prompt_version=version)
+    assert historical.passed
+    assert digest_json(historical.report) == "cfaaa7f80316b30b77f67176c9fbb1908f3b7cb830da0aaa1f61446beed0e964"
+    with pytest.raises(ValueError, match="REWRITE_QUALIFIER_MUTATION"):
+        auto.require_current_publication_checks(source, old, saved_prompt_version=version)
+
+
+def test_held_draft_picks_the_safe_coolant_alternative_and_can_replay_the_previous_selection():
+    source = document(COLD_RESERVOIR)
+    response = {
+        "introduction": "This procedure describes coolant reservoir access.",
+        "rewrites": [{"slot": 1, "candidates": [
+            "Open the reservoir for immediate access.",
+            "With a hot system, open the coolant reservoir.",
+            "Open the coolant reservoir when the system is cold.",
+        ]}],
+    }
+    profile = HELD_REWRITE_PROFILE
+    result = rewrite_ordered_document(source, client=Draft(response), context={}, profile_version=profile)
+    assert result.error_code is None
+    assert result.document["blocks"][-1]["text"] == response["rewrites"][0]["candidates"][2]
+    version = auto._auto_prompt_version(source, context={}, prompt_hash=result.prompt_hash, profile_version=profile)
+    assert version == "full-prose-auto-prompt-v55-coolant-v1"
+    previous = "efd2a080919e2f16adda468699029278ed2cb793f98fb27704442f5cde2765d4"
+    old_version = auto._auto_prompt_version(source, context={}, prompt_hash=previous, profile_version=profile)
+    assert old_version == "full-prose-auto-prompt-v55"
+    old = auto.render_auto(source, response, prompt_version=old_version, profile_version=profile)
+    assert old["blocks"][-1]["text"] == response["rewrites"][0]["candidates"][0]
+    with pytest.raises(ValueError, match="REWRITE_QUALIFIER_MUTATION"):
+        auto.require_current_publication_checks(source, old, saved_prompt_version=old_version)
+
+
+def test_cold_prerequisite_keeps_the_pump_action_guard():
+    from test_procedure_rewrite_short_actions import LEGACY_SCREEN, REMOVE, SCREEN_REWRITE
+
+    source = document(REMOVE, COLD_RESERVOIR)
+    prompt = build_rewrite_prompt(source, context={}, profile_version=PROFILE)
+    version = json.loads(prompt)["prompt_version"]
+    assert version == "full-prose-auto-prompt-v76-coolant-v1"
+    reply = _scoped_prose_response(prompt, "Open the coolant reservoir when the system is cold.")
+    reply["replacements"][0]["text"] = SCREEN_REWRITE
+    candidate = auto.render_auto(source, reply, prompt_version=version)
+    auto.require_current_publication_checks(source, candidate, saved_prompt_version=version)
+    reply["replacements"][0]["text"] = LEGACY_SCREEN
+    with pytest.raises(ValueError, match="REWRITE_SHORT_PROCEDURE_MUTATION"):
+        auto.render_auto(source, reply, prompt_version=version)
