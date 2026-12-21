@@ -8,16 +8,20 @@ from uuid import uuid4
 import pytest
 from psycopg.types.json import Jsonb
 
-from autodata_ingestion import held_draft, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
+from autodata_ingestion import held_draft, held_rewrite, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
 from autodata_ingestion import retained_held_patch as repair
 from autodata_ingestion.article_lifecycle import run_article_job
-from autodata_ingestion.article_lifecycle_types import AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION
+from autodata_ingestion.article_lifecycle_types import (
+    AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION, digest_json,
+)
 from autodata_ingestion.rollout_model_lane import claim_rollout_model_job
 from autodata_ingestion.source_job_persistence import ensure_article_job
-from autodata_ingestion.workshop_quality import WORDING_LOW
+from autodata_ingestion.workshop_quality import QualityHold, WORDING_LOW
 from lifecycle_support import fresh_database, runtime
 from test_first_draft_recovery_worker import scope_fixture_article
-from test_held_rewrite import Draft, _ACCEPTED, _EXTRA_SOURCE, _PUBLISHED, _REPLACEMENT, _SOURCE, _TORQUE
+from test_held_rewrite import (
+    Draft, _ACCEPTED, _EXTRA_SOURCE, _PUBLISHED, _REAR, _REPLACEMENT, _SOURCE, _TORQUE, _WRONG_SIDE,
+)
 from test_held_wording_repair import _COVER, _check_repair_publication, _edit
 from test_procedure_rewrite_full import document
 from test_published_rewrite import _saved_publication
@@ -25,6 +29,9 @@ from test_rollout_model_lane import rollout
 from test_source_bound_rewrite_worker import run_job
 from test_source_bound_sentence_worker import source_job
 from test_source_revision_reprojection import all_rows
+
+
+_REJECTIONS = [(_SOURCE[:-1], "REWRITE_UNCHANGED"), ("Take the rear pump cover off.", "REWRITE_DIRECTION_MUTATION")]
 
 
 def _edits():
@@ -66,6 +73,148 @@ def test_rollout_wording_preserves_every_reason_and_checks_unedited_rows(monkeyp
         repair._apply_wording_edits(source, raw, _edits(), **options)
 
 
+@pytest.mark.parametrize("first,code", _REJECTIONS)
+def test_failed_rollout_requires_the_original_verdict_and_every_rejected_passage(first, code):
+    source = document(_SOURCE, _TORQUE, _EXTRA_SOURCE, *_REAR)
+    result = rewrite.rewrite_ordered_document(
+        source, context={}, profile_version=AUTOMATIC_REWRITE_PROFILE, client=Draft(first, rear=_WRONG_SIDE),
+    )
+    assert result.error_code == code
+    raw = result.raw_response
+    version = auto._auto_prompt_version(source, context={}, prompt_hash=result.prompt_hash)
+    rejected = repair._failed_rollout_paths(source, raw, prompt_version=version, error_code=code)
+    edits = {_COVER: _edit(_SOURCE, first, _REPLACEMENT)}
+    edits.update({f"/blocks/{i}/text": _edit(text, _WRONG_SIDE[text], _REAR[text]) for i, text in enumerate(_REAR, 3)})
+    assert rejected == edits.keys()
+    saved = deepcopy(raw)
+    options = {"rejected": rejected, "preserve_reasons": True, "invalid": repair._INVALID}
+    reply, paths = repair._apply_wording_edits(source, raw, edits, **options)
+    assert paths == list(edits) and raw == saved
+    assert reply["replacements"][1:3] == raw["replacements"][1:3]
+    for path in edits:
+        with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+            repair._apply_wording_edits(source, raw, {k: v for k, v in edits.items() if k != path}, **options)
+
+    other = next(error for _, error in _REJECTIONS if error != code)
+    damaged = deepcopy(raw)
+    damaged["replacements"][2]["text"] = "Install the seal."
+    for draft, claimed in ((raw, other), (reply, code), (damaged, code)):
+        with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+            repair._failed_rollout_paths(source, draft, prompt_version=version, error_code=claimed)
+
+
+@pytest.mark.parametrize("first,code", _REJECTIONS)
+def test_rebuild_binds_failed_rollout_without_opening_ordinary_held_scheduling(monkeypatch, first, code):
+    source = document(_SOURCE, _TORQUE, _EXTRA_SOURCE)
+    vehicle = {"region": "US", "make": "Fixture", "model": "Concept", "trim": "Touring", "year": 2022}
+    draft = rewrite.rewrite_ordered_document(
+        source, context=vehicle, profile_version=AUTOMATIC_REWRITE_PROFILE, client=Draft(first),
+    )
+    assert draft.error_code == code
+    created = datetime.now(timezone.utc)
+    job_id, revision = uuid4(), uuid4()
+    identity = {"canonical_article_id": uuid4(), "provider_slug": "bankone",
+                "source_vehicle_ref": "fixture", "source_article_ref": "pump"}
+    article = {**identity, "vehicle_id": uuid4(), "current_source_revision_id": uuid4(),
+               "target_normalization_version": NORMALIZATION_VERSION, "descriptor_source_snapshot_id": uuid4()}
+    captured = {
+        "source_observation_id": uuid4(), "source_fetch_job_id": job_id, "request_generation": 0,
+        "source_fingerprint": "f" * 64, "projection_version": "source-projection-v1",
+        "captured_at": created + timedelta(seconds=1), "captured_context": {"vehicle": vehicle},
+    }
+    owner = {
+        "canonical_article_id": article["canonical_article_id"],
+        "source_revision_id": article["current_source_revision_id"],
+        "rewrite_profile_version": AUTOMATIC_REWRITE_PROFILE, "normalization_version": NORMALIZATION_VERSION,
+        "transformation_key": held_rewrite._key(article, captured, AUTOMATIC_REWRITE_PROFILE),
+    }
+    snapshot = rollout()
+    marker = {key: snapshot[key] for key in ("rollout_id", "source_sha", "cutoff")}
+    prior = {
+        **identity, **owner, "job_kind": "article", "source_fetch_job_id": job_id,
+        "canonical_vehicle_id": article["vehicle_id"], "created_at": created, "request_generation": 0,
+        "retryable": False, "retry_count": 1, "max_attempts": 1, "next_attempt_at": None,
+        "lease_owner": None, "heartbeat_at": None, "lease_expires_at": None, "lease_token": 2,
+        "status": "dead_letter", "phase": "validating", "error_code": code,
+        "checkpoint": {"normalized_document": source, "normalized_hash": digest_json(source),
+                       "new_article_rollout": {**marker, "max_model_attempts": 1},
+                       "rollout_model_observation_id": str(captured["source_observation_id"]),
+                       "candidate_revision_id": str(revision), "rewrite_error_code": code},
+    }
+    candidate = {
+        **owner, "canonical_article_revision_id": revision, "model_metadata": draft.model_metadata,
+        "normalized_source_document": source, "normalized_source_hash": draft.input_hash,
+        "canonical_document": draft.document, "rewrite_result_hash": draft.output_hash,
+        "validation_report": {}, "validation_hash": digest_json({}), "review_status": "UNREVIEWED",
+        "status": "building", "published_at": None,
+        **{f"canonical_{key}": value for key, value in repair.project_ordered_document(source).items()},
+    }
+    attempt = {
+        **draft.model_metadata, "rewrite_attempt_id": uuid4(), "source_fetch_job_id": job_id,
+        "canonical_article_revision_id": revision, "status": "failed", "error_code": code,
+        "dispatched_at": created + timedelta(seconds=2), "completed_at": created + timedelta(seconds=3),
+        "attempt_number": 1, "lease_token": 2, "input_hash": draft.input_hash,
+        "response": draft.raw_response, "response_hash": digest_json(draft.raw_response),
+    }
+    rounds = [attempt]
+
+    def read(sql, params):
+        assert sql.lstrip().startswith("SELECT")
+        records = Mock()
+        if "canonical_article_source_revisions" in sql:
+            records.fetchone.return_value = captured
+        elif "canonical_article_rewrite_attempts" in sql:
+            records.fetchall.return_value = rounds
+        elif "canonical_article_revisions" in sql:
+            records.fetchone.return_value = candidate
+        else:
+            assert "canonical_article_reviews" in sql
+            records.fetchone.return_value = None
+        return records
+
+    cur = Mock(execute=read)
+    rights = Mock()
+    monkeypatch.setattr(held_rewrite, "source_bound_rewrite_source_allowed", lambda *args, **kwargs: True)
+    monkeypatch.setattr(repair.store, "_require_source_bound_rewrite_rights", rights)
+    monkeypatch.setattr(repair, "_source_evidence", lambda *args, **kwargs: captured)
+    monkeypatch.setattr(repair, "normalize_captured_document", lambda row: source)
+
+    def rebuild(edit):
+        return repair._rebuild(cur, article, prior, lock=True, wording_edits={_COVER: edit})
+
+    edit = _edit(_SOURCE, first, _REPLACEMENT)
+    plan = rebuild(edit)
+    rights.assert_called_once_with(cur, prior, article)
+    assert plan.validation.passed and plan.reply["replacements"][0]["text"] == _REPLACEMENT
+    assert plan.evidence["rejected_paths"] == [_COVER] and plan.evidence["new_model_dispatches"] == 0
+    assert plan.evidence["rollout"]["vehicle_hash"] == digest_json(vehicle)
+    assert plan.evidence["prior_draft_hash"] == attempt["response_hash"]
+    assert rebuild(edit).evidence == plan.evidence
+    with pytest.raises(ValueError, match="^HELD_REWRITE_EVIDENCE_INVALID$"):
+        held_rewrite._binding(cur, article, prior, HELD_REWRITE_PROFILE)
+    with pytest.raises(QualityHold, match=WORDING_LOW):
+        rebuild(_edit(_SOURCE, first, _PUBLISHED))
+    for field in ("source_sha256", "prior_sha256"):
+        with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+            rebuild({**edit, field: "0" * 64})
+    for record, field, value in (
+        (attempt, "status", "ambiguous"), (attempt, "response_hash", "0" * 64), (attempt, "attempt_number", 2),
+        (attempt, "provider", "other"), (candidate, "status", "validated"),
+        (captured, "captured_context", {"vehicle": {}}), (prior["checkpoint"], "rewrite_failure", {}),
+    ):
+        with monkeypatch.context() as changed:
+            changed.setitem(record, field, value)
+            with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+                rebuild(edit)
+    rights.side_effect = ValueError("SOURCE_BOUND_REWRITE_SOURCE_UNAVAILABLE")
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        rebuild(edit)
+    rights.side_effect = None
+    rounds.append(deepcopy(attempt))
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        rebuild(edit)
+
+
 def test_rollout_binding_requires_a_single_original_admission(monkeypatch):
     snapshot = rollout()
     rollout_marker = {key: snapshot[key] for key in ("rollout_id", "source_sha", "cutoff")}
@@ -75,11 +224,18 @@ def test_rollout_binding_requires_a_single_original_admission(monkeypatch):
     prior = {
         "request_generation": 0, "max_attempts": 1, "lease_token": 2, "lease_expires_at": None,
         "heartbeat_at": None, "created_at": datetime.now(timezone.utc), "checkpoint": checkpoint,
+        "rewrite_profile_version": AUTOMATIC_REWRITE_PROFILE, "source_fetch_job_id": uuid4(),
+        "source_revision_id": uuid4(), "error_code": WORDING_LOW,
     }
+    checkpoint["normalized_hash"] = "a" * 64
     observed = {"source_observation_id": observation}
-    binding = Mock(return_value=(observed, "unused"))
-    monkeypatch.setattr(repair, "_binding", binding)
-    assert repair._rollout_binding(None, {}, prior) == observed
+    candidate = {"rewrite_result_hash": "b" * 64}
+    attempt = {"rewrite_attempt_id": uuid4(), "prompt_hash": "c" * 64, "response_hash": "d" * 64}
+    binding = Mock(return_value=observed)
+    monkeypatch.setattr(repair, "_binding_source", binding)
+    monkeypatch.setattr(repair, "_verified_candidate", Mock(return_value=(candidate, attempt)))
+    marker, _, _ = repair._rollout_binding(None, {}, prior, lock=False)
+    assert marker["source_observation_id"] == observation
     binding.assert_called_once_with(None, {}, prior, HELD_REWRITE_PROFILE)
     for changed in (
         {"request_generation": 1}, {"max_attempts": 2}, {"lease_token": 1}, {"checkpoint": {}},
@@ -89,7 +245,7 @@ def test_rollout_binding_requires_a_single_original_admission(monkeypatch):
         {"checkpoint": {**checkpoint, "new_article_rollout": {**rollout_marker, "source_sha": "unknown"}}},
     ):
         with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
-            repair._rollout_binding(None, {}, {**prior, **changed})
+            repair._rollout_binding(None, {}, {**prior, **changed}, lock=False)
 
 
 @pytest.mark.parametrize("change", ["job", "generation", "lease", "metadata", "before_capture", "late_admission"])
@@ -122,7 +278,8 @@ def test_rollout_receipt_requires_the_original_claim_and_dispatch(change):
 
 
 @pytest.fixture
-def rollout_hold(runtime):
+def rollout_hold(runtime, request):
+    text, code = getattr(request, "param", (_PUBLISHED, WORDING_LOW))
     scope_fixture_article(runtime)
     runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_TORQUE}</p><p>{_EXTRA_SOURCE}</p>".encode())
     job = ensure_article_job(runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
@@ -137,15 +294,17 @@ def rollout_hold(runtime):
     assert run_job(runtime, job, None, registry=runtime.registry)
     lease = claim_rollout_model_job(runtime.repo, snapshot, worker_id=uuid4())
     assert lease.job_id == job and lease.token == 2
-    run_article_job(runtime.repo, lease, registry={}, object_store=runtime.objects, model_client=Draft(_PUBLISHED))
+    run_article_job(runtime.repo, lease, registry={}, object_store=runtime.objects, model_client=Draft(text))
     prior = source_job(runtime, job)
-    assert prior["error_code"] == WORDING_LOW and prior["request_generation"] == 0
+    assert prior["error_code"] == code and prior["request_generation"] == 0
     return {
         "expected_job_id": job, "expected_source_revision_id": prior["source_revision_id"],
-        "wording_edits": _edits(), "actor": "fixture", "reason": "Repair the retained first draft.",
+        "wording_edits": {_COVER: _edit(_SOURCE, text, _REPLACEMENT)},
+        "actor": "fixture", "reason": "Repair the retained first draft.",
     }
 
 
+@pytest.mark.parametrize("rollout_hold", [(_PUBLISHED, WORDING_LOW), *_REJECTIONS], indirect=True)
 def test_rollout_wording_preview_publish_and_receipt_replay(runtime, rollout_hold):
     _check_repair_publication(runtime, rollout_hold, [_REPLACEMENT, _TORQUE, _ACCEPTED])
     revision, attempt, reply = _saved_publication(runtime, rollout_hold["expected_source_revision_id"])
@@ -155,6 +314,11 @@ def test_rollout_wording_preview_publish_and_receipt_replay(runtime, rollout_hol
     job = source_job(runtime, runtime.read_current()["job_id"])
     audit = job["checkpoint"][repair.CHECKPOINT]
     assert audit["evidence"]["rollout"]["lease_token"] == 2
+    if attempt["status"] == "failed":
+        assert audit["evidence"]["rejected_paths"] == [_COVER]
+        assert audit["evidence"]["prior_draft_hash"] == attempt["response_hash"]
+    else:
+        assert "rejected_paths" not in audit["evidence"]
     # Matching audit copies cannot replace the receipt derived from the original admission.
     del audit["evidence"]["rollout"]
     revision["model_metadata"][repair.CHECKPOINT] = audit
