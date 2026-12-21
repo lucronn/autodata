@@ -228,6 +228,8 @@ def build_feedback_prompt(source, context, profile_version, *, operation_checks=
     prompt = json.loads(build_edit_prompt(source, patch, profile_version=profile_version, labels=labels))
     changed, total, _ = quality.wording_overlaps(source, patch["draft"]["replacements"], retained_labels=labels)
     required = (quality.MIN_PERCENT * total + 99) // 100
+    if "brake_level_hash" in context:
+        prompt["draft_hash"] = digest_json([patch, context["brake_level_hash"]])
     prompt["additional_new_phrases_needed"] = required - changed
     for passage in prompt["passages"]:
         passage["avoid"] = held_draft._guided_passage(passage)["avoid"]
