@@ -10,7 +10,8 @@ from .procedure_rewrite_correction import _MAX_REPLY_BYTES, _variants
 from .retained_inline_article_links import _exact_label
 
 
-def _plan(source, published_labels=None, *, component_actions=True, pump_actions=True, draft=None):
+def _plan(source, published_labels=None, *, component_actions=True, pump_actions=True, complete_passages=True,
+          draft=None):
     plan = json.loads(auto._base_auto_prompt(
         source, context={"link_labels": published_labels} if published_labels is not None else {},
         profile_version=PUBLISHED_REWRITE_PROFILE if published_labels is not None else auto.PROFILE,
@@ -18,6 +19,8 @@ def _plan(source, published_labels=None, *, component_actions=True, pump_actions
     ))
     if component_actions:
         auto._apply_component_actions(plan, draft=draft, pump_actions=pump_actions)
+    if complete_passages:
+        auto._apply_complete_passages(plan, draft=draft)
     return plan
 
 
@@ -65,8 +68,10 @@ def _guided_passage(passage):
 
 
 def build_held_prompt(source, *, component_actions=True, pump_actions=True, phrase_guidance=True,
-                      coolant_conditions=True):
-    plan = _plan(source, component_actions=component_actions, pump_actions=pump_actions)
+                      coolant_conditions=True, complete_passages=True):
+    plan = _plan(
+        source, component_actions=component_actions, pump_actions=pump_actions, complete_passages=complete_passages,
+    )
     if coolant_conditions:
         auto._bind_coolant_conditions(plan, preserve_ordinals=True)
     payload = {
@@ -155,9 +160,12 @@ def _held_options(source, response, *, prompt_version=None):
     # Ordinal replies omit prescribed rows, so their saved prompt selects the wording.
     coolant_conditions = prompt_version is None or prompt_version in auto._COOLANT_BASES
     prompt_version = auto._COOLANT_BASES.get(prompt_version, prompt_version)
+    complete_passages = prompt_version is None or prompt_version in auto._PASSAGE_BASES
+    prompt_version = auto._PASSAGE_BASES.get(prompt_version, prompt_version)
     plan = _plan(
         source, component_actions=prompt_version is None or prompt_version in auto._COMPONENT_ACTION_GUARDS,
         pump_actions=prompt_version is None or prompt_version in auto._PUMP_ACTION_BASES,
+        complete_passages=complete_passages,
     )
     if coolant_conditions:
         auto._bind_coolant_conditions(plan, preserve_ordinals=True)
