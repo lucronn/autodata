@@ -1,7 +1,10 @@
 """One explicit Terra rewrite from a held article, through the actual publication worker."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from hashlib import sha256
 import json
+from unittest.mock import Mock
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
@@ -9,8 +12,8 @@ import pytest
 
 from autodata_ingestion import held_rewrite, procedure_rewrite_sentence_correction as sentence_correction
 from autodata_ingestion.article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
-    digest_json,
+    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
+    HELD_REWRITE_PROFILE, NORMALIZATION_VERSION, digest_json,
 )
 from autodata_ingestion.held_rewrite import schedule_held_rewrite
 from autodata_ingestion.openai_terra import OPENAI_MODEL
@@ -600,6 +603,147 @@ def test_held_edit_repairs_rejected_placeholders_and_wording_overlaps(runtime, t
         assert [block["text"] for block in current["document"]["blocks"]] == [
             draft["introduction"], _REPLACEMENT, _TORQUE, _ACCEPTED, *_REAR.values(),
         ]
+
+
+def _proposals(*texts):
+    return {"rewrites": [{"slot": i, "candidates": [text] * 3} for i, text in enumerate(texts, 1)]}
+
+
+@pytest.fixture
+def failed_mixed_edit():
+    from autodata_ingestion import held_draft
+    from test_procedure_rewrite_full import document
+
+    source = document(_SOURCE, _EXTRA_SOURCE, "Remove the cap.", "Install the filter on the pump.", _TORQUE)
+    previous = _proposals(_PUBLISHED, "Install the seal.", "First, remove the cap.", "Remove the filter from the pump.")
+    patch = held_draft.patch_plan(source, {"introduction": "Pump and filter service.", **previous})
+    codes = {path: set() for path in patch["targets"]}
+    draft, rejected = held_draft._select_patch(
+        source, previous, patch, published_labels=None, publication_scope=True, pooled=True,
+        localize=True, failures_by_path=codes,
+    )
+    marker = {
+        "prior_rewrite_profile": HELD_PATCH_PROFILE, "draft_format": HELD_PASSAGE_FORMAT,
+        **held_rewrite._rejected_edit_plan(source, draft, rejected, codes),
+    }
+    checkpoint = {
+        "source_bound_rewrite": marker, "normalized_document": source,
+        "normalized_hash": digest_json(source), "rewrite_error_code": "REWRITE_UNCHANGED",
+    }
+    prior = {
+        "checkpoint": checkpoint, "status": "dead_letter", "phase": "validating",
+        "error_code": "REWRITE_UNCHANGED", "rewrite_profile_version": HELD_EDIT_PROFILE,
+    }
+    candidate = {
+        "canonical_article_revision_id": uuid4(), "canonical_document": source, "model_metadata": {},
+        "status": "building", "review_status": "UNREVIEWED", "published_at": None,
+        "rewrite_result_hash": digest_json(source), "validation_report": {}, "validation_hash": digest_json({}),
+    }
+    attempt = {
+        "status": "failed", "error_code": "REWRITE_UNCHANGED",
+        "prompt_hash": "f2d4a3ff2eff5a99efbb6f25a150c4731966a2de521ca45ebcd870ea414e86ef",
+        "response": _proposals(_PUBLISHED, _ACCEPTED, "First, remove the cap.", "Remove the filter from the pump."),
+    }
+    cur = Mock()
+    cur.execute.return_value.fetchone.return_value = None
+    return cur, prior, candidate, attempt
+
+
+def test_mixed_feedback_keeps_successful_edits_and_only_guides_rejected_slots_from_source(failed_mixed_edit):
+    from autodata_ingestion import held_draft, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
+    from autodata_ingestion.workshop_quality import require_workshop_revision
+
+    cur, prior, candidate, attempt = failed_mixed_edit
+    before = deepcopy((prior, candidate, attempt))
+    source = candidate["canonical_document"]
+    result = held_rewrite._rejected_patch_binding(cur, prior, candidate, attempt)
+    assert set(result) == {"patch"}
+    patch = result["patch"]
+    assert patch["targets"] == ["/blocks/0/text", "/blocks/2/text", "/blocks/3/text"]
+    assert patch["feedback"] == {
+        "/blocks/0/text": [],
+        "/blocks/2/text": ["REWRITE_PROSE_TOO_SIMILAR", "REWRITE_UNCHANGED"],
+        "/blocks/3/text": ["REWRITE_ACTION_MUTATION", "REWRITE_UNCHANGED"],
+    }
+    assert patch["draft"]["replacements"][1]["text"] == _ACCEPTED
+    marker = {"draft_format": HELD_PASSAGE_FORMAT, "patch": held_draft.bind_selection(patch)}
+    context = rewrite.rewrite_prompt_context(HELD_FEEDBACK_PROFILE, {"source_bound_rewrite": marker}, None)
+    prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=HELD_FEEDBACK_PROFILE)
+    request = json.loads(prompt)
+    wording, similar, action = request["passages"]
+    assert wording["draft"] == _PUBLISHED and wording["repeated_phrases"]
+    assert all("draft" not in row and "repeated_phrases" not in row for row in (similar, action))
+    assert any("sentence structure" in hint for hint in similar["previous_checks"])
+    assert any("execution order" in hint for hint in action["previous_checks"])
+    assert "Remove the filter from the pump." not in prompt and "First, remove the cap." not in prompt
+    # Even perfect repairs yield 9/12. Meeting 90% still requires two new phrases.
+    assert request["additional_new_phrases_needed"] == 2
+    version = auto._auto_prompt_version(
+        source, context=context, profile_version=HELD_FEEDBACK_PROFILE, prompt_hash=sha256(prompt.encode()).hexdigest(),
+    )
+    assert version == request["prompt_version"]
+    unsafe = _proposals(_REPLACEMENT, "Take the cap off.", "Remove the filter from the pump.")
+    with pytest.raises(ValueError, match="^REWRITE_UNCHANGED$"):
+        rewrite.resolve_rewrite_response(source, unsafe, HELD_FEEDBACK_PROFILE, context)
+    reply = _proposals(_REPLACEMENT, "Take the cap off.", "Fit the pump filter.")
+    selected = rewrite.resolve_rewrite_response(source, reply, HELD_FEEDBACK_PROFILE, context)
+    rendered = auto.render_auto(source, selected, profile_version=HELD_FEEDBACK_PROFILE, prompt_version=version)
+    assert [block["text"] for block in rendered["blocks"][1:]] == [
+        _REPLACEMENT, _ACCEPTED, "Take the cap off.", "Fit the pump filter.", _TORQUE,
+    ]
+    require_workshop_revision(source, rendered, uuid4())
+    assert (prior, candidate, attempt) == before
+
+
+@pytest.mark.parametrize("change,error", [
+    ("format", "HELD_PATCH_INVALID"), ("hash", "HELD_REWRITE_EVIDENCE_INVALID"),
+    ("review", "HELD_REWRITE_CANDIDATE_INVALID"), ("lost_draft", "HELD_PATCH_INVALID"),
+    ("parent", "HELD_REWRITE_EVIDENCE_INVALID"), ("codes", "WORDING_EDIT_UNAVAILABLE"),
+    ("resolved", "HELD_REWRITE_EVIDENCE_INVALID"), ("wording", "WORDING_EDIT_NO_TARGETS"),
+])
+def test_mixed_feedback_requires_verified_failures_and_remaining_overlap(failed_mixed_edit, change, error):
+    cur, prior, candidate, attempt = failed_mixed_edit
+    marker = prior["checkpoint"]["source_bound_rewrite"]
+    if change == "format":
+        marker["draft_format"] = "held-passages-v2"
+    elif change == "hash":
+        attempt["prompt_hash"] = "0" * 64
+    elif change == "review":
+        cur.execute.return_value.fetchone.return_value = {"decision": "REJECTED"}
+    elif change == "lost_draft":
+        del marker["patch"]["draft"]
+    elif change == "parent":
+        marker["prior_rewrite_profile"] = HELD_REWRITE_PROFILE
+    elif change == "codes":
+        del marker["rejection_codes"]["/blocks/2/text"]
+    elif change == "resolved":
+        attempt["response"] = _proposals(_PUBLISHED, _ACCEPTED, "Take the cap off.", "Fit the pump filter.")
+    else:
+        attempt["response"]["rewrites"][0]["candidates"] = [_REPLACEMENT] * 3
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        held_rewrite._rejected_patch_binding(cur, prior, candidate, attempt)
+
+
+def test_mixed_held_feedback_revalidates_the_failed_edit_and_publishes_once(runtime):
+    arguments = _rejected_patch(runtime, text=_PUBLISHED)
+    edit = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    first, second = _REAR
+    assert run_job(runtime, edit.job_id, Draft(_PUBLISHED, rear={first: _REAR[first], second: _WRONG_SIDE[second]}))
+    assert source_job(runtime, edit.job_id)["error_code"] == "REWRITE_UNCHANGED"
+    arguments.update(expected_job_id=edit.job_id, edit=False, feedback=True)
+    before = all_rows(runtime.repo)
+    assert schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments) is None
+    assert all_rows(runtime.repo) == before
+    job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    assert not schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True).created
+    model = Draft(_REPLACEMENT)
+    assert run_job(runtime, job.job_id, model)
+    [prompt] = model.prompts
+    assert [row["source"] for row in prompt["passages"]] == [_SOURCE, second]
+    assert prompt["profile_version"] == HELD_FEEDBACK_PROFILE
+    assert runtime.read_current()["content_origin"] == "canonical", runtime.diagnostics()
+    assert not run_job(runtime, job.job_id, model)
+    assert len(attempt_rows(runtime, job.job_id)) == 1
 
 
 @pytest.mark.parametrize("change", ["legacy", "prompt_hash", "successful_reply", "missing_error"])
