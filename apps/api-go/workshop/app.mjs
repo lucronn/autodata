@@ -172,7 +172,11 @@ function status(
   { error = false, busy = false, retry = null, retryText = "Try again", complete = false, cancelable = busy,
     announceOnly = false, modelAlternatives = null, retryOnCancel = null } = {},
 ) {
-  $("activity-text").textContent = text;
+  const activityText = $("activity-text");
+  // The live regions announce errors and completions. Keep the visible
+  // action buttons accessible without repeating their accompanying message.
+  activityText.ariaHidden = String(error || complete || announceOnly);
+  activityText.textContent = text;
   const alternatives = $("model-alternatives");
   if (modelAlternatives) {
     const model = $("model");
@@ -207,7 +211,7 @@ function status(
   $("activity").dataset.tone = error ? "error" : busy ? "loading" : "ready";
   $("activity").hidden = announceOnly;
   $("critical-error").textContent = error ? text : "";
-  if (complete || announceOnly) $("completion-status").textContent = text;
+  $("completion-status").textContent = !error && (complete || announceOnly) ? text : "";
   $("cancel").hidden = !cancelable;
   $("retry").hidden = !retry;
   if (retry) $("retry").textContent = retryText;
@@ -876,16 +880,19 @@ async function loadOptions(name, g, desired = "", initial = null, {
     if (shown) return;
   }
   if (name === "configuration" && !desired && result.vehicle_reference && !pickerHasChoices(name, result.items)) {
-    status(incomplete ? "Workshop could not verify repair coverage. Try again."
-      : "Repair coverage is unavailable for this vehicle.", { retry: incomplete ? retry : null });
+    status(incomplete ? "Workshop could not verify repair coverage."
+      : "Repair coverage is unavailable for this vehicle.", { complete: true, retry: incomplete ? retry : null });
     return;
   }
   if (!selected && incomplete) {
+    if (!desired && name === "configuration") {
+      if ($(name).disabled) throw new Error("Engines and trims could not be loaded for this model.");
+      status(parentMarketUnverified ? enginePrompt : "Choose an available engine or trim.",
+        { complete: true, retry, retryText: "Check for more engines" });
+      return;
+    }
     if (!desired && result.items.length) {
-      const message = pickerHasChoices(name, result.items)
-        ? `Choose an available ${label}. Some choices could not be loaded.`
-        : "Engines and trims could not be loaded. Try again.";
-      status(message, { retry });
+      status(`Choose an available ${label}. Some choices could not be loaded.`, { retry });
       return;
     }
     throw new Error(
@@ -4983,7 +4990,10 @@ for (const [index, name] of names.entries()) {
     if (!next && select.value)
       vehicle = rows.configuration.find((item) => item.id === select.value);
     updateURL();
-    if (!select.value) return;
+    if (!select.value) {
+      status("Choose your vehicle to continue.", { announceOnly: true });
+      return;
+    }
     if (next) void retryPicker(next)();
     else {
       const selection = operation((g) => selectVehicle(g));

@@ -13874,6 +13874,38 @@ test('identical hydration snapshots preserve existing option nodes and the selec
   assert.equal(harness.element('make').value, 'toyota');
 });
 
+test('a failed engine lookup clears the earlier prompt and announces the error only once', async () => {
+  const h = selectorOptionsHarness({ items: [], complete: false, hydrating: false });
+  h.context.status('Choose your vehicle to continue.', { announceOnly: true });
+  await h.load();
+  assert.equal(h.$('configuration').disabled, true);
+  assert.equal(h.$('completion-status').textContent, '');
+  assert.equal(h.$('critical-error').textContent, 'Engines and trims could not be loaded for this model.');
+  assert.equal(h.$('activity-text').textContent, h.$('critical-error').textContent);
+  assert.equal(h.$('activity-text').ariaHidden, 'true');
+  assert.equal(h.$('retry').textContent, 'Try again');
+  assert.equal(h.$('retry').hidden, false);
+
+  h.context.status('Loading engine / trim choices…', { busy: true });
+  assert.equal(h.$('critical-error').textContent, '');
+  assert.equal(h.$('activity-text').ariaHidden, 'false');
+  assert.equal(h.$('retry').hidden, true);
+});
+
+test('a partial engine list keeps its coverage check after discovery stops', async () => {
+  const items = [{ id: 'v6', engine: '3.6', complete: true }, { id: 'v8', engine: '5.7', complete: true }];
+  const h = selectorOptionsHarness(path => ({ items, complete: false, discovering: !path.includes('stored_only') }));
+  h.context.rows.model = [{ id: '300-rwd', market_unverified: true }];
+  h.$('model').value = '300-rwd';
+  await h.load();
+  assert.deepEqual(h.requests, ['/choices', '/choices?stored_only=1']);
+  assert.equal(h.$('configuration').disabled, false);
+  assert.deepEqual(h.$('configuration').options.map(option => option.text), ['3.6 L', '5.7 L']);
+  assert.match(h.$('activity-text').textContent, /check U.S. repair coverage/);
+  assert.equal(h.$('critical-error').textContent, '');
+  assert.equal(h.$('retry').textContent, 'Check for more engines');
+});
+
 test('settled incomplete engine choices remain selectable and retry schedules once again', async () => {
   const h = selectorOptionsHarness({
     items: [{ id: 'engine', complete: true }], hydrating: false, discovering: false, complete: false,
@@ -13884,6 +13916,10 @@ test('settled incomplete engine choices remain selectable and retry schedules on
   assert.match(h.statuses.at(-1).text, /Choose an available engine/);
   assert.equal(h.statuses.some(status => status.error), false);
   assert.equal(h.$('retry').hidden, false);
+  assert.equal(h.$('retry').textContent, 'Check for more engines');
+  assert.equal(h.$('activity-text').textContent, 'Choose an available engine or trim.');
+  assert.equal(h.$('completion-status').textContent, h.$('activity-text').textContent);
+  assert.equal(h.$('activity-text').ariaHidden, 'true');
   assert.deepEqual(h.requests, ['/choices']);
   assert.deepEqual(h.waits, []);
   await h.context.retryAction();
