@@ -2398,13 +2398,30 @@ function alignReaderTarget(target, align, readerSignal = deferredArticleFigures?
   cancelOnReaderInput(cancel, signal);
   target.addEventListener("blur", cancel, { signal });
   if (watchPublication) publicationJumps.set(target, { readerSignal, signal });
-  if (!watching) return;
   let top = target.getBoundingClientRect().top;
+  let scrollY = window.scrollY;
+  // Scrollbar and programmatic scrolling can leave the old target focused.
+  // If it stayed fixed in the document, yield to the new reading position.
+  // Browser scroll anchoring instead keeps its position in the viewport.
+  const checkPosition = () => {
+    const shift = target.getBoundingClientRect().top - top;
+    if (Math.abs(shift) < 1) {
+      scrollY = window.scrollY;
+      return false;
+    }
+    if (Math.abs(shift + window.scrollY - scrollY) < 1) {
+      cancel();
+      return false;
+    }
+    return true;
+  };
+  window.addEventListener("scroll", checkPosition, { passive: true, signal });
+  if (!watching) return;
   const observer = new ResizeObserver(() => {
-    if (watching.aborted || document.activeElement !== target) return;
-    if (Math.abs(target.getBoundingClientRect().top - top) < 1) return;
+    if (watching.aborted || document.activeElement !== target || !checkPosition()) return;
     align();
     top = target.getBoundingClientRect().top;
+    scrollY = window.scrollY;
   });
   watching.addEventListener("abort", () => observer.disconnect(), { once: true });
   observer.observe($("article-content"));

@@ -7897,6 +7897,7 @@ class ArticleMediaNode {
   }
   focus() { this.focusCalls = (this.focusCalls || 0) + 1; }
   scrollIntoView(options) { this.lastScroll = options; }
+  getBoundingClientRect() { return { top: 0 }; }
   get textContent() { return this._text + this.children.map(n => n.textContent).join(''); }
   set textContent(value) { this.replaceChildren(); this._text = String(value); }
   get isConnected() { return this.tagName === 'body' || Boolean(this.parentNode?.isConnected); }
@@ -10404,7 +10405,7 @@ test('a figure URL aligns only the requested figure in the current untouched rea
 });
 
 test('publishing the open source keeps an uninterrupted figure jump on the same drawing', async () => {
-  const changes = ['published', 'before frame', 'unlabelled', 'pending', 'pending scroll', 'wheel', 'touchmove',
+  const changes = ['published', 'before frame', 'unlabelled', 'pending', 'pending scroll', 'scroll', 'wheel', 'touchmove',
     'pointerdown', 'keydown', 'beforeprint', 'blur', 'focus', 'navigation', 'source', 'label', 'ambiguous',
     'digest', 'missing digest'];
   for (const change of changes) {
@@ -10448,10 +10449,16 @@ test('publishing the open source keeps an uninterrupted figure jump on the same 
     await available.promise;
     const content = h.nodes.get('article-content');
     const target = content.querySelector('figure');
+    h.context.window.scrollY = 400;
+    target.getBoundingClientRect = () => ({ top: 486 - h.context.window.scrollY });
     target.focus = () => { h.context.document.activeElement = target; };
     if (change !== 'before frame') {
       frames.shift()();
       assert.equal(target.lastScroll?.block, pending ? undefined : 'start', change);
+    }
+    if (change === 'scroll') {
+      h.context.window.scrollY = 20;
+      h.context.window.dispatchEvent(new Event('scroll'));
     }
     if (change === 'pending scroll') h.context.window.dispatchEvent(new Event('wheel'));
     if (change === 'blur') target.dispatch('blur');
@@ -10475,7 +10482,7 @@ test('publishing the open source keeps an uninterrupted figure jump on the same 
 });
 
 test('a drawing stays aligned while preceding images load until the reader moves on', () => {
-  for (const interruption of ['wheel', 'touchmove', 'pointerdown', 'keydown', 'blur', 'beforeprint', 'navigation']) {
+  for (const interruption of ['scroll', 'resize before scroll', 'wheel', 'touchmove', 'pointerdown', 'keydown', 'blur', 'beforeprint', 'navigation']) {
     let resize, disconnected = false;
     const h = articleMediaHarness({
       openDemo: true,
@@ -10492,13 +10499,28 @@ test('a drawing stays aligned while preceding images load until the reader moves
     figure.getBoundingClientRect = () => ({ top });
     figure.focus = () => { h.context.document.activeElement = figure; };
     figure.scrollIntoView = () => { moves++; top = 86; };
+    const win = h.context.window;
+    win.scrollY = 400;
     h.context.jumpToFigure(figure);
     resize();
     assert.equal(moves, 1);
     top = 1200;
     resize();
     assert.equal(top, 86);
-    if (interruption === 'navigation') h.navigation.clear();
+    // Scroll anchoring can offset an image resize without moving the figure.
+    win.scrollY += 200;
+    win.dispatchEvent(new Event('scroll'));
+    resize();
+    assert.equal(moves, 2);
+    assert.equal(disconnected, false);
+    if (interruption === 'scroll' || interruption === 'resize before scroll') {
+      // Scrolling back to another reference can leave the old figure focused.
+      win.scrollY -= 300;
+      top += 300;
+      if (interruption === 'scroll') win.dispatchEvent(new Event('scroll'));
+      else resize();
+      assert.equal(top, 386);
+    } else if (interruption === 'navigation') h.navigation.clear();
     else if (interruption === 'blur') figure.dispatch('blur');
     else h.context.window.dispatchEvent(new Event(interruption));
     assert.equal(disconnected, true, interruption);
