@@ -8260,6 +8260,34 @@ test('printed bulletin pages keep one numbered title, the final copyright and al
   }
 });
 
+test('printed and newly imported bulletins show the SIB number and article title once', () => {
+  const title = 'EXAMPLE REPAIR CHECK';
+  const paragraph = text => ({ type: 'paragraph', text });
+  const header = paragraph('1/2/25, 9:48 AM 01 02 03_' + title);
+  const code = { type: 'heading', text: 'SIB 01 02 03' };
+  const heading = { type: 'heading', text: title };
+  const service = [paragraph('1/2/25'), { type: 'step', text: 'Inspect the pump.' }];
+  const footer = paragraph('Copyright ©2025 Example of North America, Inc.');
+  const printed = (toolbar, name = heading) => [
+    header, paragraph('1/2'), toolbar, code, name, ...service, footer, header, paragraph('2/2'), footer,
+  ];
+  const icons = paragraph('arrow_back print share star_border');
+  for (const blocks of [printed(icons), printed(paragraph('arrow_backprintsharestar_border')),
+    [code, heading, ...service, footer]]) {
+    const reader = articleMediaHarness();
+    const content = reader.render(mediaArticle(blocks, [], { title }));
+    assert.equal(reader.nodes.get('article-title').textContent, title);
+    assert.deepEqual(content.children.map(node => node.textContent),
+      [code.text, service[0].text, service[1].text, footer.text]);
+  }
+  const show = blocks => articlePresentation(mediaArticle(blocks, [], { title })).documentBlocks;
+  const linked = { ...heading, article_links: [{ label: title, target_article_id: routeArticle }] };
+  assert.deepEqual(show(printed(icons, linked)), [code, linked, ...service, footer]);
+  const attached = { ...icons, images: [{ asset_id: 'diagram' }] };
+  assert.ok(show(printed(attached)).includes(attached));
+  assert.deepEqual(show([code, heading, ...service, icons]), [code, ...service, icons]);
+});
+
 test('printed bulletin cleanup requires a complete sequence of identical plain page headers', () => {
   const paragraph = text => ({ type: 'paragraph', text });
   const header = paragraph('1/2/25, 9:48 AM 01 02 03_EXAMPLE REPAIR CHECK');

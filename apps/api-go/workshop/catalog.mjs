@@ -588,7 +588,15 @@ function printedBulletin(blocks, title) {
     else if (copyright && text(blocks[index - 1]) === copyright) visible.pop();
     index++;
   }
-  return page === Number(marker[2]) ? visible : blocks;
+  if (page !== Number(marker[2])) return blocks;
+
+  // Prefer the bulletin's own headings. The normal introduction cleanup can
+  // now compare its title with the reader's title, just as for a fresh import.
+  if (/^arrow_back\s*print\s*share\s*star_border$/.test(text(visible[1]))) visible.splice(1, 1);
+  const [, code, heading] = visible;
+  if (code?.type === 'heading' && code.text === 'SIB ' + id &&
+      heading?.type === 'heading' && heading.text === name) visible.shift();
+  return visible;
 }
 
 // Only collapse text-only title repeats in the introduction. Titles elsewhere
@@ -608,7 +616,7 @@ function readerBlocks(blocks, title) {
          (plainParagraph(blocks[index + 2]) && blocks[index + 3]?.type === 'table'))) return false;
     if (index === 0 && plainParagraph(block) && blocks[1]?.type === 'heading' &&
         normalizedArticleText(blocks[1].text) === normalizedArticleText(block.text)) return false;
-    if (index > 1 || !['paragraph', 'heading'].includes(block?.type) || block.asset_id || block.image_id ||
+    if (index > 1 || !['paragraph', 'heading'].includes(block?.type) || block.href || block.asset_id || block.image_id ||
         block.images?.length || block.article_links?.length || block.target_article_id) return true;
     const text = normalizedArticleText(block.text);
     if (index === 0 && (generatedTaskSummary(block, text, blocks) ||
@@ -754,7 +762,7 @@ export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
   const document = workshopBlocks(article.document);
   const pages = article.service_schedule ? document : diagramSheets(document, article.title);
-  const visible = printedBulletin(readerBlocks(pages, article.title), article.title);
+  const visible = readerBlocks(printedBulletin(pages, article.title), article.title);
   const canonical = article.content_origin === 'canonical';
   const procedure = !article.service_schedule && (canonical ||
     document[0]?.block_id?.startsWith('full-prose:introduction:'));
