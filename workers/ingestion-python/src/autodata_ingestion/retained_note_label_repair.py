@@ -336,13 +336,16 @@ def _restore_service_passages(source, retained, old_document, old_reply, *, prom
     if not changed or changed.keys() != prescriptions.keys():
         raise ValueError(invalid)
     if wording_edits is not None:
+        if not isinstance(wording_edits, dict) or changed.keys() & wording_edits.keys():
+            raise ValueError(invalid)
         reply, paths = _apply_wording_edits(
             source, reply, wording_edits, invalid=invalid, preserve_reasons=True,
         )
+        previous = {row["path"]: row["text"] for row in old_reply["replacements"]}
         for path in paths:
-            if path in changed or _get(source, path) != _get(retained, path):
+            if _get(source, path) != _get(retained, path) or _get(published, path) != previous[path]:
                 raise ValueError(invalid)
-            changed[path] = _get(published, path)
+            changed[path] = previous[path]
     return _validate_restored_reply(
         source, old_document, reply, changed, invalid,
         prompt_version=prompt_version, profile_version=profile_version,
