@@ -5,7 +5,7 @@ from . import held_draft
 from . import procedure_rewrite_auto as auto
 from . import procedure_rewrite_full as full
 from .article_lifecycle_types import (
-    PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE, PUBLISHED_REWRITE_PROFILE, digest_json,
+    PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE, PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_REWRITE_PROFILE, digest_json,
 )
 from .authored_procedure_scope import require_authored_procedure_scope
 from .openai_terra import OPENAI_MODEL
@@ -14,6 +14,7 @@ from .workshop_quality import WORDING_LOW, assess_workshop_revision, wording_cor
 
 
 _UNAVAILABLE = "PUBLISHED_CORRECTION_UNAVAILABLE"
+_WORDING_PROFILES = (PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE, PUBLISHED_FEEDBACK_PROFILE)
 
 
 def _verify_failed_candidate(prior, candidate, attempt):
@@ -42,7 +43,7 @@ def _verify_held_candidate(cur, prior, candidate, labels, response, version):
             or prior["checkpoint"].get("validation_hash") != candidate["validation_hash"]):
         raise ValueError(_UNAVAILABLE)
     validation = store.automatic_candidate_validation(
-        cur, prior, candidate, require_current=prior["rewrite_profile_version"] in (PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE),
+        cur, prior, candidate, require_current=prior["rewrite_profile_version"] in _WORDING_PROFILES,
     )
     if not validation.passed or validation.report != candidate["validation_report"]:
         raise ValueError(_UNAVAILABLE)
@@ -78,9 +79,14 @@ def _verify_held_candidate(cur, prior, candidate, labels, response, version):
 
 
 def _verified_reply(cur, prior, row, candidate, attempt):
+    response, _ = _verified_reply_with_version(cur, prior, row, candidate, attempt)
+    return response
+
+
+def _verified_reply_with_version(cur, prior, row, candidate, attempt):
     checkpoint = prior["checkpoint"]
     profile = prior["rewrite_profile_version"]
-    if profile in (PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE) and (
+    if profile in _WORDING_PROFILES and (
         prior["status"] != "needs_review" or prior["error_code"] != WORDING_LOW
         or prior["phase"] != "publishing" or checkpoint.get("rewrite_error_code")
         or prior["next_attempt_at"] is not None
@@ -132,13 +138,13 @@ def _verified_reply(cur, prior, row, candidate, attempt):
         )
         if not invalid or not invalid.issubset(patch["targets"]):
             raise ValueError(_UNAVAILABLE)
-        return draft
+        return draft, version
     if attempt["status"] == "succeeded" and attempt["error_code"] is None:
         _verify_held_candidate(cur, prior, candidate, row["link_labels"], response, version)
     else:
         _verify_failed_candidate(prior, candidate, attempt)
         _verify_failed_render(source, response, version, prior["error_code"])
-    return response
+    return response, version
 
 
 def _plan(row, response, *, pooled=False):

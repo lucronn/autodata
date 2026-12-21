@@ -1977,6 +1977,9 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     from .retained_required_action_repair import METHOD as REQUIRED_ACTION_METHOD, resolve_retained_required_action_repair
     from .retained_held_patch import METHOD as HELD_PATCH_RECOVERY, resolve_held_patch_recovery
     from .retained_component_recast import METHOD as COMPONENT_RECAST, resolve_component_recast
+    from .retained_published_wording import (
+        METHOD as PUBLISHED_WORDING, resolve_published_wording, verify_transferred_links,
+    )
     from .staged_media_reply_recovery import METHOD, verify_staged_media_reply_recovery
     job=cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s FOR UPDATE",(lease.job_id,)).fetchone()
     if job is None or job["lease_token"]!=lease.token: raise LeaseLost("publication owner changed")
@@ -1996,7 +1999,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     profile = job["rewrite_profile_version"]
     method = row["model_metadata"].get("transformation_method")
     archived_reply_recovery = method in (
-        HELD_PATCH_RECOVERY, COMPONENT_RECAST,
+        HELD_PATCH_RECOVERY, COMPONENT_RECAST, PUBLISHED_WORDING,
         METHOD, RETAINED_PROCEDURE_REPAIR_METHOD, NOTE_LABEL_REPAIR_METHOD, REQUIRED_ACTION_METHOD, CONDITIONAL_METHOD,
         OPTIONAL_OBSERVATION_METHOD, ROTATION_REMOVAL_METHOD, INTRODUCTION_METHOD, AUTHORED_PROCEDURE_METHOD,
         SPACED_ROTATION_METHOD, PROCEDURE_CONDITION_METHOD, SHORT_ACTION_METHOD, DIAGNOSTIC_WORDING_METHOD,
@@ -2004,6 +2007,10 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     )
     if method == METHOD:
         validation = verify_staged_media_reply_recovery(cur, job, article, row)
+    elif method == PUBLISHED_WORDING:
+        repair = resolve_published_wording(cur, job, article, row, publishing=True)
+        validation = repair.validation
+        prior_publication = repair.publication
     elif method == COMPONENT_RECAST:
         validation = resolve_component_recast(cur, job, article, row, publishing=True).validation
     elif method == HELD_PATCH_RECOVERY:
@@ -2083,7 +2090,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     if job["rewrite_profile_version"] == "full-prose-review-v1":
         _require_full_approval(cur,job,article,row)
     if profile in AUTOMATIC_REWRITE_PROFILES or method in (
-        HELD_PATCH_RECOVERY, COMPONENT_RECAST,
+        HELD_PATCH_RECOVERY, COMPONENT_RECAST, PUBLISHED_WORDING,
         NOTE_LABEL_REPAIR_METHOD, REQUIRED_ACTION_METHOD, CONDITIONAL_METHOD, ROTATION_REMOVAL_METHOD,
         SPACED_ROTATION_METHOD, OPTIONAL_OBSERVATION_METHOD, INTRODUCTION_METHOD, AUTHORED_PROCEDURE_METHOD,
         PROCEDURE_CONDITION_METHOD, SHORT_ACTION_METHOD, DIAGNOSTIC_WORDING_METHOD, SERVICE_WORDING_METHOD,
@@ -2100,14 +2107,17 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
         require_authored_procedure_scope(source, document, rewritten_paths=rewritten_paths)
     from .workshop_quality import require_workshop_revision
 
+    transfer_links = profile in PUBLISHED_REWRITE_PROFILES or method == PUBLISHED_WORDING
     quality = require_workshop_revision(
         row["normalized_source_document"], row["canonical_document"], revision_id,
-        retained_labels=prior_publication["link_labels"] if profile in PUBLISHED_REWRITE_PROFILES else None,
+        retained_labels=prior_publication["link_labels"] if transfer_links else None,
     )
     cur.execute("UPDATE canonical_article_revisions SET status='published',published_at=clock_timestamp() WHERE canonical_article_revision_id=%s",(revision_id,))
-    if profile in PUBLISHED_REWRITE_PROFILES:
+    if transfer_links:
         from .published_rewrite import transfer_published_links
         transfer_published_links(cur, prior_publication, row)
+        if method == PUBLISHED_WORDING:
+            verify_transferred_links(cur, prior_publication, row)
     if hooks is not None:hooks("inside_publication")
     cur.execute("""UPDATE canonical_articles SET current_source_revision_id=%s,
         current_canonical_revision_id=%s,current_job_id=%s,target_rewrite_profile_version=%s,
