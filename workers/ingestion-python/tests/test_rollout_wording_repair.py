@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -22,6 +23,7 @@ from test_first_draft_recovery_worker import scope_fixture_article
 from test_held_rewrite import (
     Draft, _ACCEPTED, _EXTRA_SOURCE, _PUBLISHED, _REAR, _REPLACEMENT, _SOURCE, _TORQUE, _WRONG_SIDE,
 )
+from test_held_scope_repair import _OMITTED, _PRIOR, _REFERRAL
 from test_held_wording_repair import _COVER, _check_repair_publication, _edit
 from test_procedure_rewrite_full import document
 from test_published_rewrite import _saved_publication
@@ -103,12 +105,12 @@ def test_failed_rollout_requires_the_original_verdict_and_every_rejected_passage
             repair._failed_rollout_paths(source, draft, prompt_version=version, error_code=claimed)
 
 
-@pytest.mark.parametrize("first,code", _REJECTIONS)
-def test_rebuild_binds_failed_rollout_without_opening_ordinary_held_scheduling(monkeypatch, first, code):
-    source = document(_SOURCE, _TORQUE, _EXTRA_SOURCE)
+def _failed_archive(monkeypatch, first, code, *, extra=None):
+    extra = extra or {}
+    source = document(_SOURCE, _TORQUE, _EXTRA_SOURCE, *extra)
     vehicle = {"region": "US", "make": "Fixture", "model": "Concept", "trim": "Touring", "year": 2022}
     draft = rewrite.rewrite_ordered_document(
-        source, context=vehicle, profile_version=AUTOMATIC_REWRITE_PROFILE, client=Draft(first),
+        source, context=vehicle, profile_version=AUTOMATIC_REWRITE_PROFILE, client=Draft(first, rear=extra),
     )
     assert draft.error_code == code
     created = datetime.now(timezone.utc)
@@ -178,6 +180,17 @@ def test_rebuild_binds_failed_rollout_without_opening_ordinary_held_scheduling(m
     monkeypatch.setattr(repair.store, "_require_source_bound_rewrite_rights", rights)
     monkeypatch.setattr(repair, "_source_evidence", lambda *args, **kwargs: captured)
     monkeypatch.setattr(repair, "normalize_captured_document", lambda row: source)
+    return SimpleNamespace(cur=cur, article=article, prior=prior, rights=rights, captured=captured,
+                           rounds=rounds, candidate=candidate)
+
+
+@pytest.mark.parametrize("first,code", _REJECTIONS)
+def test_rebuild_binds_failed_rollout_without_opening_ordinary_held_scheduling(monkeypatch, first, code):
+    archive = _failed_archive(monkeypatch, first, code)
+    cur, article, prior = archive.cur, archive.article, archive.prior
+    rights, captured, candidate = archive.rights, archive.captured, archive.candidate
+    rounds = archive.rounds
+    [attempt] = rounds
 
     def rebuild(edit):
         return repair._rebuild(cur, article, prior, lock=True, wording_edits={_COVER: edit})
@@ -187,7 +200,8 @@ def test_rebuild_binds_failed_rollout_without_opening_ordinary_held_scheduling(m
     rights.assert_called_once_with(cur, prior, article)
     assert plan.validation.passed and plan.reply["replacements"][0]["text"] == _REPLACEMENT
     assert plan.evidence["rejected_paths"] == [_COVER] and plan.evidence["new_model_dispatches"] == 0
-    assert plan.evidence["rollout"]["vehicle_hash"] == digest_json(vehicle)
+    assert "scope_rejected_paths" not in plan.evidence
+    assert plan.evidence["rollout"]["vehicle_hash"] == digest_json(captured["captured_context"]["vehicle"])
     assert plan.evidence["prior_draft_hash"] == attempt["response_hash"]
     assert rebuild(edit).evidence == plan.evidence
     with pytest.raises(ValueError, match="^HELD_REWRITE_EVIDENCE_INVALID$"):
@@ -213,6 +227,59 @@ def test_rebuild_binds_failed_rollout_without_opening_ordinary_held_scheduling(m
     rounds.append(deepcopy(attempt))
     with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
         rebuild(edit)
+
+
+@pytest.mark.parametrize("first,code", _REJECTIONS)
+def test_repair_requires_hashed_current_scope_edits_separate_from_archived_rejections(monkeypatch, first, code):
+    archive = _failed_archive(monkeypatch, first, code, extra={_REFERRAL: _OMITTED})
+    [attempt] = archive.rounds
+    saved = deepcopy(attempt)
+    path = "/blocks/3/text"
+    cover = _edit(_SOURCE, first, _REPLACEMENT)
+    referral = _edit(_REFERRAL, _OMITTED, _PRIOR)
+    edits = {_COVER: cover, path: referral}
+
+    def rebuild(changes):
+        return repair._rebuild(archive.cur, archive.article, archive.prior, lock=True, wording_edits=changes)
+
+    plan = rebuild(edits)
+    assert plan.validation.passed and plan.evidence["new_model_dispatches"] == 0
+    assert plan.evidence["rejected_paths"] == [_COVER]
+    assert plan.evidence["scope_rejected_paths"] == [path]
+    assert plan.evidence["prior_draft_hash"] == saved["response_hash"]
+    assert plan.evidence["wording_edits"] == edits
+    assert plan.reply["replacements"][3] == {**saved["response"]["replacements"][3], "text": _PRIOR}
+    assert rebuild(edits).evidence == plan.evidence and attempt == saved
+    assert not repair._rollout_scope_paths(plan.source, plan.reply, {_COVER})
+
+    for changes in (
+        {_COVER: cover}, {path: referral},
+        {**edits, path: {**referral, "source_sha256": "0" * 64}},
+        {**edits, path: {**referral, "prior_sha256": "0" * 64}},
+        {**edits, "/blocks/2/text": _edit(_EXTRA_SOURCE, _ACCEPTED, "Check the seal for cracking.")},
+    ):
+        with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+            rebuild(changes)
+    with pytest.raises(ValueError, match="^REWRITE_CLAUSE_MUTATION$"):
+        rebuild({**edits, path: {**referral, "text": "Take the pump housing's relief valve off."}})
+
+
+def test_rollout_replay_rederives_the_current_scope_receipt(monkeypatch):
+    first, code = _REJECTIONS[1]
+    archive = _failed_archive(monkeypatch, first, code, extra={_REFERRAL: _OMITTED})
+    edits = {_COVER: _edit(_SOURCE, first, _REPLACEMENT), "/blocks/3/text": _edit(_REFERRAL, _OMITTED, _PRIOR)}
+    plan = repair._rebuild(archive.cur, archive.article, archive.prior, lock=False, wording_edits=edits)
+    evidence = deepcopy(plan.evidence)
+    monkeypatch.setattr(repair, "_archived_held_parent", lambda *args, **kwargs: (archive.prior, evidence))
+    job = {"request_generation": 1, "transformation_key": plan.key,
+           "source_revision_id": archive.prior["source_revision_id"],
+           "canonical_article_id": archive.prior["canonical_article_id"]}
+    candidate = {"normalized_source_document": plan.source, "canonical_document": plan.document}
+    args = archive.cur, job, archive.article, candidate
+    assert repair.resolve_held_patch_recovery(*args).reply == plan.reply
+    del evidence["scope_rejected_paths"]
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        repair.resolve_held_patch_recovery(*args)
 
 
 def test_rollout_binding_requires_a_single_original_admission(monkeypatch):

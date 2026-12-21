@@ -90,14 +90,19 @@ _REPLAY_ERRORS = frozenset({
 
 
 def _verify_rejected_candidate(prior, candidate, attempt):
-    """A rejected reply leaves a building copy of the source, not the proposed prose."""
-    checkpoint = prior["checkpoint"]
-    source = checkpoint["normalized_document"]
     allowed = {"REWRITE_UNCHANGED", "REWRITE_DIRECTION_MUTATION"}
     if prior["rewrite_profile_version"] == HELD_REWRITE_PROFILE:
         allowed.update(_REPLAY_ERRORS)
+    if prior["error_code"] not in allowed:
+        raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
+    _verify_rejected_state(prior, candidate, attempt)
+
+
+def _verify_rejected_state(prior, candidate, attempt):
+    """Once the caller admits the error, verify the rejected job still holds the unmodified source."""
+    checkpoint = prior["checkpoint"]
+    source = checkpoint["normalized_document"]
     if (prior["status"] != "dead_letter" or prior["phase"] != "validating"
-            or prior["error_code"] not in allowed
             or checkpoint.get("rewrite_error_code") != prior["error_code"]
             or checkpoint.get("workshop_quality") is not None or checkpoint.get("validation_hash") is not None
             or attempt["status"] != "failed" or attempt["error_code"] != prior["error_code"]
