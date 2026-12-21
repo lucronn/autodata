@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ const (
 	catalogImageCacheBytes   = 32 << 20
 	catalogImageCacheEntries = 256
 	catalogImageCacheTTL     = 5 * time.Minute
+	catalogLargeTraceBytes   = 1 << 20
 )
 
 // Cache only the immutable payload. Every request must establish its own
@@ -34,17 +36,36 @@ type catalogImageRequest struct {
 	diagram catalogDiagram
 }
 
+// Large traces retain only the verified gzip stream. This metadata also
+// identifies a particular fill when a reader must evict a damaged stream.
+type compressedCatalogTrace struct {
+	decodedSize int
+	gzipHash    [sha256.Size]byte
+}
+
 type cachedCatalogImage struct {
 	key     string
 	diagram catalogDiagram
 	body    []byte
 	gzip    []byte
+	compact *compressedCatalogTrace
 	media   string
 	expires time.Time
 }
 
 func (entry cachedCatalogImage) size() int {
 	return len(entry.body) + len(entry.gzip)
+}
+
+func (entry cachedCatalogImage) present() bool {
+	return entry.body != nil || entry.compact != nil
+}
+
+func (entry cachedCatalogImage) decodedSize() int {
+	if entry.compact != nil {
+		return entry.compact.decodedSize
+	}
+	return len(entry.body)
 }
 
 func catalogObjectDigest(key string) string {
@@ -84,13 +105,24 @@ func (c *catalogImageCache) getLocked(key string, diagram catalogDiagram, now ti
 }
 
 func (c *catalogImageCache) put(entry cachedCatalogImage) cachedCatalogImage {
-	if c == nil || entry.size() > c.capacity {
+	if c == nil {
 		return entry
 	}
-	// Keep only the payload bytes, independent of the storage reader's buffer.
+	digest := catalogObjectDigest(entry.key)
+	compact := entry.diagram.Kind == "trace" && entry.diagram.SHA256 == digest &&
+		len(entry.body) >= catalogLargeTraceBytes && len(entry.gzip) > 0
+	if len(entry.gzip) > c.capacity || !compact && entry.size() > c.capacity {
+		return entry
+	}
+	// The caller gets both representations, independent of the storage
+	// reader's buffer. Only the compressed copy of a large trace stays resident.
 	entry.body = bytes.Clone(entry.body)
 	entry.gzip = bytes.Clone(entry.gzip)
-	digest := catalogObjectDigest(entry.key)
+	stored := entry
+	if compact {
+		stored.compact = &compressedCatalogTrace{decodedSize: len(entry.body), gzipHash: sha256.Sum256(entry.gzip)}
+		stored.body = nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -99,16 +131,82 @@ func (c *catalogImageCache) put(entry cachedCatalogImage) cachedCatalogImage {
 	if old := c.entries[digest]; old != nil {
 		c.remove(old)
 	}
-	c.entries[digest] = c.recent.PushFront(entry)
-	c.size += entry.size()
+	c.entries[digest] = c.recent.PushFront(stored)
+	c.size += stored.size()
 	for c.size > c.capacity || c.recent.Len() > catalogImageCacheEntries {
 		c.remove(c.recent.Back())
 	}
 	return entry
 }
 
+// Verify the resident bytes before serving gzip or expanding them for one
+// identity request. The original SVG was validated before compression.
+func (entry *cachedCatalogImage) restoreTrace(acceptGzip bool) bool {
+	size := entry.compact.decodedSize
+	if size < catalogLargeTraceBytes || size > diagramMaxBytes || sha256.Sum256(entry.gzip) != entry.compact.gzipHash {
+		return false
+	}
+	if acceptGzip {
+		return true
+	}
+	input := bytes.NewReader(entry.gzip)
+	stream, err := gzip.NewReader(input)
+	if err != nil {
+		return false
+	}
+	defer stream.Close()
+	stream.Multistream(false)
+	body := make([]byte, size)
+	if _, err := io.ReadFull(stream, body); err != nil {
+		return false
+	}
+	// Require the exact original size, a valid trailer and a single member.
+	var extra [1]byte
+	if n, err := stream.Read(extra[:]); n != 0 || err != io.EOF || input.Len() != 0 {
+		return false
+	}
+	hash := sha256.Sum256(body)
+	if hex.EncodeToString(hash[:]) != entry.diagram.SHA256 {
+		return false
+	}
+	entry.body = body
+	return true
+}
+
+func (c *catalogImageCache) discardTrace(entry cachedCatalogImage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item := c.entries[catalogObjectDigest(entry.key)]
+	if item != nil && item.Value.(cachedCatalogImage).compact == entry.compact {
+		c.remove(item)
+	}
+}
+
 // Returned bytes are immutable and may be passed directly to ResponseWriter.
 func (c *catalogImageCache) read(ctx context.Context, reader catalogImageObjectReader, key string, diagram catalogDiagram) (cachedCatalogImage, error) {
+	return c.readForEncoding(ctx, reader, key, diagram, false)
+}
+
+func (c *catalogImageCache) readForEncoding(ctx context.Context, reader catalogImageObjectReader, key string, diagram catalogDiagram, acceptGzip bool) (cachedCatalogImage, error) {
+	for {
+		entry, err := c.load(ctx, reader, key, diagram)
+		if err != nil || entry.compact == nil {
+			return entry, err
+		}
+		valid := entry.restoreTrace(acceptGzip)
+		if err := ctx.Err(); err != nil {
+			return cachedCatalogImage{}, err
+		}
+		if valid {
+			return entry, nil
+		}
+		// Retry a damaged entry through the ordinary shared load, using only
+		// the time left in this request. A newer replacement must survive.
+		c.discardTrace(entry)
+	}
+}
+
+func (c *catalogImageCache) load(ctx context.Context, reader catalogImageObjectReader, key string, diagram catalogDiagram) (cachedCatalogImage, error) {
 	if err := ctx.Err(); err != nil {
 		return cachedCatalogImage{}, err
 	}
@@ -117,7 +215,7 @@ func (c *catalogImageCache) read(ctx context.Context, reader catalogImageObjectR
 	}
 	request := catalogImageRequest{key, diagram}
 	c.mu.Lock()
-	if entry := c.getLocked(key, diagram, time.Now()); entry.body != nil {
+	if entry := c.getLocked(key, diagram, time.Now()); entry.present() {
 		c.mu.Unlock()
 		return entry, nil
 	}
@@ -131,7 +229,7 @@ func (c *catalogImageCache) read(ctx context.Context, reader catalogImageObjectR
 		if err := ctx.Err(); err != nil {
 			return cachedCatalogImage{}, err
 		}
-		if entry := c.get(key, diagram, time.Now()); entry.body != nil {
+		if entry := c.get(key, diagram, time.Now()); entry.present() {
 			return entry, nil
 		}
 		// An unverified original or a failed request belongs only to its
@@ -186,12 +284,11 @@ func (c *catalogImageCache) fetch(ctx context.Context, reader catalogImageObject
 		if !verified || media != "image/svg+xml" || !validCatalogDiagram(body, diagram) {
 			return cachedCatalogImage{}, ErrCatalogNotFound
 		}
-		// Encode once per validated diagram, outside the cache lock. Keep
-		// identity bytes available for clients that decline compression.
+		// Encode once per validated diagram, outside the cache lock.
 		level := gzip.DefaultCompression
 		// Large traces frequently arrive together when printing a wiring article.
 		// Limit the deflate search so cold fills finish inside the diagram deadline.
-		if diagram.Kind == "trace" && len(body) >= 1<<20 {
+		if diagram.Kind == "trace" && len(body) >= catalogLargeTraceBytes {
 			level = 5
 		}
 		entry.gzip, _ = encodeWorkshopGzipLevel(body, level)

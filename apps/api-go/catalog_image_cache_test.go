@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -163,6 +165,155 @@ func TestCatalogImageCacheColdDiagram(t *testing.T) {
 			}
 		}
 	})
+}
+
+func cacheTestTrace(size int) (catalogDiagram, []byte) {
+	const path = "M0 0H24V16H0Z"
+	extra := size - len(testTraceSVG)
+	drawing := strings.Repeat(path, 1+extra/len(path)) + strings.Repeat(" ", extra%len(path))
+	svg := strings.Replace(testTraceSVG, path, drawing, 1)
+	return catalogDiagram{Version: 1, SHA256: paidCatalogSourceHash(svg), Kind: "trace", Width: 24, Height: 16}, []byte(svg)
+}
+
+func TestCatalogImageCacheRepeatedWiringArticle(t *testing.T) {
+	// Twelve distinct 2.6 MB traces and three originals exceed the budget
+	// if decoded copies survive. A second sequential read then evicts its
+	// own next drawing before it can be reused.
+	cache := &catalogImageCache{capacity: catalogImageCacheBytes}
+	var article []catalogImageRequest
+	reader := &paidMediaReader{}
+	wantBytes := 0
+	for i := range 15 {
+		var diagram catalogDiagram
+		if i < 12 {
+			diagram, reader.body = cacheTestTrace(2_608_000 + i*40)
+			reader.contentType = "image/svg+xml"
+		} else {
+			reader.body = make([]byte, 1<<20)
+			copy(reader.body, fmt.Sprintf("\x89PNG\r\n\x1a\nfixture-%d", i))
+			reader.contentType = "image/png"
+		}
+		key := "sources/" + paidCatalogSourceHash(string(reader.body))
+		article = append(article, catalogImageRequest{key, diagram})
+		cold, err := cache.readForEncoding(t.Context(), reader, key, diagram, true)
+		if err != nil || !bytes.Equal(cold.body, reader.body) || &cold.body[0] == &reader.body[0] {
+			t.Fatalf("cold image %d: %v", i, err)
+		}
+		if diagram.Version == 0 {
+			wantBytes += len(cold.body)
+		} else {
+			wantBytes += len(cold.gzip)
+		}
+	}
+	reader.err = errors.New("unexpected storage read")
+	for i, request := range article {
+		warm, err := cache.readForEncoding(t.Context(), reader, request.key, request.diagram, true)
+		if err != nil || warm.key != request.key || warm.diagram != request.diagram {
+			t.Fatalf("warm image %d: %v", i, err)
+		}
+		if request.diagram.Version == 0 {
+			if warm.gzip != nil || len(warm.body) != 1<<20 {
+				t.Fatal("unexpected original representation")
+			}
+		} else if warm.body != nil || len(warm.gzip) == 0 || warm.decodedSize() != 2_608_000+i*40 {
+			t.Fatal("large gzip hit retained or inflated a decoded drawing")
+		}
+	}
+	if reader.calls.Load() != 15 || len(cache.entries) != 15 || cache.size != wantBytes {
+		t.Fatalf("got %d reads, %d entries, %d bytes, want 15, 15, %d", reader.calls.Load(), len(cache.entries), cache.size, wantBytes)
+	}
+}
+
+func TestCatalogImageCacheMixedTraceWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		diagram, body := cacheTestTrace(catalogLargeTraceBytes)
+		key := "sources/" + diagram.SHA256
+		cache := &catalogImageCache{capacity: 64 << 10}
+		reader := &blockedImageReader{release: make(chan struct{}), body: body, media: "image/svg+xml"}
+		for _, compressed := range []bool{true, false, true, false} {
+			go func() {
+				entry, err := cache.readForEncoding(t.Context(), reader, key, diagram, compressed)
+				if err != nil || len(entry.gzip) == 0 || !compressed && !bytes.Equal(entry.body, body) {
+					t.Errorf("mixed reader got incorrect image, gzip=%v err=%v", compressed, err)
+				}
+			}()
+		}
+		synctest.Wait()
+		close(reader.release)
+		synctest.Wait()
+		if reader.calls.Load() != 1 || len(cache.loading) != 0 || cache.size == 0 || cache.size > cache.capacity {
+			t.Fatal("compressed and identity requests did not share a bounded fill")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, compressed := range []bool{true, false} {
+			entry, err := cache.readForEncoding(ctx, reader, key, diagram, compressed)
+			if !errors.Is(err, context.Canceled) || entry.present() {
+				t.Fatal("cancelled request served from the compact cache")
+			}
+		}
+	})
+}
+
+func TestCatalogImageCacheDamagedTrace(t *testing.T) {
+	diagram, body := cacheTestTrace(catalogLargeTraceBytes)
+	key := "sources/" + diagram.SHA256
+	reader := &paidMediaReader{body: body, contentType: "image/svg+xml"}
+	cache := &catalogImageCache{capacity: catalogImageCacheBytes}
+	if _, err := cache.read(t.Context(), reader, key, diagram); err != nil {
+		t.Fatal(err)
+	}
+	for _, compressed := range []bool{true, false} {
+		old := cache.get(key, diagram, time.Now())
+		old.gzip[0] ^= 1
+		repaired, err := cache.readForEncoding(t.Context(), reader, key, diagram, compressed)
+		if err != nil || !bytes.Equal(repaired.body, body) || bytes.Equal(repaired.gzip, old.gzip) {
+			t.Fatal("damaged stream was not reloaded", err)
+		}
+		// Another reader reporting the old damage cannot remove the new fill.
+		cache.discardTrace(old)
+		if len(cache.entries) != 1 || cache.size != len(repaired.gzip) {
+			t.Fatal("late eviction removed the replacement")
+		}
+	}
+	if reader.calls.Load() != 3 {
+		t.Fatal("expected exactly one replacement per damaged stream")
+	}
+	stored := cache.get(key, diagram, time.Now())
+	if cache.get(key, diagram, stored.expires).present() || cache.size != 0 {
+		t.Fatal("expired compact entry remained cached")
+	}
+}
+
+func TestCatalogImageCacheTraceIdentityRequiresExactLengthTrailerAndDigest(t *testing.T) {
+	diagram, body := cacheTestTrace(catalogLargeTraceBytes + 32)
+	encoded, err := encodeWorkshopGzipLevel(body, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		size   int
+		stream []byte
+	}{
+		{"short", len(body) - 1, encoded},
+		{"long", len(body) + 1, encoded},
+		{"oversized", diagramMaxBytes + 1, encoded},
+		{"truncated", len(body), encoded[:len(encoded)-1]},
+		{"concatenated", len(body), bytes.Repeat(encoded, 2)},
+		{"wrong digest", len(body), encoded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := cachedCatalogImage{diagram: diagram, gzip: tc.stream,
+				compact: &compressedCatalogTrace{decodedSize: tc.size, gzipHash: sha256.Sum256(tc.stream)}}
+			if tc.name == "wrong digest" {
+				entry.diagram.SHA256 = strings.Repeat("0", 64)
+			}
+			if entry.restoreTrace(false) || entry.body != nil {
+				t.Fatal("invalid identity image returned")
+			}
+		})
+	}
 }
 
 func TestCatalogImageCacheWaiterDeadlineAndIdentity(t *testing.T) {
