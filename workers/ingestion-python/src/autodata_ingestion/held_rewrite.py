@@ -318,8 +318,8 @@ def _binding(cur, article, prior, profile):
     return marker, key
 
 
-def _binding_evidence(cur, article, prior, profile, *, lock=False):
-    """Share the verified transcript with editors without replaying the correction twice."""
+def _binding_source(cur, article, prior, profile):
+    """Verify ownership, the captured observation and current source rights."""
     allowed = {
         HELD_REWRITE_PROFILE: (AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE),
         HELD_PATCH_PROFILE: (HELD_REWRITE_PROFILE,),
@@ -364,6 +364,27 @@ def _binding_evidence(cur, article, prior, profile, *, lock=False):
         _verify_held_binding(cur, prior, article)
     else:
         store._require_source_bound_rewrite_rights(cur, prior, article)
+    return source
+
+
+def _binding_marker(prior, source, rounds, candidate):
+    """Bind the observation to a verified transcript and its original candidate."""
+    checkpoint = prior["checkpoint"]
+    return {
+        "version": 1, "prior_job_id": str(prior["source_fetch_job_id"]),
+        "prior_generation": prior["request_generation"], "prior_rewrite_profile": prior["rewrite_profile_version"],
+        "source_revision_id": str(prior["source_revision_id"]), "source_hash": checkpoint["normalized_hash"],
+        "source_observation_id": str(source["source_observation_id"]),
+        "prior_evidence_hash": digest_json([
+            prior["error_code"], checkpoint, store._correction_round_bindings(rounds),
+            candidate["rewrite_result_hash"] if candidate else None,
+        ]),
+    }
+
+
+def _binding_evidence(cur, article, prior, profile, *, lock=False):
+    """Share the verified transcript with editors without replaying the correction twice."""
+    source = _binding_source(cur, article, prior, profile)
     rounds = cur.execute("""
         SELECT * FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s
         ORDER BY attempt_number, lease_token
@@ -384,17 +405,8 @@ def _binding_evidence(cur, article, prior, profile, *, lock=False):
         replay = _verify_failed_correction(cur, prior, rounds)
     else:
         _verify_wording_hold(cur, prior, candidate)
-    marker = {
-        "version": 1, "prior_job_id": str(prior["source_fetch_job_id"]),
-        "prior_generation": prior["request_generation"], "prior_rewrite_profile": prior["rewrite_profile_version"],
-        "source_revision_id": str(prior["source_revision_id"]), "source_hash": checkpoint["normalized_hash"],
-        "source_observation_id": str(source["source_observation_id"]),
-        "prior_evidence_hash": digest_json([
-            prior["error_code"], checkpoint, store._correction_round_bindings(rounds),
-            candidate["rewrite_result_hash"] if candidate else None,
-        ]),
-        **patch,
-    }
+    marker = _binding_marker(prior, source, rounds, candidate)
+    marker.update(patch)
     if "patch" in marker:
         marker["patch"] = bind_selection(marker["patch"])
     if profile in (HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE):

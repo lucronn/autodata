@@ -16,7 +16,8 @@ from .article_lifecycle_types import (
 from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
 from .held_draft import _select_patch, resolve_patch
 from .held_rewrite import (
-    _binding, _key, _rejected_patch_binding, _verify_held_binding, _verify_rejected_candidate, _verify_wording_hold,
+    _binding_marker, _binding_source, _key, _rejected_patch_binding, _verify_held_binding, _verify_rejected_candidate,
+    _verify_wording_hold,
 )
 from .openai_terra import OPENAI_MODEL
 from .procedure_normalize import normalize_captured_document
@@ -36,6 +37,8 @@ _INVALID = "HELD_PATCH_RECOVERY_INVALID"
 _STALE = "HELD_PATCH_RECOVERY_STALE"
 _CLAUSE = "REWRITE_CLAUSE_MUTATION"
 _UNCHANGED = "REWRITE_UNCHANGED"
+_DIRECTION = "REWRITE_DIRECTION_MUTATION"
+_ROLLOUT_ERRORS = frozenset({_UNCHANGED, _DIRECTION})
 
 
 def _lost_scope(source_text, text):
@@ -319,7 +322,8 @@ def _verify_failure(cur, prior, candidate, attempt):
         _verify_wording_hold(cur, prior, candidate)
         return
     if prior["error_code"] == _UNCHANGED or (
-        prior["rewrite_profile_version"] == HELD_REWRITE_PROFILE and prior["error_code"] == "REWRITE_DIRECTION_MUTATION"
+        prior["rewrite_profile_version"] in (AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE)
+        and prior["error_code"] == _DIRECTION
     ):
         try:
             _verify_rejected_candidate(prior, candidate, attempt)
@@ -342,13 +346,14 @@ def _verify_failure(cur, prior, candidate, attempt):
     raise ValueError(_INVALID)
 
 
-def _rollout_binding(cur, article, prior):
+def _rollout_binding(cur, article, prior, *, lock):
     """Prove the original admission and the resumed model claim on the same observation."""
     from .new_article_worker import WorkerBlocked, _timestamp, _uuid
 
     checkpoint = prior["checkpoint"]
     rollout = checkpoint.get("new_article_rollout")
-    if (prior["request_generation"] != 0 or prior["max_attempts"] != 1 or prior["lease_token"] != 2
+    if (prior["rewrite_profile_version"] != AUTOMATIC_REWRITE_PROFILE
+            or prior["request_generation"] != 0 or prior["max_attempts"] != 1 or prior["lease_token"] != 2
             or prior["lease_expires_at"] is not None or prior["heartbeat_at"] is not None
             or any(key in checkpoint for key in (
                 "source_bound_rewrite", "awaiting_model_configuration", RETAINED_NOTICE_REPROJECTION,
@@ -367,10 +372,32 @@ def _rollout_binding(cur, article, prior):
         raise ValueError(_INVALID) from error
     if prior["created_at"] <= cutoff:
         raise ValueError(_INVALID)
-    marker, _ = _binding(cur, article, prior, HELD_REWRITE_PROFILE)
-    if marker["source_observation_id"] != checkpoint["rollout_model_observation_id"]:
+    # The editor can bind a rejected automatic reply. Ordinary held scheduling
+    # checks successful automatic predecessors separately.
+    source = _binding_source(cur, article, prior, HELD_REWRITE_PROFILE)
+    if str(source["source_observation_id"]) != checkpoint["rollout_model_observation_id"]:
         raise ValueError(_INVALID)
-    return marker
+    candidate, attempt = _verified_candidate(cur, prior, lock=lock)
+    return _binding_marker(prior, source, [attempt], candidate), candidate, attempt
+
+
+def _failed_rollout_paths(source, raw, *, prompt_version, error_code):
+    """Reproduce both the terminal rejection and all passage errors in the original v1 reply."""
+    try:
+        auto.render_auto(source, raw, prompt_version=prompt_version, profile_version=AUTOMATIC_REWRITE_PROFILE)
+    except ValueError as error:
+        if str(error) != error_code:
+            raise ValueError(_INVALID) from error
+    else:
+        raise ValueError(_INVALID)
+
+    # Rendering checks row structure before prose. A later unchanged row can
+    # fail first even when an earlier row also mutates a direction.
+    failures = auto.failed_rewrite_passages(source, raw, prompt_version=prompt_version)
+    codes = {failure["code"] for failure in failures}
+    if error_code not in codes or not codes <= _ROLLOUT_ERRORS:
+        raise ValueError(_INVALID)
+    return {failure["path"] for failure in failures}
 
 
 def _archived_metadata(attempt, version):
@@ -476,13 +503,18 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         return _repair_sentence_draft(cur, article, prior, lock=lock, wording_edits=wording_edits)
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
     rollout = profile == AUTOMATIC_REWRITE_PROFILE
+    failed_rollout = (
+        rollout and prior["status"] == "dead_letter" and prior["phase"] == "validating"
+        and prior["error_code"] in _ROLLOUT_ERRORS and "rewrite_failure" not in prior["checkpoint"]
+    )
     compact = profile == HELD_REWRITE_PROFILE
     failed_selection = wording_edits is not None and failure in (
         (HELD_PATCH_PROFILE, "dead_letter", "validating", _UNCHANGED),
         (HELD_EDIT_PROFILE, "dead_letter", "validating", _UNCHANGED),
     )
     if rollout:
-        if wording_edits is None or failure != (AUTOMATIC_REWRITE_PROFILE, "needs_review", "publishing", WORDING_LOW):
+        hold = failure == (AUTOMATIC_REWRITE_PROFILE, "needs_review", "publishing", WORDING_LOW)
+        if not wording_edits or not (hold or failed_rollout):
             raise ValueError(_INVALID)
     elif not isinstance(marker, dict):
         raise ValueError(_INVALID)
@@ -522,7 +554,7 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         raise ValueError(_INVALID)
     try:
         if rollout:
-            marker = _rollout_binding(cur, article, prior)
+            marker, candidate, attempt = _rollout_binding(cur, article, prior, lock=lock)
         elif compact:
             candidate, attempt = verify_compact_parent(cur, article, prior, lock=lock)
         else:
@@ -531,7 +563,7 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         raise ValueError(_INVALID) from error
     descriptor = article["descriptor_source_snapshot_id"]
     captured = _source_evidence(cur, article, prior["source_revision_id"], descriptor, lock=lock)
-    if not compact:
+    if not (compact or rollout):
         candidate, attempt = _verified_candidate(cur, prior, lock=lock)
     if (str(captured["source_observation_id"]) != marker["source_observation_id"]
             or normalize_captured_document(captured) != candidate["normalized_source_document"]):
@@ -550,9 +582,14 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     if rollout:
         receipt = _rollout_evidence(prior, marker, captured, candidate, attempt, version)
         draft = attempt["response"]
+        rejected = set()
+        if failed_rollout:
+            rejected = _failed_rollout_paths(source, draft, prompt_version=version, error_code=prior["error_code"])
         if auto._keeps_authored_note_labels(version):
             draft = auto._restore_authored_note_labels(source, draft)
-        reply, paths = _apply_wording_edits(source, draft, wording_edits, invalid=_INVALID, preserve_reasons=True)
+        reply, paths = _apply_wording_edits(
+            source, draft, wording_edits, rejected=rejected, invalid=_INVALID, preserve_reasons=True,
+        )
     elif compact:
         draft, rejected = select_compact_draft(source, attempt["response"], prompt_version=version)
         reply, paths = _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
@@ -589,7 +626,7 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     }
     if rollout:
         evidence["rollout"] = receipt
-    if failed_selection or compact:
+    if failed_rollout or failed_selection or compact:
         evidence.update(prior_draft_hash=digest_json(draft), rejected_paths=sorted(rejected))
     if wording_edits is not None:
         evidence["wording_edits"] = wording_edits
