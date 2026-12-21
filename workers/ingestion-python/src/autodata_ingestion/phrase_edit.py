@@ -5,7 +5,9 @@ import json
 from . import held_draft
 from . import procedure_rewrite_auto as auto
 from . import workshop_quality as quality
-from .article_lifecycle_types import HELD_PATCH_PROFILE, PUBLISHED_CORRECTION_PROFILE, digest_json
+from .article_lifecycle_types import (
+    HELD_FEEDBACK_PROFILE, HELD_PATCH_PROFILE, PUBLISHED_CORRECTION_PROFILE, digest_json,
+)
 from .authored_procedure_scope import authored_procedure_hint
 from .procedure_rewrite_correction import _variants
 
@@ -81,20 +83,31 @@ def _remaining_edits(source, draft, first, second, labels):
     return {"draft": selected, "targets": targets}
 
 
-def build_edit_prompt(source, patch, *, profile_version, labels=None):
+def _edit_payload(source, patch, *, profile_version, labels):
     """Identify exact runs that still collide with this or another source step."""
     plan = held_draft._patch_plan(source, labels, patch)
     previous = held_draft._patch_rows(plan, patch)
     passages = held_draft._passages(plan, set(patch["targets"]))
-    _, _, matches = quality.wording_overlaps(source, patch["draft"]["replacements"], retained_labels=labels)
+    rejected = set()
+    if profile_version == HELD_FEEDBACK_PROFILE:
+        # A checked rewrite cannot equal the source. Only the failed edit
+        # route carries these placeholders alongside accepted passages.
+        rejected = {
+            path for passage, path in zip(passages, patch["targets"], strict=True)
+            if previous[path] == passage["source"]
+        }
+    changed, total, matches = quality.wording_overlaps(
+        source, patch["draft"]["replacements"], retained_labels=labels, reopening=rejected,
+    )
     for passage, path in zip(passages, patch["targets"], strict=True):
-        if path not in matches:
-            raise ValueError("WORDING_EDIT_UNAVAILABLE")
-        passage["draft"] = previous[path]
-        passage["repeated_phrases"] = sorted(" ".join(phrase) for phrase in matches[path])
+        if path not in rejected:
+            if path not in matches:
+                raise ValueError("WORDING_EDIT_UNAVAILABLE")
+            passage["draft"] = previous[path]
+            passage["repeated_phrases"] = sorted(" ".join(phrase) for phrase in matches[path])
         if scope := authored_procedure_hint(passage["source"]):
             passage["scope"] = scope
-    return json.dumps({
+    payload = {
         "profile_version": profile_version, "prompt_version": plan["prompt_version"],
         "draft_hash": digest_json(patch), "passages": passages,
         "response_shape": {"rewrites": [{"slot": 1, "candidates": ["string"] * 3}]},
@@ -117,7 +130,13 @@ def build_edit_prompt(source, patch, *, profile_version, labels=None):
             "Note: labels and figure references including punctuation. Follow any scope hint over style goals.",
             auto._ACTION_GUIDANCE, auto._FIGURE_PUNCTUATION_RULE,
         ],
-    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    }
+    return payload, changed, total, rejected
+
+
+def build_edit_prompt(source, patch, *, profile_version, labels=None):
+    payload, _, _, _ = _edit_payload(source, patch, profile_version=profile_version, labels=labels)
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def feedback_plan(source, draft, reply, marker, *, labels):
@@ -217,6 +236,14 @@ _OPERATION_CHECKS = {
 }
 
 
+# A source placeholder is not a previous suggestion. Preserve the operation
+# checks for failed passages even when compacting feedback on accepted drafts.
+_REJECTED_CHECKS = {
+    **_FEEDBACK_GUIDANCE, **_OPERATION_CHECKS,
+    "REWRITE_UNCHANGED": "Write a fresh version of the complete source passage.",
+}
+
+
 def has_operation_checks(context):
     return any(code in _OPERATION_CHECKS for codes in context["feedback"].values() for code in codes)
 
@@ -225,8 +252,9 @@ def build_feedback_prompt(source, context, profile_version, *, operation_checks=
     """Show the actual editing constraints without copying discarded suggestions."""
     labels = context.get("link_labels")
     patch = context["patch"] if labels is None else context["publication_patch"]
-    prompt = json.loads(build_edit_prompt(source, patch, profile_version=profile_version, labels=labels))
-    changed, total, _ = quality.wording_overlaps(source, patch["draft"]["replacements"], retained_labels=labels)
+    prompt, changed, total, rejected = _edit_payload(
+        source, patch, profile_version=profile_version, labels=labels,
+    )
     required = (quality.MIN_PERCENT * total + 99) // 100
     if "brake_level_hash" in context:
         prompt["draft_hash"] = digest_json([patch, context["brake_level_hash"]])
@@ -248,9 +276,23 @@ def build_feedback_prompt(source, context, profile_version, *, operation_checks=
         "where safe, never a precise component name, quantity or operating condition.",
     ]
 
+    if rejected:
+        if (len(rejected) == len(patch["targets"]) or changed >= required
+                or any("REWRITE_UNCHANGED" not in context["feedback"][path] for path in rejected)):
+            raise ValueError("WORDING_EDIT_UNAVAILABLE")
+        prompt["rules"][1:3] = [
+            "Passages without a draft failed earlier checks. Rewrite them from source alone. Follow previous_checks "
+            "for each passage. Preserve the order and target of every action, including repeated operations.",
+            "The supplied drafts passed technical checks but repeat phrases from the manual. Recast each "
+            "repeated_phrases match while keeping the meaning precise. Even perfect repairs to the failed passages "
+            "would leave at least additional_new_phrases_needed matches to remove from these drafts. "
+            "Use three different sentence structures. Never pad the text or guess missing details.",
+        ]
+
     def encode(guidance):
         for passage, path in zip(prompt["passages"], patch["targets"], strict=True):
-            passage["previous_checks"] = _guidance(context["feedback"][path], guidance)
+            checks = _REJECTED_CHECKS if path in rejected else guidance
+            passage["previous_checks"] = _guidance(context["feedback"][path], checks)
         return json.dumps(prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     if operation_checks and has_operation_checks(context):

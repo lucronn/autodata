@@ -23,7 +23,9 @@ from .source_job_persistence import (
     ACTIVE, STAGED_MEDIA_REFRESH, _cursor, _insert_source_bound_job, _result,
     source_bound_rewrite_source_allowed, transform_owner_matches,
 )
-from .workshop_quality import WORDING_LOW, assess_workshop_revision, wording_correction_paths
+from .workshop_quality import (
+    WORDING_LOW, assess_workshop_revision, fixed_wording_below_minimum, wording_correction_paths,
+)
 
 
 def _verify_wording_hold(cur, prior, candidate):
@@ -150,9 +152,10 @@ def _verify_rejected_targets(source, response, patch, *, error_code, prompt_vers
 
 
 def _rejected_patch_binding(cur, prior, candidate, attempt):
-    """Prove every rejected placeholder before planning a pooled v6 correction."""
+    """Prove every rejected placeholder against the exact pooled patch or edit."""
     from .held_draft import _select_patch
     from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
+    from .procedure_rewrite_full import _get
 
     _verify_rejected_candidate(prior, candidate, attempt)
     if (candidate["review_status"] != "UNREVIEWED" or store._latest_content_review(cur, candidate)
@@ -160,16 +163,17 @@ def _rejected_patch_binding(cur, prior, candidate, attempt):
         raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
     checkpoint = prior["checkpoint"]
     source = checkpoint["normalized_document"]
-    context = rewrite_prompt_context(HELD_PATCH_PROFILE, checkpoint, None)
+    profile = prior["rewrite_profile_version"]
+    context = rewrite_prompt_context(profile, checkpoint, None)
     if not context.get("publication_scope") or not context.get("pooled"):
         raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
     version = _auto_prompt_version(
-        source, context=context, prompt_hash=attempt["prompt_hash"], profile_version=HELD_PATCH_PROFILE,
+        source, context=context, prompt_hash=attempt["prompt_hash"], profile_version=profile,
     )
     if version is None:
         raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
     try:
-        resolve_rewrite_response(source, attempt["response"], HELD_PATCH_PROFILE, context)
+        resolve_rewrite_response(source, attempt["response"], profile, context)
     except ValueError as error:
         if str(error) != prior["error_code"]:
             raise ValueError("HELD_REWRITE_EVIDENCE_INVALID") from error
@@ -191,10 +195,23 @@ def _rejected_patch_binding(cur, prior, candidate, attempt):
     for previous, row in zip(patch["draft"]["replacements"], draft["replacements"], strict=True):
         if row["path"] in rejected and row != previous:
             raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
-    return _rejected_edit_plan(source, draft, rejected, codes)
+    if profile == HELD_EDIT_PROFILE:
+        # The verified v9 marker identifies the exact source placeholders
+        # inherited from v6. A wording target cannot become a failed action.
+        marker = checkpoint["source_bound_rewrite"]
+        earlier = context.get("rejection_codes", {})
+        placeholders = {
+            row["path"] for row in patch["draft"]["replacements"]
+            if row["action"] == "rewrite" and row["text"] == _get(source, row["path"])
+        }
+        if (marker.get("prior_rewrite_profile") != HELD_PATCH_PROFILE or not marker.get("wording_paths")
+                or placeholders != earlier.keys() or not rejected <= placeholders
+                or any("REWRITE_UNCHANGED" not in errors for errors in earlier.values())):
+            raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    return _rejected_edit_plan(source, draft, rejected, codes, feedback=profile == HELD_EDIT_PROFILE)
 
 
-def _rejected_edit_plan(source, draft, rejected, codes):
+def _rejected_edit_plan(source, draft, rejected, codes, *, feedback=False):
     """Keep accepted passages unless perfect placeholder repairs would still fall short."""
     from .held_draft import _editable, _plan
 
@@ -205,8 +222,16 @@ def _rejected_edit_plan(source, draft, rejected, codes):
     failures = [path for path in targets if path in rejected]
     if set(failures) != rejected:
         raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    patch = {"draft": draft, "targets": targets}
+    if feedback:
+        if targets == failures:
+            raise ValueError("WORDING_EDIT_NO_TARGETS")
+        if fixed_wording_below_minimum(source, slots, None):
+            raise ValueError("HELD_REWRITE_FIXED_WORDING")
+        patch["feedback"] = {path: sorted(codes.get(path, ())) for path in targets}
+        return {"patch": patch}
     result = {
-        "patch": {"draft": draft, "targets": targets},
+        "patch": patch,
         "rejected_paths": failures,
         "rejection_codes": {path: sorted(codes[path]) for path in failures},
     }
@@ -247,7 +272,7 @@ def _patch_binding(cur, prior, candidate, rounds):
         if attempt["status"] != "succeeded" or attempt["error_code"] is not None:
             raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
         _verify_wording_hold(cur, prior, candidate)
-    elif profile == HELD_PATCH_PROFILE and prior["error_code"] == "REWRITE_UNCHANGED":
+    elif profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE) and prior["error_code"] == "REWRITE_UNCHANGED":
         return {**evidence, **_rejected_patch_binding(cur, prior, candidate, attempt)}
     elif profile == HELD_REWRITE_PROFILE:
         _verify_rejected_draft(prior, candidate, attempt)
