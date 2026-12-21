@@ -240,11 +240,23 @@ def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
 
 
 def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=frozenset(), retained_labels=None,
-                         preserve_reasons=False):
+                         preserve_reasons=False, bulletin_labels=None):
     """Apply only source-bound changes on editable overlaps and required placeholders."""
     if not isinstance(wording_edits, dict) or not wording_edits or not rejected <= wording_edits.keys():
         raise ValueError(invalid)
     plan = held_draft._plan(source, retained_labels, draft=draft)
+    if bulletin_labels:
+        # Only the verified successor uses this plan. The original v3 scoring
+        # and the held and published prompt builders must retain their old slots.
+        if retained_labels is not None or plan["prompt_version"] != auto._PROSE_PROMPT_VERSION:
+            raise ValueError(invalid)
+        plan["prompt_version"] = auto.BULLETIN_INDEX_GUARD
+        for slot in plan["slots"]:
+            if slot["path"] in bulletin_labels:
+                if not held_draft._editable(slot):
+                    raise ValueError(invalid)
+                slot["required_action"] = "retain"
+        retained_labels = bulletin_labels
     paths = [slot["path"] for slot in plan["slots"] if held_draft._editable(slot) and slot["path"] in wording_edits]
     if set(paths) != wording_edits.keys():
         raise ValueError(invalid)
@@ -523,6 +535,34 @@ def _rollout_evidence(prior, marker, captured, candidate, attempt, version):
     }
 
 
+def _restore_bulletin_metadata(cur, prior, source, replay, failures, paths):
+    """Bind the same rejected, comma-delimited index in the original reply and the terminal draft."""
+    from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHOD
+
+    keywords = paths[1]
+    if (replay.evidence["method"] != TERRA_SENTENCE_CORRECTION_METHOD
+            or failures != [{"path": keywords, "code": _UNCHANGED}]):
+        raise ValueError(_INVALID)
+    _, attempt = store._bound_correction_draft(cur, prior, source)
+    previous = attempt["response"]
+    if (digest_json(previous) != replay.evidence["prior_response_hash"]
+            or auto.failed_rewrite_passages(source, previous, prompt_version=attempt["guard_version"]) != failures):
+        raise ValueError(_INVALID)
+    delimited = ", ".join(_get(source, keywords).split(" "))
+    for draft in (previous, replay.response):
+        rows = {row["path"]: row for row in draft["replacements"]}
+        if (any(rows[path]["action"] != "rewrite" for path in paths)
+                or rows[keywords]["text"] != delimited):
+            raise ValueError(_INVALID)
+    restored = []
+    for row in replay.response["replacements"]:
+        if row["path"] in paths:
+            row = {**row, "action": "retain", "text": _get(source, row["path"]),
+                   "reason": "Preserve the bulletin search index and rights notice verbatim."}
+        restored.append(row)
+    return {**replay.response, "replacements": restored}
+
+
 def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
     """Reopen the exact terminal response when both correction rounds predate a candidate."""
     from .held_rewrite import _binding_evidence
@@ -553,15 +593,26 @@ def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
             or any(failure["code"] not in allowed for failure in failures)):
         raise ValueError(_INVALID)
     rejected = {failure["path"] for failure in failures}
+    metadata_paths = auto.bulletin_metadata_paths(source)
+    bulletin_labels = None
+    if metadata_paths and failures != [{"path": metadata_paths[1], "code": _UNCHANGED}]:
+        metadata_paths = []
+    if metadata_paths:
+        draft = _restore_bulletin_metadata(cur, prior, source, replay, failures, metadata_paths)
+        bulletin_labels = {path: [_get(source, path)] for path in metadata_paths}
+        version = auto.BULLETIN_INDEX_GUARD
     reply, paths = _apply_wording_edits(
-        source, draft, wording_edits, rejected=rejected, invalid=_INVALID, preserve_reasons=True,
+        source, draft, wording_edits, rejected=rejected.difference(metadata_paths), invalid=_INVALID,
+        preserve_reasons=True, bulletin_labels=bulletin_labels,
     )
     options = {"prompt_version": version, "profile_version": SOURCE_BOUND_CORRECTION_PROFILE}
     document = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, document, response=reply, **options)
     if not validation.passed:
         raise ValueError(_INVALID)
-    _check_recovered_document(source, document, validation, version, article["canonical_article_id"])
+    _check_recovered_document(
+        source, document, validation, version, article["canonical_article_id"], retained_labels=bulletin_labels,
+    )
     evidence = {
         "prior_job_id": str(prior["source_fetch_job_id"]), "prior_error_code": prior["error_code"],
         "descriptor_snapshot_id": str(descriptor), "source_observation_id": marker["source_observation_id"],
@@ -571,6 +622,9 @@ def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
         "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),
         "paths": paths, "new_model_dispatches": 0,
     }
+    if metadata_paths:
+        evidence.update(prior_guard_version=replay.evidence["guard_version"], retained_metadata_paths=metadata_paths)
+        evidence["paths"] = paths + metadata_paths
     return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), rounds[-1], reply)
 
 
@@ -733,7 +787,12 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
 
 
 def reviewed_labels(source, evidence):
-    """Count the editable instruction, preserving the original rollout and prompt scores."""
+    """Recompute bound labels only from the verified successor and its source."""
+    if evidence.get("guard_version") == auto.BULLETIN_INDEX_GUARD:
+        metadata = auto.bulletin_metadata_paths(source)
+        if not metadata or metadata != evidence.get("retained_metadata_paths"):
+            raise ValueError(_INVALID)
+        return {path: [_get(source, path)] for path in metadata}
     if "rollout" not in evidence:
         return {}
     return {

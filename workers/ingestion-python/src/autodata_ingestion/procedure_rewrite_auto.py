@@ -87,8 +87,9 @@ _PROSE_PROMPT_V52 = "full-prose-auto-prompt-v52"
 _PROSE_PROMPT_V53 = "full-prose-auto-prompt-v53"
 _PROSE_PROMPT_V54 = "full-prose-auto-prompt-v54"
 _PROSE_PROMPT_VERSION = "full-prose-auto-prompt-v55"
-# A recovery guard, never a prompt for new drafts.
+# Recovery guards, never prompts for new drafts.
 MODEL_LEGEND_GUARD = "full-prose-auto-prompt-v55-model-legend-v1"
+BULLETIN_INDEX_GUARD = "full-prose-auto-prompt-v55-bulletin-index-v1"
 _SUPERSCRIPT_PROMPT_VERSION = "full-prose-auto-prompt-v56"
 _COMPOUND_MEASUREMENT_PROMPT_VERSION = "full-prose-auto-prompt-v57"
 _FLUID_OUNCE_RATE_PROMPT_VERSION = "full-prose-auto-prompt-v58"
@@ -2238,6 +2239,35 @@ def model_legend_paths(document):
         models.add(model)
         paths.add(f"/blocks/{index}/text")
     return paths if len(paths) == 3 else set()
+
+
+def bulletin_metadata_paths(document):
+    """Locate one complete search index and rights notice at the end of a bulletin."""
+    blocks = document["blocks"]
+    if [block["type"] for block in blocks[-4:]] != ["paragraph", "paragraph", "table", "paragraph"]:
+        return []
+    heading, index, table, notice = blocks[-4:]
+    if (heading["text"] != "Additional SI Keywords" or not any(table["rows"])
+            or any(block.get("protected_text") for block in (heading, index, notice))
+            or any(block.get("text") == heading["text"] for block in blocks[:-4])):
+        return []
+    # The index is a long sequence of distinct, short terms. Prose, delimiters
+    # and repeated words must never qualify on the strength of the heading alone.
+    terms = index["text"].split(" ")
+    if (not 40 <= len(terms) <= 52 or len({term.casefold() for term in terms}) != len(terms)
+            or not all(re.fullmatch(r"[A-Za-z0-9]{1,16}", term) for term in terms)
+            or re.search(r"\b(?:[0-9]+|if|when|before|after|unless|never|must|should|only|danger|warning|"
+                         r"caution|notice|avoid|do|the|be|not)\b", index["text"], re.I)
+            or not re.fullmatch(r"© [0-9]{4} [A-Za-z]+ [A-Za-z]+\. All Rights Reserved\.",
+                                notice["text"], flags=re.ASCII | re.IGNORECASE)):
+        return []
+    return [f"/blocks/{len(blocks) - offset}/text" for offset in (4, 3, 1)]
+
+
+_V55_RETENTION_GUARDS = {
+    MODEL_LEGEND_GUARD: model_legend_paths,
+    BULLETIN_INDEX_GUARD: bulletin_metadata_paths,
+}
 
 
 def _authored_service_labels(document):
@@ -4908,7 +4938,7 @@ def _uses_prose_guards(prompt_version, slot_count):
     return bool(slot_count) and prompt_version in (
         None, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, _NOTE_LABEL_PROMPT_VERSION, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
-        *_PASSAGE_BASES, *_COOLANT_BASES, MODEL_LEGEND_GUARD,
+        *_PASSAGE_BASES, *_COOLANT_BASES, *_V55_RETENTION_GUARDS,
         _SUPERSCRIPT_PROMPT_VERSION, _COMPOUND_MEASUREMENT_PROMPT_VERSION, _FLUID_OUNCE_RATE_PROMPT_VERSION,
         _SPATIAL_SCOPE_PROMPT_VERSION, _ASSEMBLY_LABEL_PROMPT_VERSION,
         _PROSE_PROMPT_V4, _PROSE_PROMPT_V5, _PROSE_PROMPT_V6, _PROSE_PROMPT_V7,
@@ -4924,7 +4954,7 @@ def _include_cell_blocks(prompt_version):
     return prompt_version in (
         None, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, _NOTE_LABEL_PROMPT_VERSION, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
-        *_PASSAGE_BASES, *_COOLANT_BASES, MODEL_LEGEND_GUARD,
+        *_PASSAGE_BASES, *_COOLANT_BASES, *_V55_RETENTION_GUARDS,
         _SUPERSCRIPT_PROMPT_VERSION, _COMPOUND_MEASUREMENT_PROMPT_VERSION, _FLUID_OUNCE_RATE_PROMPT_VERSION,
         _SPATIAL_SCOPE_PROMPT_VERSION, _ASSEMBLY_LABEL_PROMPT_VERSION,
         _CELL_PROSE_PROMPT_V11, _PROSE_PROMPT_V12, _PROSE_PROMPT_V13,
@@ -4952,10 +4982,10 @@ def _require_changes(
     bankone_structure=None, verified_color_notes=False, allow_rotation_removal=False, allow_optional_observation=False,
     enforce_spaced_rotation=False, preserve_single_use_parts=False, preserve_filter_preparation=False,
     preserve_service_labels=False, preserve_note_labels=False, historical_brake_errors=False,
-    component_version=None, coolant_conditions=False, preserve_model_legend=False, complete_passages=None,
+    component_version=None, coolant_conditions=False, retention_guard=None, complete_passages=None,
 ):
-    if prompt_version == MODEL_LEGEND_GUARD:
-        preserve_model_legend = True
+    if prompt_version in _V55_RETENTION_GUARDS:
+        retention_guard = prompt_version
         prompt_version = _PROSE_PROMPT_VERSION
     coolant_conditions = coolant_conditions or prompt_version is None or prompt_version in _COOLANT_BASES
     prompt_version = _COOLANT_BASES.get(prompt_version, prompt_version)
@@ -4974,11 +5004,11 @@ def _require_changes(
     service_labels = _authored_service_labels(source) if preserve_service_labels else set()
     if preserve_service_labels and not service_labels:
         raise ValueError("REWRITE_SERVICE_LABEL_MUTATION")
-    if preserve_model_legend:
-        legend = model_legend_paths(source)
-        if not legend:
+    if retention_guard:
+        retained = _V55_RETENTION_GUARDS[retention_guard](source)
+        if not retained:
             raise ValueError("REWRITE_SERVICE_LABEL_MUTATION")
-        service_labels.update(legend)
+        service_labels.update(retained)
     if prompt_version == SINGLE_USE_PARTS_PROMPT_VERSION:
         preserve_single_use_parts = True
         prompt_version = _auto_prompt_payload_v67(source, context={})["prompt_version"]
@@ -5466,8 +5496,8 @@ def _require_changes(
 
 def require_current_publication_checks(source, candidate, *, saved_prompt_version, bankone_structure=None):
     """Apply current prose rules to the saved prompt's editable slots."""
-    preserve_model_legend = saved_prompt_version == MODEL_LEGEND_GUARD
-    if preserve_model_legend:
+    retention_guard = saved_prompt_version if saved_prompt_version in _V55_RETENTION_GUARDS else None
+    if retention_guard:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
                          coolant_conditions=True)
         saved_prompt_version = _PROSE_PROMPT_VERSION
@@ -5573,7 +5603,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
         enforce_spaced_rotation=enforce_spaced_rotation,
         preserve_single_use_parts=preserve_single_use_parts,
         preserve_filter_preparation=preserve_filter_preparation, preserve_service_labels=preserve_service_labels,
-        preserve_note_labels=preserve_note_labels, preserve_model_legend=preserve_model_legend,
+        preserve_note_labels=preserve_note_labels, retention_guard=retention_guard,
     )
 
 
@@ -5697,6 +5727,7 @@ def validate_auto(source, candidate, *, response=None, prompt_version=None, prof
         base = _COOLANT_BASES.get(prompt_version, prompt_version)
         validator_version = {
             MODEL_LEGEND_GUARD: "full-prose-model-legend-replay-validator-v1",
+            BULLETIN_INDEX_GUARD: "full-prose-bulletin-index-replay-validator-v1",
             _PROSE_PROMPT_V4: "full-prose-auto-validator-v2",
             _PROSE_PROMPT_V5: "full-prose-auto-validator-v3",
             _PROSE_PROMPT_V6: "full-prose-auto-validator-v4",
