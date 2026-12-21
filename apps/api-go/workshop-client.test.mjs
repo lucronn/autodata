@@ -8868,7 +8868,7 @@ function figureGestureHarness() {
     get offsetHeight() { return parseFloat(this.style.height); },
   };
   const context = {
-    stage, sheet, ready: true, ratio: 1, scale: 2, maxScale: 8, plus: {}, out: {}, fit: {}, document: {},
+    stage, sheet, ready: true, ratio: 1, scale: 2, naturalWidth: 1600, plus: {}, out: {}, fit: {}, document: {},
     window: { matchMedia: () => print }, dialog: new ArticleMediaNode('dialog'), dismiss: {}, previous: {}, next: {},
     ResizeObserver: class { constructor(callback) { reflow = callback; } },
     listen(node, type, handler) { node.addEventListener(type, handler); },
@@ -8960,6 +8960,37 @@ test('a zoomed diagram keeps its focal point across rotation, print and hidden l
   Object.assign(stage, { clientWidth: 400, clientHeight: 400 });
   reflow();
   assert.deepEqual(position(), [1200, 280, 460]);
+});
+
+test('the zoom limit follows the fitted drawing across rotation without losing the current magnification', () => {
+  const { context, stage, sheet, reflow } = figureGestureHarness();
+  context.ratio = 0.3;
+  context.naturalWidth = 840;
+  Object.assign(stage, { clientWidth: 390, clientHeight: 700 });
+  context.resize(20);
+  assert.equal(context.scale, 8);
+  assert.equal(sheet.offsetWidth, 1680);
+  assert.equal(context.plus.disabled, true);
+
+  // This tall wiring sheet fits at 84px wide after rotating to landscape.
+  Object.assign(stage, { clientWidth: 840, clientHeight: 280 });
+  reflow();
+  assert.equal(context.plus.disabled, false);
+  context.resize(20);
+  assert.equal(context.scale, 16);
+  assert.equal(sheet.offsetWidth, 1344);
+  assert.equal(context.plus.disabled, true);
+
+  Object.assign(stage, { clientWidth: 390, clientHeight: 700 });
+  reflow();
+  assert.equal(context.scale, 16);
+  assert.equal(context.plus.disabled, true);
+  context.resize(15);
+  assert.equal(context.scale, 15);
+  context.resize(1);
+  assert.equal(context.plus.disabled, false);
+  context.resize(20);
+  assert.equal(context.scale, 8);
 });
 
 test('a drawing pan consumes the native scroll gesture before a toolbar tap', () => {

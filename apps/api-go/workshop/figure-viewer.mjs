@@ -80,7 +80,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
   const fit = button(zoom, "Fit illustration", "Fit", () => resize(1));
   const plus = button(zoom, "Zoom in", "+", () => resize(scale * 1.5));
 
-  let scale = 1, maxScale = 8, ratio = 1;
+  let scale = 1, naturalWidth = 0, ratio = 1;
   let restore, ready = false;
   const pointers = new Map();
   let center = { x: 0.5, y: 0.5 };
@@ -106,8 +106,17 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     rememberCenter();
   }
 
+  function fittedWidth() {
+    return Math.min(stage.clientWidth, stage.clientHeight * ratio);
+  }
+
+  function zoomLimit() {
+    // Tall wiring sheets can occupy only a fraction of the stage width.
+    return Math.min(16, Math.max(6, naturalWidth / fittedWidth() * 2));
+  }
+
   function positionSheet({ x, y }, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2) {
-    const width = Math.min(stage.clientWidth, stage.clientHeight * ratio) * scale;
+    const width = fittedWidth() * scale;
     sheet.style.width = width + "px";
     sheet.style.height = width / ratio + "px";
     stage.scrollLeft = sheet.offsetLeft + x * sheet.offsetWidth - anchorX;
@@ -116,7 +125,9 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
 
   function resize(value, anchorX = stage.clientWidth / 2, anchorY = stage.clientHeight / 2, point) {
     if (!ready || !stage.clientWidth || !stage.clientHeight) return;
-    scale = Math.max(1, Math.min(maxScale, value));
+    const maxScale = zoomLimit();
+    // Rotation can lower the limit. Keep the current view and let zoom-out step down gradually.
+    scale = Math.max(1, Math.min(Math.max(scale, maxScale), value));
     positionSheet(point || sheetPoint(anchorX, anchorY), anchorX, anchorY);
     rememberCenter();
     stage.classList.toggle("magnified", scale > 1);
@@ -170,7 +181,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
       message.hidden = true;
       print.disabled = fit.disabled = false;
       ready = true;
-      maxScale = Math.min(16, Math.max(6, img.naturalWidth / stage.clientWidth * 2));
+      naturalWidth = img.naturalWidth;
       resize(1);
     };
     restore = () => {
@@ -311,8 +322,10 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
   const observer = new ResizeObserver(() => {
     // A rotation can clamp the scroll offsets before this callback. Keep the
     // point chosen by the reader, even when it only fits after rotating back.
-    if (ready && stage.clientWidth && stage.clientHeight && !window.matchMedia("print").matches)
+    if (ready && stage.clientWidth && stage.clientHeight && !window.matchMedia("print").matches) {
       positionSheet(center);
+      setDisabled(plus, scale >= zoomLimit());
+    }
   });
   document.body.append(dialog);
   fitFigureDialog(dialog, controls.signal);
