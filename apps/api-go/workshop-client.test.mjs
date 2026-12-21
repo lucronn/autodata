@@ -7954,7 +7954,11 @@ class ArticleMediaNode {
   }
   dispatch(name, event = {}) { for (const handler of this.handlers.get(name) || []) handler(event); }
   dispatchEvent(event) { this.dispatch(event.type, event); }
-  querySelector(tag) { return mediaDescendants(this, tag)[0] || null; }
+  querySelector(tag) {
+    if (tag === '.figure-viewport')
+      return mediaDescendants(this, 'div').find(node => node.matches(tag)) || null;
+    return mediaDescendants(this, tag)[0] || null;
+  }
   querySelectorAll(selector) {
     if (selector === 'a[data-article-target]')
       return mediaDescendants(this, 'a').filter(link => link.dataset.articleTarget);
@@ -10521,6 +10525,20 @@ test('publishing the open source keeps an uninterrupted figure jump on the same 
     assert.equal(replacement.focusCalls, restored ? 1 : undefined, change);
     assert.equal(replacement.lastScroll?.block, restored ? 'start' : undefined, change);
   }
+});
+
+test('a magnified figure jump reveals the drawing below the caption and keeps focus on its figure', () => {
+  const h = articleMediaHarness({ openDemo: true });
+  const image = { id: 'drawing', url: mediaURL('drawing') };
+  const content = h.render(mediaArticle([{ type: 'image', asset_id: image.id, caption: 'Figure 1: Harness' }], [image]));
+  const figure = content.querySelector('figure');
+  h.context.window.visualViewport = { scale: 4, height: 97.5 };
+  h.context.jumpToFigure(figure);
+  assert.equal(figure.focusCalls, 1);
+  assert.equal(figure.lastScroll, undefined);
+  const drawing = figure.querySelector('.figure-viewport');
+  assert.equal(drawing.lastScroll.block, 'start');
+  assert.equal(drawing.lastScroll.inline, 'center');
 });
 
 test('a drawing stays aligned while preceding images load until the reader moves on', () => {

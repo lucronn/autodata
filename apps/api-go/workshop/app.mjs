@@ -2372,7 +2372,14 @@ function jumpToFigure(figure, { preservePosition = false } = {}) {
   figure.tabIndex = -1;
   figure.focus({ preventScroll: true });
   alignReaderTarget(figure, () => {
-    if (preservePosition) window.scrollBy({ top: figure.getBoundingClientRect().top - top, behavior: "instant" });
+    if (preservePosition) {
+      window.scrollBy({ top: figure.getBoundingClientRect().top - top, behavior: "instant" });
+      return;
+    }
+    // At page zoom the caption and sticky-header margin can fill the entire
+    // visible area. Keep keyboard focus on the figure but reveal its drawing.
+    const drawing = window.visualViewport?.scale > 1 && figure.querySelector(".figure-viewport");
+    if (drawing) drawing.scrollIntoView({ block: "start", inline: "center", behavior: "instant" });
     else figure.scrollIntoView({ block: "start", behavior: "instant" });
   });
 }
