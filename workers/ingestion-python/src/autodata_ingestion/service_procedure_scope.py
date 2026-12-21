@@ -24,11 +24,16 @@ _WHEEL_PILOT_HOLE = r"wheel hub pilot hole \(\d+\)"
 _WHEEL_HUB_FLANGE = r"wheel bearing/hub flange"
 _PILOT_LUBRICANT = r"a small amount of lubricant"
 
+_COLD_SYSTEM = r"(?:with a cold system|when the system is cold|with the system cold)"
+_SURGE_TANK_FILL = (
+    r"add (?:the coolant mixture to the fill line on the radiator surge tank"
+    r"|to the fill line on the radiator surge tank the coolant mixture"
+    r"|enough coolant mixture to bring the level in the radiator surge tank up to its fill line)"
+)
+
 _SERVICE_STEPS = (
     ("cold coolant fill", re.compile(
-        r"with a cold system, add (?:the coolant mixture to the fill line on the radiator surge tank"
-        r"|to the fill line on the radiator surge tank the coolant mixture"
-        r"|enough coolant mixture to bring the level in the radiator surge tank up to its fill line)\.?"
+        rf"(?:{_COLD_SYSTEM}, {_SURGE_TANK_FILL}|{_SURGE_TANK_FILL},? {_COLD_SYSTEM})\.?"
     )),
     ("remove timing guide", re.compile(
         rf"(?:remove the bolts and the (?P<guide>{_GUIDE})"

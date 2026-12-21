@@ -706,3 +706,20 @@ def test_repair_replays_v59_equivalent_orientation_at_the_authored_figure_positi
     assert result.validation.report["validator_version"] == "full-prose-auto-validator-v57"
     assert result.provenance["original_prompt_version"] == prompt
     assert result.provenance["model_dispatch_count"] == 0
+
+
+def test_media_repair_preserves_the_cold_system_binding_when_moving_a_figure():
+    image = _image("Reservoir location")
+    text = "With a cold system, open the coolant reservoir."
+    source = _document([{"kind": "ordered_list", "items": [text]}, image])
+    repaired = _document([{"kind": "ordered_list", "items": [{"text": text, "blocks": [image]}]}])
+    draft = "Open the coolant reservoir when the system is cold."
+    response = _response(source, [draft], introduction="Coolant reservoir access.")
+    version = "full-prose-auto-prompt-v55-coolant-v1"
+    published = render_auto(source, response, prompt_version=version)
+    result = repair_published_media(source, published, repaired, response=response, prompt_version=version)
+    assert result.validation.passed
+    item = result.document["blocks"][1]["items"][0]
+    assert item["text"] == draft
+    assert item["blocks"][0]["image_id"] == image["image_id"]
+    assert result.provenance["original_prompt_version"] == version

@@ -19,8 +19,8 @@ from .article_lifecycle_types import (
 )
 from .procedure_rewrite import _set_path, editable_slots, validate_article_rewrite
 from .procedure_rewrite_auto import (
-    PROFILE, _DRAIN_SUBJECT_PROMPT_VERSION, _NOTE_LABEL_PROMPT_VERSION, _PROCEDURE_FIDELITY_PROMPT_VERSIONS,
-    _OPTIONAL_OBSERVATION_PROMPT_VERSION, _ROTATION_REMOVAL_PROMPT_VERSION,
+    PROFILE, _COOLANT_BASES, _DRAIN_SUBJECT_PROMPT_VERSION, _NOTE_LABEL_PROMPT_VERSION,
+    _PROCEDURE_FIDELITY_PROMPT_VERSIONS, _OPTIONAL_OBSERVATION_PROMPT_VERSION, _ROTATION_REMOVAL_PROMPT_VERSION,
     _include_cell_blocks, render_auto, validate_auto,
 )
 from .procedure_rewrite_full import PROFILE as REVIEW_PROFILE
@@ -242,7 +242,10 @@ def repair_published_media(
             if ordinals or conditional_note or introduction_repair or bankone_structure is not None
             or profile in HELD_REWRITE_PROFILES else _SUPPORTED_PROMPTS
         )
-        if not isinstance(prompt_version, str) or prompt_version not in supported_prompts:
+        # Authorize the same repair modes as the underlying grammar, but
+        # replay the exact guard that checked the published coolant condition.
+        if (not isinstance(prompt_version, str)
+                or _COOLANT_BASES.get(prompt_version, prompt_version) not in supported_prompts):
             raise ValueError("PUBLISHED_MEDIA_REPAIR_PROMPT_UNSUPPORTED")
         replay_profile = profile
         if introduction_repair:

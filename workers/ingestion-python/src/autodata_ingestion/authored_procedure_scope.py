@@ -2,7 +2,7 @@
 
 import re
 
-from .procedure_rewrite_auto import require_proximity_scope
+from .procedure_rewrite_auto import require_coolant_condition, require_proximity_scope
 from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
 from .procedure_rewrite_full import _get
 from .service_procedure_scope import service_procedure_facts
@@ -214,6 +214,7 @@ def require_authored_passage_scope(original, wording):
         raise ValueError("REWRITE_CLAUSE_MUTATION")
     if (service := service_procedure_facts(original)) is not None and service_procedure_facts(wording) != service:
         raise ValueError("REWRITE_CLAUSE_MUTATION")
+    require_coolant_condition(original, wording)
 
 
 def require_authored_procedure_scope(source, document, *, rewritten_paths):
