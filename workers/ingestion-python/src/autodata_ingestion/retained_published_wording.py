@@ -1,12 +1,13 @@
-"""Repair a held feedback draft while its previous Workshop publication is still serving."""
+"""Repair a held correction or feedback draft while its previous Workshop publication is still serving."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import article_lifecycle_store as store
 from . import published_rewrite
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, PUBLISHED_FEEDBACK_PROFILE, RETAINED_DIAGNOSTIC_WORDING_REPAIR_PROFILE,
-    RETAINED_PUBLISHED_WORDING_PROFILE as PROFILE, RETAINED_SERVICE_WORDING_REPAIR_PROFILE,
+    AUTOMATIC_REWRITE_PROFILE, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_FEEDBACK_PROFILE,
+    RETAINED_DIAGNOSTIC_WORDING_REPAIR_PROFILE, RETAINED_PUBLISHED_WORDING_PROFILE as PROFILE,
+    RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE, RETAINED_SERVICE_WORDING_REPAIR_PROFILE,
     RETAINED_SHORT_ACTION_REPAIR_PROFILE, RETAINED_TOOL_LABEL_REPAIR_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE,
     digest_json,
 )
@@ -28,8 +29,14 @@ class _WordingPlan(_Plan):
 
 
 def _rebuild(cur, article, prior, *, lock, wording_edits, replay=False):
+    repair = _WORDING
+    if prior and prior["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE:
+        marker = prior["checkpoint"].get("source_bound_rewrite")
+        if not isinstance(marker, dict) or marker.get("draft_format") != "published-passages-v2":
+            raise ValueError(_INVALID)
+        repair = _CORRECTION
     captured, publication, delivery, candidate, attempt, saved, version = _verified_draft(
-        cur, article, prior, lock=lock, replay=replay, repair=_WORDING,
+        cur, article, prior, lock=lock, replay=replay, repair=repair,
     )
     source = candidate["normalized_source_document"]
     labels = publication["link_labels"]
@@ -42,7 +49,7 @@ def _rebuild(cur, article, prior, *, lock, wording_edits, replay=False):
     changed = {row["path"]: row["text"] for row in saved["replacements"] if row["path"] in wording_edits}
     document, validation, reply, _ = _validate_restored_reply(
         source, candidate["canonical_document"], reply, changed, _INVALID,
-        prompt_version=version, profile_version=PUBLISHED_FEEDBACK_PROFILE,
+        prompt_version=version, profile_version=repair.draft_profile,
     )
     published_rewrite._check_links(publication, document)
     revision_id = candidate["canonical_article_revision_id"]
@@ -70,6 +77,10 @@ _WORDING = _Repair(
      RETAINED_SHORT_ACTION_REPAIR_PROFILE, RETAINED_DIAGNOSTIC_WORDING_REPAIR_PROFILE, RETAINED_TOOL_LABEL_REPAIR_PROFILE),
     _rebuild,
 )
+_CORRECTION = replace(
+    _WORDING, draft_profile=PUBLISHED_CORRECTION_PROFILE,
+    prior_profiles=(SOURCE_BOUND_CORRECTION_PROFILE, RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE),
+)
 
 
 def verify_transferred_links(cur, publication, candidate):
@@ -90,7 +101,7 @@ def resolve_published_wording(cur, job, article, candidate, *, publishing=False)
 def recover_published_wording(repo, canonical_article_id, *, expected_job_id, expected_source_revision_id,
                               expected_published_revision_id, wording_edits, actor, reason, expected_repaired_hash=None,
                               apply=False, hooks=None):
-    """Preview or atomically publish the pinned v10 selection with audited wording edits."""
+    """Preview or atomically publish the pinned selection with audited wording edits."""
     return _recover(
         repo, canonical_article_id, expected_job_id=expected_job_id, expected_source_revision_id=expected_source_revision_id,
         expected_published_revision_id=expected_published_revision_id, actor=actor, reason=reason, apply=apply,
