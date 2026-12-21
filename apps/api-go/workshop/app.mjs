@@ -2348,19 +2348,41 @@ function proseFigureReferences(text) {
   return references;
 }
 
+// Earlier PDF captures can leave dash captions in separate paragraphs.
+// Follow the PDF reader's action exclusions and require a short word-only title.
+const dashCaptionAction = new RegExp(
+  "^(?:note|caution|warning|danger|important|notice|do|never|always|avoid|keep|ensure|make|remove|replace|take|" +
+  "lift|inspect|check|connect|reconnect|disconnect|attach|detach|install|reinstall|fit|refit|seat|tighten|loosen|" +
+  "open|close|turn|switch|start|stop|use|apply|verify|refer|see|press|push|pull|rotate|hold|slide|release|insert|" +
+  "torque|adjust|measure|clean|repeat|drain|fill|bleed|flush|place|position|set|wear|wait|support|raise|lower|" +
+  "unplug|plug|secure|lock|unlock|isolate|align|discard|lubricate|wipe|test|confirm|then|if|when|while|once|" +
+  "before|after|read|follow|locate|find|record|observe|select|move)\\b", "i",
+);
+
+function descriptiveDashCaption(line) {
+  const title = /^fig(?:ure)?\.?\s+\d{1,5}[a-z]?\s+[-–—]\s+([a-z]+(?: [a-z]+){0,7})$/i.exec(line)?.[1];
+  return title && title.length <= 150 && !dashCaptionAction.test(title) &&
+    !/\b(?:must|should|shall|is|are|was|were|will|can|may|part number)\b/i.test(title);
+}
+
 function figureLabel(text = "", standalone = false) {
   const line = text.trim();
   const [match, other] = line.matchAll(figureMention);
   if (match?.index !== 0 || other) return "";
-  if (standalone && !/^(?:[.:]|$)/.test(line.slice(match[0].length))) return "";
+  if (standalone && !/^(?:[.:]|$)/.test(line.slice(match[0].length)) && !descriptiveDashCaption(line)) return "";
   return match[1].toUpperCase();
 }
 
-// PDF captions can be separate paragraphs immediately before their page.
-function pdfFigureLabel(figure, alt) {
-  const previous = figure.previousElementSibling;
-  return /^Figure from page \d+$/i.test(alt) && previous?.matches("p")
-    ? figureLabel(previous.textContent, true) : "";
+// A linked index entry describes its destination, even during a detached
+// preview scan where the reader omits the interactive anchor.
+const linkedParagraphs = new WeakSet();
+function pdfFigureCaption(figure, alt) {
+  const paragraph = figure.previousElementSibling;
+  if (!/^Figure from page \d+$/i.test(alt) || !paragraph?.matches("p")) return null;
+  const text = paragraph.textContent;
+  const dashed = /^\s*fig(?:ure)?(?:\.\s*|\s+)(?:#\s*)?\d+(?:\.\d+)?[a-z]?\s*[-–—]/i.test(text);
+  const number = dashed && linkedParagraphs.has(paragraph) ? "" : figureLabel(text, true);
+  return { paragraph, number, dashed };
 }
 
 function figureTargets(content) {
@@ -2370,10 +2392,10 @@ function figureTargets(content) {
     const img = figure.querySelector("img");
     let caption = figure.querySelector("figcaption");
     const labels = new Set([figureLabel(caption?.textContent), figureLabel(img?.alt)].filter(Boolean));
-    const pdfLabel = !labels.size && pdfFigureLabel(figure, img?.alt);
-    if (pdfLabel) {
-      labels.add(pdfLabel);
-      caption = figure.previousElementSibling;
+    const pdfCaption = pdfFigureCaption(figure, img?.alt);
+    if (pdfCaption?.number && (!labels.size || pdfCaption.dashed)) {
+      if (!labels.size) caption = pdfCaption.paragraph;
+      labels.add(pdfCaption.number);
     }
     for (const label of labels) {
       if (!img || labels.size > 1 || targets.has(label)) {
@@ -2748,8 +2770,11 @@ function placementLabels(figure) {
   const { reference, image } = figurePlacements.get(figure);
   const labels = [reference?.caption, reference?.alt, image?.caption, image?.alt]
     .filter(value => typeof value === "string").map(value => figureLabel(value)).filter(Boolean);
-  const pdfLabel = pdfFigureLabel(figure, reference?.alt || image?.alt);
-  if (pdfLabel) labels.push(pdfLabel);
+  const pdfCaption = pdfFigureCaption(figure, reference?.alt || image?.alt);
+  if (pdfCaption?.number) labels.push(pdfCaption.number);
+  // A rejected range or mixed caption must not trigger the unlabeled
+  // single-image fallback for an arbitrary requested number.
+  else if (!labels.length && pdfCaption?.dashed) return null;
   return labels;
 }
 
@@ -2761,6 +2786,7 @@ function linkedFigure(content, number) {
   for (const figure of figures) {
     const { reference, image, url } = figurePlacements.get(figure);
     const labels = placementLabels(figure);
+    if (!labels) continue;
     if (labels.length ? !labels.includes(number) : figures.length !== 1) continue;
     if (match || !url || labels.some(label => label !== number)) return null;
     match = { figure, url, layout: reference?.figure_layout, digest: image.content_sha256 };
@@ -2773,7 +2799,7 @@ function publishedFigureTarget(fragment, target) {
   // identified placement and image rather than reusing its DOM ordinal.
   const labels = placementLabels(target);
   const digest = figurePlacements.get(target).image?.content_sha256;
-  if (!/^[a-f0-9]{64}$/.test(digest) || labels.some(label => label !== labels[0])) return null;
+  if (!labels || !/^[a-f0-9]{64}$/.test(digest) || labels.some(label => label !== labels[0])) return null;
   const match = linkedFigure(fragment, labels[0]);
   if (match?.digest !== digest || placementLabels(match.figure)[0] !== labels[0]) return null;
   return match.figure;
@@ -2917,7 +2943,7 @@ function articleLinkText(value, tag, g) {
   // In some indexes only the description after “Figure 2:” was linked.
   const label = only?.label;
   const diagram = typeof label === "string" && label && text.endsWith(label) &&
-    (text === label || /^[.:]$/.test(text.slice(0, -label.length).replace(figureMention, "").trim()));
+    (text === label || /^[.:–—-]$/.test(text.slice(0, -label.length).replace(figureMention, "").trim()));
   if (value.type === "link" || diagram) {
     const target = value.type === "link" ? value.target_article_id : only.target_article_id;
     const link = articleReferenceLink(text, target, g, number);
@@ -3019,6 +3045,7 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
         append(heading, "section");
       } else {
         const paragraph = articleParagraph(block, g);
+        if (type === "link" || block.article_links?.length || block.target_article_id) linkedParagraphs.add(paragraph);
         append(paragraph, paragraph.className === "notice" ? "notice" : block[workshopRole]);
       }
       for (const ref of block.images || [])
