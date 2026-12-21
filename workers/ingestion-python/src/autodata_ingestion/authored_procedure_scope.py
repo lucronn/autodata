@@ -5,6 +5,7 @@ import re
 from .procedure_rewrite_auto import require_coolant_condition, require_proximity_scope
 from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
 from .procedure_rewrite_full import _get
+from .retained_inline_article_links import INLINE_LINKS_FIELD, inline_article_link_labels
 from .service_procedure_scope import service_procedure_facts
 
 
@@ -77,6 +78,43 @@ def _component_action(original):
     return component, action, _LOCATED_PART.fullmatch(component) if action else None
 
 
+_COOLANT = "Engine Coolant"
+_BLEED = f"{_COOLANT} Air Bleed"
+_PUMP = "Water Pump"
+_HOSE_AT_PUMP = re.compile(rf"{_BLEED} Hose\s*\(([1-9][0-9]*)\)\s*@\s*{_PUMP}")
+_PIPE_TITLE = f"{_BLEED} Pipe Replacement"
+_HOUSING_PIPE = f"{_COOLANT} Thermostat Housing Pipe"
+_PIPE_ROUTES = (
+    (f"{_COOLANT} Flow Control Valve", _HOUSING_PIPE),
+    ("Engine Radiator", "Radiator Surge Tank", _HOUSING_PIPE),
+    (_PUMP, "Water Inlet Pipe"),
+)
+_ROUTE_DESCRIPTIONS = (
+    "One runs from the valve that controls the flow of engine coolant to the pipe on the thermostat housing. "
+    "Another runs from the engine radiator through its surge tank and ends at that same pipe. "
+    "The third runs from the water pump to the pipe at the water inlet."
+)
+
+
+def recast_coolant_hose_routes(original):
+    """Share one heading only for the general reference and all three ordered routes."""
+    component, action, _ = _component_action(original)
+    if not action or action[1] not in ("Remove", "Install") or not action[2]:
+        return None
+    hose = _HOSE_AT_PUMP.fullmatch(component)
+    if not hose:
+        return None
+    routes = [f"{_PIPE_TITLE} ({' to '.join(parts)})" for parts in _PIPE_ROUTES]
+    references = ", ".join((_PIPE_TITLE, *routes[:-1], "or " + routes[-1]))
+    if action[2] != references:
+        return None
+    relation = "from" if action[1] == "Remove" else "at"
+    return (
+        f"{action[1]} the hose ({hose[1]}) {relation} the water pump. This hose bleeds air from the engine’s coolant. "
+        f"See {_PIPE_TITLE}. Use the general procedure or the version for your route. {_ROUTE_DESCRIPTIONS}"
+    )
+
+
 def correct_authored_procedure_step(original, wording):
     """Return a recast only for a supported source instruction that lost scope."""
     verify = _VERIFY_FIRST.fullmatch(original.strip())
@@ -92,6 +130,8 @@ def correct_authored_procedure_step(original, wording):
     location_lost = location and not _keeps_location(wording, *location.groups())
     reference_lost = reference and _words(reference) not in _words(wording)
     if not (location_lost or reference_lost):
+        return None
+    if reference_lost and wording == recast_coolant_hose_routes(original):
         return None
 
     if location:
@@ -201,6 +241,8 @@ def authored_procedure_hint(original):
 def require_authored_passage_scope(original, wording):
     """Apply the same authored-scope checks to a proposed passage and to the final article."""
     require_proximity_scope(original, wording)
+    if _ROUTE_DESCRIPTIONS in wording and wording != recast_coolant_hose_routes(original):
+        raise ValueError("REWRITE_CLAUSE_MUTATION")
     if correct_authored_procedure_step(original, wording) is not None:
         raise ValueError("REWRITE_CLAUSE_MUTATION")
     original, wording = _words(original), _words(wording)
@@ -224,6 +266,9 @@ def require_authored_procedure_scope(source, document, *, rewritten_paths):
     for path in rewritten_paths:
         original, wording = _get(source, path), _get(candidate, path)
         require_authored_passage_scope(original, wording)
+        if (_ROUTE_DESCRIPTIONS in wording and INLINE_LINKS_FIELD in source
+                and path in inline_article_link_labels(source)):
+            raise ValueError("REWRITE_INLINE_ARTICLE_LINK_MUTATION")
         required = labels.get(path) or recast_unit_referral(original)
         if required and wording != required:
             raise ValueError("REWRITE_CLAUSE_MUTATION")
