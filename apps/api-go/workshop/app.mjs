@@ -2588,6 +2588,14 @@ function linkFigureReferences(content, g, articleID) {
 }
 
 let restoringArticleLink = null;
+function focusReaderOpener(link) {
+  restoringArticleLink = link;
+  try {
+    link.focus({ preventScroll: true });
+  } finally {
+    restoringArticleLink = null;
+  }
+}
 function bindReaderLink(link, navigate, showPreview = null) {
   if (showPreview) {
     const preview = () => {
@@ -2656,12 +2664,42 @@ function watchVisibleFigure(img) {
 function inspectFigure(first, returnTo, g) {
   if (!g.current() || !first.isConnected || $("reader").hidden) return;
   activeFigurePreview?.close();
-  activeFigurePreview = openFigureViewer({
+  const csrf = session.state.csrf;
+  const { id, region } = vehicle || {};
+  const current = configuration => g.current() && first.isConnected && !$("reader").hidden &&
+    !Object.hasOwn($("reader").dataset, "rechecking") &&
+    (openDemo || session.state.mode === "firebase" && session.state.authenticated && session.state.csrf === csrf) &&
+    id && configuration?.id === id && configuration.region === region &&
+    vehicle?.id === id && vehicle.region === region;
+  const viewer = openFigureViewer({
     first, returnTo, signal: g.signal, watchImage: watchVisibleFigure,
     article: $("article-title").textContent,
     vehicle: [$("reader-vehicle").textContent, $("reader-engine").textContent].filter(Boolean).join(" · "),
-    onClose() { activeFigurePreview = null; },
+    onClose() {
+      const publication = activeFigurePreview?.publication;
+      activeFigurePreview = null;
+      if (!publication || !current(publication.configuration)) return;
+      const { replacement } = publication;
+      applyArticle(g, publication);
+      // Prose may move, duplicate or drop the reference. Prefer the drawing
+      // over guessing which of several links originally opened the viewer.
+      let opener = replacement.querySelector("img");
+      if (returnTo.matches(".figure-reference") && replacement.id) {
+        const links = $("article-content").querySelectorAll(`a.figure-reference[href="#${replacement.id}"]`);
+        if (links.length === 1) opener = links[0];
+      }
+      focusReaderOpener(opener);
+      alignReaderTarget(opener, () => opener.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }));
+    },
   });
+  if (viewer) activeFigurePreview = {
+    first, current,
+    close() {
+      // A reader reset or access check must discard the unpublished DOM.
+      this.publication = null;
+      viewer.close();
+    },
+  };
 }
 
 function createFigurePreview(link, title, g, modal, navigate, expand = null) {
@@ -3325,21 +3363,42 @@ function articleViewRevision(article) {
   return article.view_revision ||
     `${article.content_origin || "legacy"}:${article.source_revision_id || ""}:${article.canonical_revision_id || ""}`;
 }
-function renderArticle(article, g, { redraw = false, configuration } = {}) {
+function renderArticle(article, g, { redraw = false, configuration, failedImage } = {}) {
   if (!g.current() || Object.hasOwn($("reader").dataset, "rechecking")) return;
   const revision = articleViewRevision(article);
   const sourceChanged = currentArticle?.id !== article.id ||
     currentArticle?.source_revision_id !== article.source_revision_id;
-  const rebuildArticle = redraw || revision !== renderedRevision || sourceChanged;
-  const processing = processingArticle(article);
-  let jumpTarget, restoreReference = false;
-  if (rebuildArticle) {
+  const viewer = activeFigurePreview;
+  if (viewer?.first) viewer.publication = null;
+  let update;
+  if (redraw || revision !== renderedRevision || sourceChanged) {
     const fragment = document.createDocumentFragment();
     const figures = (openDemo || session.state.mode === "firebase") && article.document?.blocks?.length ? [] : null;
     renderContent(fragment, article, g, figures);
     if (!g.current()) return;
     const publishingSameSource = !sourceChanged && uuid(article.source_revision_id) &&
       currentArticle?.content_origin === "source" && article.content_origin === "canonical";
+    update = { fragment, figures, revision, publishingSameSource };
+    if (publishingSameSource && viewer?.first && viewer.current(configuration) &&
+        hasRetainedArticleRevision(article) && figures && deferredArticleFigures?.signal === g.signal) {
+      // Keep zoom, pan and fullscreen only while every drawing reachable by
+      // the viewer's arrows is still present in the authorized publication.
+      const replacement = publishedFigureTarget(fragment, viewer.first);
+      const available = new Map(figures.map(({ img, digest }) => [img.dataset.assetId, digest]));
+      const retained = ({ img, digest }) => digest && available.get(img.dataset.assetId) === digest;
+      if (replacement && deferredArticleFigures.figures.every(retained)) {
+        viewer.publication = { article, configuration, update, replacement };
+        return;
+      }
+    }
+  }
+  applyArticle(g, { article, configuration, update, failedImage });
+}
+function applyArticle(g, { article, configuration, update, failedImage }) {
+  const processing = processingArticle(article);
+  let jumpTarget, restoreReference = false;
+  if (update) {
+    const { fragment, figures, revision, publishingSameSource } = update;
     const loaded = publishingSameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
     const focused = document.activeElement;
     const jump = publishingSameSource && publicationJumps.get(focused);
@@ -3359,10 +3418,10 @@ function renderArticle(article, g, { redraw = false, configuration } = {}) {
   } else if (deferredArticleFigures?.signal === g.signal && article.view_revision && configuration &&
       configuration.id === vehicle?.id && configuration.region === vehicle?.region) {
     // A verified detail can renew signed URLs without rebuilding this reader.
-    refreshPendingFigures(deferredArticleFigures, indexRenderableImages(imageMap(article)));
+    refreshPendingFigures(deferredArticleFigures, indexRenderableImages(imageMap(article)), failedImage);
   }
   // A retained preview can outlive the job without changing its view revision.
-  if (article.source_body_preview && (rebuildArticle || processing !== processingArticle(currentArticle))) {
+  if (article.source_body_preview && (update || processing !== processingArticle(currentArticle))) {
     const message = processing ? pendingSourceImageText : unavailableImageText;
     for (const placeholder of $("article-content").querySelectorAll("[data-pending-source-image]")) {
       if (placeholder.textContent !== message) placeholder.textContent = message;
@@ -3763,7 +3822,7 @@ async function loadArticleView(id, g, order, {
   if (!g.current()) return;
   const reader = $("reader");
   if (Object.hasOwn(reader.dataset, "rechecking")) return true;
-  const article = retained ? currentArticle : result.data?.article;
+  const article = retained ? activeFigurePreview?.publication?.article ?? currentArticle : result.data?.article;
   showArticleReadStatus(id, article, result.timedOut);
   if (result.timedOut || currentArticle !== article || !awaitingArticleRewrite(article) ||
       !article.processing.job_id ||
@@ -3964,13 +4023,8 @@ async function renewMedia(g, failed, cause = "error") {
       }
       const article = response.data.article;
       if (acceptArticleDetail(order, response) === response) {
-        renderArticle(article, g);
-        const images = imageMap(article);
-        const configuration = response.data.configuration;
-        if (figures && deferredArticleFigures === figures && article.id === id && article.view_revision === revision &&
-            configuration && configuration.id === vehicle.id && configuration.region === vehicle.region)
-          refreshPendingFigures(figures, indexRenderableImages(images), failed);
-        return images;
+        renderArticle(article, g, { configuration: response.data.configuration, failedImage: failed });
+        return imageMap(article);
       }
       // An earlier response can renew the same projection's capabilities.
       return imageMap(article.id === id && articleViewRevision(article) === renderedRevision ? article : currentArticle);
@@ -5134,12 +5188,7 @@ function restoreArticleReference(id, g) {
     [link] = matches;
   }
   if (link?.dataset.articleTarget !== ref.target) return false;
-  restoringArticleLink = link;
-  try {
-    link.focus({ preventScroll: true });
-  } finally {
-    restoringArticleLink = null;
-  }
+  focusReaderOpener(link);
   // Restore inner tables first. A resize can leave the link clipped at its old offset.
   for (const [index, table] of referenceTables(link).entries()) {
     table.scrollLeft = ref.tableOffsets[index] ?? 0;
