@@ -20,7 +20,7 @@ const workshopLayoutSQL = `(
 
 // A record or reference number can be a service instruction. Fetch the first
 // original block only for a plausible rewrite in this exact published revision.
-const workshopDocumentLabelPattern = `^(Record identifier|Record number|Reference number|Article identifier): ([0-9]+)[.]?$`
+const workshopDocumentLabelPattern = `^(Record identifier|Record number|Reference number|Article identifier|Identification number): ([0-9]+)[.]?$`
 const workshopDocumentLabelSQL = `CASE WHEN $5 AND view_row.content_origin='canonical' AND view_row.takedown_status='active'
     AND view_row.availability='available' AND view_row.source_revision_id=a.current_source_revision_id
     AND view_row.document #>> '{blocks,1,text}' ~ '` + workshopDocumentLabelPattern + `'
