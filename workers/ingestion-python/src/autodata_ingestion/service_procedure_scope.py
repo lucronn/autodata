@@ -30,6 +30,7 @@ _COLD_SYSTEM = r"(?:with a cold system|when the system is cold|with the system c
 _SURGE_TANK_FILL = (
     r"add (?:the coolant mixture to the fill line on the radiator surge tank"
     r"|to the fill line on the radiator surge tank the coolant mixture"
+    r"|prepared coolant mix to reach the fill mark in the radiator[’']s surge tank"
     r"|enough coolant mixture to bring the level in the radiator surge tank up to its fill line)"
 )
 
