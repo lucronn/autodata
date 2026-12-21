@@ -11,7 +11,7 @@ from .procedure_rewrite import resolve_rewrite_response, rewrite_provider
 from .openai_terra import OPENAI_MODEL
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
-    HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILES, PUBLISHED_REWRITE_PROFILES,
+    HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILES, PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_CORRECTION_PROFILE,
     SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
     digest_json, transformation_key,
@@ -1845,7 +1845,7 @@ def _store_rewrite_result(repo,lease,result, *, structure_binding=None):
             from .procedure_rewrite_auto import _keeps_authored_note_labels, render_auto, validate_auto
             source = job["checkpoint"]["normalized_document"]
             response = recovered.response if recovered is not None else result.raw_response
-            if result.profile_version in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE, *PUBLISHED_REWRITE_PROFILES):
+            if result.profile_version in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, *PUBLISHED_REWRITE_PROFILES):
                 from .procedure_rewrite import rewrite_prompt_context
 
                 context = rewrite_prompt_context(result.profile_version, job["checkpoint"], None)

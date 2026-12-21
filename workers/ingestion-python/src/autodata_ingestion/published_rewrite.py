@@ -4,7 +4,7 @@ from uuid import UUID
 
 from .article_lifecycle_types import (
     NORMALIZATION_VERSION, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE, PUBLISHED_PASSAGE_FORMAT,
-    PUBLISHED_REWRITE_PROFILE, SCOPED_PUBLISHED_FORMATS, digest_json, transformation_key,
+    PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_REWRITE_PROFILE, SCOPED_PUBLISHED_FORMATS, digest_json, transformation_key,
 )
 from .retained_inline_article_links import INLINE_LINKS_FIELD, inline_article_link_labels
 from .source_job_persistence import (
@@ -12,6 +12,13 @@ from .source_job_persistence import (
     transform_owner_matches,
 )
 from .workshop_quality import assess_workshop_revision, fixed_wording_below_minimum
+
+
+_CORRECTION_PARENTS = {
+    PUBLISHED_CORRECTION_PROFILE: PUBLISHED_REWRITE_PROFILE,
+    PUBLISHED_EDIT_PROFILE: PUBLISHED_CORRECTION_PROFILE,
+    PUBLISHED_FEEDBACK_PROFILE: PUBLISHED_EDIT_PROFILE,
+}
 
 
 def _publication(cur, article):
@@ -159,11 +166,11 @@ def _matches_replacement(article, row, job):
     )
 
 
-def _correction_binding(cur, article, row, generation, *, edit=False, draft_format=PUBLISHED_PASSAGE_FORMAT):
+def _correction_binding(cur, article, row, generation, *, profile, draft_format=PUBLISHED_PASSAGE_FORMAT):
     """Verify the prior reservation against the still-served publication."""
     from .published_correction import correction_evidence
 
-    prior_profile = PUBLISHED_CORRECTION_PROFILE if edit else PUBLISHED_REWRITE_PROFILE
+    prior_profile = _CORRECTION_PARENTS[profile]
     prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE transformation_key=%s",
                         (_key(article, row, prior_profile),)).fetchone()
     owner = {**article, "request_generation": generation}
@@ -180,16 +187,16 @@ def _correction_binding(cur, article, row, generation, *, edit=False, draft_form
 
 
 def _matches_binding(cur, article, row, job):
-    edit = job["rewrite_profile_version"] == PUBLISHED_EDIT_PROFILE
-    if edit or job["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE:
+    profile = job["rewrite_profile_version"]
+    if profile in _CORRECTION_PARENTS:
         marker = job["checkpoint"].get("source_bound_rewrite")
         if (not isinstance(marker, dict) or marker.get("draft_format") not in SCOPED_PUBLISHED_FORMATS
-                or edit and marker["draft_format"] != PUBLISHED_PASSAGE_FORMAT):
+                or profile != PUBLISHED_CORRECTION_PROFILE and marker["draft_format"] != PUBLISHED_PASSAGE_FORMAT):
             return False
         return marker == _correction_binding(
-            cur, article, row, job["request_generation"] - 1, edit=edit, draft_format=marker["draft_format"],
+            cur, article, row, job["request_generation"] - 1, profile=profile, draft_format=marker["draft_format"],
         )
-    return _matches_replacement(article, row, job)
+    return profile == PUBLISHED_REWRITE_PROFILE and _matches_replacement(article, row, job)
 
 
 def require_published_rewrite_rights(cur, job, article):
@@ -207,7 +214,7 @@ def _require_publication_binding(cur, job, article, row):
     return row
 
 
-def _check_replacement_input(cur, article, row, *, correction_job_id=None, edit=False):
+def _check_replacement_input(cur, article, row, *, profile, prior_job_id):
     """Preview the exact source and prompt before reserving a replacement or correction."""
     from .procedure_normalize import normalize_captured_document
     from .procedure_rewrite import build_rewrite_prompt, rewrite_prompt_context
@@ -220,13 +227,11 @@ def _check_replacement_input(cur, article, row, *, correction_job_id=None, edit=
             or normalize_captured_document(captured) != row["normalized_source_document"]):
         raise ValueError("PUBLISHED_REWRITE_SOURCE_CHANGED")
     source = row["normalized_source_document"]
-    if correction_job_id is not None:
-        profile = PUBLISHED_EDIT_PROFILE if edit else PUBLISHED_CORRECTION_PROFILE
-        marker = _correction_binding(cur, article, row, article["request_generation"], edit=edit)
-        if marker["correction_job_id"] != str(correction_job_id):
+    if profile in _CORRECTION_PARENTS:
+        marker = _correction_binding(cur, article, row, article["request_generation"], profile=profile)
+        if marker["correction_job_id"] != str(prior_job_id):
             raise ValueError("PUBLISHED_REWRITE_STALE")
     else:
-        profile = PUBLISHED_REWRITE_PROFILE
         marker = _binding(article, row, article["request_generation"], draft_format=PUBLISHED_PASSAGE_FORMAT)
     plan = _patch_plan(source, row["link_labels"], marker.get("publication_patch"))
     if fixed_wording_below_minimum(source, plan["slots"], row["link_labels"]):
@@ -240,10 +245,10 @@ def _check_replacement_input(cur, article, row, *, correction_job_id=None, edit=
 
 def schedule_published_rewrite(
     repo, canonical_article_id, *, expected_job_id, expected_source_revision_id,
-    expected_published_revision_id, actor, reason, apply=False, correct=False, edit=False,
+    expected_published_revision_id, actor, reason, apply=False, correct=False, edit=False, feedback=False,
 ):
     """Preview or reserve one operator-selected draft, keeping the reading view intact."""
-    if edit and correct:
+    if sum(bool(mode) for mode in (correct, edit, feedback)) > 1:
         raise ValueError("PUBLISHED_REWRITE_STALE")
     article_id, prior_id, source_id, revision_id = (
         UUID(str(value)) for value in (
@@ -266,12 +271,14 @@ def schedule_published_rewrite(
         profile = PUBLISHED_CORRECTION_PROFILE if correct else PUBLISHED_REWRITE_PROFILE
         if edit:
             profile = PUBLISHED_EDIT_PROFILE
+        elif feedback:
+            profile = PUBLISHED_FEEDBACK_PROFILE
         key = _key(article, row, profile)
         # The article lock serializes admissions. Never lock a job while holding it.
         existing = cur.execute("SELECT * FROM source_fetch_jobs WHERE transformation_key=%s", (key,)).fetchone()
         if existing:
             marker = existing["checkpoint"].get("source_bound_rewrite", {})
-            parent = "correction_job_id" if correct or edit else "prior_job_id"
+            parent = "correction_job_id" if profile in _CORRECTION_PARENTS else "prior_job_id"
             if (not isinstance(marker, dict) or marker.get(parent) != str(prior_id)
                     or marker.get("prior_canonical_revision_id") != str(revision_id)
                     or existing["source_revision_id"] != source_id
@@ -287,7 +294,7 @@ def schedule_published_rewrite(
                 raise ValueError("PUBLISHED_REWRITE_STALE")
             return _result(cur, article, existing)
         if (revision_id != article["current_canonical_revision_id"]
-                or not (correct or edit) and prior_id != article["current_job_id"]):
+                or profile == PUBLISHED_REWRITE_PROFILE and prior_id != article["current_job_id"]):
             raise ValueError("PUBLISHED_REWRITE_STALE")
         report = assess_workshop_revision(
             row["normalized_source_document"], row["canonical_document"], revision_id, retained_labels=row["link_labels"],
@@ -297,9 +304,7 @@ def schedule_published_rewrite(
         if cur.execute("""SELECT 1 FROM source_fetch_jobs WHERE canonical_article_id=%s
                 AND job_kind='article' AND status=ANY(%s)""", (article_id, list(ACTIVE))).fetchone():
             raise ValueError("PUBLISHED_REWRITE_BUSY")
-        marker = _check_replacement_input(
-            cur, article, row, correction_job_id=prior_id if correct or edit else None, edit=edit,
-        )
+        marker = _check_replacement_input(cur, article, row, profile=profile, prior_job_id=prior_id)
         if not apply:
             return None
         generation = article["request_generation"]

@@ -247,9 +247,11 @@ __all__ = [
 # are editable; the rest of the document is an immutable comparison baseline.
 from hashlib import sha256
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, HELD_EDIT_PROFILE, HELD_PASSAGE_FORMAT,
+    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, FEEDBACK_PROFILES,
+    HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT,
     HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE,
-    PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILES, SOURCE_BOUND_REWRITE_PROFILE,
+    PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILE, PUBLISHED_REWRITE_PROFILES,
+    SOURCE_BOUND_REWRITE_PROFILE,
     SCOPED_HELD_FORMATS, SCOPED_PUBLISHED_FORMATS, RewriteResult, ValidationResult, digest_json,
 )
 
@@ -375,13 +377,33 @@ def validate_article_rewrite(source, candidate, *, profile_version):
     return ValidationResult(not errors, tuple(sorted(set(errors))), report)
 
 
+def _passage_context(profile, context, key):
+    """Separate previous validation feedback from the strictly shaped selection patch."""
+    if profile in FEEDBACK_PROFILES:
+        patch = dict(context[key])
+        feedback = patch.pop("feedback", None)
+        context[key] = patch
+        context["feedback"] = _checked_feedback(patch, feedback)
+    return context
+
+
+def _checked_feedback(patch, feedback):
+    targets = patch.get("targets")
+    if (not isinstance(feedback, dict) or not feedback or not isinstance(targets, list)
+            or not all(isinstance(path, str) for path in targets) or set(feedback) != set(targets)
+            or any(not isinstance(codes, list) or not all(isinstance(code, str) for code in codes)
+                   for codes in feedback.values())):
+        raise ValueError("WORDING_EDIT_UNAVAILABLE")
+    return feedback
+
+
 def rewrite_prompt_context(profile, checkpoint, vehicle):
     """Use the same bound inputs for dispatch and saved-draft validation."""
-    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE):
+    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE):
         marker = checkpoint.get("source_bound_rewrite")
         if not isinstance(marker, dict) or not isinstance(marker.get("patch"), dict):
             raise ValueError("HELD_PATCH_INVALID")
-        if profile == HELD_EDIT_PROFILE and marker.get("draft_format") != HELD_PASSAGE_FORMAT:
+        if profile != HELD_PATCH_PROFILE and marker.get("draft_format") != HELD_PASSAGE_FORMAT:
             raise ValueError("HELD_PATCH_INVALID")
         if "draft_format" not in marker:
             return marker["patch"]
@@ -390,7 +412,11 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
         context = {"patch": marker["patch"], "publication_scope": True}
         if marker["draft_format"] == HELD_PASSAGE_FORMAT:
             context["pooled"] = True
-        return context
+        if "rejected_paths" in marker or "rejection_codes" in marker:
+            if profile != HELD_EDIT_PROFILE or marker.get("rejected_paths") != marker["patch"].get("targets"):
+                raise ValueError("HELD_PATCH_INVALID")
+            context["rejection_codes"] = _checked_feedback(marker["patch"], marker.get("rejection_codes"))
+        return _passage_context(profile, context, "patch")
     if profile not in PUBLISHED_REWRITE_PROFILES:
         return vehicle
     marker = checkpoint.get("source_bound_rewrite")
@@ -401,7 +427,7 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
     scoped = draft_format in SCOPED_PUBLISHED_FORMATS
     if "draft_format" in marker and not scoped and draft_format != "published-passages-v1":
         raise ValueError("PUBLISHED_REWRITE_STALE")
-    if profile == PUBLISHED_EDIT_PROFILE and draft_format != PUBLISHED_PASSAGE_FORMAT:
+    if profile in (PUBLISHED_EDIT_PROFILE, PUBLISHED_FEEDBACK_PROFILE) and draft_format != PUBLISHED_PASSAGE_FORMAT:
         raise ValueError("PUBLISHED_REWRITE_STALE")
     if draft_format == PUBLISHED_PASSAGE_FORMAT:
         context["pooled"] = True
@@ -413,14 +439,14 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
         if not isinstance(marker["publication_patch"], dict):
             raise ValueError("PUBLISHED_REWRITE_STALE")
         context["publication_patch"] = marker["publication_patch"]
-    return context
+    return _passage_context(profile, context, "publication_patch")
 
 
 def resolve_rewrite_response(source, response, profile, context):
     """Expand the exact prompt's ordinal replies for rendering and replay. Store raw replies separately."""
     from .held_draft import resolve_patch
 
-    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE):
+    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE):
         if context.get("publication_scope"):
             if profile == HELD_PATCH_PROFILE and not context.get("pooled"):
                 # The saved v2 passage selection predates compact side labels.

@@ -16,7 +16,7 @@ import re
 
 from . import procedure_rewrite_full as full
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE,
+    AUTOMATIC_REWRITE_PROFILE, FEEDBACK_PROFILES, HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE,
     HELD_REWRITE_PROFILES, PUBLISHED_EDIT_PROFILE, PUBLISHED_REWRITE_PROFILE,
     PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
@@ -2494,6 +2494,14 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
 
 
 def build_auto_prompt(document, *, context, profile_version=PROFILE, include_unique_tokens=False):
+    if profile_version == HELD_EDIT_PROFILE and "rejection_codes" in context:
+        from .phrase_edit import build_rejected_prompt
+
+        return build_rejected_prompt(document, context, profile_version)
+    if profile_version in FEEDBACK_PROFILES:
+        from .phrase_edit import build_feedback_prompt
+
+        return build_feedback_prompt(document, context, profile_version)
     if profile_version in (PUBLISHED_EDIT_PROFILE, HELD_EDIT_PROFILE):
         from .phrase_edit import build_edit_prompt
 

@@ -104,6 +104,10 @@ def main(argv=None, *, repo=None, object_store=None):
                           help="edit remaining repeated phrases in a verified held publication correction")
     drafting.add_argument("--edit-held-from", type=UUID, metavar="HELD_PATCH_JOB_ID",
                           help="edit remaining repeated phrases in a verified held source patch")
+    drafting.add_argument("--feedback-published-from", type=UUID, metavar="HELD_EDIT_JOB_ID",
+                          help="refine repeated phrases after a held edit of a published article")
+    drafting.add_argument("--feedback-held-from", type=UUID, metavar="HELD_EDIT_JOB_ID",
+                          help="refine repeated phrases after a held edit of an unpublished article")
     drafting.add_argument("--recover-held-patch-from", type=UUID, metavar="FAILED_V6_JOB_ID",
                           help="restore omitted procedure references from the verified draft without a new request")
     drafting.add_argument("--rewrite-held-from", type=UUID, metavar="PRIOR_JOB_ID",
@@ -144,8 +148,10 @@ def main(argv=None, *, repo=None, object_store=None):
     note_repair = args.repair_retained_note_labels_from or args.repair_retained_conditional_note_from
     repair = args.repair_retained_procedure_from or note_repair
     correction_job = args.correct_from or args.correct_first_draft_from
-    publication_job = args.replace_published_from or args.correct_published_from or args.edit_published_from
-    preview_job = publication_job or args.rewrite_held_from or args.edit_held_from or args.recover_held_patch_from
+    publication_job = (args.replace_published_from or args.correct_published_from or args.edit_published_from
+                       or args.feedback_published_from)
+    held_job = args.rewrite_held_from or args.edit_held_from or args.feedback_held_from
+    preview_job = publication_job or held_job or args.recover_held_patch_from
     retained_job = (args.source_bound_from or correction_job or args.recover_first_draft_from or args.recover_from
                     or args.recover_staged_media_from or repair or preview_job)
     if preview_job and len(targets) != 1:
@@ -198,11 +204,12 @@ def main(argv=None, *, repo=None, object_store=None):
             results = [{**target, **result, "action": "published" if args.apply else "would_recover"}]
         elif preview_job:
             try:
-                if args.rewrite_held_from or args.edit_held_from:
+                if held_job:
                     from autodata_ingestion.held_rewrite import schedule_held_rewrite
 
                     job = schedule_held_rewrite(
-                        repo, article_id, apply=args.apply, edit=bool(args.edit_held_from), **arguments,
+                        repo, article_id, apply=args.apply, edit=bool(args.edit_held_from),
+                        feedback=bool(args.feedback_held_from), **arguments,
                     )
                 else:
                     from autodata_ingestion.published_rewrite import schedule_published_rewrite
@@ -210,7 +217,7 @@ def main(argv=None, *, repo=None, object_store=None):
                     job = schedule_published_rewrite(
                         repo, article_id, expected_published_revision_id=args.expected_published_revision_id,
                         apply=args.apply, correct=bool(args.correct_published_from),
-                        edit=bool(args.edit_published_from), **arguments,
+                        edit=bool(args.edit_published_from), feedback=bool(args.feedback_published_from), **arguments,
                     )
             except ValueError as error:
                 if str(error) not in {
@@ -227,6 +234,8 @@ def main(argv=None, *, repo=None, object_store=None):
                     action = "would_correct"
                 if args.edit_published_from or args.edit_held_from:
                     action = "would_edit"
+                if args.feedback_published_from or args.feedback_held_from:
+                    action = "would_refine"
                 results = [{**target, "action": action}]
             else:
                 results = [{**target, "job_id": str(job.job_id), "action": "scheduled" if job.created else "joined_existing"}]

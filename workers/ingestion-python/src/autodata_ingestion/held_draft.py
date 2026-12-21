@@ -158,7 +158,8 @@ def _held_options(source, response, *, prompt_version=None):
     return plan, dict(zip((slot["path"] for slot in editable), choices, strict=True))
 
 
-def _select(source, plan, introduction, options, *, localize=False, publication_scope=False, pooled=False):
+def _select(source, plan, introduction, options, *, localize=False, publication_scope=False, pooled=False,
+            failures_by_path=None):
     slots = plan["slots"]
     labels = plan.get("authored_link_labels_by_path", {})
     best = {}
@@ -180,6 +181,8 @@ def _select(source, plan, introduction, options, *, localize=False, publication_
             path = slot["path"]
             if path in errors:
                 rejected.setdefault(path, errors[path])
+                if failures_by_path is not None and path in failures_by_path:
+                    failures_by_path[path].add(errors[path])
                 continue
             try:
                 if publication_scope and row["action"] == "rewrite":
@@ -187,6 +190,8 @@ def _select(source, plan, introduction, options, *, localize=False, publication_
                 score = _rank(slot["text"], row["text"], labels.get(path, ())) if _editable(slot) else 0
             except ValueError as error:
                 rejected.setdefault(path, str(error))
+                if failures_by_path is not None and path in failures_by_path:
+                    failures_by_path[path].add(str(error))
                 continue
             if pooled and _editable(slot):
                 approved.setdefault(path, {})[row["text"]] = row
@@ -364,7 +369,8 @@ def build_patch_prompt(
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _select_patch(source, response, patch, *, published_labels, publication_scope, localize, pooled=False):
+def _select_patch(source, response, patch, *, published_labels, publication_scope, localize, pooled=False,
+                  failures_by_path=None):
     plan = _patch_plan(source, published_labels, patch)
     previous = _patch_rows(plan, patch)
     variants = _variants(response, [None] * len(patch["targets"]), 3)
@@ -374,7 +380,7 @@ def _select_patch(source, response, patch, *, published_labels, publication_scop
     }
     return _select(
         source, plan, patch["draft"]["introduction"], options,
-        localize=localize, publication_scope=publication_scope, pooled=pooled,
+        localize=localize, publication_scope=publication_scope, pooled=pooled, failures_by_path=failures_by_path,
     )
 
 
