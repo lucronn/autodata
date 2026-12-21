@@ -10537,6 +10537,21 @@ test('trace printing caps each side and fits whole drawings within the shared pi
   assert.deepEqual(canvases.map(canvas => [canvas.width, canvas.height]), [[8192, 1000], [7808, 1000]]);
 });
 
+test('compact wiring sheets fit a longer print job and still stop at the shared ceiling', () => {
+  const { images, canvases, beforePrint } = tracePrintHarness(17);
+  for (const img of images) {
+    img.naturalWidth = 1250;
+    img.naturalHeight = 1000;
+  }
+  beforePrint();
+  assert.equal(canvases.length, 16);
+  for (const img of images.slice(0, 16)) {
+    const canvas = img.previousElementSibling;
+    assert.deepEqual(canvas.written, [[0, 0, 1250, 1000], 0, 0]);
+  }
+  assert.ok(images.at(-1).isConnected);
+});
+
 test('failed trace canvases release their storage and leave the remaining drawings printable', () => {
   const contexts = [
     null,
