@@ -923,7 +923,31 @@ def _single_wrapped_caption(layout, lines, rows, segments, picture, gap):
     return first, second
 
 
-def _paired_captions(lines, source, segments, figures, wraps, actions=()):
+def _rowwise_caption_tails(labels, wraps, source):
+    """Match a contiguous row of caption heads followed by its measured second lines."""
+    if len(labels) < 2 or any(label not in wraps for label in labels):
+        return {}
+    heads = {text for text, _ in labels}
+    start = next((i for i, line in enumerate(source) if line in heads), len(source))
+    split = start + len(labels)
+    if set(source[start:split]) != heads:
+        return {}
+
+    # The two rows may be painted in opposite directions. Match by the
+    # measured text and consume each occurrence once, including repeated warnings.
+    positions = {}
+    for index, line in enumerate(source[split:split + len(labels)], split):
+        positions.setdefault(line, []).append(index)
+    tails = {}
+    for label in labels:
+        text, _ = wraps[label]
+        if not positions.get(text):
+            return {}
+        tails[label[0]] = positions[text].pop()
+    return tails
+
+
+def _paired_captions(lines, source, segments, figures, wraps, actions=(), *, keep_rowwise_captions=False):
     """Match printed captions to rows of pictures, independently of PDF paint order."""
     labels, prose = [], []
     continuations = set(wraps.values())
@@ -953,6 +977,7 @@ def _paired_captions(lines, source, segments, figures, wraps, actions=()):
         top = min(box[1] for _, box in pictures)
         bottom = max(box[3] for _, box in pictures)
         above = labels[0][1][3] <= top
+        tails = _rowwise_caption_tails(labels, wraps, source) if keep_rowwise_captions else {}
         for (key, picture), (text, bounds) in zip(pictures, labels):
             # The entire caption must fit under or over just its own picture.
             if source.count(text) != 1:
@@ -965,7 +990,7 @@ def _paired_captions(lines, source, segments, figures, wraps, actions=()):
             captions[key] = (index,)
             if continuation := wraps.get((text, bounds)):
                 tail, (left, _, right, y1) = continuation
-                next_index = index + 1
+                next_index = tails.get(text, index + 1)
                 if (next_index >= len(source) or source[next_index] != tail
                         or segments[next_index].get("kind") != "text" or segments[next_index].get("text") != tail):
                     return None
@@ -1041,7 +1066,7 @@ def _distinct_pin_labels(overlays):
 
 def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
-    keep_single_captions=True, keep_dash_captions=True, keep_paired_actions=True,
+    keep_single_captions=True, keep_dash_captions=True, keep_paired_actions=True, keep_rowwise_captions=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
     keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True, keep_wiring_terminals=True,
 ):
@@ -1091,7 +1116,9 @@ def measured_figure_slots(
             if keep_wrapped_captions:
                 wraps, actions = _wrapped_caption_lines(layout, keep_paired_actions=keep_paired_actions)
                 if wraps:
-                    paired = _paired_captions(lines, source, segments, figures, wraps, actions)
+                    paired = _paired_captions(
+                        lines, source, segments, figures, wraps, actions, keep_rowwise_captions=keep_rowwise_captions,
+                    )
             if not paired:
                 paired = _paired_captions(lines, source, segments, figures, {})
         captions_by_key = {}

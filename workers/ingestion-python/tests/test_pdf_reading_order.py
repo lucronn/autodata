@@ -17,7 +17,7 @@ from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
-    PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
+    PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_ROWWISE_CAPTION_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
     PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
@@ -1282,7 +1282,8 @@ def test_ambiguous_caption_rows_preserve_the_previous_projection(case):
     assert _read(data) == prior
 
 
-def _wrapped_captions(pdf, columns=2, case="below", *, image_start=5, tails=None):
+def _wrapped_captions(pdf, columns=2, case="below", *, image_start=5, tails=None, paint="columns"):
+    deferred = []
     pdf.drawString(32, 735, "Compare the terminals.")
     width = 210 if columns == 2 else 164
     baseline = 668 if case == "above" else 492
@@ -1317,8 +1318,15 @@ def _wrapped_captions(pdf, columns=2, case="below", *, image_start=5, tails=None
             pdf.drawCentredString(center, baseline - 14, tail)
         pdf.drawCentredString(center, baseline, head)
         if case != "reversed":
-            pdf.drawCentredString(center + (10 if case == "offset" else 0),
-                                  baseline - (30 if case == "far" else 14), tail)
+            line = (center + (10 if case == "offset" else 0), baseline - (30 if case == "far" else 14), tail)
+            if paint == "columns":
+                pdf.drawCentredString(*line)
+            else:
+                deferred.append(line)
+    if paint == "interrupted":
+        pdf.drawString(32, 450, "Check the insulation.")
+    for line in reversed(deferred) if paint == "reverse-tails" else deferred:
+        pdf.drawCentredString(*line)
     pdf.drawString(32, 420, "Seat the plugs.")
 
 
@@ -1547,6 +1555,59 @@ def test_paired_actions_keep_their_columns_and_replay(capture_fixture, container
         assert parent["pdf_caption_pair_layout"] == layout
     assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
     assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("paint", ["rows", "reverse-tails"])
+@pytest.mark.parametrize("tails", [None, ["wear gloves", "wear gloves"], ["tighten bolts to 20 Nm", "wear gloves"]])
+def test_rowwise_caption_lines_match_the_column_projection(paint, tails):
+    result = _read(_create_pdf(lambda pdf: _wrapped_captions(pdf, tails=tails, paint=paint)))
+    column = _read(_create_pdf(lambda pdf: _wrapped_captions(pdf, tails=tails)))
+    assert result["blocks"] == column["blocks"]
+    assert result["pdf_rowwise_captions"] and "pdf_rowwise_captions" not in column
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("side", ["above", "below"])
+def test_rowwise_caption_lines_replay_across_pages(capture_fixture, container, side):
+    def draw(pdf):
+        _wrapped_captions(pdf, 2, side, image_start=1, tails=["tighten bolts to 20 Nm", "wear gloves"])
+        pdf.showPage()
+        _wrapped_captions(pdf, 3, side, paint="reverse-tails",
+                          tails=["connector at pin 1", "disconnect the battery", "connector at pin 3"])
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    current = capture_source_article(context, **options)
+    assert len(current.source_images) == 5
+    blocks = current.source_document["blocks"]
+    before, left, first, second, right, after = blocks[-6:]
+    assert before["text"] == "Compare the terminals." and after["text"] == "Seat the plugs."
+    text, middle = (first, second) if side == "above" else (second, first)
+    assert text["text"] == "disconnect the battery" and current.source_body.count(text["text"]) == 1
+    assert left["caption"] == "Figure 1: Alternator harness connector at pin 1"
+    assert middle["caption"] == "Figure 2: Starter harness"
+    assert right["caption"] == "Figure 3: Battery harness connector at pin 3"
+    for number, picture in enumerate((left, middle, right), start=5):
+        raster, _ = capture_fixture.objects.data[picture["storage_key"]]
+        with Image.open(BytesIO(raster)) as image:
+            assert image.convert("RGB").tobytes() == _row_image(number).getRGBData()
+    pinned = replace(context, legacy_published_pdf_rowwise_caption_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    assert len(prior.source_images) == 3 and prior.source_document["blocks"][:6] == blocks[:6]
+    for capture, layout in [(prior, PDF_PAIRED_ACTION_LAYOUT), (current, PDF_ROWWISE_CAPTION_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_caption_pair_layout"] == layout
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("case, paint", [("offset", "rows"), ("far", "rows"), ("below", "interrupted")])
+def test_rowwise_caption_lines_require_intact_rows_and_measured_columns(case, paint):
+    data = _create_pdf(lambda pdf: _wrapped_captions(pdf, case=case, paint=paint))
+    assert _read(data) == _read(data, keep_wrapped_captions=False)
 
 
 @requires_layout
