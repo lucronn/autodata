@@ -3,6 +3,7 @@ import logging
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from threading import Event, Thread
+from time import monotonic
 from uuid import uuid4
 from psycopg import Error as DatabaseError
 from psycopg.errors import ConnectionTimeout, LockNotAvailable, QueryCanceled
@@ -35,14 +36,32 @@ from .openai_terra import OPENAI_MODEL, OpenAIResponseError, OpenAITransportErro
 from .workshop_quality import QualityHold
 
 
+def _renew_lease(repo, lease, stop):
+    # Replaying a retained draft may hold our own job row past the short
+    # database lock timeout. Each renewal rechecks owner, token and expiry
+    # in a fresh transaction. Keep retries well inside the 90-second lease.
+    deadline = monotonic() + 30
+    while True:
+        try:
+            heartbeat_source_job(repo, lease)
+            return
+        except LockNotAvailable:
+            if monotonic() >= deadline:
+                raise
+            if stop.wait(1):
+                return
+
+
 @contextmanager
 def _heartbeat(repo,lease):
     stop=Event();lost=Event()
     def renew():
         while not stop.wait(10):
-            try: heartbeat_source_job(repo,lease)
+            try:
+                _renew_lease(repo, lease, stop)
             except Exception:
-                lost.set();return
+                lost.set()
+                return
     thread=Thread(target=renew,daemon=True);thread.start()
     try:
         yield lost
@@ -442,6 +461,8 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
                             repo, lease, document, context=prompt_context,
                             model=getattr(model_client, "_model", default_model),
                         )
+                        if lost.is_set():
+                            raise LeaseLost("heartbeat lost during model preparation")
                         store.mark_rewrite_dispatched(repo,lease,attempt)
                         _hook(hooks,"after_model_dispatch")
                         result=rewrite_ordered_document(document,client=model_client,context=prompt_context,profile_version=profile)
