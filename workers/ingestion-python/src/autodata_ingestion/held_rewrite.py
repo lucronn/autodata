@@ -112,7 +112,7 @@ def _verify_rejected_draft(prior, candidate, attempt):
 
 
 def _verify_direction_targets(source, response, patch, *, prompt_version=None):
-    """Prove every rejected passage changed direction in all three saved alternatives."""
+    """Verify the saved alternatives for a draft rejected on its first direction error."""
     plan, options = _held_options(source, response, prompt_version=prompt_version)
     draft = deepcopy(patch["draft"])
 
@@ -127,12 +127,21 @@ def _verify_direction_targets(source, response, patch, *, prompt_version=None):
             or not placeholders.keys() <= options.keys() or not placeholders.keys() <= set(patch["targets"])):
         raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
     rows = [row for row in draft["replacements"] if row["path"] in placeholders]
-    expected = dict.fromkeys(placeholders, "REWRITE_DIRECTION_MUTATION")
+    # The job records the first error in source order. Later passages may fail
+    # different checks, but each must reproduce its own reason on all three tries.
+    outcomes = []
     for column in zip(*(options[row["path"]] for row in rows), strict=True):
         for row, text in zip(rows, column, strict=True):
             row["text"] = text
-        if errors() != expected:
-            raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+        outcomes.append(errors())
+    first, second, third = outcomes
+    supported = {
+        "REWRITE_DIRECTION_MUTATION", "REWRITE_SAFETY_MUTATION",
+        "REWRITE_ACTION_MUTATION", "REWRITE_PROSE_TOO_SIMILAR",
+    }
+    if (first.keys() != placeholders.keys() or first[rows[0]["path"]] != "REWRITE_DIRECTION_MUTATION"
+            or not set(first.values()) <= supported or first != second or first != third):
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
 
 
 def _rejected_patch_binding(cur, prior, candidate, attempt):

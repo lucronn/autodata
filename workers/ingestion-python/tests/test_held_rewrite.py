@@ -432,6 +432,47 @@ def test_held_patch_rechecks_plan_and_ancestor_evidence(runtime, point):
     assert len(model.prompts) == int(point == "before_publication")
 
 
+def test_direction_replay_proves_each_rejected_passage_before_correction():
+    from test_procedure_rewrite_full import document
+    from autodata_ingestion import held_draft
+    from autodata_ingestion.workshop_quality import require_workshop_revision
+
+    source = document(
+        "Inspect the rear seal of the pump for damage.", _EXTRA_SOURCE,
+        "Remove the connector cover.", "Remove the cap.",
+    )
+
+    def proposals(*texts):
+        return {"rewrites": [{"slot": i, "candidates": [text] * 3} for i, text in enumerate(texts, 1)]}
+
+    reply = {"introduction": "Pump seal inspection and cover removal.", **proposals(
+        "Check for damage to the pump's rear left seal.", "Do not inspect the seal for cracks.",
+        "Take the cover off the connector and start the engine.", "First, remove the cap.",
+    )}
+    with pytest.raises(ValueError, match="^REWRITE_DIRECTION_MUTATION$"):
+        held_rewrite.render_auto(source, reply, profile_version=HELD_REWRITE_PROFILE)
+    patch = held_draft.patch_plan(source, reply)
+    assert patch["targets"] == [f"/blocks/{i}/text" for i in range(4)]
+    held_rewrite._verify_direction_targets(source, reply, patch)
+    with pytest.raises(ValueError, match="^REWRITE_UNCHANGED$"):
+        held_draft.resolve_patch(source, {"rewrites": reply["rewrites"]}, patch, publication_scope=True, pooled=True)
+
+    corrected = proposals(
+        "Check for damage to the pump's rear seal.", _ACCEPTED,
+        "Take the cover off the connector.", "Take off the cap.",
+    )
+    draft = held_draft.resolve_patch(source, corrected, patch, publication_scope=True, pooled=True)
+    candidate = held_rewrite.render_auto(source, draft, profile_version=HELD_PATCH_PROFILE)
+    report = require_workshop_revision(source, candidate, uuid4())
+    assert report["new_phrases"] == report["phrases"] == 13
+    assert report["formatted"] == report["blocks"] == 4
+
+    # A single alternative with a different failure invalidates the entire proof.
+    reply["rewrites"][-1]["candidates"][-1] = "Install the cap."
+    with pytest.raises(ValueError, match="^HELD_REWRITE_EVIDENCE_INVALID$"):
+        held_rewrite._verify_direction_targets(source, reply, patch)
+
+
 def _direction_hold(runtime):
     arguments = _held(runtime, extra_passages=(_EXTRA_SOURCE, *_REAR))
     job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
