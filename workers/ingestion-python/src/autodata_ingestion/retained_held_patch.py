@@ -185,7 +185,7 @@ def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
         if any(_UNCHANGED not in context["feedback"].get(path, ()) for path in rejected):
             raise ValueError(_INVALID)
     else:
-        draft = resolve_rewrite_response(source, attempt["response"], HELD_FEEDBACK_PROFILE, context)
+        draft = resolve_rewrite_response(source, attempt["response"], prior["rewrite_profile_version"], context)
 
     return _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
 
@@ -306,10 +306,14 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     profile = prior["rewrite_profile_version"]
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
     if wording_edits is not None:
-        if marker.get("draft_format") != HELD_PASSAGE_FORMAT or failure not in (
+        legacy_patch = ("draft_format" not in marker
+                        and failure == (HELD_PATCH_PROFILE, "needs_review", "publishing", WORDING_LOW))
+        scoped_edit = marker.get("draft_format") == HELD_PASSAGE_FORMAT and failure in (
+            (HELD_EDIT_PROFILE, "needs_review", "publishing", WORDING_LOW),
             (HELD_FEEDBACK_PROFILE, "needs_review", "publishing", WORDING_LOW),
             (HELD_FEEDBACK_PROFILE, "dead_letter", "validating", _UNCHANGED),
-        ):
+        )
+        if not (legacy_patch or scoped_edit):
             raise ValueError(_INVALID)
     elif failure == (HELD_FEEDBACK_PROFILE, "needs_review", "publishing", WORDING_LOW):
         select = _recast_held_steps
