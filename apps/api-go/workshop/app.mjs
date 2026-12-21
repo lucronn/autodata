@@ -5199,7 +5199,13 @@ function restoreArticleReference(id, g) {
   }
   alignReaderTarget(link, () => {
     const rect = link.getBoundingClientRect();
-    if (ref.top > 0 && ref.top + rect.height <= window.innerHeight)
+    const viewport = window.visualViewport;
+    const top = viewport?.offsetTop ?? 0;
+    const bottom = top + (viewport?.height ?? window.innerHeight);
+    // After rotation the sticky bar can wrap onto a second row. Measure its
+    // height before scrolling, when it may still be below the top edge.
+    const navHeight = $("reader").querySelector(".reader-nav")?.getBoundingClientRect().height ?? 0;
+    if (ref.top > Math.max(top, navHeight) && ref.top + rect.height <= bottom)
       window.scrollBy({ top: rect.top - ref.top, behavior: "instant" });
     else link.scrollIntoView({ block: "center", behavior: "instant" });
   }, g?.signal);
