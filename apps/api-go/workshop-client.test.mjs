@@ -11546,6 +11546,76 @@ test('publishing the open source keeps an uninterrupted figure jump on the same 
   }
 });
 
+test('a published article waits for the expanded drawing and restores its opener only in the same reader', () => {
+  for (const change of ['published', 'newer', 'navigation', 'revocation', 'session', 'vehicle', 'recheck',
+    'source', 'ambiguous', 'removed', 'changed', 'withdrawn', 'different configuration']) {
+    const vehicle = { id: routeConfiguration, region: 'US' };
+    const session = { state: { mode: 'firebase', authenticated: true, csrf: 'initial' } };
+    let dismiss, closes = 0;
+    const h = articleMediaHarness({
+      vehicle, session,
+      openFigureViewer({ signal, onClose }) {
+        dismiss = () => { closes++; onClose(); };
+        signal.addEventListener('abort', dismiss, { once: true });
+        return { close: dismiss };
+      },
+    });
+    const blocks = ['Pump', 'Seal'].map((id, i) => ({ type: 'image', asset_id: id, caption: 'Figure ' + (i + 1) + ': ' + id }));
+    const images = blocks.map(({ asset_id: id }, i) => ({ id, url: mediaURL(id), content_sha256: String(i).repeat(64) }));
+    const source = mediaArticle(blocks, images, { id: routeArticle, availability: 'available' });
+    const content = h.render(source);
+    const opener = content.querySelector('img');
+    opener.parentNode.dispatch('click');
+    let canonical = structuredClone(source);
+    canonical.content_origin = 'canonical';
+    canonical.view_revision = 'view-2';
+    canonical.canonical_revision_id = routeOrder;
+    canonical.document.blocks.reverse();
+    canonical.document.blocks.unshift({ type: 'paragraph', text: 'Inspect the pump.' });
+    const publish = (configuration = vehicle) => h.context.renderArticle(canonical, h.g, { configuration });
+    publish();
+    assert.equal(closes, 0, change);
+    assert.equal(h.context.currentArticle, source, change);
+    assert.equal(opener.isConnected, true, change);
+
+    if (change === 'navigation') h.navigation.clear();
+    else if (change === 'revocation') h.context.clearUnavailableArticle();
+    else if (['session', 'vehicle', 'recheck', 'published', 'newer'].includes(change)) {
+      if (change === 'session') session.state.csrf = 'replacement';
+      if (change === 'vehicle') h.context.vehicle = { ...vehicle, region: 'CA' };
+      if (change === 'recheck') h.nodes.get('reader').dataset.rechecking = '';
+      if (change === 'newer') {
+        canonical = structuredClone(canonical);
+        canonical.view_revision = 'view-3';
+        canonical.document.blocks[0].text = 'Inspect the replacement pump.';
+        publish();
+      }
+      dismiss();
+    } else {
+      canonical = structuredClone(canonical);
+      if (change === 'source') canonical.source_revision_id = previousConfiguration;
+      if (change === 'ambiguous') canonical.document.blocks.push(blocks[0]);
+      if (change === 'removed') canonical.document.blocks.splice(1, 1);
+      if (change === 'changed') canonical.images[0].content_sha256 = 'f'.repeat(64);
+      if (change === 'withdrawn') canonical.availability = 'unavailable';
+      publish(change === 'different configuration' ? { ...vehicle, region: 'CA' } : vehicle);
+    }
+    assert.equal(closes, 1, change);
+    if (['navigation', 'revocation', 'session', 'vehicle', 'recheck'].includes(change)) {
+      assert.doesNotMatch(content.textContent, /Inspect/, change);
+      continue;
+    }
+    if (change === 'different configuration') continue;
+    assert.equal(h.context.currentArticle, canonical, change);
+    assert.match(content.textContent, change === 'newer' ? /replacement pump/ : /Inspect the pump/, change);
+    assert.equal(opener.isConnected, false, change);
+    const replacement = content.querySelectorAll('img').at(-1);
+    const restored = ['published', 'newer'].includes(change);
+    assert.equal(replacement.focusCalls, restored ? 1 : undefined, change);
+    assert.equal(replacement.lastScroll?.block, restored ? 'center' : undefined, change);
+  }
+});
+
 test('a magnified figure jump reveals the drawing below the caption and keeps focus on its figure', () => {
   const h = articleMediaHarness({ openDemo: true });
   const image = { id: 'drawing', url: mediaURL('drawing') };
