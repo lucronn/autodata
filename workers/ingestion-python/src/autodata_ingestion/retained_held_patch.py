@@ -1,5 +1,6 @@
 """Rebuild held Terra patches from verified replies and exact source instructions."""
 
+from copy import deepcopy
 from datetime import timezone
 from hashlib import sha256
 import re
@@ -16,7 +17,7 @@ from .article_lifecycle_types import (
 from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
 from .held_draft import _select_patch, resolve_patch
 from .held_rewrite import (
-    _binding_marker, _binding_source, _key, _rejected_patch_binding, _verify_held_binding, _verify_rejected_candidate,
+    _binding_marker, _binding_source, _key, _rejected_patch_binding, _verify_held_binding, _verify_rejected_state,
     _verify_wording_hold,
 )
 from .openai_terra import OPENAI_MODEL
@@ -27,6 +28,7 @@ from .procedure_rewrite_full import _get
 from .retained_compact_draft import select_compact_draft, verify_compact_parent
 from .retained_note_label_repair import _Plan, _publish_archived_reply_repair, _source_evidence
 from .retained_procedure_repair import _valid_audit
+from .source_article_capture import _walk
 from .source_job_persistence import ACTIVE, RETAINED_NOTICE_REPROJECTION, _cursor, transform_owner_matches
 from .workshop_quality import WORDING_LOW, require_workshop_revision, wording_correction_paths
 
@@ -39,6 +41,8 @@ _CLAUSE = "REWRITE_CLAUSE_MUTATION"
 _UNCHANGED = "REWRITE_UNCHANGED"
 _DIRECTION = "REWRITE_DIRECTION_MUTATION"
 _ROLLOUT_ERRORS = frozenset({_UNCHANGED, _DIRECTION})
+_SLOT_MISMATCH = "REWRITE_SLOT_MISMATCH"
+_LIST_PASSAGE_ERRORS = frozenset({_DIRECTION, "REWRITE_ACTION_MUTATION", "REWRITE_PROSE_TOO_SIMILAR"})
 
 
 def _lost_scope(source_text, text):
@@ -321,12 +325,11 @@ def _verify_failure(cur, prior, candidate, attempt):
             raise ValueError(_INVALID)
         _verify_wording_hold(cur, prior, candidate)
         return
-    if prior["error_code"] == _UNCHANGED or (
-        prior["rewrite_profile_version"] in (AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE)
-        and prior["error_code"] == _DIRECTION
-    ):
+    profile, code = prior["rewrite_profile_version"], prior["error_code"]
+    if (code == _UNCHANGED or (code == _DIRECTION and profile in (AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE))
+            or (code == _SLOT_MISMATCH and profile == AUTOMATIC_REWRITE_PROFILE)):
         try:
-            _verify_rejected_candidate(prior, candidate, attempt)
+            _verify_rejected_state(prior, candidate, attempt)
         except ValueError as error:
             raise ValueError(_INVALID) from error
         return
@@ -381,8 +384,8 @@ def _rollout_binding(cur, article, prior, *, lock):
     return _binding_marker(prior, source, [attempt], candidate), candidate, attempt
 
 
-def _failed_rollout_paths(source, raw, *, prompt_version, error_code):
-    """Reproduce both the terminal rejection and all passage errors in the original v1 reply."""
+def _verify_rollout_rejection(source, raw, *, prompt_version, error_code):
+    """Reproduce the archived rejection before making any change to the draft."""
     try:
         auto.render_auto(source, raw, prompt_version=prompt_version, profile_version=AUTOMATIC_REWRITE_PROFILE)
     except ValueError as error:
@@ -391,6 +394,9 @@ def _failed_rollout_paths(source, raw, *, prompt_version, error_code):
     else:
         raise ValueError(_INVALID)
 
+
+def _failed_rollout_paths(source, raw, *, prompt_version, error_code):
+    _verify_rollout_rejection(source, raw, prompt_version=prompt_version, error_code=error_code)
     # Rendering checks row structure before prose. A later unchanged row can
     # fail first even when an earlier row also mutates a direction.
     failures = auto.failed_rewrite_passages(source, raw, prompt_version=prompt_version)
@@ -398,6 +404,85 @@ def _failed_rollout_paths(source, raw, *, prompt_version, error_code):
     if error_code not in codes or not codes <= _ROLLOUT_ERRORS:
         raise ValueError(_INVALID)
     return {failure["path"] for failure in failures}
+
+
+def _unique_list_id(source, received, expected):
+    """Require a unique omission of four hex digits and one separator inside a block UUID."""
+    matches = []
+    for node in _walk(source["blocks"]):
+        identifier = node.get("block_id")
+        if identifier == received:
+            return False
+        if not isinstance(identifier, str) or not re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:block:[0-9]{4}", identifier,
+        ):
+            continue
+        # A truncated response can join two adjacent groups. Keep the first
+        # and last groups intact. Count a missing whole group just once by
+        # assigning the separator to its end, never its beginning.
+        for start in range(9, 20):
+            if identifier[start] != "-" and identifier[:start] + identifier[start + 5:] == received:
+                matches.append(identifier)
+    return matches == [expected]
+
+
+def _restore_rollout_list_id(source, raw, *, prompt_version):
+    """Restore a single truncated middle item ID only between two intact editable siblings."""
+    if prompt_version != auto._NOTE_LABEL_PROMPT_VERSION:
+        raise ValueError(_INVALID)
+    _verify_rollout_rejection(source, raw, prompt_version=prompt_version, error_code=_SLOT_MISMATCH)
+    slots = held_draft._plan(source, draft=raw)["slots"]
+    rows = raw["replacements"]
+    if len(rows) != len(slots):
+        raise ValueError(_INVALID)
+    damaged = []
+    for index, (slot, row) in enumerate(zip(slots, rows, strict=True)):
+        if (not isinstance(row, dict) or set(row) != {"block_id", "path", "action", "text", "reason"}
+                or not all(isinstance(value, str) for value in row.values()) or not row["text"].strip()
+                or row["path"] != slot["path"] or row["action"] != slot["required_action"]):
+            raise ValueError(_INVALID)
+        if row["block_id"] != slot["block_id"]:
+            damaged.append(index)
+    if len(damaged) != 1:
+        raise ValueError(_INVALID)
+    [index] = damaged
+    path = slots[index]["path"]
+    if not re.fullmatch(r"/blocks/[0-9]+/items/1", path):
+        raise ValueError(_INVALID)
+    parent = _get(source, path.removesuffix("/items/1"))
+    expected = parent["block_id"]
+    received = rows[index]["block_id"]
+    siblings = slots[index - 1:index + 2]
+    if (parent["type"] != "unordered_list" or len(parent["items"]) != 3
+            or not all(isinstance(item, str) for item in parent["items"])
+            or len(siblings) != 3 or any(slot["block_id"] != expected or not held_draft._editable(slot) for slot in siblings)
+            or not _unique_list_id(source, received, expected)):
+        raise ValueError(_INVALID)
+
+    draft = deepcopy(raw)
+    draft["replacements"][index]["block_id"] = expected
+    if auto._restore_authored_note_labels(source, draft) != draft:
+        raise ValueError(_INVALID)
+    failures = auto.failed_rewrite_passages(source, draft, prompt_version=prompt_version)
+    if not failures or any(failure["code"] not in _LIST_PASSAGE_ERRORS for failure in failures):
+        raise ValueError(_INVALID)
+    # Even a valid sentence under the damaged ID needs a source- and prior-hashed manual edit.
+    rejected = {failure["path"] for failure in failures} | {path}
+    evidence = {
+        "path": path, "received_block_id": received, "source_block_id": expected,
+        "original_response_hash": digest_json(raw), "aligned_response_hash": digest_json(draft),
+        "passage_failures": failures,
+    }
+    return draft, rejected, evidence
+
+
+def _rollout_scope_paths(source, draft, rejected):
+    """Locate additional authored-scope failures on historically accepted rewrites."""
+    return {
+        row["path"] for row in draft["replacements"]
+        if row["action"] == "rewrite" and row["path"] not in rejected
+        and _lost_scope(_get(source, row["path"]), row["text"])
+    }
 
 
 def _archived_metadata(attempt, version):
@@ -505,7 +590,8 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     rollout = profile == AUTOMATIC_REWRITE_PROFILE
     failed_rollout = (
         rollout and prior["status"] == "dead_letter" and prior["phase"] == "validating"
-        and prior["error_code"] in _ROLLOUT_ERRORS and "rewrite_failure" not in prior["checkpoint"]
+        and (prior["error_code"] in _ROLLOUT_ERRORS or prior["error_code"] == _SLOT_MISMATCH)
+        and "rewrite_failure" not in prior["checkpoint"]
     )
     compact = profile == HELD_REWRITE_PROFILE
     failed_selection = wording_edits is not None and failure in (
@@ -583,12 +669,16 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         receipt = _rollout_evidence(prior, marker, captured, candidate, attempt, version)
         draft = attempt["response"]
         rejected = set()
-        if failed_rollout:
-            rejected = _failed_rollout_paths(source, draft, prompt_version=version, error_code=prior["error_code"])
-        if auto._keeps_authored_note_labels(version):
-            draft = auto._restore_authored_note_labels(source, draft)
+        if failed_rollout and prior["error_code"] == _SLOT_MISMATCH:
+            draft, rejected, receipt["slot_repair"] = _restore_rollout_list_id(source, draft, prompt_version=version)
+        else:
+            if failed_rollout:
+                rejected = _failed_rollout_paths(source, draft, prompt_version=version, error_code=prior["error_code"])
+            if auto._keeps_authored_note_labels(version):
+                draft = auto._restore_authored_note_labels(source, draft)
+        scope_rejected = _rollout_scope_paths(source, draft, rejected) if failed_rollout else set()
         reply, paths = _apply_wording_edits(
-            source, draft, wording_edits, rejected=rejected, invalid=_INVALID, preserve_reasons=True,
+            source, draft, wording_edits, rejected=rejected | scope_rejected, invalid=_INVALID, preserve_reasons=True,
         )
     elif compact:
         draft, rejected = select_compact_draft(source, attempt["response"], prompt_version=version)
@@ -626,6 +716,8 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     }
     if rollout:
         evidence["rollout"] = receipt
+        if scope_rejected:
+            evidence["scope_rejected_paths"] = sorted(scope_rejected)
     if failed_rollout or failed_selection or compact:
         evidence.update(prior_draft_hash=digest_json(draft), rejected_paths=sorted(rejected))
     if wording_edits is not None:
