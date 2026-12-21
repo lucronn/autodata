@@ -284,7 +284,12 @@ function resetReaderContent() {
   articleImageRefresh = null;
   deferredArticleFigures?.stopWatching?.();
   deferredArticleFigures = null;
-  $("article-content").replaceChildren();
+  // Detached images can keep downloading after navigation, including legacy step drawings.
+  const content = $("article-content");
+  for (const img of content.querySelectorAll("img")) {
+    if (!img.complete) img.removeAttribute("src");
+  }
+  content.replaceChildren();
   renderReaderSections();
   $("article-kind").textContent = "";
   $("article-limits").hidden = true;
