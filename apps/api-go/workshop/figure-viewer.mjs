@@ -245,7 +245,12 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
       event.preventDefault();
       return;
     }
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.altKey) return;
+    if (event.ctrlKey || event.metaKey) {
+      // A loading or failed drawing would print only its status message.
+      if (!ready && !event.shiftKey && event.key.toLowerCase() === "p") event.preventDefault();
+      return;
+    }
     const keys = {
       "+": plus, "=": plus, "-": out, "0": fit,
       ArrowLeft: previous, ArrowRight: next,
