@@ -197,6 +197,10 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
   }
   let pinch;
   listen(stage, "dragstart", event => event.preventDefault());
+  // Panning is handled by pointer events. A native fling can swallow the next toolbar tap.
+  listen(stage, "touchmove", event => {
+    if (event.cancelable) event.preventDefault();
+  }, { passive: false });
   listen(stage, "pointerdown", event => {
     if (event.button || !ready || pointers.size >= 2) return;
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });

@@ -8594,6 +8594,19 @@ test('a zoomed diagram keeps its focal point across rotation, print and hidden l
   assert.deepEqual(position(), [1200, 280, 460]);
 });
 
+test('a drawing pan consumes the native scroll gesture before a toolbar tap', () => {
+  const { context, stage, point } = figureGestureHarness();
+  let prevented = false;
+  point('pointerdown', 1, 210, 140);
+  point('pointermove', 1, 130, 140);
+  stage.dispatch('touchmove', { cancelable: true, preventDefault() { prevented = true; } });
+  point('pointerup', 1, 130, 140);
+  assert.equal(prevented, true);
+  assert.equal(stage.scrollLeft, 280);
+  assert.equal(context.scale, 2);
+  stage.dispatch('touchmove', { cancelable: false, preventDefault() { assert.fail('not cancelable'); } });
+});
+
 test('a moving pinch keeps the same diagram point under the two fingers', () => {
   const { context, stage, point } = figureGestureHarness();
   point('pointerdown', 1, 120, 200);
