@@ -317,6 +317,8 @@ GROUPED_WIRE_KEY = "native-wiring-grouped-conductors"
 GROUPED_PIN_KEY = "native-wiring-grouped-pin-labels"
 CONNECTOR_PATH_KEY = "native-wiring-connector-paths"
 CONNECTOR_PIN_KEY = "native-wiring-connector-pin-labels"
+FILLED_TERMINAL_KEY = "native-wiring-filled-terminals"
+TERMINAL_LABEL_KEY = "native-wiring-terminal-labels"
 
 
 def _connector_outline(commands, points, close_at):
@@ -393,6 +395,8 @@ def _wired_housings(paths, kinds):
 
 
 _PIN_CODE = re.compile(r"[A-Z]?[0-9]{1,3}[A-Z]?")
+# Only native diagrams can prove which terminal a hyphenated label identifies.
+_HYPHENATED_PIN = re.compile(r"[A-Z]-[0-9]{1,3}")
 
 
 def _pin_labels_match(paths, kinds, labels, height):
@@ -405,7 +409,7 @@ def _pin_labels_match(paths, kinds, labels, height):
     axis = 0 if frames[0][0] == frames[1][0] else 1
     used = set()
     for code, (left, top, right, bottom) in labels:
-        if not _PIN_CODE.fullmatch(code):
+        if not (_PIN_CODE.fullmatch(code) or _HYPHENATED_PIN.fullmatch(code)):
             return False
         box = left, height - bottom, right, height - top
         center = (box[axis] + box[axis + 2]) / 2
@@ -444,13 +448,14 @@ def _native_drawing(page, media, lines):
     kinds = []
     wire_groups = []
     connector_paths = False
+    filled_terminals = False
     close_at = None
     solid_strokes = True
     curved = False
     curves = 0
 
     def visit(op, args, matrix, _text_matrix):
-        nonlocal curved, curves, solid_strokes, close_at, connector_paths
+        nonlocal curved, curves, solid_strokes, close_at, connector_paths, filled_terminals
         # Limit the pair fallback to solid, visible gray or RGB strokes.
         if (op in {b"CS", b"SC", b"K"} or (op == b"d" and args[0])
                 or (op in {b"G", b"RG"} and min(map(float, args)) > 0.95)):
@@ -474,6 +479,13 @@ def _native_drawing(page, media, lines):
                 paths.append((min(xs), min(ys), max(xs), max(ys)))
                 curves += int(curved)
                 kind = _wiring_stroke(commands, points, paths[-1]) if op == b"S" else None
+                # Fill-and-stroke is safe only for an already closed four-arc
+                # terminal. Each arc must join adjacent cardinal points.
+                if (op in {b"B", b"B*", b"b", b"b*"} and close_at in (None, len(commands))
+                        and _wiring_stroke(commands, points, paths[-1]) == "terminal"
+                        and all(x != u and y != v for (x, y), (u, v) in zip(points[::3], points[3::3]))):
+                    kind = "terminal"
+                    filled_terminals = True
                 if kind is None and op in {b"S", b"s"} and _connector_outline(commands, points, close_at):
                     kind = "housing"
                     connector_paths = True
@@ -517,6 +529,8 @@ def _native_drawing(page, media, lines):
         return {}
     if labels and not _pin_labels_match(paths, kinds, labels, height):
         return {}
+    if filled_terminals or any(_HYPHENATED_PIN.fullmatch(code) for code, _ in labels):
+        return {TERMINAL_LABEL_KEY if labels else FILLED_TERMINAL_KEY: crop}
     if connector_paths:
         return {CONNECTOR_PIN_KEY if labels else CONNECTOR_PATH_KEY: crop}
     if labels:
@@ -906,7 +920,7 @@ def measured_figure_slots(
     page, layout, text, segments, keys, *, payload, page_number, keep_pdf_wiring=True, keep_axis_wiring=True,
     keep_single_captions=True, keep_dash_captions=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
-    keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True,
+    keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True, keep_wiring_terminals=True,
 ):
     """Map measured diagrams to paragraph gaps, including rows of adjacent pictures."""
     source = text.splitlines()
@@ -929,13 +943,20 @@ def measured_figure_slots(
         figures = _drawn_figures(page, layout, keys, lines, marked if keep_figure_marks else None)
         if not figures:
             return {}
+        terminals = native and (FILLED_TERMINAL_KEY in figures or TERMINAL_LABEL_KEY in figures)
+        if terminals and not keep_wiring_terminals:
+            return {}
         connector_paths = native and (CONNECTOR_PATH_KEY in figures or CONNECTOR_PIN_KEY in figures)
-        if connector_paths and not keep_connector_paths:
+        if (terminals or connector_paths) and not keep_connector_paths:
             return {}
         grouped = native and (GROUPED_WIRE_KEY in figures or GROUPED_PIN_KEY in figures)
-        if (grouped or connector_paths) and not (keep_pdf_wiring and keep_axis_wiring and keep_grouped_wires):
+        if (grouped or connector_paths or terminals) and not (
+            keep_pdf_wiring and keep_axis_wiring and keep_grouped_wires
+        ):
             return {}
-        pins = native and (PIN_LABEL_KEY in figures or GROUPED_PIN_KEY in figures or CONNECTOR_PIN_KEY in figures)
+        pins = native and any(key in figures for key in (
+            PIN_LABEL_KEY, GROUPED_PIN_KEY, CONNECTOR_PIN_KEY, TERMINAL_LABEL_KEY,
+        ))
         if pins and not (keep_pdf_wiring and keep_axis_wiring and keep_pin_labels):
             return {}
         if native and (NATIVE_WIRING_KEY in figures or AXIS_WIRING_KEY in figures):
