@@ -46,6 +46,7 @@ RETAINED_FILTER_PREPARATION_REPAIR_PROFILE = "full-prose-filter-preparation-repa
 RETAINED_DIAGNOSTIC_WORDING_REPAIR_PROFILE = "full-prose-diagnostic-wording-repair-v1"
 RETAINED_SERVICE_WORDING_REPAIR_PROFILE = "full-prose-service-wording-repair-v1"
 RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE = "full-prose-service-wording-repair-v2"
+RETAINED_SERVICE_PASSAGE_PROFILE = "full-prose-service-passage-repair-v1"
 RETAINED_TOOL_LABEL_REPAIR_PROFILE = "full-prose-tool-label-repair-v1"
 RETAINED_REQUIRED_ACTION_REPAIR_METHOD = "retained-required-action-archived-reply-repair-v1"
 RETAINED_REQUIRED_ACTION_REPAIR_PROFILE = "full-prose-required-action-repair-v1"

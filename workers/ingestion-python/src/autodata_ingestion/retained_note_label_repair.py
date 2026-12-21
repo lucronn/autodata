@@ -25,6 +25,7 @@ from .article_lifecycle_types import (
     RETAINED_REQUIRED_ACTION_REPAIR_METHOD as REQUIRED_ACTION_METHOD,
     RETAINED_REQUIRED_ACTION_REPAIR_PROFILE as REQUIRED_ACTION_PROFILE,
     RETAINED_ROTATION_REMOVAL_REPAIR_PROFILE as ROTATION_REMOVAL_PROFILE,
+    RETAINED_SERVICE_PASSAGE_PROFILE as SERVICE_PASSAGE_PROFILE,
     RETAINED_SERVICE_WORDING_FOLLOW_UP_PROFILE as SERVICE_WORDING_FOLLOW_UP_PROFILE,
     RETAINED_SERVICE_WORDING_REPAIR_PROFILE as SERVICE_WORDING_PROFILE,
     RETAINED_SHORT_ACTION_REPAIR_PROFILE as SHORT_ACTION_PROFILE,
@@ -313,6 +314,44 @@ def _restore_wording_reply(source, retained, old_document, old_reply, *, prompt_
     return document, validation, revised_reply, paths
 
 
+def _restore_service_passages(source, retained, old_document, old_reply, *, prompt_version, profile_version,
+                              prescriptions, wording_edits):
+    """Replace every superseded prescription before reviewing any remaining overlap."""
+    from .retained_held_patch import _apply_wording_edits
+
+    invalid = _SERVICE_WORDING_INVALID
+    reply = deepcopy(old_reply)
+    published = {"blocks": old_document["blocks"][1:]}
+    changed = {}
+    for row in reply["replacements"]:
+        path = row["path"]
+        if path not in prescriptions:
+            continue
+        previous, replacement = prescriptions[path]
+        if (row["action"] != "rewrite" or row["text"] != previous or _get(published, path) != previous
+                or _get(source, path) != _get(retained, path)):
+            raise ValueError(invalid)
+        changed[path] = previous
+        row["text"] = replacement
+    if not changed or changed.keys() != prescriptions.keys():
+        raise ValueError(invalid)
+    if wording_edits is not None:
+        if not isinstance(wording_edits, dict) or changed.keys() & wording_edits.keys():
+            raise ValueError(invalid)
+        reply, paths = _apply_wording_edits(
+            source, reply, wording_edits, invalid=invalid, preserve_reasons=True,
+        )
+        previous = {row["path"]: row["text"] for row in old_reply["replacements"]}
+        for path in paths:
+            if _get(source, path) != _get(retained, path) or _get(published, path) != previous[path]:
+                raise ValueError(invalid)
+            changed[path] = previous[path]
+    return _validate_restored_reply(
+        source, old_document, reply, changed, invalid,
+        prompt_version=prompt_version, profile_version=profile_version,
+    )
+
+
 def _restore_tool_label_reply(source, retained, old_document, old_reply, *, prompt_version,
                               profile_version, bankone_structure, path):
     reply = deepcopy(old_reply)
@@ -429,8 +468,19 @@ _SERVICE_WORDING_FOLLOW_UP = replace(
     prior_methods=(DIAGNOSTIC_WORDING_METHOD, SERVICE_WORDING_METHOD),
     prior_profiles=(DIAGNOSTIC_WORDING_PROFILE, SERVICE_WORDING_PROFILE),
 )
+_PASSAGE_PARENTS = {
+    FILTER_PREPARATION_PROFILE: ("banktwo", FILTER_PREPARATION_METHOD, _FILTER_PREPARATION_PROMPT_VERSION),
+    SERVICE_WORDING_FOLLOW_UP_PROFILE: ("bankone", SERVICE_WORDING_METHOD, _OPTIONAL_OBSERVATION_PROMPT_VERSION),
+}
+_SERVICE_PASSAGES = replace(
+    _SERVICE_WORDING,
+    profile=SERVICE_PASSAGE_PROFILE,
+    prior_profiles=tuple(_PASSAGE_PARENTS),
+    prior_methods=(FILTER_PREPARATION_METHOD, SERVICE_WORDING_METHOD),
+    edit_reply=_restore_service_passages,
+)
 _SERVICE_WORDING_REPAIRS = {
-    repair.profile: repair for repair in (_SERVICE_WORDING, _SERVICE_WORDING_FOLLOW_UP)
+    repair.profile: repair for repair in (_SERVICE_WORDING, _SERVICE_WORDING_FOLLOW_UP, _SERVICE_PASSAGES)
 }
 _TOOL_LABEL = _Repair(
     TOOL_LABEL_PROFILE, TOOL_LABEL_METHOD, TOOL_LABEL_CHECKPOINT, (SERVICE_WORDING_METHOD,),
@@ -515,7 +565,7 @@ def _rebuild(cur, article, prior_job, source_id, descriptor_id, prior_revision_i
     direct_bankone_layout = repair is _SERVICE_WORDING and prior["method"] == BANKONE_LIST_BOUNDARY_METHOD
     inherited_bankone_layout = (repair is _SERVICE_WORDING_FOLLOW_UP and prior["method"] == SERVICE_WORDING_METHOD
                                 and prior["bankone_structure_hash"] is not None)
-    if repair is _TOOL_LABEL and prior["bankone_structure_hash"] is not None:
+    if repair in (_TOOL_LABEL, _SERVICE_PASSAGES) and prior["bankone_structure_hash"] is not None:
         raise ValueError(repair.invalid)
     bankone_layout = direct_bankone_layout or inherited_bankone_layout
     service_wording = repair.profile in _SERVICE_WORDING_REPAIRS
@@ -567,6 +617,15 @@ def _rebuild(cur, article, prior_job, source_id, descriptor_id, prior_revision_i
     source = prior["normalized_source_document"]
     guard = repair.successor_guard or version
     options = {"verified_color_notes": prior_profile == CONDITIONAL_PROFILE} if repair is _AUTHORED_PROCEDURE else {}
+    if repair is _SERVICE_PASSAGES:
+        from .procedure_rewrite_auto import complete_passage_recasts
+
+        if _PASSAGE_PARENTS[prior_profile] != (article["provider_slug"], prior_job["source_version"], version):
+            raise ValueError(repair.invalid)
+        guard, prescriptions = complete_passage_recasts(source, version)
+        if not prescriptions or guard == version:
+            raise ValueError(repair.invalid)
+        options["prescriptions"] = prescriptions
     if wording_repair:
         options["wording_edits"] = wording_edits
     if service_wording or repair in (_FILTER_PREPARATION, _TOOL_LABEL):
@@ -593,7 +652,13 @@ def _rebuild(cur, article, prior_job, source_id, descriptor_id, prior_revision_i
     document, validation, reply, paths = repair.edit_reply(
         source, bound_source["source_document"], prior["canonical_document"], archived_reply, prompt_version=guard, **options,
     )
-    if lock:
+    if repair is _SERVICE_PASSAGES:
+        from .retained_held_patch import _check_recovered_document
+
+        quality = _check_recovered_document(source, document, validation, guard, prior_revision_id)
+        archive["quality"] = {key: quality[key] for key in ("minimum", "new_phrases", "phrases", "formatted", "blocks")}
+        archive["new_model_dispatches"] = 0
+    elif lock:
         checked = prior["canonical_document"] if repair is _CONDITIONAL else document
         require_current_publication_checks(source, checked, saved_prompt_version=guard, bankone_structure=bankone_structure)
     retained_links = ()
@@ -624,7 +689,7 @@ def _rebuild(cur, article, prior_job, source_id, descriptor_id, prior_revision_i
         "repaired_reply_hash": digest_json(reply),
         "repaired_document_hash": digest_json(document),
     }
-    if repair.successor_guard is not None:
+    if repair.successor_guard is not None or repair is _SERVICE_PASSAGES:
         facts["archived_guard_version"] = version
     if wording_repair:
         facts["wording_edits"] = wording_edits
@@ -877,6 +942,20 @@ def repair_retained_service_wording(
         expected_descriptor_snapshot_id=expected_descriptor_snapshot_id, expected_published_revision_id=expected_published_revision_id,
         expected_published_hash=expected_published_hash, expected_repaired_hash=expected_repaired_hash,
         actor=actor, reason=reason, hooks=hooks, repair=repair, wording_edits=wording_edits,
+    )
+
+
+def repair_retained_service_passages(
+    repo, article_id, *, expected_job_id, expected_source_revision_id, expected_descriptor_snapshot_id,
+    expected_published_revision_id, expected_published_hash, expected_repaired_hash, actor, reason,
+    wording_edits=None, hooks=None,
+):
+    """Publish a pinned whole-passage recast and reviewed changes to overlapping prose."""
+    return _repair_retained_note(
+        repo, article_id, expected_job_id=expected_job_id, expected_source_revision_id=expected_source_revision_id,
+        expected_descriptor_snapshot_id=expected_descriptor_snapshot_id, expected_published_revision_id=expected_published_revision_id,
+        expected_published_hash=expected_published_hash, expected_repaired_hash=expected_repaired_hash,
+        actor=actor, reason=reason, hooks=hooks, repair=_SERVICE_PASSAGES, wording_edits=wording_edits,
     )
 
 
