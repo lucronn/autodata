@@ -4058,6 +4058,7 @@ function paidPurchaseLifecycleHarness(selectionErrors, { realArticleIndex = fals
         hidden: false, disabled: false, checked: id === 'agreement', value: '',
         textContent: '', dataset: {}, children: [],
         get options() { return this.children; },
+        querySelectorAll(selector) { assert.equal(selector, 'img'); return []; },
         replaceChildren(...children) { this.children = children; this.value = ''; },
         append(...children) { this.children.push(...children); },
         setAttribute(name, value) { attributes.set(name, value); },
@@ -5285,6 +5286,7 @@ function articleIndexHarness(responses, { wait = async () => {}, now = () => per
       get nextElementSibling() {
         return this.parent?.children[this.parent.children.indexOf(this) + 1] || null;
       },
+      querySelectorAll(selector) { assert.equal(selector, 'img'); return []; },
       contains(node) { return node === this || this.children.some(child => child.contains(node)); },
       remove() {
         if (!this.parent) return;
@@ -7842,6 +7844,7 @@ class ArticleMediaNode {
       return this.children.filter(node => node.tagName === 'h3' && node.className === 'article-heading');
     if (selector === '[data-pending-source-image]')
       return mediaDescendants(this, 'p').filter(node => 'pendingSourceImage' in node.dataset);
+    if (selector === 'img') return mediaDescendants(this, 'img');
     assert.equal(selector, 'figure');
     return mediaDescendants(this, 'figure');
   }
@@ -9096,6 +9099,30 @@ function warmFigureHarness({ count = 7, origin = 'canonical', repeated = false }
   runInNewContext(appSection('async function printArticle()', 'window.addEventListener("popstate"'), h.context);
   return { ...h, window, timeout, printed, images, timers };
 }
+
+test('leaving the reader cancels pending drawings and keeps completed ones intact', () => {
+  for (const count of [6, 7]) {
+    const h = warmFigureHarness({ count });
+    const [loaded, ...pending] = h.images;
+    const url = loaded.src;
+    loaded.complete = true;
+    assert.ok(pending.every(img => img.src));
+    h.navigation.clear();
+    h.context.resetReaderContent();
+    assert.equal(loaded.src, url);
+    assert.ok(pending.every(img => !img.src));
+    assert.ok(h.images.every(img => !img.isConnected));
+  }
+
+  const legacy = articleMediaHarness();
+  const content = legacy.render(mediaArticle([], [], {
+    steps: [{ action: 'Check the relay.', images: [{ id: 'relay', url: mediaURL('relay') }] }],
+  }));
+  const [img] = mediaDescendants(content, 'img');
+  assert.ok(img.src);
+  legacy.context.clearProtected();
+  assert.ok(!img.src);
+});
 
 test('large paid documents eagerly load the first figure and keep placeholders until decode', () => {
   for (const origin of ['canonical', 'source']) {
