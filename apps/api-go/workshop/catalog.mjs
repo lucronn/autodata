@@ -599,14 +599,15 @@ function printedBulletin(blocks, title) {
   return visible;
 }
 
-// Some PDF fonts encode a bullet as a private-use character. Captions and
-// notices need to start with their label for the reader to recognize them.
+// Some PDF fonts encode bullets and check marks as private-use characters.
+// Keep captions and notices recognizable by starting with their label.
 function pdfParagraph(block) {
   if (block?.type !== 'paragraph' || typeof block.text !== 'string') return block;
-  const marker = /^\s*\uf0b7\s*(?=\S)/u.exec(block.text);
+  const marker = /^\s*([\uf0b7\uf0fc])\s*(?=\S)/u.exec(block.text);
   if (!marker) return block;
   const body = block.text.slice(marker[0].length);
-  const prefix = /^(?:fig(?:ure)?\b|(?:warning|danger|caution|important|notice|note|hint):)/i.test(body) ? '' : '• ';
+  const symbol = marker[1] === '\uf0fc' ? '✓ ' : '• ';
+  const prefix = /^(?:fig(?:ure)?\b|(?:warning|danger|caution|important|notice|note|hint):)/i.test(body) ? '' : symbol;
   const visible = { ...block, text: prefix + body };
   if (Array.isArray(block.article_links)) {
     visible.article_links = block.article_links.map(link => typeof link?.label === 'string' && link.label.startsWith(marker[0])

@@ -8497,6 +8497,22 @@ test('PDF bullets render as readable text without breaking notices, figure capti
   assert.deepEqual(articlePresentation(mediaArticle(literal)).documentBlocks, literal);
 });
 
+test('PDF check marks keep their meaning in role lists, steps and linked text', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const linked = label => ({ ...paragraph(label), article_links: [{ label, target_article_id: routeArticle }] });
+  const literal = [paragraph('Terminal 2\uf0fc'), paragraph('\uf0fc'), paragraph('\uf0fb Diagnosis')];
+  const input = mediaArticle([
+    paragraph(' \uf0fc\u00a0SERVICE ADVISOR'), paragraph('\uf0fcInspect the wiring.'),
+    linked('\uf0fc See pin tests.'), paragraph('\uf0fc Caution: Let the unit cool.'), ...literal,
+  ]);
+  const original = structuredClone(input);
+  assert.deepEqual(articlePresentation(input).documentBlocks, [
+    paragraph('✓ SERVICE ADVISOR'), paragraph('✓ Inspect the wiring.'),
+    linked('✓ See pin tests.'), paragraph('Caution: Let the unit cool.'), ...literal,
+  ]);
+  assert.deepEqual(input, original);
+});
+
 test('printed bulletin pages keep one numbered title, the final copyright and all service content', () => {
   const paragraph = text => ({ type: 'paragraph', text });
   const copyright = 'Copyright ©2025 Example of North America, Inc.';
