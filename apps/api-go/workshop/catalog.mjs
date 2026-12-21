@@ -451,7 +451,12 @@ function bulletinSearchTerms(blocks, index) {
 }
 
 function serviceText(block) {
-  return plainParagraph(block) && !block.href && block[workshopRole] !== 'summary' ? block.text : '';
+  return plainParagraph(block) && !block.href && !block.caption && !block.label &&
+    block[workshopRole] !== 'summary' ? block.text : '';
+}
+
+function toolLabel(block) {
+  return /^- J \d{5}(?:-\d{1,2})?(?: [A-Za-z0-9][^:;.!?\r\n]*)?$/.test(serviceText(block));
 }
 
 function serviceBullet(block) {
@@ -515,6 +520,14 @@ function procedureLayout(blocks) {
       }
     } else if (bulletinSearchTerms(blocks, i)) {
       i++;
+    } else if (serviceText(block) === '^ Tools Required' && toolLabel(blocks[i + 1]) && toolLabel(blocks[i + 2])) {
+      result.push(guideParagraph({ ...block, text: block.text.slice(2) }));
+      const tools = [];
+      while (toolLabel(blocks[i + 1])) {
+        i++;
+        tools.push(blocks[i].text.slice(2));
+      }
+      result.push(serviceList(tools));
     } else if (plainParagraph(block)) {
       const end = serviceListEnd(blocks, i);
       if (end > i + 1) {
@@ -566,6 +579,9 @@ function procedureBlock(block, canonical) {
   if (!canonical && block?.type === 'step') return directInstruction(block);
   if (!['heading', 'paragraph'].includes(block?.type) || block.article_links?.length ||
       block.target_article_id || block.images?.length) return block;
+  if (canonical && block[workshopRole] === 'reading' &&
+      /^\^ If [^,;:!?\r\n]+, [^;:!?\r\n]+\.$/.test(serviceText(block)) && !/\.\s/.test(block.text))
+    return { ...block, text: block.text.slice(2) };
   const match = taskHeading.exec(block.text);
   if (!match) return block;
   const action = match[1] || match[2];
