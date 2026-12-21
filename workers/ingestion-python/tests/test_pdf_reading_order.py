@@ -18,6 +18,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_ROWWISE_CAPTION_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
+    PDF_PAIRED_HOUSING_LAYOUT,
     PDF_PAIRED_DASH_CAPTION_LAYOUT, PDF_PRINT_MARGIN_LAYOUT, PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
@@ -935,6 +936,118 @@ def test_published_v6_replays_without_filled_terminals_or_hyphenated_labels(capt
     assert len(prior.source_images) == 1 and len(current.source_images) == 3
     for code in ("A1", "B3", "A-01", "B-03"):
         assert code in prior.source_body and code not in current.source_body
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+
+
+def _paired_housings(pdf, draw, *, case="labelled", emit_wire=None):
+    """Paint the connector rectangles in one stroke before the terminals and wires."""
+    housings = []
+
+    def housing(x, y, width, height):
+        if housings:
+            if case == "offset":
+                y += 5
+            if case == "overlap":
+                x = 190
+            if case == "degenerate":
+                width = 0
+        housings.append((x, y, width, height))
+        if len(housings) == 2:
+            path = pdf.beginPath()
+            for rect in reversed(housings) if case == "reverse" else housings:
+                path.rect(*rect)
+            if case == "extra":
+                path.rect(260, 540, 32, 30)
+            pdf.saveState()
+            if case == "dashed":
+                pdf.setDash([3, 4])
+            if case == "invisible":
+                pdf.setStrokeColor("white")
+            pdf.drawPath(path, stroke=1, fill=int(case == "filled"))
+            pdf.restoreState()
+
+    def wire(x, y, u, v):
+        (emit_wire or pdf.line)(x, y, u - 5 if case == "gap" else u, v)
+
+    draw(pdf, "connected" if case == "unlabelled" else "labelled", emit_housing=housing, emit_wire=wire)
+    if case == "unassigned":
+        pdf.drawString(275, 580, "X1")
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("draw, box", [(_pump_wiring, (104, 148, 508, 306)), (_stacked_wiring, (227, 148, 385, 552))])
+@pytest.mark.parametrize("case", ["labelled", "reverse"])
+def test_paired_housings_keep_each_pin_and_trace_the_original_pixels(draw, box, case):
+    from autodata_ingestion.diagram_render import _trace_matches, render_diagram
+    from autodata_ingestion.pdf_figure_order import _render_labelled_crop
+
+    data = _create_pdf(lambda pdf: _paired_housings(pdf, draw, case=case))
+    result = _read(data)
+    assert result["native_paired_housings"] and result["native_pin_labels"] and result["native_pdf_wiring"]
+    assert result["blocks"] == _read(_create_pdf(lambda pdf: draw(pdf, "labelled")))["blocks"]
+    first, figure, last = result["blocks"]
+    assert first["text"].endswith(figure["caption"].split(":")[0] + ".")
+    assert last["text"] == "Connect both plugs."
+    png = base64.b64decode(figure["url"].split(",", 1)[1])
+    trace = render_diagram(png)
+    assert trace and trace.kind == "trace"
+    with Image.open(BytesIO(_render_labelled_crop(data, 1, box))) as original:
+        assert _trace_matches(original, trace.svg)
+
+
+@requires_layout
+@requires_rendering
+def test_paired_housings_keep_grouped_wire_indices_and_prior_unlabelled_crops():
+    def grouped(pdf, case, *, emit_wire):
+        _paired_housings(pdf, _pump_wiring, case=case, emit_wire=emit_wire)
+
+    result = _read(_create_pdf(lambda pdf: _wire_stroke(pdf, grouped)))
+    assert result["native_paired_housings"]
+    assert result["blocks"] == _read(_create_pdf(lambda pdf: _wire_stroke(pdf, _pump_wiring)))["blocks"]
+    data = _create_pdf(lambda pdf: _paired_housings(pdf, _pump_wiring, case="unlabelled"))
+    unlabelled = _read(data)
+    assert unlabelled["native_pdf_drawings"] and not unlabelled.get("native_paired_housings")
+    assert unlabelled == _read(data, keep_paired_housings=False)
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["offset", "overlap", "degenerate", "extra", "dashed", "invisible",
+                                  "filled", "gap", "unassigned"])
+def test_unproven_paired_housings_preserve_the_original_pin_text(monkeypatch, case):
+    def reject(*_):
+        pytest.fail("unproven connector rectangles reached the renderer")
+
+    monkeypatch.setattr("autodata_ingestion.pdf_figure_order._render_labelled_crop", reject)
+    data = _create_pdf(lambda pdf: _paired_housings(pdf, _pump_wiring, case=case))
+    result = _read(data)
+    assert result == _read(data, keep_paired_housings=False)
+    assert [row["text"] for row in result["blocks"][1:7]] == ["A1", "B1", "A2", "B2", "A3", "B3"]
+    assert result["blocks"][7]["text"] == "Figure 7: Pump harness wiring"
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_published_v7_replays_without_paired_housings(capture_fixture, container):
+    def draw(pdf):
+        _terminal_harness(pdf, _pump_wiring, paint="B*", hyphens=True)
+        pdf.showPage()
+        _paired_housings(pdf, _stacked_wiring)
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_paired_housing_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for capture, layout in [(prior, PDF_WIRING_TERMINAL_LAYOUT), (current, PDF_PAIRED_HOUSING_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_native_drawing_layout"] == layout
+    assert len(prior.source_images) == 1 and len(current.source_images) == 2
+    assert prior.source_document["blocks"][:3] == current.source_document["blocks"][:3]
+    assert current.source_document["blocks"][4]["caption"] == "Figure 8: Pump supply wiring"
+    assert "A1" in prior.source_body and "A1" not in current.source_body
     assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
     assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
 

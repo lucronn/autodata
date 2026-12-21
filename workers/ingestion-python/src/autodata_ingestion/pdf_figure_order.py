@@ -520,6 +520,7 @@ CONNECTOR_PATH_KEY = "native-wiring-connector-paths"
 CONNECTOR_PIN_KEY = "native-wiring-connector-pin-labels"
 FILLED_TERMINAL_KEY = "native-wiring-filled-terminals"
 TERMINAL_LABEL_KEY = "native-wiring-terminal-labels"
+PAIRED_HOUSING_KEY = "native-wiring-paired-housings"
 
 
 def _connector_outline(commands, points, close_at):
@@ -648,6 +649,7 @@ def _native_drawing(page, media, lines):
     commands = []
     kinds = []
     wire_groups = []
+    housing_pairs = []
     connector_paths = False
     filled_terminals = False
     close_at = None
@@ -691,6 +693,8 @@ def _native_drawing(page, media, lines):
                     kind = "housing"
                     connector_paths = True
                 kinds.append(kind)
+                if op == b"S" and close_at is None and commands == [b"re", b"re"]:
+                    housing_pairs.append((len(paths) - 1, tuple(points)))
                 if (op == b"S" and 4 <= len(commands) <= 64 and len(wire_groups) < 16
                         and commands == [b"m", b"l"] * (len(commands) // 2)):
                     wires = [(min(x, u), min(y, v), max(x, u), max(y, v))
@@ -717,8 +721,18 @@ def _native_drawing(page, media, lines):
         return {}
     crop = left, height - top, right, height - bottom
     labels = [line for line in lines if _contains_figure(crop, line[1])]
-    if single_frame and not (labels and wire_groups):
+    # A single stroke can paint both housings. Its combined bounds already
+    # produce the original unlabelled crop, but cannot locate individual pins.
+    paired_housings = bool(labels) and len(housing_pairs) == 1
+    if single_frame and not paired_housings and not (labels and wire_groups):
         return {"native-drawing": crop}
+    if paired_housings:
+        index, (first_start, first_end, second_start, second_end) = housing_pairs[0]
+        paths[index] = _rectangle((*first_start, *first_end))
+        kinds[index] = "housing"
+        # Append the second housing so grouped wire indices stay valid.
+        paths.append(_rectangle((*second_start, *second_end)))
+        kinds.append("housing")
     # The bounds of multiple conductors painted together can be wider
     # but thinner than a housing. Verify each move/line as a complete
     # wire, using the actual connector rectangles as the two frames.
@@ -730,6 +744,8 @@ def _native_drawing(page, media, lines):
         return {}
     if labels and not _pin_labels_match(paths, kinds, labels, height):
         return {}
+    if paired_housings:
+        return {PAIRED_HOUSING_KEY: crop}
     if filled_terminals or any(_HYPHENATED_PIN.fullmatch(code) for code, _ in labels):
         return {TERMINAL_LABEL_KEY if labels else FILLED_TERMINAL_KEY: crop}
     if connector_paths:
@@ -1198,6 +1214,7 @@ def measured_figure_slots(
     keep_paired_dash_captions=True,
     keep_pin_labels=True, keep_figure_marks=True, keep_marked_labels=True, keep_caption_pairs=True,
     keep_wrapped_captions=True, keep_grouped_wires=True, keep_connector_paths=True, keep_wiring_terminals=True,
+    keep_paired_housings=True,
 ):
     """Map measured diagrams to paragraph gaps, including rows of adjacent pictures."""
     source = text.splitlines()
@@ -1219,19 +1236,22 @@ def measured_figure_slots(
         figures = _drawn_figures(page, layout, keys, lines, marked if keep_figure_marks else None)
         if not figures:
             return {}
-        terminals = native and (FILLED_TERMINAL_KEY in figures or TERMINAL_LABEL_KEY in figures)
-        if terminals and not keep_wiring_terminals:
+        paired_housings = native and PAIRED_HOUSING_KEY in figures
+        if paired_housings and not keep_paired_housings:
+            return {}
+        terminal_layout = paired_housings or (native and (FILLED_TERMINAL_KEY in figures or TERMINAL_LABEL_KEY in figures))
+        if terminal_layout and not keep_wiring_terminals:
             return {}
         connector_paths = native and (CONNECTOR_PATH_KEY in figures or CONNECTOR_PIN_KEY in figures)
-        if (terminals or connector_paths) and not keep_connector_paths:
+        if (terminal_layout or connector_paths) and not keep_connector_paths:
             return {}
         grouped = native and (GROUPED_WIRE_KEY in figures or GROUPED_PIN_KEY in figures)
-        if (grouped or connector_paths or terminals) and not (
+        if (grouped or connector_paths or terminal_layout) and not (
             keep_pdf_wiring and keep_axis_wiring and keep_grouped_wires
         ):
             return {}
         pins = native and any(key in figures for key in (
-            PIN_LABEL_KEY, GROUPED_PIN_KEY, CONNECTOR_PIN_KEY, TERMINAL_LABEL_KEY,
+            PIN_LABEL_KEY, GROUPED_PIN_KEY, CONNECTOR_PIN_KEY, TERMINAL_LABEL_KEY, PAIRED_HOUSING_KEY,
         ))
         if pins and not (keep_pdf_wiring and keep_axis_wiring and keep_pin_labels):
             return {}

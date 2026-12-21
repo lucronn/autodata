@@ -43,6 +43,7 @@ from .article_lifecycle_types import (
     PDF_GROUPED_WIRE_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT,
     PDF_WIRING_TERMINAL_LAYOUT,
+    PDF_PAIRED_HOUSING_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT,
     PDF_MARKED_LABEL_LAYOUT,
     PDF_BLANK_PAGE_LAYOUT,
@@ -551,6 +552,8 @@ def _native_drawing_layout(document):
     """Pin only the newest drawing pass actually needed by this PDF."""
     if not document.get("native_pdf_drawings"):
         return None
+    if document.get("native_paired_housings"):
+        return PDF_PAIRED_HOUSING_LAYOUT
     if document.get("native_wiring_terminals"):
         return PDF_WIRING_TERMINAL_LAYOUT
     if document.get("native_connector_paths"):
@@ -881,6 +884,9 @@ def capture_source_article(
                         keep_wiring_terminals=(
                             payload.content_sha256 not in context.legacy_published_pdf_wiring_terminal_roots
                         ),
+                        keep_paired_housings=(
+                            payload.content_sha256 not in context.legacy_published_pdf_paired_housing_roots
+                        ),
                         keep_figure_marks=payload.content_sha256 not in context.legacy_published_pdf_mark_roots,
                         keep_marked_labels=(
                             payload.content_sha256 not in context.legacy_published_pdf_marked_label_roots
@@ -1025,6 +1031,7 @@ def capture_source_article(
             keep_grouped_wires=body_digest not in context.legacy_published_pdf_grouped_wire_roots,
             keep_connector_paths=body_digest not in context.legacy_published_pdf_connector_path_roots,
             keep_wiring_terminals=body_digest not in context.legacy_published_pdf_wiring_terminal_roots,
+            keep_paired_housings=body_digest not in context.legacy_published_pdf_paired_housing_roots,
             keep_figure_marks=body_digest not in context.legacy_published_pdf_mark_roots,
             keep_marked_labels=body_digest not in context.legacy_published_pdf_marked_label_roots,
             keep_caption_pairs=body_digest not in context.legacy_published_pdf_caption_pair_roots,

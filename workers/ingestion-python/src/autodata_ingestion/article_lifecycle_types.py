@@ -103,6 +103,7 @@ PDF_PIN_LABEL_LAYOUT = "pdf-native-drawing-v4"
 PDF_GROUPED_WIRE_LAYOUT = "pdf-native-drawing-v5"
 PDF_CONNECTOR_PATH_LAYOUT = "pdf-native-drawing-v6"
 PDF_WIRING_TERMINAL_LAYOUT = "pdf-native-drawing-v7"
+PDF_PAIRED_HOUSING_LAYOUT = "pdf-native-drawing-v8"
 PDF_FIGURE_MARK_LAYOUT = "pdf-figure-marks-v1"
 PDF_MARKED_LABEL_LAYOUT = "pdf-figure-marks-v2"
 PDF_REPEAT_MARGIN_LAYOUT = "repeated-pdf-margins-v1"
@@ -291,6 +292,7 @@ class SourceArticleContext:
     legacy_published_pdf_rowwise_caption_roots: frozenset[str] = frozenset()
     legacy_published_pdf_print_margin_roots: frozenset[str] = frozenset()
     legacy_published_pdf_paired_dash_caption_roots: frozenset[str] = frozenset()
+    legacy_published_pdf_paired_housing_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
