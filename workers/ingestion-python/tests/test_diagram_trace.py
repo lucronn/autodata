@@ -210,6 +210,43 @@ def test_ruled_harness_with_dense_terminal_labels_fits_the_compact_trace_budget(
     assert trace_diagram(image, source_format="GIF") is None
 
 
+def test_transparent_terminal_sheet_keeps_its_original_ink_and_clear_background():
+    image = Image.new("RGBA", (1840, 1350))
+    draw = ImageDraw.Draw(image)
+    for x in range(10, 1828, 150):
+        draw.line((x, 10, x, 1342), fill="black", width=2)
+    for y in range(10, 1345, 36):
+        draw.line((10, y, 1830, y), fill="black", width=2)
+        for x in range(10, 1828, 150):
+            draw.text((x + 4, y + 3), "C14  A-01  GND", font_size=15, fill="black")
+            draw.ellipse((x + 5, y + 20, x + 16, y + 31), outline="black")
+            draw.line((x + 16, y + 25, x + 140, y + 25), fill="blue")
+    output = BytesIO()
+    image.save(output, format="PNG")
+    diagram = render_diagram(output.getvalue())
+    assert diagram and diagram.kind == "trace"
+    spans = _command_count(diagram.svg, "h")
+    assert diagram_trace._MAX_PNG_GIF_SPANS < spans <= diagram_trace._MAX_RULED_SPANS
+    assert b"fill-opacity=" in diagram.svg
+    assert _trace_matches(image, diagram.svg)
+
+
+@pytest.mark.parametrize("format_name", ["PNG", "GIF"])
+def test_transparent_frame_requires_a_visible_third_rail_on_both_axes(monkeypatch, format_name):
+    monkeypatch.setattr(diagram_trace, "_MAX_SPANS", 6)
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
+    image = Image.new("RGBA", (192, 160), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((4, 4, 187, 155), outline="black", width=2)
+    draw.line((96, 4, 96, 155), fill="black")
+    # The horizontal stroke is dark only when its transparency is ignored.
+    draw.line((4, 80, 187, 80), fill=(0, 0, 0, 64))
+    assert trace_diagram(image, source_format=format_name) is None
+    draw.line((4, 80, 187, 80), fill="black")
+    assert trace_diagram(image, source_format=format_name) is not None
+    assert trace_diagram(image, source_format="WEBP") is None
+
+
 def test_frame_around_a_photo_does_not_unlock_the_ruled_sheet_budget():
     image = Image.new("L", (1200, 900), "white")
     photo = Image.frombytes("L", (360, 270), Random(79).randbytes(360 * 270))
