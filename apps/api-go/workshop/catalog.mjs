@@ -536,10 +536,11 @@ function directInstruction(value) {
   return typeof value === 'string' ? direct : { ...value, text: direct };
 }
 
-function procedureBlock(block) {
-  if (block?.type === 'ordered_list' && Array.isArray(block.items))
+function procedureBlock(block, canonical) {
+  // Applying legacy phrasing to published instructions can undo their rewrite.
+  if (!canonical && block?.type === 'ordered_list' && Array.isArray(block.items))
     return { ...block, items: block.items.map(directInstruction) };
-  if (block?.type === 'step') return directInstruction(block);
+  if (!canonical && block?.type === 'step') return directInstruction(block);
   if (!['heading', 'paragraph'].includes(block?.type) || block.article_links?.length ||
       block.target_article_id || block.images?.length) return block;
   const match = taskHeading.exec(block.text);
@@ -723,10 +724,11 @@ export function articlePresentation(article) {
   const document = workshopBlocks(article.document);
   const pages = article.service_schedule ? document : diagramSheets(document, article.title);
   const visible = readerBlocks(pages, article.title);
-  const procedure = !article.service_schedule && (article.content_origin === 'canonical' ||
+  const canonical = article.content_origin === 'canonical';
+  const procedure = !article.service_schedule && (canonical ||
     document[0]?.block_id?.startsWith('full-prose:introduction:'));
   const layout = article.service_schedule ? visible : procedureLayout(visible);
-  const documentBlocks = procedure ? layout.map(procedureBlock) : layout;
+  const documentBlocks = procedure ? layout.map(block => procedureBlock(block, canonical)) : layout;
   // A partly empty legacy sequence must not silently discard its missing text.
   const usable = steps.length > 0 && steps.every(step =>
     step.action?.trim() || step.heading?.trim() || step.instructions?.some(text => typeof text === 'string' && text.trim()));

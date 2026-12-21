@@ -257,11 +257,11 @@ function qualitySummary(score) {
     return el("strong", tone, label + " " + value);
   }
   const header = el("summary", "", measure("Wording", new_phrases, phrases),
-    measure("Layout", formatted, blocks), el("span", "", minimum + "% minimum"));
+    measure("Layout coverage", formatted, blocks), el("span", "", minimum + "% minimum"));
   const wording = phrases
     ? number(new_phrases) + " of " + number(phrases) + " editable phrases differ. We compare three words at a time and use shorter phrases for short instructions."
     : "This article has no editable phrases to score.";
-  const format = number(formatted) + " of " + number(blocks) + " source blocks use a new Workshop layout.";
+  const format = number(formatted) + " of " + number(blocks) + " source blocks have a Workshop layout assigned. The reader groups related steps and hides repeated headings.";
   return el("details", "quality", header, el("p", "", wording + " Protected wording, technical values and the added introduction are excluded. " + format));
 }
 
@@ -405,7 +405,7 @@ const jobReasons = {
   REWRITE_UNCHANGED: "The draft repeated the source wording.",
   REWRITE_WORDING_BELOW_90: "Fewer than 90% of editable phrases changed.",
   REWRITE_WORDING_UNSCORABLE: "No editable wording to score. Review the source.",
-  REWRITE_LAYOUT_BELOW_90: "Fewer than 90% of source blocks received a new layout.",
+  REWRITE_LAYOUT_BELOW_90: "Fewer than 90% of source blocks have a Workshop layout assigned.",
   REWRITE_PROSE_TOO_SIMILAR: "The draft copied too much source text.",
   REWRITE_TECHNICAL_MUTATION: "The draft changed technical details.",
   REWRITE_SPEC_SCOPE_MUTATION: "The draft changed which steps a specification applies to.",
