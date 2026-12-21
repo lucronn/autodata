@@ -7,6 +7,7 @@ import sys
 import time
 
 import pytest
+from psycopg.errors import ConnectionTimeout, LockNotAvailable, QueryCanceled, UndefinedTable
 from psycopg.types.json import Jsonb
 from uuid import uuid4
 from lifecycle_support import fresh_database, runtime
@@ -200,29 +201,49 @@ class FullModel:
             {**slot,'action':'rewrite','text':slot['text'].replace('Remove','Take off'), 'reason':''} for slot in slots]}
 
 
-@pytest.mark.parametrize("failure", ["busy", "lost", "stopping"])
-def test_heartbeat_limits_lock_retries_and_stops_immediately(monkeypatch, failure):
+@pytest.mark.parametrize("timeout", [ConnectionTimeout, LockNotAvailable, QueryCanceled])
+def test_heartbeat_limits_database_retries_and_redacts_errors(monkeypatch, caplog, timeout):
+    from unittest.mock import Mock, call
+    from autodata_ingestion import article_lifecycle as lifecycle
+
+    stop = Mock()
+    stop.wait.return_value = False
+    # The second backoff reaches the deadline. Do not start another database call.
+    monkeypatch.setattr(lifecycle, "monotonic", Mock(side_effect=[0, 1, 2, 29.5, 30]))
+    renew = Mock(side_effect=timeout("private SQL error"))
+    monkeypatch.setattr(lifecycle, "heartbeat_source_job", renew)
+
+    with pytest.raises(timeout):
+        lifecycle._renew_lease(None, None, stop)
+    assert renew.call_count == 2
+    assert stop.wait.call_args_list == [call(1), call(0.5)]
+    assert caplog.messages == [f"Workshop lease renewal timed out ({timeout.__name__})"]
+
+
+@pytest.mark.parametrize("failure", ["lost", "fatal", "stopping"])
+def test_heartbeat_stops_on_loss_fatal_error_or_shutdown(monkeypatch, failure):
     from unittest.mock import Mock
     from autodata_ingestion import article_lifecycle as lifecycle
 
     stop = Mock()
     stop.wait.return_value = failure == "stopping"
-    monkeypatch.setattr(lifecycle, "monotonic", Mock(side_effect=[0, 1, 32]))
-    error = lifecycle.LeaseLost if failure == "lost" else lifecycle.LockNotAvailable
+    error = {"lost": lifecycle.LeaseLost, "fatal": UndefinedTable, "stopping": ConnectionTimeout}[failure]
     renew = Mock(side_effect=error)
     monkeypatch.setattr(lifecycle, "heartbeat_source_job", renew)
 
     if failure == "stopping":
         lifecycle._renew_lease(None, None, stop)
+        stop.wait.assert_called_once_with(1)
     else:
         with pytest.raises(error):
             lifecycle._renew_lease(None, None, stop)
-    assert renew.call_count == (2 if failure == "busy" else 1)
-    assert stop.wait.call_count == (0 if failure == "lost" else 1)
+        stop.wait.assert_not_called()
+    renew.assert_called_once()
 
 
+@pytest.mark.parametrize("timeout", [ConnectionTimeout, LockNotAvailable, QueryCanceled])
 @pytest.mark.parametrize("lease_lost", [False, True])
-def test_heartbeat_during_rewrite_never_repeats_dispatch(monkeypatch, lease_lost):
+def test_heartbeat_during_rewrite_never_repeats_dispatch(monkeypatch, lease_lost, timeout):
     from threading import Event
     from types import SimpleNamespace
     from unittest.mock import Mock, call
@@ -230,12 +251,12 @@ def test_heartbeat_during_rewrite_never_repeats_dispatch(monkeypatch, lease_lost
     from autodata_ingestion.article_lifecycle_types import NORMALIZATION_VERSION
     from test_article_transform import document
 
-    # Run the real renewal loop synchronously at the point the job row is locked.
+    # Run the real renewal loop synchronously while the worker handles a rewrite.
     stop, lost, thread = Mock(), Event(), Mock()
     stop.wait.side_effect = [False, False, True]
     monkeypatch.setattr(lifecycle, "Event", Mock(side_effect=[stop, lost]))
     monkeypatch.setattr(lifecycle, "Thread", thread)
-    renew = Mock(side_effect=[lifecycle.LockNotAvailable, lifecycle.LeaseLost if lease_lost else True])
+    renew = Mock(side_effect=[timeout, lifecycle.LeaseLost if lease_lost else True])
     monkeypatch.setattr(lifecycle, "heartbeat_source_job", renew)
 
     repo = object()
