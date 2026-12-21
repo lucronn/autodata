@@ -147,7 +147,7 @@ def _scanlines(image, *, transparent, columns):
     yield b""  # Close components touching the bottom of the sheet.
 
 
-def _trace(image, background, *, max_spans):
+def _trace(image, background, *, max_spans, paint_order=None):
     # A diagonal crossing a bundle of vertical wires can make every row
     # distinct. Pick the cheaper axis up front, never retry with a fresh budget.
     transparent = background is None
@@ -170,15 +170,29 @@ def _trace(image, background, *, max_spans):
             continue
         last_line = line
         current = defaultdict(set)
+        layers = []
         for run in _PIXEL_RUN.finditer(line):
             remaining_runs -= 1
             if remaining_runs < 0:
                 return None
             color = run[1]
-            if color != background and color[3]:
-                ends = current[color]
-                ends.add(run.start() // 4)
-                ends.add(run.end() // 4)
+            if color == background or not color[3]:
+                layers.clear()
+                continue
+            ends = current[color]
+            start, end = run.start() // 4, run.end() // 4
+            ends.add(start)
+            ends.add(end)
+            if paint_order is not None:
+                # Bridge a gap only if every intervening run will cover this
+                # layer with opaque ink. An earlier layer blocks the bridge.
+                rank = paint_order[color]
+                while layers and layers[-1][0] > rank:
+                    layers.pop()
+                if layers and layers[-1][0] == rank:
+                    ends.remove(layers.pop()[1])
+                    ends.remove(start)
+                layers.append((rank, end))
 
         for color in previous.keys() | current.keys():
             # A horizontal boundary starts or stops where only one row
@@ -325,10 +339,14 @@ def trace_diagram(
     count, dominant = max(colors)
     area = width * height
     format_name = source_format or image.format
+    paint_order = None
     if count * 4 < area:
         if (format_name != "PNG" or not embedded_png or count * 16 < area
                 or not _shaded_illustration(rgba, colors, embedded_png)):
             return None
+        # Only verified opaque shading can be layered. Paint larger fills
+        # first, breaking ties by color so palette order cannot affect output.
+        paint_order = {bytes(color): rank for rank, (_, color) in enumerate(sorted(colors, reverse=True))}
 
     # An opaque base saves tracing every foreground boundary twice. For
     # transparent artwork unpainted cells must stay transparent instead.
@@ -366,14 +384,15 @@ def trace_diagram(
             max_spans = _MAX_INDEXED_GIF_SPANS
         elif ruled_sheet and bands >= 3:
             max_spans = _MAX_RULED_SPANS
-    paths = _trace(rgba, background, max_spans=max_spans)
+    paths = _trace(rgba, background, max_spans=max_spans, paint_order=paint_order)
     if not paths:
         return None
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">']
     if background is not None:
         parts.append(f'<path fill="#{background[:3].hex()}" fill-rule="evenodd" d="m0 0h{width}v{height}h-{width}Z"/>')
-    for color, vertices in sorted(paths.items()):
-        path = _path(vertices)
+    ordered = sorted(paths, key=paint_order.get) if paint_order is not None else sorted(paths)
+    for color in ordered:
+        path = _path(paths[color])
         if not path:
             return None
         opacity = f' fill-opacity="{color[3] / 255:.8f}"' if color[3] < 255 else ""
