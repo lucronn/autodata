@@ -8073,6 +8073,36 @@ test('procedure summaries, section labels and required actions are concise witho
   }
 });
 
+test('publishing canonical procedures preserves the rewritten steps in the reader', () => {
+  const original = ['Lower the vehicle.', 'Remove the cover.', 'Inspect the pump.', 'Install the cap.'];
+  const rewritten = ['Bring the vehicle down.', 'The cover must be removed.', 'The pump must be inspected.', 'The cap must be installed.'];
+  const reference = { label: 'Lifting and Jacking Instructions', target_article_id: routeArticle };
+  const linked = { text: 'Lift and secure the vehicle, then consult Lifting and Jacking Instructions.', article_links: [reference] };
+  const intro = { type: 'paragraph', block_id: 'full-prose:introduction:1',
+    text: 'This article covers the procedure for servicing the pump.' };
+  for (const review_status of ['UNREVIEWED', 'APPROVED']) {
+    const reader = articleMediaHarness({
+      openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+    });
+    const source = reader.render(mediaArticle([{ type: 'ordered_list', items: original }]));
+    assert.deepEqual(mediaDescendants(source, 'li').map(node => node.textContent), original);
+    const article = mediaArticle([
+      intro, { type: 'ordered_list', items: rewritten },
+      { type: 'step', number: 5, text: 'The pin must be tightened to 10 N·m. (CLICK HERE)' },
+      { type: 'ordered_list', start: 6, items: [linked] },
+    ], [], { content_origin: 'canonical', canonical_revision_id: routeOrder, view_revision: 'published', review_status });
+    article.document.workshop_layout = ['summary', 'sequence', 'instruction', 'sequence'];
+    const content = reader.render(article);
+    assert.deepEqual(mediaTags(content), ['ol', 'section', 'ol']);
+    const [list, step, related] = content.children;
+    assert.deepEqual(list.children.map(node => node.textContent), rewritten);
+    assert.equal(list.dataset.layout, 'sequence');
+    assert.equal(step.querySelector('p').textContent, 'The pin must be tightened to 10 N·m.');
+    assert.equal(related.textContent, linked.text);
+    assert.equal(related.querySelector('a').dataset.articleTarget, routeArticle);
+  }
+});
+
 test('procedure layout tables become numbered tasks with substeps and one figure per image placement', () => {
   const layout = (...rows) => ({ type: 'table', rows });
   const diagram = { asset_id: 'cover', status: 'available', alt: 'Clip positions' };
