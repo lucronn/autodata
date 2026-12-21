@@ -1029,9 +1029,11 @@ def _adapt_pdf_resource(
         figure_pages(), parallel=parallel_figures, fast_png=fast_png,
     ):
         layout = layouts.get(index)
+        # A matched bulletin header can establish the issue date without Poppler.
+        bulletin_header = index == 1 and bulletin is not None and not bulletin.extra_title
         segments = (
             segment_plain_article_text(text, step_parser=step_parser)
-            if text and (layout is not None or figure_gaps is not None and extracted_images) else []
+            if text and (bulletin_header or layout is not None or figure_gaps is not None and extracted_images) else []
         )
         joins = native_pdf_paragraph_continuations(layout, segments, join_instructions=keep_pdf_reading_order)
         if joins:

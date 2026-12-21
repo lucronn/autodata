@@ -2220,6 +2220,15 @@ def test_printed_sib_retains_existing_headings_and_issue_date(capture_fixture, t
     assert body.count("SIB 01 02 03") == body.count("2025-01-02") == body.count(_COPYRIGHT) == 1
 
 
+def test_printed_sib_protects_issue_date_without_layout(capture_fixture):
+    data = _create_pdf(lambda pdf: _printed_sib(pdf, ""))
+    context, _, options = _provide_pdf(capture_fixture, "linked", data)
+    with patch("autodata_ingestion.pdf_figure_order.native_pdf_layout", return_value={}):
+        result = capture_source_article(context, **options)
+    protected = [block["text"] for block in result.source_document["blocks"] if block.get("protected_text")]
+    assert protected == ["2025-01-02", _COPYRIGHT]
+
+
 @pytest.mark.parametrize("override", [
     {"heading": "- SIB 01 02 04"}, {"title": "ANOTHER FIXTURE"}, {"toolbar": "arrow_back print share star_border STOP"},
 ])
