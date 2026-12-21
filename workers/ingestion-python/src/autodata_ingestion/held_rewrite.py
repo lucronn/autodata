@@ -440,7 +440,8 @@ def _matches_binding(job, expected):
     return matches_patch_binding(marker, expected, "patch")
 
 
-def _verify_held_binding(cur, job, article):
+def _verify_held_binding(cur, job, article, *, lock_prior=False):
+    """Return the exact verified predecessor for callers that need its archived draft."""
     checkpoint = job["checkpoint"]
     marker = checkpoint.get("source_bound_rewrite")
     try:
@@ -450,7 +451,9 @@ def _verify_held_binding(cur, job, article):
     if (job["max_attempts"] != 1 or marker.get("prior_generation") != job["request_generation"] - 1
             or STAGED_MEDIA_REFRESH in checkpoint or "new_article_rollout" in checkpoint):
         raise ValueError("HELD_REWRITE_STALE")
-    prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (prior_id,)).fetchone()
+    # Manual replay already holds the article. Avoid waiting on a scheduler locking jobs first.
+    lock = " FOR SHARE NOWAIT" if lock_prior else ""
+    prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s" + lock, (prior_id,)).fetchone()
     # A v2 patch is bound to the exact rows selected by its original v5
     # draft, including any source placeholders rejected under that grammar.
     legacy = job["rewrite_profile_version"] == HELD_PATCH_PROFILE and marker.get("draft_format") == "held-passages-v2"
@@ -459,6 +462,7 @@ def _verify_held_binding(cur, job, article):
     if (not _matches_binding(job, expected) or job["transformation_key"] != key
             or checkpoint.get("normalized_hash") != expected["source_hash"]):
         raise ValueError("HELD_REWRITE_STALE")
+    return prior
 
 
 def require_held_rewrite_rights(cur, job, article):
