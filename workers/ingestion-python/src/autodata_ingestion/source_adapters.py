@@ -880,6 +880,7 @@ def _adapt_pdf_resource(
     keep_wordless_pdf_figures: bool = False,
     keep_typed_pdf_layout: bool = False,
     keep_pdf_reading_order: bool = False,
+    keep_pdf_soft_wraps: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -907,7 +908,8 @@ def _adapt_pdf_resource(
         FILLED_TERMINAL_KEY, NATIVE_WIRING_KEY, PIN_LABEL_KEY, TERMINAL_LABEL_KEY,
         clipped_figure_text_gap, figure_text_gaps,
         is_single_wordless_figure, leading_figure_text_gap, native_pdf_document_dates, native_pdf_header_fields,
-        native_pdf_layout, measured_figure_slots, native_pdf_paragraph_continuations, normalized_native_pdf_text,
+        native_pdf_layout, measured_figure_slots, native_pdf_paragraph_continuations, native_pdf_soft_wraps,
+        normalized_native_pdf_text,
     )
     from .pdf_tables import native_pdf_tables
 
@@ -964,6 +966,7 @@ def _adapt_pdf_resource(
     compact_positions: dict[str, tuple[int, int, int]] = {}
     wordless_candidates: list[dict[str, Any]] = []
     paragraph_continuations: dict[int, list[int]] = {}
+    soft_wraps: dict[int, list[int]] = {}
     page_tables: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
     first_page_dates: list[int] = []
     first_page_header: list[int] = []
@@ -1015,11 +1018,15 @@ def _adapt_pdf_resource(
             segment_plain_article_text(text, step_parser=step_parser)
             if text and (layout is not None or figure_gaps is not None and extracted_images) else []
         )
-        if joins := native_pdf_paragraph_continuations(layout, segments, join_instructions=keep_pdf_reading_order):
+        joins = native_pdf_paragraph_continuations(layout, segments, join_instructions=keep_pdf_reading_order)
+        if joins:
             paragraph_continuations[index] = joins
             reading_layout |= keep_pdf_reading_order and (
                 not keep_typed_pdf_layout or joins != native_pdf_paragraph_continuations(layout, segments)
             )
+        if keep_pdf_reading_order and keep_pdf_soft_wraps:
+            if extra := native_pdf_soft_wraps(layout, text, segments, joins):
+                soft_wraps[index] = extra
         if tables := native_pdf_tables(page, layout, segments):
             page_tables[index] = tables
         if index == 1:
@@ -1296,6 +1303,8 @@ def _adapt_pdf_resource(
         payload = {"text": text}
         if index in paragraph_continuations:
             payload["paragraph_continuations"] = paragraph_continuations[index]
+        if index in soft_wraps:
+            payload["soft_wraps"] = soft_wraps[index]
         if index in page_tables:
             payload["tables"] = page_tables[index]
         if index == 1 and first_page_dates:
@@ -2208,6 +2217,7 @@ def adapt_bound_article(
     keep_clipped_pdf_figures: bool = False,
     keep_compact_pdf_figures: bool = False,
     keep_pdf_reading_order: bool = False,
+    keep_pdf_soft_wraps: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -2464,6 +2474,7 @@ def adapt_bound_article(
                         keep_clipped_pdf_figures=keep_clipped_pdf_figures,
                         keep_compact_pdf_figures=keep_compact_pdf_figures,
                         keep_pdf_reading_order=keep_pdf_reading_order,
+                        keep_pdf_soft_wraps=keep_pdf_soft_wraps,
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
@@ -2541,6 +2552,7 @@ def adapt_bound_article(
                         keep_clipped_pdf_figures=keep_clipped_pdf_figures,
                         keep_compact_pdf_figures=keep_compact_pdf_figures,
                         keep_pdf_reading_order=keep_pdf_reading_order,
+                        keep_pdf_soft_wraps=keep_pdf_soft_wraps,
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
@@ -2642,6 +2654,7 @@ def adapt_bound_article(
             keep_clipped_pdf_figures=keep_clipped_pdf_figures,
             keep_compact_pdf_figures=keep_compact_pdf_figures,
             keep_pdf_reading_order=keep_pdf_reading_order,
+            keep_pdf_soft_wraps=keep_pdf_soft_wraps,
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
@@ -2682,6 +2695,7 @@ def adapt_bound_pdf_embed(
     keep_wordless_pdf_figures: bool = False,
     keep_typed_pdf_layout: bool = False,
     keep_pdf_reading_order: bool = False,
+    keep_pdf_soft_wraps: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -2713,6 +2727,7 @@ def adapt_bound_pdf_embed(
         keep_wordless_pdf_figures=keep_wordless_pdf_figures,
         keep_typed_pdf_layout=keep_typed_pdf_layout,
         keep_pdf_reading_order=keep_pdf_reading_order,
+        keep_pdf_soft_wraps=keep_pdf_soft_wraps,
         keep_native_pdf_drawings=keep_native_pdf_drawings,
         keep_pdf_wiring=keep_pdf_wiring,
         keep_axis_wiring=keep_axis_wiring,
@@ -2735,7 +2750,8 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_pdf_figures_with_margins=False, keep_clipped_pdf_figures=False,
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
-                     keep_typed_pdf_layout=False, keep_pdf_reading_order=False, keep_native_pdf_drawings=True,
+                     keep_typed_pdf_layout=False, keep_pdf_reading_order=False, keep_pdf_soft_wraps=True,
+                     keep_native_pdf_drawings=True,
                      keep_pdf_wiring=True, keep_axis_wiring=True, keep_pin_labels=True, keep_grouped_wires=True,
                      keep_connector_paths=True,
                      keep_wiring_terminals=True,
@@ -2763,6 +2779,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_wordless_pdf_figures=keep_wordless_pdf_figures,
             keep_typed_pdf_layout=keep_typed_pdf_layout,
             keep_pdf_reading_order=keep_pdf_reading_order,
+            keep_pdf_soft_wraps=keep_pdf_soft_wraps,
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
@@ -2809,6 +2826,8 @@ def _bound_pdf_blocks(
     ]
     pages: dict[int, list[dict[str, Any]]] = {}
     paragraph_continuations: dict[int, set[int]] = {}
+    soft_wraps: dict[int, set[int]] = {}
+    joined_soft_wrap = False
     page_tables: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
     unplaced = []
     images = {}
@@ -2825,6 +2844,8 @@ def _bound_pdf_blocks(
             page_blocks = pages.setdefault(page_number, [])
             if joins := candidate.data.get("paragraph_continuations"):
                 paragraph_continuations[page_number] = {len(page_blocks) + index for index in joins}
+            if extra := candidate.data.get("soft_wraps"):
+                soft_wraps[page_number] = {len(page_blocks) + index for index in extra}
             if tables := candidate.data.get("tables"):
                 offset = len(page_blocks)
                 page_tables[page_number] = {
@@ -2892,7 +2913,8 @@ def _bound_pdf_blocks(
             if len(figures) > 1:
                 group = [figure["image_id"] for figure in figures]
                 legacy_asset_order.append(group)
-        continuations = paragraph_continuations.get(page, set())
+        extra = soft_wraps.get(page, set())
+        continuations = paragraph_continuations.get(page, set()) | extra
         tables = page_tables.get(page, {})
         next_index = 0
         for index, block in enumerate(text):
@@ -2916,6 +2938,7 @@ def _bound_pdf_blocks(
             elif (index in continuations and index != next_index and index not in at_gap and index - 1 not in consumed
                   and not isinstance(blocks[-1], NativePdfHeaderText)):
                 blocks[-1] = {**blocks[-1], "text": blocks[-1]["text"] + " " + block["text"]}
+                joined_soft_wrap |= index in extra
             else:
                 blocks.extend(at_gap.get(index, ()))
                 blocks.append(block)
@@ -2923,7 +2946,8 @@ def _bound_pdf_blocks(
     blocks.extend(unplaced)
     return {
         "blocks": blocks,
-        **({"pdf_reading_layout": True} if reading_layout else {}),
+        **({"pdf_reading_layout": True} if reading_layout or joined_soft_wrap else {}),
+        **({"pdf_soft_wraps": True} if joined_soft_wrap else {}),
         **({"retained_pdf_document_dates": True} if document_dates else {}),
         **({"retained_pdf_document_header": True} if document_header else {}),
         **({"positioned_pdf_tables": True} if positioned_tables else {}),
