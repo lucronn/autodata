@@ -412,10 +412,20 @@ def rewrite_prompt_context(profile, checkpoint, vehicle):
         context = {"patch": marker["patch"], "publication_scope": True}
         if marker["draft_format"] == HELD_PASSAGE_FORMAT:
             context["pooled"] = True
-        if "rejected_paths" in marker or "rejection_codes" in marker:
-            if profile != HELD_EDIT_PROFILE or marker.get("rejected_paths") != marker["patch"].get("targets"):
+        if "rejected_paths" in marker or "rejection_codes" in marker or "wording_paths" in marker:
+            targets = marker["patch"].get("targets")
+            rejected = marker.get("rejected_paths")
+            if (profile != HELD_EDIT_PROFILE or not isinstance(targets, list) or not isinstance(rejected, list)
+                    or not all(isinstance(path, str) for path in targets)):
                 raise ValueError("HELD_PATCH_INVALID")
-            context["rejection_codes"] = _checked_feedback(marker["patch"], marker.get("rejection_codes"))
+            if "wording_paths" in marker:
+                repeated = marker["wording_paths"]
+                if (not repeated or repeated != [path for path in targets if path not in rejected]
+                        or rejected != [path for path in targets if path not in repeated]):
+                    raise ValueError("HELD_PATCH_INVALID")
+            elif rejected != targets:
+                raise ValueError("HELD_PATCH_INVALID")
+            context["rejection_codes"] = _checked_feedback({"targets": rejected}, marker.get("rejection_codes"))
         return _passage_context(profile, context, "patch")
     if profile not in PUBLISHED_REWRITE_PROFILES:
         return vehicle

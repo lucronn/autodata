@@ -83,6 +83,33 @@ def test_crisp_wire_falls_back_to_exact_trace_when_export_washes_out_the_stroke(
         assert _trace_matches(expected, result.svg)
 
 
+def test_short_crisp_wire_keeps_its_contrast_next_to_a_terminal_label():
+    # Cairo's geometry export drops crispEdges. A short wire can fade to
+    # less than one quarter of its original contrast on a mostly blank sheet.
+    svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="768" height="480">
+        <rect width="768" height="480" fill="white"/>
+        <text x="15" y="52" font-size="18">A6-18 Ground</text>
+        <path shape-rendering="crispEdges" stroke="#666" stroke-width="0.2" fill="none" d="M10 60.5H90"/>
+        <path stroke="#006a88" stroke-width="2" d="M90 60.5h30v43" fill="none"/></svg>"""
+    raster = rasterize_svg(svg)
+    result = render_diagram(raster, svg)
+    assert result and result.kind == "trace"
+    with Image.open(BytesIO(raster)) as expected:
+        assert expected.convert("RGB").getpixel((32, 60)) == (102, 102, 102)
+        assert _trace_matches(expected, result.svg)
+
+
+def test_geometry_distinguishes_isolated_edge_noise_from_a_faded_stroke():
+    paper = Image.new("RGBA", (256, 160), "white")
+    wire = paper.copy()
+    for point in ((0, 0), (255, 159), (100, 90)):
+        wire.putpixel(point, (120, 120, 120, 255))
+    assert _same_ink(wire, paper)
+    ImageDraw.Draw(wire).line((0, 0, 2, 2), fill=(120, 120, 120, 255))
+    assert not _same_ink(wire, paper)
+    assert not _same_ink(paper, wire)
+
+
 def test_geometry_ignores_png_dpi_but_rejects_an_rgb_or_alpha_change():
     svg = b"""<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160">
         <rect width="300" height="160" fill="white"/>

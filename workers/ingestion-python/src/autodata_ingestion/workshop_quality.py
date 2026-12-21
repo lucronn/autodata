@@ -79,6 +79,13 @@ def _scored_passages(source, retained_labels):
             yield slot, labels.get(slot["path"], ())
 
 
+def _phrase_capacity(text):
+    # Even a longer rewrite earns at most the source's phrases. Include
+    # protected titles here so the estimate remains an upper bound.
+    words = _words(text)
+    return max(1, len(words) - 2) if words else 0
+
+
 def fixed_wording_below_minimum(source, prompt_slots, retained_labels):
     """Reject only if even perfect wording in every free passage would fall short."""
     fixed = {slot["path"]: slot["required_text"] for slot in prompt_slots
@@ -90,11 +97,7 @@ def fixed_wording_below_minimum(source, prompt_slots, retained_labels):
         text = slot["text"]
         required = fixed.get(slot["path"])
         if required is None:
-            # A longer alternative cannot earn more phrases than the source.
-            # Count even protected titles here to keep this an upper bound.
-            words = _words(text)
-            if words:
-                total += max(1, len(words) - 2)
+            total += _phrase_capacity(text)
             continue
         original, draft = _editable_words(text, required, labels)
         if original and draft:
@@ -115,12 +118,17 @@ def _passage_counts(original, draft, labels):
     return _phrase_counts(left, right)
 
 
-def _wording(source, restored, retained_labels, *, matches=None):
+def _wording(source, restored, retained_labels, *, matches=None, reopening=()):
     originals, drafts = Counter(), Counter()
     phrases_by_path = {}
     total = 0
     for slot, labels in _scored_passages(source, retained_labels):
         path = slot["path"]
+        if path in reopening:
+            # Bound the best possible edit. Omit both sides from the pool
+            # so even a phrase moved to another passage earns full credit.
+            total += _phrase_capacity(slot["text"])
+            continue
         before, after, count = _passage_counts(slot["text"], full._get(restored, path), labels)
         originals.update(before)
         drafts.update(after)
@@ -137,19 +145,21 @@ def _wording(source, restored, retained_labels, *, matches=None):
     return max(0, total - copied), total
 
 
-def wording_overlaps(source, replacements, *, retained_labels=None):
-    """Return the publication score and each passage's matches anywhere in the source."""
+def wording_overlaps(source, replacements, *, retained_labels=None, reopening=()):
+    """Score the draft, assuming perfect wording for any passages being reopened."""
     restored = deepcopy(source)
     for row in replacements:
         full._set(restored, row["path"], row["text"])
     matches = {}
-    changed, total = _wording(source, restored, retained_labels, matches=matches)
+    changed, total = _wording(source, restored, retained_labels, matches=matches, reopening=reopening)
     return changed, total, matches
 
 
-def wording_correction_paths(source, replacements, *, retained_labels=None):
-    """Find the editable passages sharing wording when the whole draft misses the target."""
-    changed, total, matches = wording_overlaps(source, replacements, retained_labels=retained_labels)
+def wording_correction_paths(source, replacements, *, retained_labels=None, reopening=()):
+    """Find passages with shared wording if the draft would still miss the target."""
+    changed, total, matches = wording_overlaps(
+        source, replacements, retained_labels=retained_labels, reopening=reopening,
+    )
     return set(matches) if changed * 100 < MIN_PERCENT * total else set()
 
 

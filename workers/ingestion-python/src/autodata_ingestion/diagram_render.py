@@ -144,6 +144,26 @@ def _same_ink(image, proof):
     return _compare_channels(*channels("black"))
 
 
+_STROKE_CONTRAST = 96
+
+
+def _stroke_changed(error):
+    """Reject one extreme error or three connected high-contrast errors."""
+    from PIL import ImageFilter, ImageOps
+
+    peak = error.getextrema()[1]
+    if peak > 160:
+        return True
+    if peak < _STROKE_CONTRAST:
+        return False
+    mask = error.point([0] * _STROKE_CONTRAST + [1] * (256 - _STROKE_CONTRAST))
+    # Count the eight neighbors of a marked pixel, including diagonal wires.
+    # Weight the center so no unmarked pixel can reach the threshold.
+    kernel = ImageFilter.Kernel((3, 3), (1, 1, 1, 1, 8, 1, 1, 1, 1), scale=1)
+    marked = ImageOps.expand(mask.crop(mask.getbbox()), border=1)
+    return marked.filter(kernel).getextrema()[1] >= 10
+
+
 def _compare_channels(reference, rendered):
     from PIL import ImageChops, ImageFilter, ImageStat
 
@@ -155,7 +175,7 @@ def _compare_channels(reference, rendered):
         if mean > 6:
             return False
         # The local errors can only be smaller than the direct difference.
-        if mean <= 0.04 and difference.getextrema()[1] <= 160:
+        if mean <= 0.04 and not _stroke_changed(difference):
             continue
         for first, second in ((left, right), (right, left)):
             # A one-pixel dark wire always has bright neighbors. Checking
@@ -163,7 +183,7 @@ def _compare_channels(reference, rendered):
             excess = ImageChops.subtract(first, second.filter(ImageFilter.MaxFilter(3)))
             deficit = ImageChops.subtract(second.filter(ImageFilter.MinFilter(3)), first)
             error = ImageChops.lighter(excess, deficit)
-            if error.getextrema()[1] > 160 or ImageStat.Stat(error).mean[0] > 0.04:
+            if ImageStat.Stat(error).mean[0] > 0.04 or _stroke_changed(error):
                 return False
     return True
 
