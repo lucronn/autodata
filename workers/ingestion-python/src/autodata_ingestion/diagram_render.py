@@ -272,13 +272,13 @@ def _compare_channels(reference, rendered):
     return True
 
 
-def _geometry(image, original):
+def _geometry(image, payload):
     import cairosvg
     from defusedxml.ElementTree import fromstring
     from PIL import Image
 
-    payload, width, height, embedded = _prepare_svg(original)
-    if embedded or (width, height) != image.size or cairosvg.__version__ != "2.9.1":
+    width, height = image.size
+    if cairosvg.__version__ != "2.9.1":
         return None
     options = dict(output_width=width, output_height=height, unsafe=False, url_fetcher=_deny_fetch)
     source = cairosvg.surface.PNGSurface.convert(bytestring=payload, **options)
@@ -327,11 +327,17 @@ def _render(raster, original):
             return None
         source_format = source.format
         image = source.convert("RGBA")
+    embedded_png = None
     if original:
-        svg = _geometry(image, original)
-        if svg:
-            return Diagram("geometry", width, height, svg)
-    svg = trace_diagram(image, source_format=source_format)
+        payload, svg_width, svg_height, embedded = _prepare_svg(original)
+        if (svg_width, svg_height) == image.size:
+            if not embedded:
+                svg = _geometry(image, payload)
+                if svg:
+                    return Diagram("geometry", width, height, svg)
+            elif source_format == "PNG" and len(embedded) == 1:
+                embedded_png = next(iter(embedded.values()))
+    svg = trace_diagram(image, source_format=source_format, embedded_png=embedded_png)
     if svg and _trace_matches(image, svg):
         return Diagram("trace", width, height, svg)
     return None
