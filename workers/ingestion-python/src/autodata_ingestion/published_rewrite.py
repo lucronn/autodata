@@ -6,6 +6,7 @@ from .article_lifecycle_types import (
     NORMALIZATION_VERSION, PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE, PUBLISHED_PASSAGE_FORMAT,
     PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_REWRITE_PROFILE, SCOPED_PUBLISHED_FORMATS, digest_json, transformation_key,
 )
+from .held_draft import bind_selection, matches_patch_binding
 from .retained_inline_article_links import INLINE_LINKS_FIELD, inline_article_link_labels
 from .source_job_persistence import (
     ACTIVE, _cursor, _insert_source_bound_job, _result, source_bound_rewrite_source_allowed,
@@ -153,17 +154,20 @@ def _binding(article, row, generation, *, draft_format=None, saved_patch=None):
         )
         if patch is not None:
             marker["draft_format"] = draft_format
-            marker["publication_patch"] = patch
+            marker["publication_patch"] = bind_selection(patch) if draft_format == PUBLISHED_PASSAGE_FORMAT else patch
     return marker
 
 
 def _matches_replacement(article, row, job):
     # Reproduce historical full-article and passage reservations with their original rules.
     marker = job["checkpoint"].get("source_bound_rewrite")
-    return isinstance(marker, dict) and marker == _binding(
+    if not isinstance(marker, dict):
+        return False
+    expected = _binding(
         article, row, job["request_generation"] - 1, draft_format=marker.get("draft_format"),
         saved_patch=marker.get("publication_patch"),
     )
+    return matches_patch_binding(marker, expected, "publication_patch")
 
 
 def _correction_binding(cur, article, row, generation, *, profile, draft_format=PUBLISHED_PASSAGE_FORMAT,
@@ -185,6 +189,8 @@ def _correction_binding(cur, article, row, generation, *, profile, draft_format=
         "correction_job_id": str(prior["source_fetch_job_id"]),
         **correction_evidence(cur, prior, row, pooled=draft_format == PUBLISHED_PASSAGE_FORMAT),
     }
+    if draft_format == PUBLISHED_PASSAGE_FORMAT:
+        marker["publication_patch"] = bind_selection(marker["publication_patch"])
     if level_choices and profile == PUBLISHED_FEEDBACK_PROFILE and article["provider_slug"] == "bankone":
         from .bankone_brake_recovery import brake_level_alternatives
 
@@ -201,10 +207,11 @@ def _matches_binding(cur, article, row, job):
         if (not isinstance(marker, dict) or marker.get("draft_format") not in SCOPED_PUBLISHED_FORMATS
                 or profile != PUBLISHED_CORRECTION_PROFILE and marker["draft_format"] != PUBLISHED_PASSAGE_FORMAT):
             return False
-        return marker == _correction_binding(
+        expected = _correction_binding(
             cur, article, row, job["request_generation"] - 1, profile=profile, draft_format=marker["draft_format"],
             level_choices="brake_level_hash" in marker,
         )
+        return matches_patch_binding(marker, expected, "publication_patch")
     return profile == PUBLISHED_REWRITE_PROFILE and _matches_replacement(article, row, job)
 
 

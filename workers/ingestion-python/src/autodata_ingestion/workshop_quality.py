@@ -175,41 +175,78 @@ def _pooled_margin(originals, drafts, counts):
     return (100 - MIN_PERCENT) * count - 100 * shared
 
 
-def select_pooled_wording(source, rows, approved, *, retained_labels):
+def _pooled_sweep(choices, originals, drafts, score):
+    changed = False
+    for options in choices.values():
+        current, (before, after, _) = options[0]
+        originals.subtract(before)
+        drafts.subtract(after)
+        # Stable order retains the incumbent on a tie.
+        options.sort(key=lambda option: score(option[1]), reverse=True)
+        best, (before, after, _) = options[0]
+        originals.update(before)
+        drafts.update(after)
+        if best != current:
+            changed = True
+    return changed
+
+
+def _pooled_winners(choices, originals, drafts, fixed_count):
+    # Two sweeps keep work linear in the approved text size. The second
+    # revisits shared phrases affected by a later step.
+    def score(counts):
+        return _pooled_margin(originals, drafts, counts)
+
+    for _ in range(2):
+        if not _pooled_sweep(choices, originals, drafts, score):
+            break
+    winners = {}
+    total = fixed_count
+    for path, options in choices.items():
+        winner, (_, _, count) = options[0]
+        winners[path] = winner
+        total += count
+    changed = max(0, total - (originals & drafts).total())
+    return winners, 100 * changed - MIN_PERCENT * total
+
+
+def select_pooled_wording(source, rows, approved, *, retained_labels, joint=False):
     """Improve the local winners using only alternatives that passed the passage checks."""
     selected = {row["path"]: row for row in rows}
     originals, drafts = Counter(), Counter()
     choices = {}
+    fixed_count = 0
     for slot, labels in _scored_passages(source, retained_labels):
         path = slot["path"]
         current = selected[path]
         counts = _passage_counts(slot["text"], current["text"], labels)
         originals.update(counts[0])
         drafts.update(counts[1])
-        if len(approved.get(path, ())) > 1:
+        if len(approved.get(path, ())) <= 1:
+            fixed_count += counts[2]
+        else:
             choices[path] = [(current, counts)]
             for row in approved[path].values():
                 if row != current:
                     choices[path].append((row, _passage_counts(slot["text"], row["text"], labels)))
 
-    # Two sweeps keep work linear in the approved text size. The second can
-    # revisit shared phrases affected by a later step. Ties keep the incumbent.
-    for _ in range(2):
-        changed = False
-        for path, options in choices.items():
-            _, (before, after, _) = options[0]
-            originals.subtract(before)
-            drafts.subtract(after)
-            # Stable sort of the prior choice and at most three proposed rewrites.
-            options.sort(key=lambda option: _pooled_margin(originals, drafts, option[1]), reverse=True)
-            best, (before, after, _) = options[0]
-            if best != selected[path]:
-                selected[path] = best
-                changed = True
-            originals.update(before)
-            drafts.update(after)
-        if not changed:
-            break
+    winners, margin = _pooled_winners(choices, originals, drafts, fixed_count)
+    if joint and margin < 0 and len(choices) > 1:
+        # If two steps copy one source phrase, changing either alone can
+        # leave the full overlap. Penalize every copy for one simultaneous
+        # restart, then compare both drafts with the exact publication score.
+        source_phrases = {phrase for phrase, count in originals.items() if count > 0}
+
+        def penalize_copies(counts):
+            _, after, count = counts
+            copies = sum(n for phrase, n in after.items() if phrase in source_phrases)
+            return (100 - MIN_PERCENT) * count - 100 * copies
+
+        if _pooled_sweep(choices, originals, drafts, penalize_copies):
+            alternative, score = _pooled_winners(choices, originals, drafts, fixed_count)
+            if score > margin:
+                winners = alternative
+    selected.update(winners)
     return [selected[row["path"]] for row in rows]
 
 

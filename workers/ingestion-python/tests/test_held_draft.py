@@ -228,6 +228,104 @@ def test_pooled_patch_removes_an_overlap_with_a_different_source_step():
     assert (score["new_phrases"], score["phrases"]) == (5, 5)
 
 
+def _shared_phrases():
+    source = document(
+        "Remove the cover from the pump.", "Remove the cover from the pump.", "Keep the cover off the pump.",
+    )
+    old = deepcopy(source)
+    for block in old["blocks"][:2]:
+        block["text"] = "Take the cover off the pump."
+    old["blocks"][2]["text"] = "Leave the pump uncovered."
+    old["blocks"].insert(0, {
+        "block_id": "full-prose:introduction:fixture", "type": "paragraph", "text": "Pump cover removal.",
+    })
+    return source, old
+
+
+@pytest.mark.parametrize("profile,key,format_name,original_hash", [
+    (PUBLISHED_REWRITE_PROFILE, "publication_patch", PUBLISHED_PASSAGE_FORMAT,
+     "ba930fc5e5aeafa3d7658795992e8c7fb517d4ecc0d3dbba8e45bcd283403f6a"),
+    (HELD_PATCH_PROFILE, "patch", HELD_PASSAGE_FORMAT,
+     "c0737da9a2c3225bb4743f8ea2d354f68bed05c4e18af68b845183c56e648007"),
+])
+def test_shared_phrases_can_be_recast_together_only_for_new_jobs(profile, key, format_name, original_hash):
+    source, old = _shared_phrases()
+    patch = held_draft.publication_patch_plan(source, old, {}, publication_scope=True)
+    assert patch["targets"] == ["/blocks/0/text", "/blocks/1/text"]
+    marker = {key: patch, "draft_format": format_name, "link_labels": {}}
+    choices = {"rewrites": [
+        {"slot": slot, "candidates": [
+            "Install the pump cover.", "Fit the cover on the pump.", "Take the pump cover off.",
+        ]} for slot in (1, 2)
+    ]}
+    before = deepcopy((source, marker, choices))
+    legacy = rewrite.rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)
+    prompt = rewrite.build_rewrite_prompt(source, context=legacy, profile_version=profile)
+    assert sha256(prompt.encode()).hexdigest() == original_hash
+    assert rewrite.resolve_rewrite_response(source, choices, profile, legacy) == patch["draft"]
+    # Each change alone shortens the draft and leaves all three shared phrases.
+    for index in (None, 0, 1):
+        partial_draft = deepcopy(old)
+        if index is not None:
+            partial_draft["blocks"][index + 1]["text"] = "Take the pump cover off."
+        score = assess_workshop_revision(source, partial_draft, uuid4())
+        assert (score["new_phrases"], score["phrases"]) == ((7, 10) if index is None else (6, 9))
+
+    current = {**marker, key: held_draft.bind_selection(patch)}
+    context = rewrite.rewrite_prompt_context(profile, {"source_bound_rewrite": current}, None)
+    prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=profile)
+    replay = partial(auto._auto_prompt_version, source, context=context, profile_version=profile)
+    assert replay(prompt_hash=original_hash) is None
+    version = replay(prompt_hash=sha256(prompt.encode()).hexdigest())
+    assert version == json.loads(prompt)["prompt_version"]
+    chosen = rewrite.resolve_rewrite_response(source, choices, profile, context)
+    assert [row["text"] for row in chosen["replacements"]] == [
+        "Take the pump cover off.", "Take the pump cover off.", "Leave the pump uncovered.",
+    ]
+    candidate = auto.render_auto(source, chosen, profile_version=profile, prompt_version=version)
+    validation = auto.validate_auto(source, candidate, response=chosen, profile_version=profile, prompt_version=version)
+    assert validation.passed
+    require_authored_procedure_scope(source, candidate, rewritten_paths=validation.report["changed_prose_slots"])
+    score = require_workshop_revision(source, candidate, uuid4())
+    assert (score["new_phrases"], score["phrases"]) == (8, 8)
+    assert (source, marker, choices) == before
+
+
+def test_replay_accepts_earlier_patch_shape_but_rejects_unknown_selectors():
+    from autodata_ingestion import published_rewrite
+
+    source, old = _shared_phrases()
+    article = {
+        "current_source_revision_id": uuid4(), "current_job_id": uuid4(), "current_canonical_revision_id": uuid4(),
+        "target_rewrite_profile_version": PROFILE,
+    }
+    row = {
+        "normalized_source_document": source, "canonical_document": old, "link_labels": {}, "links": [], "inline": [],
+        "source_observation_id": uuid4(), "normalized_source_hash": "a" * 64, "rewrite_result_hash": "b" * 64,
+        "review_status": "UNREVIEWED",
+    }
+    marker = published_rewrite._binding(article, row, 1, draft_format=PUBLISHED_PASSAGE_FORMAT)
+    patch = marker["publication_patch"]
+    assert patch["selection"] == "shared-phrases-v1"
+    legacy = {key: patch[key] for key in ("draft", "targets")}
+
+    def check(saved, expected):
+        published = {**marker, "publication_patch": saved}
+        job = {"request_generation": 2, "checkpoint": {"source_bound_rewrite": published}}
+        assert published_rewrite._matches_replacement(article, row, job) is expected
+        held = {"draft_format": HELD_PASSAGE_FORMAT, "patch": saved}
+        job = {"rewrite_profile_version": HELD_PATCH_PROFILE, "checkpoint": {"source_bound_rewrite": held}}
+        assert _matches_binding(job, {"patch": patch}) is expected
+
+    check(patch, True)
+    check(legacy, True)
+    check({**legacy, "targets": legacy["targets"][:1]}, False)
+    for invalid in ({**legacy, "selection": None}, {**patch, "selection": "future"}, {**patch, "extra": True}):
+        check(invalid, False)
+        with pytest.raises(ValueError, match="^HELD_PATCH_INVALID$"):
+            held_draft.build_patch_prompt(source, invalid, pooled=True)
+
+
 def test_pooled_patch_keeps_the_incumbent_on_ties_and_ignores_rejected_actions():
     source = document("Inspect the seal for cracks.")
     patch = held_draft.patch_plan(source, _reply(["Check the seal for cracks."] * 3))
@@ -522,6 +620,7 @@ def test_held_edit_combines_failed_actions_and_required_wording_edits_in_source_
     narrow["patch"]["targets"] = [rejected]
     checkpoint["source_bound_rewrite"] = narrow
     assert _matches_binding(job, marker)
+    assert _matches_binding(job, {**marker, "patch": held_draft.bind_selection(marker["patch"])})
     old = rewrite.rewrite_prompt_context(HELD_EDIT_PROFILE, checkpoint, None)
     narrow_prompt = rewrite.build_rewrite_prompt(source, context=old, profile_version=HELD_EDIT_PROFILE)
     assert len(json.loads(narrow_prompt)["passages"]) == 1
