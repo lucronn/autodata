@@ -8399,6 +8399,63 @@ test('returning to a repeated article reference restores only its matching, auth
   assert.deepEqual(scrolls, [890]);
 });
 
+test('Back follows a unique article link through publication of the same source until the reader takes over', () => {
+  const reference = { type: 'link', text: 'Figure 8: Pump', target_article_id: '55555555-5555-4555-8555-555555555555' };
+  const other = { ...reference, text: 'Figure 9: Pump' };
+  for (const change of ['early', 'late', 'duplicate source', 'duplicate published', 'different figure',
+    'different source', 'missing source', 'other draft', 'wheel', 'touchmove', 'blur', 'focus', 'session']) {
+    const h = articleMediaHarness({
+      vehicle: { id: routeConfiguration, region: 'US' },
+      session: { state: { authenticated: true, csrf: 'current', mode: 'firebase' } },
+      location: new URL('https://cars.example/workshop?configuration=' + routeConfiguration + '&region=US&article=' + routeArticle),
+      scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+      crypto: { randomUUID: () => 'entry-key' },
+      history: { replaceState(state) { this.state = state; } },
+    });
+    let top = 310;
+    h.context.document.createElement = tag => {
+      const node = new ArticleMediaNode(tag);
+      if (tag === 'a') {
+        node.getBoundingClientRect = () => ({ top, height: 22 });
+        node.focus = () => { h.context.document.activeElement = node; };
+      }
+      return node;
+    };
+    h.context.window.innerHeight = 800;
+    h.context.window.scrollBy = delta => { top -= delta.top; };
+    const source = mediaArticle(change === 'duplicate source' ? [reference, reference] : [reference],
+      [], { id: routeArticle });
+    if (change === 'missing source') source.source_revision_id = null;
+    const published = mediaArticle([other, { ...reference, text: 'Figure 8: Water pump' }], [],
+      { id: routeArticle, content_origin: 'canonical', view_revision: 'published' });
+    if (change === 'duplicate published') published.document.blocks.push(reference);
+    if (change === 'different figure') published.document.blocks.pop();
+    if (change === 'different source') published.source_revision_id = routeOrder;
+    if (change === 'other draft') published.content_origin = 'source';
+    const clicked = h.render(source).querySelector('a');
+    h.context.rememberArticlePosition(routeArticle, clicked);
+    h.context.resetReaderContent();
+    const late = ['late', 'wheel', 'touchmove', 'blur', 'focus', 'session'].includes(change);
+    if (late) {
+      const returned = h.render(source).querySelector('a');
+      assert.equal(h.context.restoreArticleReference(routeArticle, h.g), true);
+      assert.equal(h.context.document.activeElement, returned);
+      if (change === 'wheel' || change === 'touchmove') h.context.window.dispatchEvent(new Event(change));
+      if (change === 'blur') returned.dispatch('blur');
+      if (change === 'focus') h.context.document.activeElement = h.nodes.get('print');
+      if (change === 'session') h.context.session.state.csrf = 'another';
+    }
+    top = 1600;
+    const links = mediaDescendants(h.render(published), 'a');
+    const restored = change === 'early' || change === 'late';
+    if (!late)
+      assert.equal(h.context.restoreArticleReference(routeArticle, h.g), restored, change);
+    assert.equal(top, restored ? 310 : 1600, change);
+    if (restored) assert.equal(h.context.document.activeElement, links[1], change);
+    else assert.equal(links.includes(h.context.document.activeElement), false, change);
+  }
+});
+
 test('returning from a diagram restores nested table scroll and recenters a clipped link after resize', () => {
   const h = articleMediaHarness({
     openDemo: true, vehicle: { id: routeConfiguration, region: 'US' },

@@ -2377,25 +2377,27 @@ function jumpToFigure(figure, { preservePosition = false } = {}) {
   });
 }
 
-function alignReaderTarget(target, align) {
+// A source article can contain a return link without any deferred drawings.
+const publicationJumps = new WeakMap();
+function alignReaderTarget(target, align, readerSignal = deferredArticleFigures?.signal) {
   align();
   // Older images may have no dimensions until they decode. Keep the focused
   // drawing or link in place until loading ends or the reader takes over.
-  const group = deferredArticleFigures;
-  if (!group) return;
-  const watchPublication = currentArticle?.content_origin === "source" && figurePlacements.has(target);
+  if (!readerSignal) return;
+  const watchPublication = currentArticle?.content_origin === "source" &&
+    (figurePlacements.has(target) || target.dataset.articleTarget);
   const pending = typeof ResizeObserver === "function" &&
-    group.figures.some(({ img }) => !img.complete || "figurePending" in img.dataset);
+    deferredArticleFigures?.figures.some(({ img }) => !img.complete || "figurePending" in img.dataset);
   if (!watchPublication && !pending) return;
   const controller = new AbortController();
-  const lifetime = AbortSignal.any([controller.signal, group.signal]);
+  const lifetime = AbortSignal.any([controller.signal, readerSignal]);
   const watching = pending && AbortSignal.any([lifetime, AbortSignal.timeout(figureLoadTimeout)]);
   // Publication can outlast image loading. Retain only an uninterrupted jump.
   const signal = watchPublication ? lifetime : watching;
   const cancel = () => controller.abort();
   cancelOnReaderInput(cancel, signal);
   target.addEventListener("blur", cancel, { signal });
-  if (watchPublication) group.jump = { target, signal };
+  if (watchPublication) publicationJumps.set(target, { readerSignal, signal });
   if (!watching) return;
   let top = target.getBoundingClientRect().top;
   const observer = new ResizeObserver(() => {
@@ -2691,14 +2693,11 @@ function linkedFigure(content, number) {
   return match;
 }
 
-function publishedJumpTarget(fragment, g) {
-  const group = deferredArticleFigures;
-  const jump = group?.jump;
-  if (!jump || group.signal !== g.signal || jump.signal.aborted || document.activeElement !== jump.target) return null;
+function publishedFigureTarget(fragment, target) {
   // The rewritten procedure can move a drawing. Require the same uniquely
   // identified placement and image rather than reusing its DOM ordinal.
-  const labels = placementLabels(jump.target);
-  const digest = figurePlacements.get(jump.target).image?.content_sha256;
+  const labels = placementLabels(target);
+  const digest = figurePlacements.get(target).image?.content_sha256;
   if (!/^[a-f0-9]{64}$/.test(digest) || labels.some(label => label !== labels[0])) return null;
   const match = linkedFigure(fragment, labels[0]);
   if (match?.digest !== digest || placementLabels(match.figure)[0] !== labels[0]) return null;
@@ -3200,7 +3199,7 @@ function renderArticle(article, g, redraw = false) {
     currentArticle?.source_revision_id !== article.source_revision_id;
   const rebuildArticle = redraw || revision !== renderedRevision || sourceChanged;
   const processing = processingArticle(article);
-  let jumpTarget;
+  let jumpTarget, restoreReference = false;
   if (rebuildArticle) {
     const fragment = document.createDocumentFragment();
     const figures = (openDemo || session.state.mode === "firebase") && article.document?.blocks?.length ? [] : null;
@@ -3209,7 +3208,12 @@ function renderArticle(article, g, redraw = false) {
     const publishingSameSource = !sourceChanged && uuid(article.source_revision_id) &&
       currentArticle?.content_origin === "source" && article.content_origin === "canonical";
     const loaded = publishingSameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
-    if (publishingSameSource) jumpTarget = publishedJumpTarget(fragment, g);
+    const focused = document.activeElement;
+    const jump = publishingSameSource && publicationJumps.get(focused);
+    if (jump && jump.readerSignal === g.signal && !jump.signal.aborted) {
+      if (figurePlacements.has(focused)) jumpTarget = publishedFigureTarget(fragment, focused);
+      else restoreReference = true;
+    }
     deferredArticleFigures?.stopWatching?.();
     activeFigurePreview?.close();
     $("article-content").replaceChildren(fragment);
@@ -3238,6 +3242,7 @@ function renderArticle(article, g, redraw = false) {
   document.body.dataset.printable = String(readable);
   document.title = `${title} | AutoData`;
   if (jumpTarget) jumpToFigure(jumpTarget);
+  else if (restoreReference) restoreArticleReference(article.id, g);
 }
 function showArticleReadStatus(id, article, timedOut = false) {
   if (!readableArticle(article)) {
@@ -3434,7 +3439,7 @@ async function loadArticleView(id, g, order, {
       requestAnimationFrame(() => {
         if (controller.signal.aborted) return;
         if (!g.current() || document.activeElement !== heading) return controller.abort();
-        if (restoreArticleReference(id)) return controller.abort();
+        if (restoreArticleReference(id, g)) return controller.abort();
         const hasFragment = location.hash && new URLSearchParams(location.search).get("article") === id;
         const figure = hasFragment && figureFromFragment($("article-content"), location.hash);
         // A text preview can arrive before the linked drawing. Keep the
@@ -4892,11 +4897,17 @@ function rememberArticlePosition(articleID, link = null) {
   if (!positions) return;
   const position = { articleID, url: location.href, configuration: scope() };
   if (link) {
-    const links = $("article-content").querySelectorAll("a[data-article-target]");
-    const index = Array.from(links).indexOf(link);
+    const links = Array.from($("article-content").querySelectorAll("a[data-article-target]"));
+    const index = links.indexOf(link);
     if (index < 0) return;
     position.reference = { index, target: link.dataset.articleTarget, revision: renderedRevision,
       top: link.getBoundingClientRect().top, tableOffsets: referenceTables(link).map(table => table.scrollLeft) };
+    // Across a rewrite, only a unique destination (including its figure) identifies a link.
+    if (currentArticle?.content_origin === "source" && uuid(currentArticle.source_revision_id) &&
+        !links.some(other => other !== link && other.href === link.href)) {
+      position.reference.sourceRevision = currentArticle.source_revision_id;
+      position.reference.href = link.href;
+    }
   }
   const key = crypto.randomUUID();
   if (positions.size >= 32) positions.delete(positions.keys().next().value);
@@ -4910,11 +4921,19 @@ function savedArticlePosition() {
   if (!openDemo && (!session.state.authenticated || session.state.csrf !== articleIndexHistorySession.csrf)) return null;
   return position;
 }
-function restoreArticleReference(id) {
+function restoreArticleReference(id, g) {
   const position = savedArticlePosition();
   const ref = position?.reference;
-  if (!ref || position.articleID !== id || ref.revision !== renderedRevision) return false;
-  const link = $("article-content").querySelectorAll("a[data-article-target]")[ref.index];
+  if (!ref || position.articleID !== id) return false;
+  const links = $("article-content").querySelectorAll("a[data-article-target]");
+  let link = links[ref.index];
+  if (ref.revision !== renderedRevision) {
+    if (!ref.href || currentArticle?.content_origin !== "canonical" ||
+        currentArticle.source_revision_id !== ref.sourceRevision) return false;
+    const matches = Array.from(links).filter(item => item.href === ref.href);
+    if (matches.length !== 1) return false;
+    [link] = matches;
+  }
   if (link?.dataset.articleTarget !== ref.target) return false;
   restoringArticleLink = link;
   try {
@@ -4935,7 +4954,7 @@ function restoreArticleReference(id) {
     if (ref.top > 0 && ref.top + rect.height <= window.innerHeight)
       window.scrollBy({ top: rect.top - ref.top, behavior: "instant" });
     else link.scrollIntoView({ block: "center", behavior: "instant" });
-  });
+  }, g?.signal);
   return true;
 }
 function readerIndexRow() {
