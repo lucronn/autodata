@@ -5,6 +5,11 @@ export function fitFigureDialog(dialog, signal) {
   if (!viewport) return;
   const update = () => {
     if (!viewport.width || !viewport.height) return;
+    // Keep room for the drawing and both control rows on a magnified phone.
+    // Never shrink a touch target below its unzoomed size on the screen.
+    const room = Math.min(viewport.width / 320, viewport.height / 300);
+    const controls = Math.min(1, Math.max(1 / (viewport.scale || 1), room));
+    dialog.style.setProperty("--figure-control-scale", String(controls));
     dialog.style.setProperty("--visual-width", viewport.width + "px");
     dialog.style.setProperty("--visual-height", viewport.height + "px");
     dialog.style.setProperty("--visual-left", viewport.offsetLeft + "px");

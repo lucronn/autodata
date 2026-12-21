@@ -9417,11 +9417,22 @@ test('pinch-zoomed previews use the visible part of the page for keyboard, mouse
   viewport.offsetTop = 180;
 
   const dialog = preview(true).body.parentNode;
+  assert.equal(dialog.style['--figure-control-scale'], '1');
+  Object.assign(viewport, { width: 320 / 3, height: 568 / 3, scale: 3 });
+  viewport.dispatchEvent(new Event('resize'));
+  const portrait = Number(dialog.style['--figure-control-scale']);
+  assert.ok(Math.abs(320 * portrait - viewport.width) < 0.01, 'fit the toolbar in the visible width');
+  Object.assign(viewport, { width: 844 / 4, height: 390 / 4, scale: 4 });
+  viewport.dispatchEvent(new Event('resize'));
+  const zoom = Number(dialog.style['--figure-control-scale']);
+  assert.ok(viewport.height - 2 * 56 * zoom > viewport.height / 2, 'leave room between both toolbars');
+  assert.ok(44 * zoom * viewport.scale >= 44, 'keep the touch targets large enough');
   viewport.offsetLeft = 40;
   viewport.dispatchEvent(new Event('scroll'));
   assert.equal(dialog.style['--visual-left'], '40px');
-  Object.assign(viewport, { width: 550, height: 410 });
+  Object.assign(viewport, { width: 550, height: 410, scale: 1 });
   viewport.dispatchEvent(new Event('resize'));
+  assert.equal(dialog.style['--figure-control-scale'], '1');
   assert.equal(dialog.style['--visual-height'], '410px');
   h.navigation.clear();
   viewport.height = 600;
