@@ -7954,7 +7954,11 @@ class ArticleMediaNode {
   }
   dispatch(name, event = {}) { for (const handler of this.handlers.get(name) || []) handler(event); }
   dispatchEvent(event) { this.dispatch(event.type, event); }
-  querySelector(tag) { return mediaDescendants(this, tag)[0] || null; }
+  querySelector(tag) {
+    if (tag === '.figure-viewport')
+      return mediaDescendants(this, 'div').find(node => node.matches(tag)) || null;
+    return mediaDescendants(this, tag)[0] || null;
+  }
   querySelectorAll(selector) {
     if (selector === 'a[data-article-target]')
       return mediaDescendants(this, 'a').filter(link => link.dataset.articleTarget);
@@ -9417,11 +9421,22 @@ test('pinch-zoomed previews use the visible part of the page for keyboard, mouse
   viewport.offsetTop = 180;
 
   const dialog = preview(true).body.parentNode;
+  assert.equal(dialog.style['--figure-control-scale'], '1');
+  Object.assign(viewport, { width: 320 / 3, height: 568 / 3, scale: 3 });
+  viewport.dispatchEvent(new Event('resize'));
+  const portrait = Number(dialog.style['--figure-control-scale']);
+  assert.ok(Math.abs(320 * portrait - viewport.width) < 0.01, 'fit the toolbar in the visible width');
+  Object.assign(viewport, { width: 844 / 4, height: 390 / 4, scale: 4 });
+  viewport.dispatchEvent(new Event('resize'));
+  const zoom = Number(dialog.style['--figure-control-scale']);
+  assert.ok(viewport.height - 2 * 56 * zoom > viewport.height / 2, 'leave room between both toolbars');
+  assert.ok(44 * zoom * viewport.scale >= 44, 'keep the touch targets large enough');
   viewport.offsetLeft = 40;
   viewport.dispatchEvent(new Event('scroll'));
   assert.equal(dialog.style['--visual-left'], '40px');
-  Object.assign(viewport, { width: 550, height: 410 });
+  Object.assign(viewport, { width: 550, height: 410, scale: 1 });
   viewport.dispatchEvent(new Event('resize'));
+  assert.equal(dialog.style['--figure-control-scale'], '1');
   assert.equal(dialog.style['--visual-height'], '410px');
   h.navigation.clear();
   viewport.height = 600;
@@ -10510,6 +10525,20 @@ test('publishing the open source keeps an uninterrupted figure jump on the same 
     assert.equal(replacement.focusCalls, restored ? 1 : undefined, change);
     assert.equal(replacement.lastScroll?.block, restored ? 'start' : undefined, change);
   }
+});
+
+test('a magnified figure jump reveals the drawing below the caption and keeps focus on its figure', () => {
+  const h = articleMediaHarness({ openDemo: true });
+  const image = { id: 'drawing', url: mediaURL('drawing') };
+  const content = h.render(mediaArticle([{ type: 'image', asset_id: image.id, caption: 'Figure 1: Harness' }], [image]));
+  const figure = content.querySelector('figure');
+  h.context.window.visualViewport = { scale: 4, height: 97.5 };
+  h.context.jumpToFigure(figure);
+  assert.equal(figure.focusCalls, 1);
+  assert.equal(figure.lastScroll, undefined);
+  const drawing = figure.querySelector('.figure-viewport');
+  assert.equal(drawing.lastScroll.block, 'start');
+  assert.equal(drawing.lastScroll.inline, 'center');
 });
 
 test('a drawing stays aligned while preceding images load until the reader moves on', () => {

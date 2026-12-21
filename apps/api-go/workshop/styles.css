@@ -1139,6 +1139,9 @@ html:has(.figure-viewer[open]) {
   .viewer-surface {
     container-type: inline-size;
   }
+  .viewer-heading, .viewer-toolbar, dialog.figure-preview > * {
+    zoom: var(--figure-control-scale, 1);
+  }
   .article-content .figure-viewport:has(img), .figure-preview-body:enabled {
     cursor: zoom-in;
   }
@@ -1228,14 +1231,15 @@ html:has(.figure-viewer[open]) {
   max-height: none;
 }
 dialog.figure-preview {
-  --figure-height: max(60px, min(72vh, var(--visual-height, 100dvh) - 160px));
+  --preview-gap: calc(24px * var(--figure-control-scale, 1));
+  --figure-height: max(60px, min(72vh, var(--visual-height, 100dvh) / var(--figure-control-scale, 1) - 160px));
   left: var(--visual-left, 0px);
   top: var(--visual-top, 0px);
   right: calc(100% - var(--visual-left, 0px) - var(--visual-width, 100%));
   bottom: calc(100% - var(--visual-top, 0px) - var(--visual-height, 100%));
-  width: min(720px, var(--visual-width, 100vw) - 24px);
+  width: min(720px, var(--visual-width, 100vw) - var(--preview-gap));
   max-width: none;
-  max-height: calc(var(--visual-height, 100dvh) - 24px);
+  max-height: calc(var(--visual-height, 100dvh) - var(--preview-gap));
   overflow-y: auto;
 }
 dialog.figure-preview::backdrop {
@@ -1255,6 +1259,7 @@ dialog.figure-preview .figure-preview-header {
   line-height: 1;
 }
 .figure-preview-jump {
+  display: block;
   width: 100%;
   padding: 12px;
   border-top: 1px solid var(--rule);
