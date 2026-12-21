@@ -498,7 +498,8 @@ function serviceList(items) {
   return { type: 'unordered_list', items, [workshopRole]: 'checklist' };
 }
 
-const substepFields = new Set(['type', 'number', 'text', 'block_id', 'source_order', 'evidence_ids', 'source_locator']);
+const proseFields = new Set(['type', 'text', 'block_id', 'source_order', 'evidence_ids', 'source_locator']);
+const substepFields = new Set([...proseFields, 'number']);
 
 function splitFirstSubstep(blocks, index) {
   const parent = blocks[index - 1], { number } = blocks[index];
@@ -859,6 +860,34 @@ function diagramKey(blocks) {
     [workshopRole]: 'grid' }];
 }
 
+function splitReadingBlock(block) {
+  if (block?.[workshopRole] !== 'reading') return block;
+  const text = serviceText(block);
+  if (text.length < 520 || Object.keys(block).some(key => !proseFields.has(key)) ||
+      !/^[A-Z]/.test(text) || !/[.!?]\s*$/.test(text) || /^fig(?:ure)?s?\b/i.test(text) ||
+      /[\r\n]|(?:^|\s)(?:warning|danger|caution|important|notice|note|hint)\s*:/i.test(text)) return block;
+
+  // Skip sentence-like punctuation inside an aside or a quotation.
+  if (/[([“"][^()[\]“”"]*[a-z]{4}[.!?] +[A-Z(]/.test(text)) return block;
+
+  // Avoid breaks at numbers, initials, units and abbreviations or before
+  // a figure reference that might then look like a standalone PDF caption.
+  const boundary = /(?<![\w.])([a-z]{4,})[.!?] +(?!(?:Fig(?:ure)?s?)\b)(?=[A-Z][a-z]|[A-Z]{2,} [A-Za-z]|\([A-Z][a-z]+ [a-z])/g;
+  const paragraphs = [];
+  let start = 0;
+  for (const match of text.matchAll(boundary)) {
+    if (/^(?:approx|assy|spec|incl|excl|diag|temp|misc|cont|dept)$/.test(match[1])) continue;
+    const end = match.index + match[0].length;
+    // Keep short sentences together and leave enough text for the last paragraph.
+    if (end - start < 180 || text.length - end < 180) continue;
+    paragraphs.push({ ...block, text: text.slice(start, end) });
+    start = end;
+  }
+  if (!start) return block;
+  paragraphs.push({ ...block, text: text.slice(start) });
+  return paragraphs;
+}
+
 export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
   const document = workshopBlocks(article.document);
@@ -875,7 +904,8 @@ export function articlePresentation(article) {
   const body = String(article.body || '');
   return {
     steps: usable ? steps : [],
-    documentBlocks: article.service_schedule ? serviceScheduleBlocks(documentBlocks) : diagramKey(documentBlocks),
+    documentBlocks: article.service_schedule ? serviceScheduleBlocks(documentBlocks) :
+      diagramKey(documentBlocks).flatMap(splitReadingBlock),
     body,
     introBlocks: !document.length && usable ? readerBlocks(legacyIntroductionBlocks(body, steps), article.title) : [],
     blocks: document.length || usable ? [] : readerBlocks(legacyArticleBlocks(body), article.title),
