@@ -6,7 +6,7 @@ import re
 from xml.etree import ElementTree
 
 import cairosvg
-from PIL import Image, ImageDraw, features
+from PIL import Image, ImageDraw, ImageOps, features
 import pytest
 
 from autodata_ingestion import diagram_trace
@@ -210,8 +210,10 @@ def test_ruled_harness_with_dense_terminal_labels_fits_the_compact_trace_budget(
     assert trace_diagram(image, source_format="GIF") is None
 
 
-@pytest.mark.parametrize("paper,height", [((0, 0, 0, 0), 1350), ("white", 878)], ids=["clear", "bordered"])
-def test_transparent_terminal_sheet_keeps_its_original_ink_and_clear_edges(paper, height):
+@pytest.mark.parametrize("paper,height,margin", [
+    ((0, 0, 0, 0), 1350, None), ("white", 878, None), ("white", 878, (150, 171)),
+], ids=["clear", "bordered", "wide-margins"])
+def test_transparent_terminal_sheet_keeps_its_original_ink_and_clear_edges(paper, height, margin):
     image = Image.new("RGBA", (1840, height), paper)
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, image.width - 1, height - 1), outline=(0, 0, 0, 0))
@@ -223,6 +225,8 @@ def test_transparent_terminal_sheet_keeps_its_original_ink_and_clear_edges(paper
             draw.text((x + 4, y + 3), "C14  A-01  GND", font_size=15, fill="black")
             draw.ellipse((x + 5, y + 20, x + 16, y + 31), outline="black")
             draw.line((x + 16, y + 25, x + 140, y + 25), fill="blue")
+    if margin:
+        image = ImageOps.expand(image, margin, fill=(0, 0, 0, 0))
     output = BytesIO()
     image.save(output, format="PNG")
     diagram = render_diagram(output.getvalue())
@@ -232,6 +236,28 @@ def test_transparent_terminal_sheet_keeps_its_original_ink_and_clear_edges(paper
     if paper != "white":
         assert b"fill-opacity=" in diagram.svg
     assert _trace_matches(image, diagram.svg)
+
+
+@pytest.mark.parametrize("format_name", ["PNG", "GIF"])
+@pytest.mark.parametrize("clear_width", [40, 80])
+def test_mixed_sheet_counts_clear_pixels_and_one_paper_color(monkeypatch, format_name, clear_width):
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
+    image = Image.new("RGBA", (200, 160))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((clear_width, 0, 119, 159), fill="white")
+    draw.rectangle((120, 0, 199, 159), fill="#a3cae4")
+    for x in (121, 160, 198):
+        draw.line((x, 1, x, 158), fill="black")
+    for y in (1, 80, 158):
+        draw.line((121, y, 198, y), fill="black")
+
+    # Exactly 60% clear or white, with neither color alone covering 60%.
+    svg = trace_diagram(image, source_format=format_name)
+    assert svg and _trace_matches(image, svg)
+    # A second near-white shade or translucent ink cannot complete the sheet.
+    for color in ((250, 250, 250, 255), (255, 255, 255, 128)):
+        image.putpixel((119, 0), color)
+        assert trace_diagram(image, source_format=format_name) is None
 
 
 @pytest.mark.parametrize("format_name", ["PNG", "GIF"])

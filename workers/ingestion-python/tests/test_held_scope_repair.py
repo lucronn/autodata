@@ -11,7 +11,7 @@ from autodata_ingestion.article_lifecycle_types import (
 )
 from autodata_ingestion.held_rewrite import schedule_held_rewrite
 from autodata_ingestion.openai_terra import OPENAI_MODEL
-from autodata_ingestion.retained_held_patch import CHECKPOINT, recover_held_patch
+from autodata_ingestion.retained_held_patch import CHECKPOINT, _numbered_step, recover_held_patch
 from autodata_ingestion.source_job_persistence import ensure_article_job
 from autodata_ingestion.workshop_quality import WORDING_LOW
 from lifecycle_support import fresh_database, runtime
@@ -262,3 +262,64 @@ def test_recover_compact_sides_rejects_changed_side_or_evidence(runtime, change)
     assert all_rows(runtime.repo) == before
     assert runtime.read_current()["content_origin"] == "source"
     assert runtime.counters()["model"] == 0
+
+
+@pytest.mark.parametrize("original", [
+    "Ball Joint Nut (5) » Remove and discard",
+    "Ball Joint Nut (5) » Install and tighten to 40 N·m",
+    "Tie Rod End Bolt (8) » Remove — Tie Rod Removal",
+    "Ball Joint Nut (2) @ Control Arm (5) » Remove",
+    "Position the left front lower control arm (3) on the vehicle.",
+    "Position the rear upper control arm (3) on the vehicle before tightening.",
+])
+def test_numbered_step_leaves_additional_instructions_and_qualifiers_alone(original):
+    assert _numbered_step(original) is None
+
+
+def test_held_numbered_steps_replay_only_the_identified_parts(runtime):
+    drafts = {
+        "Ball Joint Bolt (8) » Remove": "Remove the ball joint bolt (8).",
+        "Position the rear upper control arm (3) on the vehicle.": (
+            "Put the rear upper control arm (3) in place on the vehicle."
+        ),
+        "Ball Joint Bolt (8) » Install and Tighten": "Install the ball joint bolt (8), then tighten it.",
+    }
+    model = Draft(_REPLACEMENT, rear=drafts)
+    first, source_id = _first_draft(runtime, model, drafts)
+    args = {
+        "expected_job_id": first, "expected_source_revision_id": source_id,
+        "actor": "fixture", "reason": "Clarify numbered component instructions.",
+    }
+    for mode in ({}, {}, {"edit": True}, {"feedback": True}):
+        previous = source_job(runtime, args["expected_job_id"])
+        assert previous["error_code"] == WORDING_LOW
+        job = schedule_held_rewrite(runtime.repo, runtime.article_id, **args, **mode, apply=True)
+        assert run_job(runtime, job.job_id, model)
+        args["expected_job_id"] = job.job_id
+
+    assert source_job(runtime, job.job_id)["error_code"] == WORDING_LOW
+    before = all_rows(runtime.repo)
+    preview = recover_held_patch(runtime.repo, runtime.article_id, **args)
+    assert len(preview["paths"]) == 3 and preview["new_model_dispatches"] == 0
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        recover_held_patch(runtime.repo, runtime.article_id, **args, apply=True, expected_repaired_hash="0" * 64)
+    assert all_rows(runtime.repo) == before
+    result = recover_held_patch(
+        runtime.repo, runtime.article_id, **args, apply=True, expected_repaired_hash=preview["repaired_document_hash"],
+    )
+    current = runtime.read_current()
+    assert result == {**preview, "revision_id": str(current["canonical_revision_id"])}
+    assert current["content_origin"] == "canonical"
+    assert [row["text"] for row in current["document"]["blocks"]] == [
+        _INTRO, _REPLACEMENT, _TORQUE, "Remove bolt (8) for this ball joint.",
+        "Place the upper rear control arm (3) in position on your vehicle.",
+        "Install bolt (8) for this ball joint and tighten it.",
+    ]
+    checkpoint = source_job(runtime, current["job_id"])["checkpoint"]
+    assert not checkpoint["workshop_quality"]["below_minimum"]
+    assert checkpoint[CHECKPOINT]["evidence"]["prior_error_code"] == WORDING_LOW
+    revision, saved, reply = _saved_publication(runtime, source_id)
+    assert revision["canonical_document"] == current["document"]
+    assert [row["text"] for row in reply["replacements"]] == [b["text"] for b in current["document"]["blocks"][1:]]
+    assert saved == attempt_rows(runtime, job.job_id)[0]
+    assert all_rows(runtime.repo)["canonical_article_rewrite_attempts"] == before["canonical_article_rewrite_attempts"]

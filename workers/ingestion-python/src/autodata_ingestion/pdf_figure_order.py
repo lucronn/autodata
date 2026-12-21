@@ -797,6 +797,7 @@ class _FigureSlot(NamedTuple):
     marked_labels: bool = False
     caption_pair: bool = False
     dash_caption: bool = False
+    instruction_above: bool | None = None
 
 
 def _visual_rows(items):
@@ -842,7 +843,7 @@ def _wrapped_caption_lines(layout):
     return wraps
 
 
-_SINGLE_CAPTION_PROSE = re.compile(
+_CAPTION_PROSE = re.compile(
     r"^(?:press|push|pull|rotate|hold|slide|release|insert|torque|adjust|measure|clean|repeat|"
     r"drain|fill|bleed|flush|place|position|set|wear|wait|support|raise|lower|unplug|plug|"
     r"secure|lock|unlock|isolate|align|discard|lubricate|wipe|test|confirm|"
@@ -858,7 +859,7 @@ def _dash_caption_line(source, layout):
     match, = matches
     description = match[1]
     if (not description[0].isalpha() or _STRUCTURED_LINE.match(description)
-            or _CAPTION_INSTRUCTION.match(description) or _SINGLE_CAPTION_PROSE.search(description)
+            or _CAPTION_INSTRUCTION.match(description) or _CAPTION_PROSE.search(description)
             or re.search(r"[.!?;]\s|\bfig(?:ure)?\.?\s*#?\s*\d", description, re.I)):
         return None
     for block in layout.findall(".//{*}block"):
@@ -879,7 +880,7 @@ def _single_wrapped_caption(layout, lines, rows, segments, picture, gap):
     if _wrapped_caption_lines(layout).get(lines[index]) != lines[index + 1]:
         return ()
     tail, bounds = lines[index + 1]
-    if _SINGLE_CAPTION_PROSE.search(tail):
+    if _CAPTION_PROSE.search(tail):
         return ()
     first, second = rows[index], rows[index + 1]
     if second != first + 1 or any(
@@ -922,6 +923,7 @@ def _paired_captions(lines, source, segments, figures, wraps):
         return None
 
     captions = {}
+    instruction_sides = {}
     bands = []
     for pictures, labels in zip(picture_rows, label_rows):
         if len(pictures) != len(labels):
@@ -948,6 +950,10 @@ def _paired_captions(lines, source, segments, figures, wraps):
                         or segments[next_index].get("kind") != "text" or segments[next_index].get("text") != tail):
                     return None
                 captions[key] = (index, next_index)
+                # Preserve the measured pair even if the second line is an
+                # instruction. Rejecting the wrap loses the picture's column.
+                if _CAPTION_PROSE.search(tail):
+                    instruction_sides[key] = above
                 x0, x1 = min(x0, left), max(x1, right)
             distance = picture[1] - y1 if above else y0 - picture[3]
             if not (picture[0] <= x0 < x1 <= picture[2] and 0 <= distance <= 2 * line_height):
@@ -965,7 +971,7 @@ def _paired_captions(lines, source, segments, figures, wraps):
             or any(box[1] < bottom and box[3] > top for _, box in prose for top, bottom in bands)
             or any(a[1][3] > b[1][1] for a, b in zip(prose, prose[1:]))):
         return None
-    return captions, prose, rows
+    return captions, prose, rows, instruction_sides
 
 
 def _figure_text_rows(lines, source, figures, native, *, match_labels):
@@ -1066,9 +1072,10 @@ def measured_figure_slots(
             if not paired:
                 paired = _paired_captions(lines, source, segments, figures, {})
         captions_by_key = {}
+        instruction_sides = {}
         try:
             if paired:
-                captions_by_key, lines, rows = paired
+                captions_by_key, lines, rows, instruction_sides = paired
                 overlays = consumed = ()
             else:
                 lines, rows, overlays, consumed = _figure_text_rows(lines, source, figures, native, match_labels=pins)
@@ -1145,7 +1152,8 @@ def measured_figure_slots(
             if gap < len(rows):
                 insertion = rows[gap]
             slots[key] = _FigureSlot(insertion, caption_lines, consumed, crop, marked_labels, bool(paired),
-                                     dash_caption=bool(dash_caption and caption_lines))
+                                     dash_caption=bool(dash_caption and caption_lines),
+                                     instruction_above=instruction_sides.get(key))
         return slots
     except Exception:
         # Geometry is optional. Preserve the unmodified figure and text if

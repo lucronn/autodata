@@ -211,6 +211,10 @@ def _translucent_fill(color):
     return "rgb(" + ",".join(f"{value * 100 / alpha:.8f}%" for value in premultiplied) + ")"
 
 
+def _white_paper(color):
+    return color[3] == 255 and min(color[:3]) >= 240
+
+
 def _has_ruled_lines(image, *, transparent=False):
     """Find separated long ink strokes in both directions on a light sheet."""
     def separated_lines(plane):
@@ -282,13 +286,16 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
     max_spans = _MAX_PNG_GIF_SPANS if png_or_gif else _MAX_SPANS
     # Multi-color ruled sheets have many tiny contours around printed labels.
     # Keep the normal limits for gradients, photos and unstructured JPEGs.
-    # A clear margin prevents painting a solid base, but the paper inside
-    # a PNG or GIF can still be opaque white. Count only visible rails.
     clear_sheet = png_or_gif and dominant[3] == 0
-    white_sheet = dominant[3] == 255 and min(dominant[:3]) >= 240 and (
-        png_or_gif or (format_name == "JPEG" and background is not None)
-    )
-    if ((clear_sheet or white_sheet) and count * 5 >= width * height * 3 and width * height > max_spans
+    white_sheet = _white_paper(dominant) and (png_or_gif or (format_name == "JPEG" and background is not None))
+    # A transparent margin and one opaque paper color share the sheet.
+    # Never pool gradients or translucent ink, or flatten the traced pixels.
+    sheet_pixels = count
+    if clear_sheet:
+        sheet_pixels += max((n for n, color in colors if _white_paper(color)), default=0)
+    elif white_sheet and background is None:
+        sheet_pixels += sum(n for n, color in colors if color[3] == 0)
+    if ((clear_sheet or white_sheet) and sheet_pixels * 5 >= width * height * 3 and width * height > max_spans
             and _has_ruled_lines(rgba, transparent=background is None)):
         max_spans = _MAX_RULED_SPANS
     paths = _trace(rgba, background, max_spans=max_spans)
