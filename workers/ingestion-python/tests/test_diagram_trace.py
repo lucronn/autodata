@@ -207,7 +207,72 @@ def test_ruled_harness_with_dense_terminal_labels_fits_the_compact_trace_budget(
     assert trace_diagram(no_crossings.transpose(Image.Transpose.TRANSPOSE), source_format="GIF") is None
     assert trace_diagram(image, source_format="WEBP") is None
     monkeypatch.setattr(diagram_trace, "_MAX_RULED_SPANS", spans - 1)
+    assert trace_diagram(image, source_format="PNG") is None
+    monkeypatch.setattr(diagram_trace, "_MAX_INDEXED_GIF_SPANS", spans - 1)
     assert trace_diagram(image, source_format="GIF") is None
+
+
+def _indexed_sheet(paper=(255, 255, 255)):
+    image = Image.new("RGB", (192, 160), paper)
+    draw = ImageDraw.Draw(image)
+    for i, color in enumerate(("#a3cae4", "#f7dc96", "#ace2c4", "#ecbdd3")):
+        x = 64 + 32 * i
+        draw.rectangle((x, 0, x + 31, 159), fill=color)
+    for x in (65, 128, 190):
+        draw.line((x, 1, x, 158), fill="black")
+    for y in (1, 80, 158):
+        draw.line((65, y, 190, y), fill="black")
+    # Model a full set of antialiased terminal label colors.
+    for i in range(249):
+        image.putpixel((68 + i % 25, 5 + i // 25), (i, 172, 203))
+    image.putpixel((92, 14), (251, 253, 251))
+    return image
+
+
+@pytest.mark.parametrize("paper", [(255, 255, 255), (252, 254, 252)])
+def test_indexed_gif_accepts_one_third_white_and_an_exact_256_color_palette(monkeypatch, paper):
+    # Scale down the ordinary limits so this small sheet needs the larger GIF budget.
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
+    monkeypatch.setattr(diagram_trace, "_MAX_RULED_SPANS", 12)
+    image = _indexed_sheet(paper)
+    output = BytesIO()
+    image.save(output, format="GIF")
+    with Image.open(BytesIO(output.getvalue())) as gif:
+        assert gif.mode == "P" and len(gif.getcolors()) == 256
+        assert max(image.getcolors()) == (image.width * image.height // 3, paper)
+        svg = trace_diagram(gif)
+        assert svg and _trace_matches(image, svg)
+    spans = _command_count(svg, "h")
+    assert diagram_trace._MAX_INDEXED_GIF_SPANS == 525_000
+    assert diagram_trace._MAX_RULED_SPANS < spans <= diagram_trace._MAX_INDEXED_GIF_SPANS
+    monkeypatch.setattr(diagram_trace, "_MAX_INDEXED_GIF_SPANS", spans - 1)
+    assert trace_diagram(image, source_format="GIF") is None
+
+
+def test_indexed_sheet_allowance_requires_opaque_white_dominance_and_two_axes(monkeypatch):
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
+    monkeypatch.setattr(diagram_trace, "_MAX_SPANS", 6)
+    image = _indexed_sheet()
+    for source_format in ("PNG", "JPEG", "WEBP"):
+        assert trace_diagram(image, source_format=source_format) is None
+
+    # Each near miss violates just one entry condition.
+    short = image.copy()
+    # Two shades of white must not combine to reach one third.
+    short.putpixel((0, 0), (251, 253, 251))
+    tinted = image.copy()
+    tinted.paste((239, 255, 255), (0, 0, 64, 160))
+    blue = image.copy()
+    blue.paste("#a3cae4", (129, 2, 190, 158))
+    assert max(blue.getcolors())[0] > image.width * image.height // 3
+    transparent = image.convert("RGBA")
+    transparent.putpixel((68, 5), (0, 0, 0, 0))
+    extra = image.copy()
+    extra.putpixel((64, 0), (250, 172, 203))
+    frame = image.copy()
+    ImageDraw.Draw(frame).line((65, 80, 190, 80), fill="#a3cae4")
+    for near_miss in (short, tinted, blue, transparent, extra, frame, frame.transpose(Image.Transpose.TRANSPOSE)):
+        assert trace_diagram(near_miss, source_format="GIF") is None
 
 
 @pytest.mark.parametrize("paper,height,margin", [

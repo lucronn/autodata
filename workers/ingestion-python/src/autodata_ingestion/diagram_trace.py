@@ -17,6 +17,7 @@ _MAX_RUNS = 500_000
 _MAX_SPANS = 99_000
 _MAX_PNG_GIF_SPANS = 225_000
 _MAX_RULED_SPANS = 330_000
+_MAX_INDEXED_GIF_SPANS = 525_000
 _MAX_BYTES = 4 * 1024 * 1024
 _PIXEL_RUN = re.compile(rb"(.{4})\1*", re.DOTALL)
 
@@ -295,9 +296,14 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
         sheet_pixels += max((n for n, color in colors if _white_paper(color)), default=0)
     elif white_sheet and background is None:
         sheet_pixels += sum(n for n, color in colors if color[3] == 0)
-    if ((clear_sheet or white_sheet) and sheet_pixels * 5 >= width * height * 3 and width * height > max_spans
+    ruled_sheet = (clear_sheet or white_sheet) and sheet_pixels * 5 >= width * height * 3
+    # Colored circuit panels can cover most of an indexed sheet. Count one
+    # dominant paper color and require the whole palette to be opaque.
+    indexed_sheet = (format_name == "GIF" and white_sheet and background is not None
+                     and len(colors) <= 256 and count * 3 >= width * height)
+    if ((indexed_sheet or ruled_sheet) and width * height > max_spans
             and _has_ruled_lines(rgba, transparent=background is None)):
-        max_spans = _MAX_RULED_SPANS
+        max_spans = _MAX_INDEXED_GIF_SPANS if indexed_sheet else _MAX_RULED_SPANS
     paths = _trace(rgba, background, max_spans=max_spans)
     if not paths:
         return None
