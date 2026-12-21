@@ -146,6 +146,47 @@ def test_new_prose_guidance_preserves_saved_prompt_identity(profile):
 
 
 @pytest.mark.parametrize("profile", [auto.PROFILE, SOURCE_BOUND_REWRITE_PROFILE])
+def test_first_draft_hints_match_scored_words_and_exclude_protected_slots(profile, monkeypatch):
+    source = document(
+        "Inspection", "Fuel pump", "Remove the 2 clips holding the cable.",
+        "Never lift the vehicle by the axle.", "Tighten bolts to 20 Nm.", "25 Nm",
+        "The panel displays “Service mode available” during diagnostics.",
+        "Inspect the housing, cover, mounting bracket, oil seal and pump shaft for bending, cracks or "
+        "other visible damage before fitting the new gasket.",
+    )
+    prompt = rewrite.build_rewrite_prompt(source, context={}, profile_version=profile)
+    payload = json.loads(prompt)
+    hints = payload["avoid_phrases_by_path"]
+    assert set(hints) == {f"/blocks/{index}/text" for index in (0, 1, 2, 6, 7)}
+    assert hints["/blocks/0/text"] == ["inspection"]
+    assert hints["/blocks/1/text"] == ["fuel pump"]
+    assert hints["/blocks/2/text"] == ["holding the cable", "remove the holding", "the holding the"]
+    assert hints["/blocks/6/text"] == ["displays during diagnostics", "panel displays during", "the panel displays"]
+    assert len(hints["/blocks/7/text"]) == 12
+    assert any("short labels" in rule and "ordinary words" in rule for rule in payload["rules"])
+
+    # A one-byte overflow drops only the optional phrase list and its instructions.
+    monkeypatch.setattr(auto, "_MAX_PROMPT_BYTES", len(prompt.encode()) - 1)
+    payload.pop("avoid_phrases_by_path")
+    payload["rules"].remove(auto._PHRASE_GUIDANCE)
+    assert json.loads(rewrite.build_rewrite_prompt(source, context={}, profile_version=profile)) == payload
+
+
+@pytest.mark.parametrize("profile,prior_hash", [
+    (auto.PROFILE, "dc08cbed8e1e745608410b78f4707867db2a961379b8088b140956310be10846"),
+    (SOURCE_BOUND_REWRITE_PROFILE, "0f63961ac0a69fdf88bff21dfd90d4cce5cfc718101dadc439215b1fc7c9ce26"),
+])
+def test_first_draft_hints_preserve_pump_prompt_hashes_and_fixed_wording(profile, prior_hash):
+    source = document("Remove the bolts and the fluid pump screen and return tube.", "Inspect hose.")
+    prompt = rewrite.build_rewrite_prompt(source, context={}, profile_version=profile)
+    assert json.loads(prompt)["avoid_phrases_by_path"] == {"/blocks/1/text": ["inspect hose"]}
+    for digest in (prior_hash, sha256(prompt.encode()).hexdigest()):
+        assert auto._auto_prompt_version(
+            source, context={}, prompt_hash=digest, profile_version=profile,
+        ) == "full-prose-auto-prompt-v76"
+
+
+@pytest.mark.parametrize("profile", [auto.PROFILE, SOURCE_BOUND_REWRITE_PROFILE])
 def test_workshop_examples_and_references_survive_a_complete_rewrite(profile):
     title = "Seal Replacement"
     source = document(
@@ -181,6 +222,7 @@ def test_workshop_examples_and_references_survive_a_complete_rewrite(profile):
         "/blocks/3/text": ["figure 2"], "/blocks/6/text": ["Figure 2"],
     }
     assert client.prompt["authored_link_labels_by_path"] == {"/blocks/4/text": [title]}
+    assert all("seal" not in phrase for phrase in client.prompt["avoid_phrases_by_path"]["/blocks/4/text"])
     assert INLINE_LINKS_FIELD not in client.prompt["document"] and "b" * 64 not in json.dumps(client.prompt)
     assert result.document[INLINE_LINKS_FIELD] == source[INLINE_LINKS_FIELD]
     assert result.document["blocks"][-1] == {**image, "source_order": 9}
@@ -207,14 +249,16 @@ def test_figure_punctuation_guidance_preserves_numeric_tokens_and_prior_prompts(
     base = auto._base_auto_prompt(source, context=context, profile_version=profile, include_unique_tokens=True)
     assert any("descriptive sentence" in rule and "three ordinary words" in rule for rule in instructions["rules"])
     assert instructions["actions_by_path"] == {"/blocks/0/text": ["inspect"]}
+    assert ("avoid_phrases_by_path" in instructions) == (profile != PUBLISHED_REWRITE_PROFILE)
+    actions = auto._workshop_prompt(base)
     checked = auto._workshop_prompt(base, action_hints=False)
     punctuated = auto._workshop_prompt(base, draft_check=False, action_hints=False)
     prior = auto._workshop_prompt(base, figure_punctuation=False, draft_check=False, action_hints=False)
     assert prior != punctuated != checked != prompt
-    for saved in (prior, punctuated, checked, prompt):
+    for saved in (prior, punctuated, checked, actions, prompt):
         with monkeypatch.context() as limited:
             limited.setattr(auto, "_MAX_PROMPT_BYTES", len(saved.encode()))
-            assert auto._workshop_prompt(base) == saved
+            assert rewrite.build_rewrite_prompt(source, context=context, profile_version=profile) == saved
         assert auto._auto_prompt_version(
             source, context=context, prompt_hash=sha256(saved.encode()).hexdigest(), profile_version=profile,
         ) == instructions["prompt_version"]

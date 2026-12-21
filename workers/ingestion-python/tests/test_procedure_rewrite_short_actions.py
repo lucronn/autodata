@@ -110,7 +110,9 @@ def test_component_action_leaves_other_procedures_to_the_existing_prompt(origina
     assert auto.recast_component_action(original) is None
     source = document(original)
     previous = auto._base_auto_prompt(source, context={}, profile_version=auto.PROFILE, include_unique_tokens=True)
-    assert auto.build_auto_prompt(source, context={}, include_unique_tokens=True) == auto._workshop_prompt(previous)
+    assert auto.build_auto_prompt(source, context={}, include_unique_tokens=True) == auto._workshop_prompt(
+        previous, phrase_guidance=True,
+    )
 
 
 @pytest.mark.parametrize("profile,previous_hash", [

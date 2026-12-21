@@ -2387,8 +2387,18 @@ _ACTION_GUIDANCE = (
 )
 
 
+_PHRASE_GUIDANCE = (
+    "Check each rewrite against avoid_phrases_by_path and other runs of three source words. "
+    "The list skips protected values, control names and linked titles. Change how the words fit together. "
+    "For example, 'Pump cover bolts' can become 'Bolts securing the pump cover'. "
+    "Even short labels must keep ordinary words describing what the value or identifier means. "
+    "Never return a blank, punctuation or a bare value in place of prose. "
+    "Preserve precise terms, actions and safety facts even if a phrase must repeat."
+)
+
+
 def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True,
-                     component_actions=False, pump_actions=True):
+                     component_actions=False, pump_actions=True, phrase_guidance=False):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     if component_actions:
@@ -2468,7 +2478,23 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
     def encode():
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
+    if phrase_guidance:
+        from .held_draft import _editable, _phrases_to_avoid
+
+        labels = payload.get("authored_link_labels_by_path", {})
+        avoid = {
+            slot["path"]: phrases for slot in slots
+            if _editable(slot) and (phrases := _phrases_to_avoid(slot["text"], labels.get(slot["path"], ())))
+        }
+        if avoid:
+            payload["avoid_phrases_by_path"] = avoid
+            rules.append(_PHRASE_GUIDANCE)
+
     result = encode()
+    if "avoid_phrases_by_path" in payload and len(result.encode()) > _MAX_PROMPT_BYTES:
+        del payload["avoid_phrases_by_path"]
+        rules.remove(_PHRASE_GUIDANCE)
+        result = encode()
     if "actions_by_path" in payload and len(result.encode()) > _MAX_PROMPT_BYTES:
         del payload["actions_by_path"]
         rules.remove(_ACTION_GUIDANCE)
@@ -2534,7 +2560,11 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
         document, context=context, profile_version=profile_version, include_unique_tokens=include_unique_tokens,
     )
     # Historical callers reproduce saved attempts without the current drafting guidance.
-    return _workshop_prompt(prompt, component_actions=True) if include_unique_tokens else prompt
+    if not include_unique_tokens:
+        return prompt
+    return _workshop_prompt(
+        prompt, component_actions=True, phrase_guidance=profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE),
+    )
 
 
 def _build_source_bound_prompt(
@@ -2891,6 +2921,10 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
         return None
     base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     current_version = json.loads(base)["prompt_version"]
+    if profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE):
+        guided = _workshop_prompt(base, component_actions=True, phrase_guidance=True)
+        if sha256(guided.encode()).hexdigest() == prompt_hash:
+            return json.loads(guided)["prompt_version"]
     if current_version in _COMPONENT_ACTION_VERSIONS:
         current = _workshop_prompt(base, component_actions=True)
         if sha256(current.encode()).hexdigest() == prompt_hash:
