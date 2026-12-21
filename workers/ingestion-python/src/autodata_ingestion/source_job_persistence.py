@@ -21,8 +21,8 @@ from .article_lifecycle_types import (
     RETAINED_SHORT_ACTION_REPAIR_PROFILE, RETAINED_SPACED_ROTATION_FOLLOW_UP_PROFILE,
     RETAINED_SPACED_ROTATION_REPAIR_PROFILE,
     RETAINED_TOOL_LABEL_REPAIR_PROFILE, RETAINED_HELD_PATCH_PROFILE, RETAINED_COMPONENT_RECAST_PROFILE,
-    HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, HELD_REWRITE_PROFILES,
-    PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE, PUBLISHED_REWRITE_PROFILE,
+    HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, HELD_REWRITE_PROFILES,
+    PUBLISHED_CORRECTION_PROFILE, PUBLISHED_EDIT_PROFILE, PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_REWRITE_PROFILE,
     PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE,
     EnsureResult, JobLease, digest_json, transformation_key,
@@ -1000,7 +1000,8 @@ _CORRECTION_JOB_BINDING_SQL = f"""(
 _PUBLISHED_JOB_BINDING_SQL = f"""(
     j.job_kind='article' AND (
         j.rewrite_profile_version='{PUBLISHED_REWRITE_PROFILE}' OR (
-            j.rewrite_profile_version IN ('{PUBLISHED_CORRECTION_PROFILE}','{PUBLISHED_EDIT_PROFILE}')
+            j.rewrite_profile_version IN (
+                '{PUBLISHED_CORRECTION_PROFILE}','{PUBLISHED_EDIT_PROFILE}','{PUBLISHED_FEEDBACK_PROFILE}')
             AND j.checkpoint->'source_bound_rewrite'->>'correction_job_id' IS NOT NULL
             AND j.checkpoint->'source_bound_rewrite'->>'correction_evidence_hash' ~ '^[a-f0-9]{{64}}$'
             AND jsonb_typeof(j.checkpoint #> '{{source_bound_rewrite,publication_patch,targets}}')='array'
@@ -1019,7 +1020,8 @@ _HELD_JOB_BINDING_SQL = f"""(
         (j.rewrite_profile_version='{HELD_REWRITE_PROFILE}' AND NOT (j.checkpoint->'source_bound_rewrite' ? 'patch'))
         OR ((j.rewrite_profile_version, j.checkpoint->'source_bound_rewrite'->>'prior_rewrite_profile') IN (
                 ('{HELD_PATCH_PROFILE}', '{HELD_REWRITE_PROFILE}'),
-                ('{HELD_EDIT_PROFILE}', '{HELD_PATCH_PROFILE}'))
+                ('{HELD_EDIT_PROFILE}', '{HELD_PATCH_PROFILE}'),
+                ('{HELD_FEEDBACK_PROFILE}', '{HELD_EDIT_PROFILE}'))
             AND j.checkpoint->'source_bound_rewrite'->>'prior_attempt_id' IS NOT NULL
             AND j.checkpoint->'source_bound_rewrite'->>'prior_candidate_revision_id' IS NOT NULL
             AND j.checkpoint->'source_bound_rewrite'->>'prior_response_hash' ~ '^[a-f0-9]{{64}}$'
@@ -1042,7 +1044,9 @@ _EXPLICIT_OPERATOR_SQL = f"""(
      AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_REWRITE_PROFILE}'
      AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_PATCH_PROFILE}'
      AND j.rewrite_profile_version IS DISTINCT FROM '{PUBLISHED_EDIT_PROFILE}'
-     AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_EDIT_PROFILE}')
+     AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_EDIT_PROFILE}'
+     AND j.rewrite_profile_version IS DISTINCT FROM '{PUBLISHED_FEEDBACK_PROFILE}'
+     AND j.rewrite_profile_version IS DISTINCT FROM '{HELD_FEEDBACK_PROFILE}')
     OR (%s::boolean AND ({_CORRECTION_JOB_BINDING_SQL} OR {_PUBLISHED_JOB_BINDING_SQL} OR {_HELD_JOB_BINDING_SQL}))
 )"""
 
@@ -1058,7 +1062,8 @@ _SOURCE_BOUND_EXACT_JOB_SQL = f"""COALESCE((
 _TRANSFORM_OWNER_SQL = f"""a.canonical_article_id=j.canonical_article_id
     AND a.request_generation=j.request_generation AND a.target_normalization_version=j.normalization_version
     AND ((j.rewrite_profile_version NOT IN (
-            '{PUBLISHED_REWRITE_PROFILE}','{PUBLISHED_CORRECTION_PROFILE}','{PUBLISHED_EDIT_PROFILE}')
+            '{PUBLISHED_REWRITE_PROFILE}','{PUBLISHED_CORRECTION_PROFILE}','{PUBLISHED_EDIT_PROFILE}',
+            '{PUBLISHED_FEEDBACK_PROFILE}')
           AND a.current_job_id=j.source_fetch_job_id
           AND a.target_rewrite_profile_version=j.rewrite_profile_version)
         OR ({_PUBLISHED_JOB_BINDING_SQL}

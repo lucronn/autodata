@@ -185,7 +185,14 @@ def correction_evidence(cur, prior, row, *, pooled=False):
     if len(rounds) != 1 or not candidate:
         raise ValueError(_UNAVAILABLE)
     response = _verified_reply(cur, prior, row, candidate, rounds[0])
-    if prior["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE:
+    if prior["rewrite_profile_version"] == PUBLISHED_EDIT_PROFILE:
+        from .phrase_edit import feedback_plan
+
+        patch = feedback_plan(
+            row["normalized_source_document"], response, rounds[0]["response"],
+            prior["checkpoint"]["source_bound_rewrite"], labels=row["link_labels"],
+        )
+    elif prior["rewrite_profile_version"] == PUBLISHED_CORRECTION_PROFILE:
         from .phrase_edit import edit_plan
 
         patch = edit_plan(cur, prior, response, rounds[0]["response"], labels=row["link_labels"])

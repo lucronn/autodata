@@ -9,7 +9,8 @@ import pytest
 
 from autodata_ingestion import held_rewrite, procedure_rewrite_sentence_correction as sentence_correction
 from autodata_ingestion.article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION, digest_json,
+    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
+    digest_json,
 )
 from autodata_ingestion.held_rewrite import schedule_held_rewrite
 from autodata_ingestion.openai_terra import OPENAI_MODEL
@@ -467,6 +468,108 @@ def test_held_patch_requires_correct_directions_in_every_rejected_passage(runtim
         assert (failed["status"], failed["error_code"]) == ("dead_letter", "REWRITE_UNCHANGED")
     assert not run_job(runtime, job.job_id, model)
     assert len(model.prompts) == 1
+
+
+def _rejected_patch(runtime, *, text=_REPLACEMENT, legacy=False):
+    arguments = _direction_hold(runtime)
+    job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    if legacy:
+        _set_queued_format(runtime, job.job_id, "held-passages-v2")
+    assert run_job(runtime, job.job_id, Draft(text, rear=_WRONG_SIDE))
+    failed = source_job(runtime, job.job_id)
+    assert (failed["status"], failed["phase"], failed["error_code"]) == (
+        "dead_letter", "validating", "REWRITE_UNCHANGED",
+    )
+    return {**arguments, "expected_job_id": job.job_id, "edit": True}
+
+
+@pytest.mark.parametrize("text,rear,error", [
+    (_REPLACEMENT, _REAR, None),
+    (_REPLACEMENT, _WRONG_SIDE, "REWRITE_UNCHANGED"),
+    (_PUBLISHED, _REAR, WORDING_LOW),
+])
+def test_held_edit_only_reopens_rejected_patch_placeholders(runtime, text, rear, error):
+    arguments = _rejected_patch(runtime, text=text)
+    before = all_rows(runtime.repo)
+    assert schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments) is None
+    assert all_rows(runtime.repo) == before
+    job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    joined = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    assert job.created and not joined.created and job.job_id == joined.job_id
+    marker = source_job(runtime, job.job_id)["checkpoint"]["source_bound_rewrite"]
+    paths = ["/blocks/3/text", "/blocks/4/text"]
+    assert marker["rejected_paths"] == marker["patch"]["targets"] == paths
+    assert marker["rejection_codes"] == {
+        path: ["REWRITE_DIRECTION_MUTATION", "REWRITE_UNCHANGED"] for path in paths
+    }
+    draft = marker["patch"]["draft"]
+    assert [row["text"] for row in draft["replacements"]] == [text, _TORQUE, _ACCEPTED, *_REAR]
+    model = Draft(_SOURCE, rear=rear)
+    assert not run_job(runtime, None, model)
+    assert run_job(runtime, job.job_id, model)
+    assert not run_job(runtime, job.job_id, model)
+    [prompt] = model.prompts
+    assert prompt["profile_version"] == HELD_EDIT_PROFILE
+    assert [item["source"] for item in prompt["passages"]] == list(_REAR)
+    for passage in prompt["passages"]:
+        assert "draft" not in passage
+        assert any("direction" in hint for hint in passage["previous_checks"])
+        assert _WRONG_SIDE[passage["source"]] not in json.dumps(passage)
+    assert runtime.counters()["source"] == 0
+    current = runtime.read_current()
+    assert source_job(runtime, job.job_id)["error_code"] == error
+    if error:
+        assert current["content_origin"] == "source"
+    else:
+        assert current["content_origin"] == "canonical"
+        assert [block["text"] for block in current["document"]["blocks"]] == [
+            draft["introduction"], text, _TORQUE, _ACCEPTED, *_REAR.values(),
+        ]
+
+
+@pytest.mark.parametrize("change", ["legacy", "prompt_hash", "successful_reply", "missing_error"])
+def test_held_edit_rejects_unproven_patch_failure(runtime, change):
+    arguments = _rejected_patch(runtime, legacy=change == "legacy")
+    prior_id = arguments["expected_job_id"]
+    [attempt] = attempt_rows(runtime, prior_id)
+    with runtime.repo.connect() as conn:
+        if change == "prompt_hash":
+            conn.execute("""UPDATE canonical_article_rewrite_attempts SET prompt_hash=repeat('0',64)
+                WHERE source_fetch_job_id=%s""", (prior_id,))
+            conn.execute("""UPDATE canonical_article_revisions SET model_metadata=jsonb_set(model_metadata,
+                '{prompt_hash}',to_jsonb(repeat('0',64))) WHERE canonical_article_revision_id=%s""",
+                (attempt["canonical_article_revision_id"],))
+        elif change == "successful_reply":
+            response = attempt["response"]
+            for row, text in zip(response["rewrites"][1:], _REAR.values(), strict=True):
+                row["candidates"] = [text] * 3
+            conn.execute("""UPDATE canonical_article_rewrite_attempts SET response=%s, response_hash=%s
+                WHERE source_fetch_job_id=%s""", (Jsonb(response), digest_json(response), prior_id))
+        elif change == "missing_error":
+            conn.execute("""UPDATE source_fetch_jobs SET checkpoint=checkpoint-'rewrite_error_code'
+                WHERE source_fetch_job_id=%s""", (prior_id,))
+    before = all_rows(runtime.repo)
+    with pytest.raises(ValueError, match="HELD_REWRITE_(EVIDENCE|CANDIDATE)_INVALID"):
+        schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+    assert all_rows(runtime.repo) == before
+
+
+def test_held_edit_rechecks_rejected_paths_before_publication(runtime):
+    arguments = _rejected_patch(runtime)
+    job = schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments, apply=True)
+
+    def alter_paths(stage):
+        if stage == "before_publication":
+            with runtime.repo.connect() as conn:
+                conn.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(checkpoint,
+                    '{source_bound_rewrite,rejected_paths}', '["/blocks/3/text"]')
+                    WHERE source_fetch_job_id=%s""", (job.job_id,))
+
+    model = Draft(_REPLACEMENT)
+    assert run_job(runtime, job.job_id, model, hooks=alter_paths)
+    assert len(model.prompts) == 1
+    assert source_job(runtime, job.job_id)["error_code"]
+    assert runtime.read_current()["content_origin"] == "source"
 
 
 @pytest.mark.parametrize("change", ["different_error", "mixed_errors", "stale_hash", "missing_target"])

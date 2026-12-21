@@ -1,4 +1,4 @@
-"""Stage a retained Terra draft or one targeted follow-up using verified unpublished evidence."""
+"""Stage a retained Terra draft or a targeted follow-up using verified unpublished evidence."""
 
 from contextlib import nullcontext
 from copy import deepcopy
@@ -6,7 +6,7 @@ from uuid import UUID
 
 from . import article_lifecycle_store as store
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
+    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
     HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
     SCOPED_HELD_FORMATS, SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json, transformation_key,
 )
@@ -133,6 +133,56 @@ def _verify_direction_targets(source, response, patch, *, prompt_version=None):
             raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
 
 
+def _rejected_patch_binding(cur, prior, candidate, attempt):
+    """Reopen only source placeholders that failed strict selection in a pooled v6 patch."""
+    from .held_draft import _select_patch
+    from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
+
+    _verify_rejected_candidate(prior, candidate, attempt)
+    if (candidate["review_status"] != "UNREVIEWED" or store._latest_content_review(cur, candidate)
+            or candidate["model_metadata"].get("transformation_method") is not None):
+        raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
+    checkpoint = prior["checkpoint"]
+    source = checkpoint["normalized_document"]
+    context = rewrite_prompt_context(HELD_PATCH_PROFILE, checkpoint, None)
+    if not context.get("publication_scope") or not context.get("pooled"):
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    version = _auto_prompt_version(
+        source, context=context, prompt_hash=attempt["prompt_hash"], profile_version=HELD_PATCH_PROFILE,
+    )
+    if version is None:
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    try:
+        resolve_rewrite_response(source, attempt["response"], HELD_PATCH_PROFILE, context)
+    except ValueError as error:
+        if str(error) != prior["error_code"]:
+            raise ValueError("HELD_REWRITE_EVIDENCE_INVALID") from error
+    else:
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+
+    patch = context["patch"]
+    codes = {path: set() for path in patch["targets"]}
+    draft, rejected = _select_patch(
+        source, attempt["response"], patch, published_labels=None, publication_scope=True, pooled=True,
+        localize=True, failures_by_path=codes,
+    )
+    # Source copies are planning placeholders only. Every other row must pass,
+    # and the worker will run strict selection again on the new alternatives.
+    failures = failed_rewrite_passages(source, draft, prompt_version=version)
+    if (not rejected or not rejected.issubset(patch["targets"])
+            or {row["path"]: row["code"] for row in failures} != dict.fromkeys(rejected, "REWRITE_UNCHANGED")):
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    for previous, row in zip(patch["draft"]["replacements"], draft["replacements"], strict=True):
+        if row["path"] in rejected and row != previous:
+            raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    targets = [path for path in patch["targets"] if path in rejected]
+    return {
+        "patch": {"draft": draft, "targets": targets},
+        "rejected_paths": targets,
+        "rejection_codes": {path: sorted(codes[path]) for path in targets},
+    }
+
+
 def _patch_binding(cur, prior, candidate, rounds):
     if candidate is None or len(rounds) != 1 or prior["retry_count"] != 1:
         raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
@@ -141,8 +191,6 @@ def _patch_binding(cur, prior, candidate, rounds):
     revision = candidate["canonical_article_revision_id"]
     metadata = candidate["model_metadata"]
     profile = prior["rewrite_profile_version"]
-    if profile == HELD_PATCH_PROFILE and prior["error_code"] != WORDING_LOW:
-        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
     if (any(candidate[field] != prior[field] for field in (
                 "canonical_article_id", "source_revision_id", "rewrite_profile_version", "normalization_version",
                 "transformation_key",
@@ -158,20 +206,34 @@ def _patch_binding(cur, prior, candidate, rounds):
             or candidate["normalized_source_hash"] != checkpoint["normalized_hash"]
             or candidate["normalized_source_document"] != checkpoint["normalized_document"]):
         raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    evidence = {
+        "prior_candidate_revision_id": str(revision),
+        "prior_attempt_id": str(attempt["rewrite_attempt_id"]),
+        "prior_response_hash": attempt["response_hash"],
+    }
     if prior["error_code"] == WORDING_LOW:
         if attempt["status"] != "succeeded" or attempt["error_code"] is not None:
             raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
         _verify_wording_hold(cur, prior, candidate)
-    else:
+    elif profile == HELD_PATCH_PROFILE and prior["error_code"] == "REWRITE_UNCHANGED":
+        return {**evidence, **_rejected_patch_binding(cur, prior, candidate, attempt)}
+    elif profile == HELD_REWRITE_PROFILE:
         _verify_rejected_draft(prior, candidate, attempt)
+    else:
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
     source = checkpoint["normalized_document"]
-    if profile == HELD_PATCH_PROFILE:
-        from .phrase_edit import edit_plan
+    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE):
+        from . import phrase_edit
         from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
 
         context = rewrite_prompt_context(profile, checkpoint, None)
         draft = resolve_rewrite_response(source, attempt["response"], profile, context)
-        patch = edit_plan(cur, prior, draft, attempt["response"])
+        if profile == HELD_EDIT_PROFILE:
+            patch = phrase_edit.feedback_plan(
+                source, draft, attempt["response"], checkpoint["source_bound_rewrite"], labels=None,
+            )
+        else:
+            patch = phrase_edit.edit_plan(cur, prior, draft, attempt["response"])
     else:
         version = _auto_prompt_version(
             source, context={}, prompt_hash=attempt["prompt_hash"], profile_version=profile,
@@ -181,12 +243,7 @@ def _patch_binding(cur, prior, candidate, rounds):
         patch = patch_plan(source, attempt["response"], prompt_version=version)
         if prior["error_code"] == "REWRITE_DIRECTION_MUTATION":
             _verify_direction_targets(source, attempt["response"], patch, prompt_version=version)
-    return {
-        "prior_candidate_revision_id": str(revision),
-        "prior_attempt_id": str(attempt["rewrite_attempt_id"]),
-        "prior_response_hash": attempt["response_hash"],
-        "patch": patch,
-    }
+    return {**evidence, "patch": patch}
 
 
 def _key(article, source, profile):
@@ -202,6 +259,7 @@ def _binding(cur, article, prior, profile):
         HELD_REWRITE_PROFILE: (AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE),
         HELD_PATCH_PROFILE: (HELD_REWRITE_PROFILE,),
         HELD_EDIT_PROFILE: (HELD_PATCH_PROFILE,),
+        HELD_FEEDBACK_PROFILE: (HELD_EDIT_PROFILE,),
     }[profile]
     if (prior is None or prior["job_kind"] != "article" or prior["retryable"]
             or prior["next_attempt_at"] is not None or prior["lease_owner"] is not None
@@ -236,7 +294,7 @@ def _binding(cur, article, prior, profile):
         require_current_observation_scope=True,
     ):
         raise ValueError("HELD_REWRITE_SOURCE_UNAVAILABLE")
-    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE):
+    if profile != HELD_REWRITE_PROFILE:
         # Each predecessor retains its evidence after the new job takes the current pointer.
         _verify_held_binding(cur, prior, article)
     else:
@@ -246,7 +304,7 @@ def _binding(cur, article, prior, profile):
         ORDER BY attempt_number, lease_token
     """, (prior["source_fetch_job_id"],)).fetchall()
     if not rounds or any(
-        (profile != HELD_PATCH_PROFILE and row["status"] != "succeeded")
+        (profile == HELD_REWRITE_PROFILE and row["status"] != "succeeded")
         or row["model"] != OPENAI_MODEL or row["provider"] != "openai" or not isinstance(row["response"], dict)
         or row["response_hash"] != digest_json(row["response"]) for row in rounds
     ):
@@ -254,7 +312,7 @@ def _binding(cur, article, prior, profile):
     candidate = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s",
                             (prior["transformation_key"],)).fetchone()
     patch = {}
-    if profile in (HELD_PATCH_PROFILE, HELD_EDIT_PROFILE):
+    if profile != HELD_REWRITE_PROFILE:
         patch = _patch_binding(cur, prior, candidate, rounds)
     elif candidate is None:
         _verify_failed_correction(cur, prior, rounds)
@@ -271,7 +329,7 @@ def _binding(cur, article, prior, profile):
         ]),
         **patch,
     }
-    if profile == HELD_EDIT_PROFILE:
+    if profile in (HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE):
         marker["draft_format"] = HELD_PASSAGE_FORMAT
     return marker, _key(article, source, profile)
 
@@ -314,9 +372,12 @@ def require_held_rewrite_rights(cur, job, article):
 
 
 def schedule_held_rewrite(
-    repo, canonical_article_id, *, expected_job_id, expected_source_revision_id, actor, reason, apply=False, edit=False,
+    repo, canonical_article_id, *, expected_job_id, expected_source_revision_id, actor, reason,
+    apply=False, edit=False, feedback=False,
 ):
     """Preview or reserve one explicit operator job without changing the prior job or its draft."""
+    if edit and feedback:
+        raise ValueError("HELD_REWRITE_STALE")
     article_id, prior_id, source_id = (
         UUID(str(value)) for value in (canonical_article_id, expected_job_id, expected_source_revision_id)
     )
@@ -336,6 +397,8 @@ def schedule_held_rewrite(
         profile = HELD_PATCH_PROFILE if prior["rewrite_profile_version"] == HELD_REWRITE_PROFILE else HELD_REWRITE_PROFILE
         if edit:
             profile = HELD_EDIT_PROFILE
+        elif feedback:
+            profile = HELD_FEEDBACK_PROFILE
         marker, key = _binding(cur, article, prior, profile)
         generation = prior["request_generation"] + 1
         existing = cur.execute("SELECT * FROM source_fetch_jobs WHERE transformation_key=%s", (key,)).fetchone()
@@ -353,7 +416,7 @@ def schedule_held_rewrite(
         if cur.execute("""SELECT 1 FROM source_fetch_jobs WHERE canonical_article_id=%s
                 AND job_kind='article' AND status=ANY(%s)""", (article_id, list(ACTIVE))).fetchone():
             raise ValueError("HELD_REWRITE_BUSY")
-        if edit or profile == HELD_REWRITE_PROFILE:
+        if profile != HELD_PATCH_PROFILE:
             from .procedure_rewrite import build_rewrite_prompt, rewrite_prompt_context
 
             context = rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)
