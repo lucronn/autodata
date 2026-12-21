@@ -5045,7 +5045,9 @@ function showReturnedArticleIndex(indexLink = null, focusArticle = "", indexAnch
   const needsIndex = !articles.length && !indexComplete && !searchItems;
   const refreshIndex = () => operation(async (g) => {
     const query = trimArticleSearch($("search").value);
-    if (needsIndex && openDemo && query && await loadSavedSearch(g, query, focusArticle)) {
+    // Reloaded readers can return directly to the same scoped search as a saved index link.
+    const canSearch = openDemo || session.state.authenticated && session.state.mode === "firebase";
+    if (needsIndex && query && canSearch && await loadSavedSearch(g, query, focusArticle)) {
       if (g.current() && !focusArticle) focusArticleIndex();
       return;
     }

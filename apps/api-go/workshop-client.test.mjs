@@ -6071,6 +6071,74 @@ test('a saved demo search and the return from its reader load only scoped, reada
   assert.equal(h.requests[2].path, '/v1/catalog/vehicles/' + configuration.id + '/articles?region=US&demo=1');
 });
 
+test('Back from a paid reader restores a saved search and category before loading the index', async () => {
+  const configuration = { id: 'B', region: 'US' };
+  const hit = { id: routeArticle, title: 'Relay test', category: 'electrical', availability: 'available' };
+  const other = { ...hit, id: routeOrder, category: 'engine' };
+  const results = { ...indexResponse('completed', { complete: true, items: [other, hit] }), configuration };
+  const h = articleIndexHarness([results, { ...results, items: [hit], category: 'electrical' }]);
+  const { context, $ } = h;
+  context.session.state.authenticated = true;
+  context.access = 'owned';
+  context.articleCategory = 'electrical';
+  $('search').value = 'relay';
+  await context.showReturnedArticleIndex(null, hit.id);
+  assert.deepEqual(h.requests.map(r => r.path), ['/v1/catalog/vehicles/B/articles?q=relay&region=US']);
+  assert.equal(context.indexLoaded, false);
+  assert.equal($('articles').firstElementChild.children.length, 1);
+  assert.equal(context.document.activeElement, context.articleIndexLink(hit.id));
+
+  $('search').value = '';
+  $('search').events.input();
+  await new Promise(setImmediate);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].path, '/v1/catalog/vehicles/B/articles?category=electrical&region=US');
+  assert.equal(h.requests[1].prefer, paidPagePreferences);
+  assert.equal(context.indexLoaded, true);
+});
+
+test('Back from a paid reader falls back to the index only for a recoverable search failure', async () => {
+  const hit = { id: routeArticle, title: 'Relay test', availability: 'available' };
+  const result = { ...indexResponse('completed', { complete: true, items: [hit] }), configuration: { id: 'B', region: 'US' } };
+  for (const status of [401, 403, 410, 503]) {
+    const h = articleIndexHarness([() => Promise.reject(Object.assign(new Error('Search failed'), { status })), result, result]);
+    h.context.session.state.authenticated = true;
+    h.context.access = 'owned';
+    h.$('search').value = 'relay';
+    await h.context.showReturnedArticleIndex(null, hit.id);
+    await new Promise(setImmediate);
+    const scoped = '/v1/catalog/vehicles/B/articles?q=relay&region=US';
+    if (status === 503) {
+      assert.deepEqual(h.requests.map(r => r.path), [scoped, '/v1/catalog/vehicles/B/articles?region=US', scoped]);
+      assert.equal(h.context.document.activeElement, h.context.articleIndexLink(hit.id));
+    } else {
+      assert.deepEqual(h.requests.map(r => r.path), [scoped]);
+      assert.equal(h.shown.at(-1), 'welcome');
+      assert.equal(h.context.access, 'unknown');
+      assert.equal(h.context.searchItems, null);
+    }
+  }
+});
+
+test('leaving a paid reader return cancels the saved search without moving focus or loading the index', async () => {
+  const response = deferredAuthOperation();
+  const h = articleIndexHarness([() => response.promise]);
+  h.context.session.state.authenticated = true;
+  h.context.access = 'owned';
+  h.$('search').value = 'relay';
+  const pending = h.context.showReturnedArticleIndex();
+  h.navigation.next();
+  h.$('year').focus();
+  response.resolve({ ...indexResponse('completed', { complete: true }), configuration: { id: 'B', region: 'US' } });
+  await pending;
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].path, '/v1/catalog/vehicles/B/articles?q=relay&region=US');
+  assert.equal(h.requests[0].signal.aborted, true);
+  assert.equal(h.context.searchItems, null);
+  assert.deepEqual(h.shown, []);
+  assert.equal(h.context.document.activeElement, h.$('year'));
+});
+
 test('refreshing demo search rejects results for another vehicle or region', async () => {
   for (const configuration of [{ id: 'B', region: 'CA' }, { id: 'C', region: 'US' }]) {
     const item = { id: 'other', title: 'Relay', availability: 'available' };
