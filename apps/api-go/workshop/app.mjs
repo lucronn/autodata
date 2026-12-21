@@ -3719,12 +3719,17 @@ function openArticle(id, indexLink = null, {
   const sameVehicle = params && params.get("configuration") === vehicle?.id && params.get("region") === vehicle?.region;
   const previousArticle = referenceTitle && sameVehicle && uuid(currentArticle?.id) &&
     currentArticle.id !== id && params.get("article") === currentArticle.id ? currentArticle.id : "";
-  const indexedArticle = indexLink && (searchItems?.find((item) => item.id === id) ||
+  let indexRow = previousArticle && readerIndexRow();
+  const relatedIndex = indexRow?.marker && indexRow.marker === articleIndexHistorySession?.marker &&
+    !openDemo && session.state.mode === "firebase" && session.state.csrf && access === "owned" && viewGeneration?.current();
+  if (relatedIndex && articleIndexOrigin?.readerURL === indexURL && canReuseArticleIndex(articleIndexOrigin))
+    applyIndexArticleReadiness(articleIndexOrigin);
+  const indexedArticle = (indexLink || relatedIndex) && (searchItems?.find((item) => item.id === id) ||
     articles.find((item) => item.id === id));
+  if (relatedIndex && indexedArticle) preferRetained = hasRetainedArticleRevision(indexedArticle);
   const indexOrigin = indexLink && sameVehicle && !params.has("article") && !params.has("order") &&
     access === "owned" && (openDemo || session.state.authenticated && session.state.csrf)
-    ? { indexURL, indexLink, articleID: id, configuration: scope(), csrf: session.state.csrf,
-        paged: Boolean(indexPage && !params.has("q")) }
+    ? { indexURL, indexLink, paged: Boolean(indexPage && !params.has("q")) }
     : null;
   if (indexOrigin && !indexOrigin.paged) rememberArticlePosition(id);
   if (indexOrigin?.paged && uuid(id)) {
@@ -3734,12 +3739,14 @@ function openArticle(id, indexLink = null, {
     if (marker)
       history.replaceState({ ...history.state, workshopArticleIndex: { marker, indexURL, articleID: id } }, "");
   }
-  let indexRow = previousArticle && readerIndexRow();
   if (indexOrigin || (previousArticle && !indexRow))
     indexRow = { articleID: indexOrigin ? id : previousArticle, marker: articleIndexHistorySession?.marker };
   updateURL({ article: id, previousArticle, indexRow, referenceFigure });
   if (indexURL !== location.href) {
-    articleIndexOrigin = indexOrigin && { ...indexOrigin, readerURL: location.href };
+    // A linked reader can refresh its own row without changing the original Back destination.
+    articleIndexOrigin = indexOrigin || (relatedIndex && indexedArticle)
+      ? { ...indexOrigin, readerURL: location.href, articleID: id, configuration: scope(), csrf: session.state.csrf }
+      : null;
   }
   operation(
     (g) => {
@@ -4610,18 +4617,29 @@ async function restoreRoute(initialYears = null, {
         return;
       }
       const articleID = params.get("article") || "";
-      const indexOptions = focusArticle ? { quoteMode: "if-needed", focusArticle, indexAnchor } : {};
       const exact = { configuration_id: params.get("configuration"), region: params.get("region") };
       const hasHierarchy = Boolean(params.get("year"));
       const savedQuery = hasHierarchy && !articleID && validScope(exact) && params.get("q")?.trim();
-      if (savedQuery && !openDemo && sessionRequest) {
+      // History supplies a row only for this tab's verified vehicle and account.
+      // Recheck the paid index directly even if the vehicle left the public picker.
+      const indexRoute = location.search;
+      const indexSession = !openDemo && !articleID && uuid(focusArticle) && validScope(exact) &&
+        session.state.authenticated && session.state.mode === "firebase" && session.state.csrf;
+      const returningToIndex = () => indexSession && session.state.authenticated && session.state.mode === "firebase" &&
+        session.state.csrf === indexSession && location.search === indexRoute;
+      if ((savedQuery || indexSession) && !openDemo && sessionRequest) {
         status("Checking your account…", { busy: true });
         await sessionRequest;
         if (!g.current()) return;
       }
       const scopedSearch = savedQuery && (openDemo || session.state.authenticated && session.state.mode === "firebase");
+      const scopedReturn = returningToIndex();
+      if (scopedReturn)
+        retry = () => returningToIndex() ? restoreRoute(null, { focusArticle, indexAnchor }) : restoreRoute();
+      const indexOptions = focusArticle && (!indexSession || scopedReturn)
+        ? { quoteMode: "if-needed", focusArticle, indexAnchor } : {};
       if (uuid(exact.configuration_id) &&
-          (!hasHierarchy || scopedSearch || (uuid(articleID) && validScope(exact)))) {
+          (!hasHierarchy || scopedSearch || scopedReturn || (uuid(articleID) && validScope(exact)))) {
         vehicle = { id: exact.configuration_id, region: exact.region };
         let firstIndex = null;
         if (!openDemo && initialAccountCheck && !hasHierarchy && !articleID && !params.has("q") && !articleCategory && validScope(exact)) {
@@ -5012,11 +5030,18 @@ function returnToArticleIndex() {
   const origin = articleIndexOrigin;
   if (origin?.returning) return;
   const fromKnownReader = origin && origin.readerURL === location.href;
-  if (fromKnownReader && canReuseArticleIndex(origin)) {
-    origin.returning = true;
-    navigation.clear();
-    history.back();
-    return;
+  if (fromKnownReader) {
+    if (!canReuseArticleIndex(origin)) {
+      updateURL({ replace: true });
+      return restoreRoute();
+    }
+    if (origin.indexLink) {
+      origin.returning = true;
+      navigation.clear();
+      history.back();
+      return;
+    }
+    applyIndexArticleReadiness(origin);
   }
   articleIndexOrigin = null;
   const state = globalThis.history?.state;
@@ -5029,7 +5054,7 @@ function returnToArticleIndex() {
   const indexAnchor = row?.marker && row.marker === articleIndexHistorySession?.marker ? focusArticle : "";
   const link = articleIndexLink(focusArticle);
   updateURL({ replace: true });
-  return fromKnownReader ? restoreRoute() : showReturnedArticleIndex(link, focusArticle, indexAnchor);
+  return showReturnedArticleIndex(link, focusArticle, indexAnchor);
 }
 function canReuseArticleIndex(origin) {
   return access === "owned" && viewGeneration === origin.generation &&
@@ -5037,18 +5062,20 @@ function canReuseArticleIndex(origin) {
     vehicle?.id === origin.configuration.configuration_id &&
     vehicle?.region === origin.configuration.region;
 }
+function applyIndexArticleReadiness(origin) {
+  if (!origin.readiness || currentArticle?.id !== origin.articleID) return;
+  // Only copy the authorized article's index metadata, never its body or signed URLs.
+  for (const items of [articles, searchItems]) {
+    const item = items?.find((article) => article.id === origin.articleID);
+    if (item) Object.assign(item, origin.readiness);
+  }
+}
 function restoreHistoryEntry() {
   const origin = articleIndexOrigin;
   articleIndexOrigin = null;
   const sameIndex = origin && origin.indexURL === location.href && canReuseArticleIndex(origin);
   if (sameIndex && origin.returning) {
-    if (origin.readiness && currentArticle?.id === origin.articleID) {
-      // Copy only the authorized article's index metadata.
-      for (const items of [articles, searchItems]) {
-        const item = items?.find((article) => article.id === origin.articleID);
-        if (item) Object.assign(item, origin.readiness);
-      }
-    }
+    applyIndexArticleReadiness(origin);
     return showReturnedArticleIndex(origin.indexLink);
   }
   const savedIndex = history.state?.workshopArticleIndex;
