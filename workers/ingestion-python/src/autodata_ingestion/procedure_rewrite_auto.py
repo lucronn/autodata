@@ -144,6 +144,7 @@ _PASSAGE_BASES = {
         *_COMPONENT_ACTION_GUARDS,
     )
 }
+_COOLANT_BASES.update({f"{guard}{_COOLANT_SUFFIX}": guard for guard in _PASSAGE_BASES})
 _COMPONENT_SECTION = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9,/-]* ){1,8}and Components:?", re.I)
 _SERVICE_LABEL = re.compile(
     r"(?:[A-Z][A-Za-z0-9/-]*|and|of|the)"
@@ -2189,7 +2190,7 @@ def _keeps_authored_note_labels(prompt_version):
     return prompt_version in (
         _NOTE_LABEL_PROMPT_VERSION, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
-        *_COOLANT_BASES,
+        *_PASSAGE_BASES, *_COOLANT_BASES,
     )
 
 
@@ -2355,6 +2356,27 @@ def _apply_component_actions(plan, *, draft=None, pump_actions=True):
     plan["prompt_version"] = version
 
 
+def _apply_complete_passages(plan, *, draft=None):
+    """Saved patches bind a whole prescription. Never upgrade a prior patch implicitly."""
+    version = f"{plan['prompt_version']}{_PASSAGE_SUFFIX}"
+    if version not in _PASSAGE_BASES:
+        return
+    changes = _passage_changes(plan["slots"])
+    if not changes:
+        return
+    if draft is not None:
+        rows = draft.get("replacements") if isinstance(draft, dict) else None
+        if not isinstance(rows, list) or not any(
+            isinstance(row, dict) and isinstance(row.get("path"), str) and row["path"] in changes
+            and row.get("text") == changes[row["path"]][1] for row in rows
+        ):
+            return
+    for slot in plan["slots"]:
+        if slot["path"] in changes:
+            slot["required_text"] = changes[slot["path"]][1]
+    plan["prompt_version"] = version
+
+
 def _with_workshop_style(prompt, *, originality=False):
     """Apply editorial guidance only when it fits alongside all source constraints."""
     payload = json.loads(prompt)
@@ -2472,11 +2494,13 @@ def _bind_coolant_conditions(plan, *, preserve_ordinals=False):
 
 def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True,
                      component_actions=False, pump_actions=True, phrase_guidance=False, diagnostic_source=None,
-                     coolant_conditions=False):
+                     coolant_conditions=False, complete_passages=False):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     if component_actions:
         _apply_component_actions(payload, pump_actions=pump_actions)
+    if complete_passages:
+        _apply_complete_passages(payload)
     slots = payload["slots"]
     if not slots:
         return prompt
@@ -2650,7 +2674,7 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
     guided = profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE)
     return _workshop_prompt(
         prompt, component_actions=True, phrase_guidance=guided, diagnostic_source=document if guided else None,
-        coolant_conditions=True,
+        coolant_conditions=True, complete_passages=True,
     )
 
 
@@ -3007,6 +3031,11 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
             # sent without phrase hints. Reconstruct the exact saved slot order.
             version = json.loads(prompt)["prompt_version"]
             versions = [{"phrase_guidance": False}]
+            if _COOLANT_BASES.get(version, version) in _PASSAGE_BASES:
+                previous = build_held_prompt(document, complete_passages=False)
+                if sha256(previous.encode()).hexdigest() == prompt_hash:
+                    return json.loads(previous)["prompt_version"]
+                version = json.loads(previous)["prompt_version"]
             if version in _COOLANT_BASES:
                 versions.insert(0, {})
                 version = _COOLANT_BASES[version]
@@ -3014,7 +3043,7 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
                 versions.append({"pump_actions": False, "phrase_guidance": False})
             versions.append({"component_actions": False, "phrase_guidance": False})
             for options in versions:
-                previous = build_held_prompt(document, coolant_conditions=False, **options)
+                previous = build_held_prompt(document, coolant_conditions=False, complete_passages=False, **options)
                 if sha256(previous.encode()).hexdigest() == prompt_hash:
                     return json.loads(previous)["prompt_version"]
         return None
@@ -3023,6 +3052,10 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     plan = json.loads(base)
     current_version = plan["prompt_version"]
+    if _passage_changes(plan["slots"]):
+        current = build_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
+        if sha256(current.encode()).hexdigest() == prompt_hash:
+            return json.loads(current)["prompt_version"]
     if any(_cold_coolant_condition(slot["text"]) != () for slot in plan["slots"]):
         guided = profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE)
         current = _workshop_prompt(
@@ -3594,13 +3627,40 @@ def _passage_changes(slots):
 
 def complete_passage_recasts(source, archived_guard):
     """Derive exact previous and successor prescriptions from a verified source."""
-    successor = f"{archived_guard}{_PASSAGE_SUFFIX}"
+    base = _COOLANT_BASES.get(archived_guard, archived_guard)
+    successor = f"{base}{_PASSAGE_SUFFIX}"
     if successor not in _PASSAGE_BASES:
         return archived_guard, {}
-    changes = _passage_changes(_auto_prompt_payload_v69(source, context={})["slots"])
-    if not changes:
+    # Reconstruct the archived prescription under its original component, label
+    # and timing guards. A newer guard is valid only for that same slot plan.
+    plan = _auto_prompt_payload_v69(source, context={})
+    if base != plan["prompt_version"]:
+        parent = _component_action_base_version(source, base) if base in _COMPONENT_ACTION_GUARDS else base
+        single_use = parent in (SINGLE_USE_PARTS_PROMPT_VERSION, _SERVICE_LABEL_AND_SINGLE_USE_PROMPT_VERSION)
+        plan = json.loads(_base_auto_prompt(
+            source, context={}, profile_version=PROFILE if single_use else SOURCE_BOUND_REWRITE_PROFILE,
+            include_unique_tokens=True,
+        ))
+        if base in _COMPONENT_ACTION_GUARDS:
+            _apply_component_actions(plan, pump_actions=base in _PUMP_ACTION_BASES)
+    if plan["prompt_version"] != base:
         return archived_guard, {}
-    return successor, changes
+    if base != archived_guard:
+        if not _bind_coolant_conditions(plan, preserve_ordinals=True):
+            return archived_guard, {}
+        successor += _COOLANT_SUFFIX
+    changes = _passage_changes(plan["slots"])
+    return (successor, changes) if changes else (archived_guard, {})
+
+
+def _passage_guard(source, version):
+    if version not in _PASSAGE_BASES:
+        return version, {}
+    base = _PASSAGE_BASES[version]
+    _, changes = complete_passage_recasts(source, base)
+    if not changes:
+        raise ValueError("REWRITE_PRESCRIPTION_MUTATION")
+    return base, changes
 
 
 def _component_words(text):
@@ -4835,7 +4895,7 @@ def _uses_prose_guards(prompt_version, slot_count):
     return bool(slot_count) and prompt_version in (
         None, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, _NOTE_LABEL_PROMPT_VERSION, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
-        *_COOLANT_BASES, MODEL_LEGEND_GUARD,
+        *_PASSAGE_BASES, *_COOLANT_BASES, MODEL_LEGEND_GUARD,
         _SUPERSCRIPT_PROMPT_VERSION, _COMPOUND_MEASUREMENT_PROMPT_VERSION, _FLUID_OUNCE_RATE_PROMPT_VERSION,
         _SPATIAL_SCOPE_PROMPT_VERSION, _ASSEMBLY_LABEL_PROMPT_VERSION,
         _PROSE_PROMPT_V4, _PROSE_PROMPT_V5, _PROSE_PROMPT_V6, _PROSE_PROMPT_V7,
@@ -4851,7 +4911,7 @@ def _include_cell_blocks(prompt_version):
     return prompt_version in (
         None, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, _NOTE_LABEL_PROMPT_VERSION, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
-        *_COOLANT_BASES, MODEL_LEGEND_GUARD,
+        *_PASSAGE_BASES, *_COOLANT_BASES, MODEL_LEGEND_GUARD,
         _SUPERSCRIPT_PROMPT_VERSION, _COMPOUND_MEASUREMENT_PROMPT_VERSION, _FLUID_OUNCE_RATE_PROMPT_VERSION,
         _SPATIAL_SCOPE_PROMPT_VERSION, _ASSEMBLY_LABEL_PROMPT_VERSION,
         _CELL_PROSE_PROMPT_V11, _PROSE_PROMPT_V12, _PROSE_PROMPT_V13,
@@ -4879,13 +4939,15 @@ def _require_changes(
     bankone_structure=None, verified_color_notes=False, allow_rotation_removal=False, allow_optional_observation=False,
     enforce_spaced_rotation=False, preserve_single_use_parts=False, preserve_filter_preparation=False,
     preserve_service_labels=False, preserve_note_labels=False, historical_brake_errors=False,
-    component_version=None, coolant_conditions=False, preserve_model_legend=False,
+    component_version=None, coolant_conditions=False, preserve_model_legend=False, complete_passages=None,
 ):
     if prompt_version == MODEL_LEGEND_GUARD:
         preserve_model_legend = True
         prompt_version = _PROSE_PROMPT_VERSION
     coolant_conditions = coolant_conditions or prompt_version is None or prompt_version in _COOLANT_BASES
     prompt_version = _COOLANT_BASES.get(prompt_version, prompt_version)
+    if complete_passages is None:
+        prompt_version, complete_passages = _passage_guard(source, prompt_version)
     # The introduced first block is the only offset in source paths.
     restored = {"blocks": candidate["blocks"][1:]}
     if include_cell_blocks is None:
@@ -5111,6 +5173,10 @@ def _require_changes(
         if slot["path"] in service_labels:
             if replacement != original:
                 raise ValueError("REWRITE_SERVICE_LABEL_MUTATION")
+            return
+        if slot["path"] in complete_passages:
+            if replacement != complete_passages[slot["path"]][1]:
+                raise ValueError("REWRITE_PRESCRIPTION_MUTATION")
             return
         if slot["path"] in filter_preparation:
             if replacement != filter_preparation[slot["path"]]:
@@ -5392,29 +5458,30 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
                          coolant_conditions=True)
         saved_prompt_version = _PROSE_PROMPT_VERSION
     saved_prompt_version = _COOLANT_BASES.get(saved_prompt_version, saved_prompt_version)
+    saved_prompt_version, complete_passages = _passage_guard(source, saved_prompt_version)
     component_version = saved_prompt_version if saved_prompt_version in _COMPONENT_ACTION_GUARDS else None
     if component_version:
         saved_prompt_version = _component_action_base_version(source, saved_prompt_version)
     preserve_service_labels = saved_prompt_version in _SERVICE_LABEL_PROMPT_VERSIONS
     if preserve_service_labels:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, component_version=component_version)
+                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version)
         saved_prompt_version = _service_label_base_version(source, saved_prompt_version)
     preserve_single_use_parts = saved_prompt_version == SINGLE_USE_PARTS_PROMPT_VERSION
     preserve_filter_preparation = saved_prompt_version == _FILTER_PREPARATION_PROMPT_VERSION
     if preserve_filter_preparation:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, component_version=component_version,
+                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v67(source, context={})["prompt_version"]
     if preserve_single_use_parts:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, component_version=component_version,
+                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v67(source, context={})["prompt_version"]
     if saved_prompt_version == _SHORT_ACTION_PROMPT_VERSION:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, component_version=component_version,
+                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
                          preserve_single_use_parts=preserve_single_use_parts,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v66(source, context={})["prompt_version"]
@@ -5446,7 +5513,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
     )
     if saved_prompt_version in _PROCEDURE_FIDELITY_PROMPT_VERSIONS:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, component_version=component_version,
+                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
                          preserve_single_use_parts=preserve_single_use_parts,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v61(source, context={})["prompt_version"]
@@ -5488,7 +5555,8 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
         include_cell_blocks=_include_cell_blocks(saved_prompt_version),
         bankone_structure=bankone_structure, allow_rotation_removal=allow_rotation_removal,
         allow_optional_observation=allow_optional_observation,
-        coolant_conditions=True, component_version=component_version, enforce_spaced_rotation=enforce_spaced_rotation,
+        coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
+        enforce_spaced_rotation=enforce_spaced_rotation,
         preserve_single_use_parts=preserve_single_use_parts,
         preserve_filter_preparation=preserve_filter_preparation, preserve_service_labels=preserve_service_labels,
         preserve_note_labels=preserve_note_labels, preserve_model_legend=preserve_model_legend,
@@ -5612,6 +5680,7 @@ def validate_auto(source, candidate, *, response=None, prompt_version=None, prof
     guard_prose = _uses_prose_guards(prompt_version, report["prose_slots"])
     validator_version = "full-prose-auto-validator-v1"
     if guard_prose:
+        base = _COOLANT_BASES.get(prompt_version, prompt_version)
         validator_version = {
             MODEL_LEGEND_GUARD: "full-prose-model-legend-replay-validator-v1",
             _PROSE_PROMPT_V4: "full-prose-auto-validator-v2",
@@ -5683,7 +5752,9 @@ def validate_auto(source, candidate, *, response=None, prompt_version=None, prof
             _SERVICE_LABEL_AND_SINGLE_USE_PROMPT_VERSION: "full-prose-auto-validator-v69",
             **dict.fromkeys(_PUMP_ACTION_VERSIONS, "full-prose-auto-validator-v70"),
             **dict.fromkeys(_PUMP_ACTION_BASES, "full-prose-auto-validator-v71"),
-        }.get(_COOLANT_BASES.get(prompt_version, prompt_version), "full-prose-auto-validator-v53")
+        }.get(_PASSAGE_BASES.get(base, base), "full-prose-auto-validator-v53")
+        if base in _PASSAGE_BASES:
+            validator_version += _PASSAGE_SUFFIX
         if prompt_version in _COOLANT_BASES:
             validator_version += _COOLANT_SUFFIX
     if verified_color_notes:
