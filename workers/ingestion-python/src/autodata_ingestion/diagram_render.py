@@ -164,13 +164,55 @@ def _stroke_changed(error):
     return marked.filter(kernel).getextrema()[1] >= 10
 
 
+def _wire_gap_changed(left, right, changes, bounds):
+    """Check one- and two-pixel breaks between straight, stationary wire segments."""
+    def interrupted(pixels, x, y, dx, dy, span):
+        # Require a flat run on both sides. A shifted wire or a glyph edge
+        # usually has different shoulders and belongs to the normal ink test.
+        level = pixels[x - dx, y - dy]
+        for offset in (span, -2, span + 1, -3, span + 2):
+            if pixels[x + offset * dx, y + offset * dy] != level:
+                return None
+        # Flat paper next to a shifted endpoint is not a conductor. Require
+        # a visible edge across each shoulder, away from the junction.
+        for offset in (-3, span + 2):
+            px, py = x + offset * dx, y + offset * dy
+            if (abs(pixels[px - 2 * dy, py - 2 * dx] - level) < _STROKE_CONTRAST
+                    or abs(pixels[px + 2 * dy, py + 2 * dx] - level) < _STROKE_CONTRAST):
+                return None
+        return any(abs(pixels[x + i * dx, y + i * dy] - level) >= _STROKE_CONTRAST for i in range(span))
+
+    original, exported, marked = left.load(), right.load(), changes.load()
+    x0, y0, x1, _ = bounds
+    for hit in re.finditer(b"\xff", changes.crop(bounds).tobytes()):
+        row, column = divmod(hit.start(), x1 - x0)
+        x, y = x0 + column, y0 + row
+        if x < 2 or y < 2 or x + 2 >= left.width or y + 2 >= left.height:
+            continue
+        for dx, dy in ((1, 0), (0, 1)):
+            if x < 3 * dx or y < 3 * dy or marked[x - dx, y - dy]:
+                continue
+            span = 2 if marked[x + dx, y + dy] else 1
+            if x + (span + 2) * dx >= left.width or y + (span + 2) * dy >= left.height:
+                continue
+            if marked[x + span * dx, y + span * dy]:
+                continue
+            before = interrupted(original, x, y, dx, dy, span)
+            if before is not None:
+                after = interrupted(exported, x, y, dx, dy, span)
+                if after is not None and before != after:
+                    return True
+    return False
+
+
 def _edge_changed(left, right, difference):
     """Check for new or lost breaks even when both colors are still nearby."""
     from PIL import ImageChops, ImageFilter
 
     # Only examine large changes. Include both endpoints of each edge
     # and one extra pixel to allow the same displacement as the ink proof.
-    bounds = difference.point(lambda value: 255 if value >= _STROKE_CONTRAST else 0).getbbox()
+    changes = difference.point(lambda value: 255 if value >= _STROKE_CONTRAST else 0)
+    bounds = changes.getbbox()
     if not bounds:
         return False
     x0, y0, x1, y1 = bounds
@@ -182,6 +224,10 @@ def _edge_changed(left, right, difference):
         low, high = channel.crop((x0, y0, x1, y1)).getextrema()
         if high - low < _STROKE_CONTRAST:
             return False
+    # At a junction, nearby edges of a perpendicular branch can falsely
+    # match both ends of the missing break in the neighborhood test below.
+    if _wire_gap_changed(left, right, changes, bounds):
+        return True
     # Compare adjacent pixels along each axis and both diagonals. A break
     # along a wire must match another edge in that direction, even though
     # the paper beside the wire has the same color as the break itself.

@@ -14,7 +14,7 @@ from .source_media_replay import _key
 from .svg_rasterization import MAX_INPUT_BYTES
 
 _log = logging.getLogger(__name__)
-_GEOMETRY_INK_CHECK = 3
+_GEOMETRY_INK_CHECK = 4
 _RASTER_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
 
 
