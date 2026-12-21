@@ -7145,6 +7145,76 @@ test('paged reader Back reuses its index in-app and anchors a fresh browser hist
   }
 });
 
+test('Back to articles after browser Forward traverses only a direct same-tab index entry', async () => {
+  for (const scenario of ['paged', 'complete', 'demo', 'pending', 'reload', 'account', 'marker', 'vehicle', 'deep link']) {
+    const paged = scenario === 'paged';
+    const row = { ...pageFixtureArticles[0], availability: 'available' };
+    const response = paged ? pagedIndexResponse(0) : {
+      ...indexResponse('completed', { complete: true, items: [row] }),
+      configuration: { id: scope.configuration_id, region: scope.region },
+    };
+    const h = nestedIndexHarness([response], { openDemo: scenario === 'demo' });
+    const { context, $, navigation } = h;
+    context.updateURL();
+    await h.load();
+    const history = context.history;
+    let index, traversals = 0;
+    history.back = () => { traversals++; };
+    history.pushState = function (state, _, path) {
+      index = { location: context.location, state: this.state };
+      this.replaceState(state, _, path);
+    };
+    context.articleIndexLink(row.id).events.click({ button: 0, preventDefault() {} });
+    const reader = { location: context.location, state: history.state };
+    const restore = async entry => {
+      context.location = entry.location;
+      history.state = entry.state;
+      await context.restoreHistoryEntry();
+    };
+    context.restoreRoute = async (_, options) => {
+      context.clearProtected();
+      context.viewGeneration = navigation.next();
+      if (context.location.searchParams.has('article')) {
+        context.currentArticle = scenario === 'pending' ? null : row;
+        context.access = scenario === 'pending' ? 'unknown' : 'owned';
+      } else {
+        await context.loadArticles(context.viewGeneration, '', options);
+      }
+    };
+
+    await restore(index);
+    await restore(reader);
+    assert.equal(h.requests.length, 2);
+    const active = context.viewGeneration;
+    if (scenario === 'reload') context.articleIndexHistorySession = null;
+    if (scenario === 'account') context.session.state.csrf = 'other-session';
+    if (scenario === 'marker') history.state.workshopIndexRow.marker = 'another-tab';
+    if (scenario === 'vehicle') context.vehicle = { ...context.vehicle, region: 'CA' };
+    if (scenario === 'deep link') history.state = null;
+
+    await $('back').events.click();
+    if (['reload', 'account', 'marker', 'vehicle', 'deep link'].includes(scenario)) {
+      assert.equal(traversals, 0, scenario);
+      assert.equal(context.location.searchParams.has('article'), false, scenario);
+      continue;
+    }
+    await $('back').events.click();
+    assert.equal(traversals, 1, scenario);
+    assert.equal(context.location, reader.location, scenario);
+    assert.equal(history.state, reader.state, scenario);
+    assert.equal(active.signal.aborted, true);
+    assert.equal(h.requests.length, 2);
+    await restore(index);
+    assert.equal(h.requests.length, 3);
+    const query = new URL(h.requests.at(-1).path, context.location).searchParams;
+    assert.equal(query.get('anchor'), paged ? row.id : null);
+    assert.equal(context.document.activeElement, context.articleIndexLink(row.id));
+    await restore(reader);
+    await $('back').events.click();
+    assert.equal(traversals, 2, scenario);
+  }
+});
+
 test('repeated paged history returns anchor only for the same signed-in session', async () => {
   const article = pageFixtureArticles[100].id;
   for (const changeAccount of [false, true]) {
