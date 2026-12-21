@@ -12,7 +12,8 @@ from . import procedure_rewrite_auto as auto
 from .article_document import project_ordered_document
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
-    HELD_REWRITE_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, digest_json,
+    HELD_REWRITE_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, SOURCE_BOUND_CORRECTION_PROFILE,
+    SOURCE_BOUND_REWRITE_PROFILE, digest_json,
 )
 from .authored_procedure_scope import (
     authored_replacement_title, require_authored_passage_scope, require_authored_procedure_scope,
@@ -31,7 +32,9 @@ from .retained_compact_draft import select_compact_draft, verify_compact_parent
 from .retained_note_label_repair import _Plan, _publish_archived_reply_repair, _source_evidence
 from .retained_procedure_repair import _valid_audit
 from .source_article_capture import _walk
-from .source_job_persistence import ACTIVE, RETAINED_NOTICE_REPROJECTION, _cursor, transform_owner_matches
+from .source_job_persistence import (
+    ACTIVE, RETAINED_NOTICE_REPROJECTION, _cursor, source_bound_correction_prior_attempt, transform_owner_matches,
+)
 from .workshop_quality import WORDING_LOW, require_workshop_revision, wording_correction_paths
 
 
@@ -43,6 +46,12 @@ _CLAUSE = "REWRITE_CLAUSE_MUTATION"
 _UNCHANGED = "REWRITE_UNCHANGED"
 _DIRECTION = "REWRITE_DIRECTION_MUTATION"
 _ROLLOUT_ERRORS = frozenset({_UNCHANGED, _DIRECTION})
+_BOUND_ERRORS = frozenset({_UNCHANGED, "REWRITE_PROSE_TOO_SIMILAR"})
+_BOUND_PASSAGE_ERRORS = _BOUND_ERRORS | {"REWRITE_ACTION_MUTATION", "REWRITE_TECHNICAL_MUTATION"}
+_BOUND_LABEL_GUARDS = {
+    auto.ASSEMBLY_LABEL_GUARD: ("retained_assembly_paths", "Preserve the authored shaft and component labels."),
+    auto.DIAGNOSTIC_LABEL_GUARD: ("retained_diagnostic_paths", "Preserve the scan tool labels and rights notices."),
+}
 _SLOT_MISMATCH = "REWRITE_SLOT_MISMATCH"
 _LIST_PASSAGE_ERRORS = frozenset({_DIRECTION, "REWRITE_ACTION_MUTATION", "REWRITE_PROSE_TOO_SIMILAR"})
 
@@ -240,23 +249,25 @@ def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
 
 
 def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=frozenset(), retained_labels=None,
-                         preserve_reasons=False, bulletin_labels=None):
+                         preserve_reasons=False, successor_guard=None):
     """Apply only source-bound changes on editable overlaps and required placeholders."""
     if not isinstance(wording_edits, dict) or not wording_edits or not rejected <= wording_edits.keys():
         raise ValueError(invalid)
     plan = held_draft._plan(source, retained_labels, draft=draft)
-    if bulletin_labels:
-        # Only the verified successor uses this plan. The original v3 scoring
-        # and the held and published prompt builders must retain their old slots.
-        if retained_labels is not None or plan["prompt_version"] != auto._PROSE_PROMPT_VERSION:
+    if successor_guard is not None:
+        # Preserve the original prompt, full draft and historical score. Only
+        # the successor plan may retain these source-derived labels.
+        if (retained_labels is not None or plan["prompt_version"] != auto._PROSE_PROMPT_VERSION
+                or successor_guard not in (auto.BULLETIN_INDEX_GUARD, *_BOUND_LABEL_GUARDS)):
             raise ValueError(invalid)
-        plan["prompt_version"] = auto.BULLETIN_INDEX_GUARD
+        paths = auto._V55_RETENTION_GUARDS[successor_guard](source)
+        retained_labels = {path: [_get(source, path)] for path in paths}
+        if not paths or not retained_labels.keys() <= {s["path"] for s in plan["slots"] if held_draft._editable(s)}:
+            raise ValueError(invalid)
+        plan["prompt_version"] = successor_guard
         for slot in plan["slots"]:
-            if slot["path"] in bulletin_labels:
-                if not held_draft._editable(slot):
-                    raise ValueError(invalid)
+            if slot["path"] in retained_labels:
                 slot["required_action"] = "retain"
-        retained_labels = bulletin_labels
     paths = [slot["path"] for slot in plan["slots"] if held_draft._editable(slot) and slot["path"] in wording_edits]
     if set(paths) != wording_edits.keys():
         raise ValueError(invalid)
@@ -341,7 +352,8 @@ def _verify_failure(cur, prior, candidate, attempt):
         return
     profile, code = prior["rewrite_profile_version"], prior["error_code"]
     if (code == _UNCHANGED or (code == _DIRECTION and profile in (AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE))
-            or (code == _SLOT_MISMATCH and profile == AUTOMATIC_REWRITE_PROFILE)):
+            or (code == _SLOT_MISMATCH and profile == AUTOMATIC_REWRITE_PROFILE)
+            or (profile == SOURCE_BOUND_REWRITE_PROFILE and code in _BOUND_ERRORS)):
         try:
             _verify_rejected_state(prior, candidate, attempt)
         except ValueError as error:
@@ -363,7 +375,7 @@ def _verify_failure(cur, prior, candidate, attempt):
     raise ValueError(_INVALID)
 
 
-def _rollout_binding(cur, article, prior, *, lock):
+def _rollout_source(cur, article, prior):
     """Prove the original admission and the resumed model claim on the same observation."""
     from .new_article_worker import WorkerBlocked, _timestamp, _uuid
 
@@ -394,14 +406,19 @@ def _rollout_binding(cur, article, prior, *, lock):
     source = _binding_source(cur, article, prior, HELD_REWRITE_PROFILE)
     if str(source["source_observation_id"]) != checkpoint["rollout_model_observation_id"]:
         raise ValueError(_INVALID)
+    return source
+
+
+def _rollout_binding(cur, article, prior, *, lock):
+    source = _rollout_source(cur, article, prior)
     candidate, attempt = _verified_candidate(cur, prior, lock=lock)
     return _binding_marker(prior, source, [attempt], candidate), candidate, attempt
 
 
-def _verify_rollout_rejection(source, raw, *, prompt_version, error_code):
+def _verify_rollout_rejection(source, raw, *, prompt_version, error_code, profile_version=AUTOMATIC_REWRITE_PROFILE):
     """Reproduce the archived rejection before making any change to the draft."""
     try:
-        auto.render_auto(source, raw, prompt_version=prompt_version, profile_version=AUTOMATIC_REWRITE_PROFILE)
+        auto.render_auto(source, raw, prompt_version=prompt_version, profile_version=profile_version)
     except ValueError as error:
         if str(error) != error_code:
             raise ValueError(_INVALID) from error
@@ -506,15 +523,22 @@ def _archived_metadata(attempt, version):
     return metadata
 
 
+def _single_attempt(cur, prior, *, lock):
+    suffix = " FOR UPDATE" if lock else ""
+    rounds = cur.execute("SELECT * FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s" + suffix,
+                         (prior["source_fetch_job_id"],)).fetchall()
+    if len(rounds) != 1:
+        raise ValueError(_INVALID)
+    return rounds[0]
+
+
 def _verified_candidate(cur, prior, *, lock):
     suffix = " FOR UPDATE" if lock else ""
     candidate = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s" + suffix,
                             (prior["transformation_key"],)).fetchone()
-    rounds = cur.execute("SELECT * FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s" + suffix,
-                         (prior["source_fetch_job_id"],)).fetchall()
-    if not candidate or len(rounds) != 1:
+    if not candidate:
         raise ValueError(_INVALID)
-    attempt = rounds[0]
+    attempt = _single_attempt(cur, prior, lock=lock)
     _verify_failure(cur, prior, candidate, attempt)
     return candidate, attempt
 
@@ -554,13 +578,165 @@ def _restore_bulletin_metadata(cur, prior, source, replay, failures, paths):
         if (any(rows[path]["action"] != "rewrite" for path in paths)
                 or rows[keywords]["text"] != delimited):
             raise ValueError(_INVALID)
-    restored = []
-    for row in replay.response["replacements"]:
+    return _restore_source_rows(
+        source, replay.response, paths, "Preserve the bulletin search index and rights notice verbatim.",
+    )
+
+
+def _restore_source_rows(source, draft, paths, reason):
+    restored = deepcopy(draft)
+    for row in restored["replacements"]:
         if row["path"] in paths:
-            row = {**row, "action": "retain", "text": _get(source, row["path"]),
-                   "reason": "Preserve the bulletin search index and rights notice verbatim."}
-        restored.append(row)
-    return {**replay.response, "replacements": restored}
+            if row["action"] != "rewrite":
+                raise ValueError(_INVALID)
+            row.update(action="retain", text=_get(source, row["path"]), reason=reason)
+    return restored
+
+
+def _delivery_receipt(job, attempt):
+    return {
+        "request_generation": job["request_generation"], "lease_token": attempt["lease_token"],
+        "provider": attempt["provider"], "model": attempt["model"],
+        "status": attempt["status"], "error_code": attempt["error_code"],
+        "job_created_at": job["created_at"].astimezone(timezone.utc).isoformat(),
+        "prepared_at": attempt["created_at"].astimezone(timezone.utc).isoformat(),
+        "dispatched_at": attempt["dispatched_at"].astimezone(timezone.utc).isoformat(),
+        "completed_at": attempt["completed_at"].astimezone(timezone.utc).isoformat(),
+    }
+
+
+def _original_transport_failure(cur, article, prior, captured, *, lock):
+    """The rollout owns the capture. Its ambiguous dispatch must never supply a draft."""
+    original = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                           (captured["source_fetch_job_id"],)).fetchone()
+    checkpoint = prior["checkpoint"]
+    marker = checkpoint["source_bound_rewrite"]
+    if (not original or original["source_fetch_job_id"] != captured["source_fetch_job_id"]
+            or original["source_fetch_job_id"] == prior["source_fetch_job_id"]
+            or str(original["source_fetch_job_id"]) != marker["prior_job_id"]
+            or original["status"] != "dead_letter" or original["phase"] != "rewriting"
+            or original["error_code"] != "MODEL_TRANSPORT_FAILED" or original["retry_count"] != 1
+            or set(original["checkpoint"]) != {
+                "normalized_document", "normalized_hash", "new_article_rollout", "rollout_model_observation_id",
+            }
+            or original["checkpoint"]["normalized_document"] != checkpoint["normalized_document"]
+            or original["checkpoint"]["normalized_hash"] != checkpoint["normalized_hash"]
+            or cur.execute("SELECT 1 FROM canonical_article_revisions WHERE transformation_key=%s",
+                           (original["transformation_key"],)).fetchone()):
+        raise ValueError(_INVALID)
+    source = _rollout_source(cur, article, original)
+    if (source != _binding_source(cur, article, prior, HELD_REWRITE_PROFILE)
+            or any(source[field] != captured[field] for field in (
+                "source_observation_id", "source_fetch_job_id", "request_generation",
+                "source_fingerprint", "projection_version",
+            )) or captured["request_generation"] != original["request_generation"]):
+        raise ValueError(_INVALID)
+    attempt = _single_attempt(cur, original, lock=lock)
+    vehicle = captured["captured_context"].get("vehicle")
+    if (attempt["source_fetch_job_id"] != original["source_fetch_job_id"]
+            or attempt["attempt_number"] != 1 or attempt["lease_token"] != original["lease_token"]
+            or attempt["profile_version"] != AUTOMATIC_REWRITE_PROFILE
+            or attempt["provider"] != "inception" or attempt["model"] != "mercury-3"
+            or attempt["status"] != "ambiguous" or attempt["error_code"] != "MODEL_DELIVERY_AMBIGUOUS"
+            or any(attempt[key] is not None for key in ("response", "response_hash", "canonical_article_revision_id"))
+            or attempt["input_hash"] != checkpoint["normalized_hash"]
+            or attempt["dispatched_at"] is None or attempt["completed_at"] is None
+            or not original["created_at"] <= captured["captured_at"] <= attempt["created_at"]
+            <= attempt["dispatched_at"] <= attempt["completed_at"] <= prior["created_at"]
+            or not isinstance(vehicle, dict)):
+        raise ValueError(_INVALID)
+    version = auto._auto_prompt_version(
+        checkpoint["normalized_document"], context=vehicle, profile_version=AUTOMATIC_REWRITE_PROFILE,
+        prompt_hash=attempt["prompt_hash"],
+    )
+    if version != auto._PROSE_PROMPT_VERSION:
+        raise ValueError(_INVALID)
+    return {
+        "job_id": marker["prior_job_id"], "checkpoint_hash": digest_json(original["checkpoint"]),
+        "captured_at": captured["captured_at"].astimezone(timezone.utc).isoformat(),
+        "vehicle_hash": digest_json(vehicle), "guard_version": version,
+        "attempt": store._correction_round_bindings([attempt])[0], **_delivery_receipt(original, attempt),
+    }
+
+
+def _repair_bound_draft(cur, article, prior, *, lock, wording_edits):
+    """Reopen one failed source-bound Terra reply after a rollout returned no content."""
+    checkpoint = prior["checkpoint"]
+    marker = checkpoint.get("source_bound_rewrite")
+    if (not wording_edits or prior["request_generation"] != 1 or prior["max_attempts"] != 1
+            or prior["lease_token"] != 1 or prior["lease_expires_at"] is not None or prior["heartbeat_at"] is not None
+            or prior["status"] != "dead_letter" or prior["phase"] != "validating"
+            or prior["error_code"] not in _BOUND_ERRORS or set(checkpoint) != {
+                "normalized_document", "normalized_hash", "source_bound_rewrite", "rewrite_error_code",
+                "candidate_revision_id",
+            }
+            or not isinstance(marker, dict) or set(marker) != {
+                "actor", "reason", "version", "prior_job_id", "prior_generation", "source_revision_id",
+            }
+            or not _valid_audit(marker["actor"], marker["reason"])
+            or type(marker["version"]) is not int or marker["version"] != 1
+            or type(marker["prior_generation"]) is not int or marker["prior_generation"] != 0
+            or marker["source_revision_id"] != str(prior["source_revision_id"])):
+        raise ValueError(_INVALID)
+    candidate, attempt = _verified_candidate(cur, prior, lock=lock)
+    captured = _source_evidence(
+        cur, article, prior["source_revision_id"], article["descriptor_source_snapshot_id"], lock=lock,
+    )
+    source = candidate["normalized_source_document"]
+    version = auto._PROSE_PROMPT_VERSION
+    try:
+        original = _original_transport_failure(cur, article, prior, captured, lock=lock)
+        archived = source_bound_correction_prior_attempt(cur, prior)
+    except ValueError as error:
+        raise ValueError(_INVALID) from error
+    if (normalize_captured_document(captured) != source or archived != {**attempt, "guard_version": version}
+            or not prior["created_at"] <= attempt["created_at"] <= attempt["dispatched_at"]):
+        raise ValueError(_INVALID)
+
+    draft = attempt["response"]
+    _verify_rollout_rejection(source, draft, profile_version=SOURCE_BOUND_REWRITE_PROFILE,
+                              prompt_version=version, error_code=prior["error_code"])
+    failures = auto.failed_rewrite_passages(source, draft, prompt_version=version)
+    codes = {failure["code"] for failure in failures}
+    metadata = {**_archived_metadata(attempt, version), "passage_errors": failures}
+    if (prior["error_code"] not in codes or not codes <= _BOUND_PASSAGE_ERRORS
+            or candidate["model_metadata"] != metadata):
+        raise ValueError(_INVALID)
+    rejected = {failure["path"] for failure in failures}
+    # A retained group must come from the source and explain at least one
+    # rejected label. A mixed document cannot choose between two guards.
+    retained = []
+    for guard, (_, reason) in _BOUND_LABEL_GUARDS.items():
+        paths = auto._V55_RETENTION_GUARDS[guard](source)
+        if not rejected.intersection(paths):
+            continue
+        if retained or any(f["code"] not in _BOUND_ERRORS for f in failures if f["path"] in paths):
+            raise ValueError(_INVALID)
+        draft = _restore_source_rows(source, draft, paths, reason)
+        retained = paths
+        version = guard
+
+    scope_rejected = _rollout_scope_paths(source, draft, rejected)
+    reply, paths = _apply_wording_edits(
+        source, draft, wording_edits, rejected=rejected.difference(retained) | scope_rejected, invalid=_INVALID,
+        preserve_reasons=True, successor_guard=version if retained else None,
+    )
+    details = {
+        "source_bound_rewrite": {
+            "original": original, "model_metadata_hash": digest_json(metadata), **_delivery_receipt(prior, attempt),
+        },
+        "prior_draft_hash": digest_json(attempt["response"]), "rejected_paths": sorted(rejected),
+        "wording_edits": wording_edits,
+    }
+    if retained:
+        evidence_key, _ = _BOUND_LABEL_GUARDS[version]
+        details["prior_guard_version"] = auto._PROSE_PROMPT_VERSION
+        details[evidence_key] = retained
+        paths = [row["path"] for row in reply["replacements"]
+                 if row["path"] in wording_edits or row["path"] in retained]
+    if scope_rejected:
+        details["scope_rejected_paths"] = sorted(scope_rejected)
+    return _candidate_repair_plan(article, prior, captured, candidate, attempt, reply, paths, version, details)
 
 
 def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
@@ -603,7 +779,7 @@ def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
         version = auto.BULLETIN_INDEX_GUARD
     reply, paths = _apply_wording_edits(
         source, draft, wording_edits, rejected=rejected.difference(metadata_paths), invalid=_INVALID,
-        preserve_reasons=True, bulletin_labels=bulletin_labels,
+        preserve_reasons=True, successor_guard=version if metadata_paths else None,
     )
     options = {"prompt_version": version, "profile_version": SOURCE_BOUND_CORRECTION_PROFILE}
     document = auto.render_auto(source, reply, **options)
@@ -640,6 +816,8 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         raise ValueError(_INVALID)
     marker = prior["checkpoint"].get("source_bound_rewrite")
     profile = prior["rewrite_profile_version"]
+    if profile == SOURCE_BOUND_REWRITE_PROFILE:
+        return _repair_bound_draft(cur, article, prior, lock=lock, wording_edits=wording_edits)
     if profile == SOURCE_BOUND_CORRECTION_PROFILE:
         return _repair_sentence_draft(cur, article, prior, lock=lock, wording_edits=wording_edits)
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
@@ -752,13 +930,32 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
                 raise ValueError(_INVALID)
             version = auto.MODEL_LEGEND_GUARD
         reply, paths = select(source, attempt["response"], context)
+    details = {}
+    if rollout:
+        details["rollout"] = receipt
+        if scope_rejected:
+            details["scope_rejected_paths"] = sorted(scope_rejected)
+    if failed_rollout or failed_selection or compact:
+        details.update(prior_draft_hash=digest_json(draft), rejected_paths=sorted(rejected))
+    if wording_edits is not None:
+        details["wording_edits"] = wording_edits
+    if version != saved_version:
+        details["prior_guard_version"] = saved_version
+    return _candidate_repair_plan(article, prior, captured, candidate, attempt, reply, paths, version, details)
+
+
+def _candidate_repair_plan(article, prior, captured, candidate, attempt, reply, paths, version, details):
+    source = candidate["normalized_source_document"]
+    descriptor = article["descriptor_source_snapshot_id"]
     # The compact selector has already resolved the ordinal choices into a full reply.
-    options = {"prompt_version": version, "profile_version": PROFILE if compact else profile}
+    profile = prior["rewrite_profile_version"]
+    options = {"prompt_version": version, "profile_version": PROFILE if profile == HELD_REWRITE_PROFILE else profile}
     document = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, document, response=reply, **options)
     if not validation.passed:
         raise ValueError(_INVALID)
     evidence = {
+        **details,
         "prior_job_id": str(prior["source_fetch_job_id"]),
         "prior_revision_id": str(candidate["canonical_article_revision_id"]),
         "descriptor_snapshot_id": str(descriptor), "source_observation_id": str(captured["source_observation_id"]),
@@ -769,16 +966,6 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),
         "paths": paths, "new_model_dispatches": 0,
     }
-    if rollout:
-        evidence["rollout"] = receipt
-        if scope_rejected:
-            evidence["scope_rejected_paths"] = sorted(scope_rejected)
-    if failed_rollout or failed_selection or compact:
-        evidence.update(prior_draft_hash=digest_json(draft), rejected_paths=sorted(rejected))
-    if wording_edits is not None:
-        evidence["wording_edits"] = wording_edits
-    if version != saved_version:
-        evidence["prior_guard_version"] = saved_version
     _check_recovered_document(
         source, document, validation, version, candidate["canonical_article_revision_id"],
         retained_labels=reviewed_labels(source, evidence),
@@ -788,11 +975,13 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
 
 def reviewed_labels(source, evidence):
     """Recompute bound labels only from the verified successor and its source."""
-    if evidence.get("guard_version") == auto.BULLETIN_INDEX_GUARD:
-        metadata = auto.bulletin_metadata_paths(source)
-        if not metadata or metadata != evidence.get("retained_metadata_paths"):
+    version = evidence.get("guard_version")
+    if version == auto.BULLETIN_INDEX_GUARD or version in _BOUND_LABEL_GUARDS:
+        paths = auto._V55_RETENTION_GUARDS[version](source)
+        key = "retained_metadata_paths" if version == auto.BULLETIN_INDEX_GUARD else _BOUND_LABEL_GUARDS[version][0]
+        if not paths or paths != evidence.get(key):
             raise ValueError(_INVALID)
-        return {path: [_get(source, path)] for path in metadata}
+        return {path: [_get(source, path)] for path in paths}
     if "rollout" not in evidence:
         return {}
     return {

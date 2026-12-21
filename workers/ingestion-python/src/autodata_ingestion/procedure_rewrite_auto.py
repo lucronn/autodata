@@ -22,7 +22,9 @@ from .article_lifecycle_types import (
     PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
 )
+from .assembly_labels import assembly_label_paths
 from .bankone_brake_recovery import reservoir_preparation_facts, reservoir_wording_mismatch
+from .diagnostic_labels import diagnostic_label_paths
 from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
 from .procedure_rewrite_fidelity import (
     applicability_condition_changed, brake_fluid_level_facts, component_installation_modality_changed,
@@ -90,6 +92,8 @@ _PROSE_PROMPT_VERSION = "full-prose-auto-prompt-v55"
 # Recovery guards, never prompts for new drafts.
 MODEL_LEGEND_GUARD = "full-prose-auto-prompt-v55-model-legend-v1"
 BULLETIN_INDEX_GUARD = "full-prose-auto-prompt-v55-bulletin-index-v1"
+ASSEMBLY_LABEL_GUARD = "full-prose-auto-prompt-v55-assembly-labels-v1"
+DIAGNOSTIC_LABEL_GUARD = "full-prose-auto-prompt-v55-diagnostic-labels-v1"
 _SUPERSCRIPT_PROMPT_VERSION = "full-prose-auto-prompt-v56"
 _COMPOUND_MEASUREMENT_PROMPT_VERSION = "full-prose-auto-prompt-v57"
 _FLUID_OUNCE_RATE_PROMPT_VERSION = "full-prose-auto-prompt-v58"
@@ -2267,6 +2271,8 @@ def bulletin_metadata_paths(document):
 _V55_RETENTION_GUARDS = {
     MODEL_LEGEND_GUARD: model_legend_paths,
     BULLETIN_INDEX_GUARD: bulletin_metadata_paths,
+    ASSEMBLY_LABEL_GUARD: assembly_label_paths,
+    DIAGNOSTIC_LABEL_GUARD: diagnostic_label_paths,
 }
 
 
@@ -5728,6 +5734,8 @@ def validate_auto(source, candidate, *, response=None, prompt_version=None, prof
         validator_version = {
             MODEL_LEGEND_GUARD: "full-prose-model-legend-replay-validator-v1",
             BULLETIN_INDEX_GUARD: "full-prose-bulletin-index-replay-validator-v1",
+            ASSEMBLY_LABEL_GUARD: "full-prose-assembly-label-replay-validator-v1",
+            DIAGNOSTIC_LABEL_GUARD: "full-prose-diagnostic-label-replay-validator-v1",
             _PROSE_PROMPT_V4: "full-prose-auto-validator-v2",
             _PROSE_PROMPT_V5: "full-prose-auto-validator-v3",
             _PROSE_PROMPT_V6: "full-prose-auto-validator-v4",
