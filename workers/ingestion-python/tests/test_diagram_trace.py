@@ -93,15 +93,19 @@ def test_grayscale_labels_and_diagonal_pixel_contacts():
     _check_exact(image)
 
 
-def test_ingestion_traces_parallel_wires_with_a_crossing_on_a_non_square_sheet():
-    # More than 1,500 distinct rows cross 180 wires and their intervening
-    # spaces. A row scan alone exceeds 500,000 runs even for these simple paths.
-    image = Image.new("RGB", (1613, 1800), "white")
+@pytest.mark.parametrize(("size", "wire_count", "crossing"), [
+    ((1613, 1800), 180, (0, 0, 1612, 1799)),
+    # The diagonal misses the first and last sampling windows. Rows cost
+    # 507,300 runs despite a 479,600 estimate, while columns need only 5,118.
+    ((1600, 1600), 170, (0, 60, 1478, 1538)),
+])
+def test_ingestion_traces_parallel_wires_with_a_crossing(size, wire_count, crossing):
+    image = Image.new("RGB", size, "white")
     draw = ImageDraw.Draw(image)
-    for index in range(180):
+    for index in range(wire_count):
         x = 5 + 8 * index
-        draw.line((x, 10, x, 1790), fill=("red", "blue", "green")[index % 3], width=2)
-    draw.line((0, 0, 1612, 1799), fill="black")
+        draw.line((x, 10, x, image.height - 10), fill=("red", "blue", "green")[index % 3], width=2)
+    draw.line(crossing, fill="black")
 
     output = BytesIO()
     image.save(output, format="PNG")
