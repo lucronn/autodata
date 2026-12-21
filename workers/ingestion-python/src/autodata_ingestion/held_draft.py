@@ -48,13 +48,17 @@ def _passages(plan, targets=None):
     return passages
 
 
-def _guided_passage(passage):
-    original = passage["source"]
-    words, _ = quality._editable_words(original, original, passage.get("titles", ()))
+def _phrases_to_avoid(original, titles):
+    words, _ = quality._editable_words(original, original, titles)
     # Focus on the short instructions and labels most likely to be copied.
     # Avoid tripling the size of long paragraphs with overlapping examples.
     phrases = quality._phrases(words, min(3, len(words))) if words else ()
-    guided = {**passage, "avoid": sorted({" ".join(phrase) for phrase in phrases})[:12]}
+    return sorted({" ".join(phrase) for phrase in phrases})[:12]
+
+
+def _guided_passage(passage):
+    original = passage["source"]
+    guided = {**passage, "avoid": _phrases_to_avoid(original, passage.get("titles", ()))}
     if hint := authored_procedure_hint(original):
         guided["scope"] = hint
     return guided
