@@ -37,19 +37,20 @@ from .workshop_quality import QualityHold
 
 
 def _renew_lease(repo, lease, stop):
-    # Replaying a retained draft may hold our own job row past the short
-    # database lock timeout. Each renewal rechecks owner, token and expiry
-    # in a fresh transaction. Keep retries well inside the 90-second lease.
+    # Retry transient database timeouts only. Each renewal rechecks owner,
+    # token and expiry in a fresh transaction within the 90-second lease.
     deadline = monotonic() + 30
     while True:
         try:
             heartbeat_source_job(repo, lease)
             return
-        except LockNotAvailable:
-            if monotonic() >= deadline:
-                raise
-            if stop.wait(1):
+        except (ConnectionTimeout, LockNotAvailable, QueryCanceled) as error:
+            remaining = deadline - monotonic()
+            if remaining > 0 and stop.wait(min(1, remaining)):
                 return
+            if monotonic() >= deadline:
+                logging.getLogger(__name__).warning("Workshop lease renewal timed out (%s)", type(error).__name__)
+                raise
 
 
 @contextmanager
