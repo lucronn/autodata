@@ -5125,6 +5125,18 @@ function returnToArticleIndex() {
   // After a page reload the UUID only identifies a row in a newly authorized
   // index. Request a specific server page only within the original session.
   const indexAnchor = row?.marker && row.marker === articleIndexHistorySession?.marker ? focusArticle : "";
+  // Forward restores the reader without its live index. Only a direct row
+  // in this tab has the matching index immediately behind it. Let popstate
+  // recheck access and refocus that row without overwriting the reader entry.
+  if (indexAnchor && !previous && !location.hash && (openDemo || session.state.mode === "firebase") &&
+      new URLSearchParams(location.search).get("article") === indexAnchor) {
+    const back = $("back");
+    if (back.disabled) return;
+    back.disabled = true;
+    navigation.clear();
+    history.back();
+    return;
+  }
   const link = articleIndexLink(focusArticle);
   updateURL({ replace: true });
   return showReturnedArticleIndex(link, focusArticle, indexAnchor);
@@ -5144,6 +5156,7 @@ function applyIndexArticleReadiness(origin) {
   }
 }
 function restoreHistoryEntry() {
+  $("back").disabled = false;
   const origin = articleIndexOrigin;
   articleIndexOrigin = null;
   const sameIndex = origin && origin.indexURL === location.href && canReuseArticleIndex(origin);
