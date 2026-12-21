@@ -480,16 +480,41 @@ def test_targeted_correction_carries_verified_passages_and_repairs_only_repeated
     ) is None
 
 
+def _midpoint_instructions():
+    limits = "between the maximum-full point and the minimum allowable level"
+    return [
+        f"If the brake fluid level is midway {limits}, no brake fluid needs to be removed before proceeding.",
+        f"If the brake fluid level is higher than midway {limits}, remove brake fluid to the midway point before proceeding.",
+    ]
+
+
+@pytest.mark.parametrize("reservoir_first,expected_hash", [
+    (True, "24668e24d3449577115c88d0e939aefa443ca588f60938f41355420f437d00fb"),
+    (False, "17fea4f12c3fb2264da49ab542b4acdf0b8ed873a7326b98f85c3c114495901d"),
+])
+def test_mixed_brake_feedback_keeps_the_original_midpoint_hash(reservoir_first, expected_hash):
+    from autodata_ingestion.article_lifecycle_types import digest_json
+    from autodata_ingestion.bankone_brake_recovery import brake_level_alternatives
+    from test_procedure_rewrite_recovery import _reservoir_filling_draft
+
+    reservoir, _ = _reservoir_filling_draft("brake", "brake")
+    instruction = reservoir["blocks"][0]["items"][0]
+    levels = _midpoint_instructions()
+    source = document(instruction, *levels) if reservoir_first else document(*levels, instruction)
+    paths = [f"/blocks/{index}/text" for index in range(3)]
+    reservoir_path = paths[0] if reservoir_first else paths[-1]
+    for targets in (paths, list(reversed(paths))):
+        choices = brake_level_alternatives(source, iter(targets))
+        assert digest_json(choices) == expected_hash
+        assert list(choices) == [path for path in targets if path != reservoir_path]
+
+
 def test_brake_level_feedback_binds_reviewed_choices_to_exact_qualified_targets():
     from autodata_ingestion.article_lifecycle_types import digest_json
     from autodata_ingestion.bankone_brake_recovery import brake_level_alternatives, recast_brake_passage
     from autodata_ingestion.procedure_rewrite_fidelity import brake_fluid_level_facts
 
-    limits = "between the maximum-full point and the minimum allowable level"
-    originals = [
-        f"If the brake fluid level is midway {limits}, no brake fluid needs to be removed before proceeding.",
-        f"If the brake fluid level is higher than midway {limits}, remove brake fluid to the midway point before proceeding.",
-    ]
+    originals = _midpoint_instructions()
     source = document(*originals, "Inspect the seal for damage.")
     old = [recast_brake_passage(text, "REWRITE_ACTION_MUTATION") for text in originals]
     patch = held_draft.patch_plan(source, _reply(*([text] * 3 for text in old), ["Check for damage at the seal."] * 3))
@@ -512,7 +537,8 @@ def test_brake_level_feedback_binds_reviewed_choices_to_exact_qualified_targets(
     result = rewrite.rewrite_ordered_document(source, context=context, profile_version=profile, client=Draft(reply))
     assert result.error_code is None and result.raw_response == reply
     assert (marker, reply) == saved
-    assert result.prompt_hash != sha256(original_prompt.encode()).hexdigest()
+    assert sha256(original_prompt.encode()).hexdigest() == "840fd4ce7f26c5c1384a79a9e0df5455e05bf6b9c5196d2702f37b654866099b"
+    assert result.prompt_hash == "0e366199a62d12caf976b0d02a318d9766f51ec7ce92ab4c48cefa709f384340"
     assert auto._auto_prompt_version(source, context=legacy, profile_version=profile, prompt_hash=result.prompt_hash) is None
     expanded = rewrite.resolve_rewrite_response(source, reply, profile, context)
     replacements = expanded["replacements"]

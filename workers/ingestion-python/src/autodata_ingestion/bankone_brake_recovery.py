@@ -166,9 +166,10 @@ def reviewed_level_facts(text):
 
 
 def brake_level_alternatives(source, targets):
-    """Bind feedback alternatives to exact source instructions, including both limits."""
+    """Preserve the original midpoint selection hash, even on mixed brake procedures."""
     from .procedure_rewrite_full import _get
 
+    targets = tuple(targets)
     alternatives = {}
     for path in targets:
         original = _get(source, path)
@@ -176,7 +177,7 @@ def brake_level_alternatives(source, targets):
             match = syntax.fullmatch(original)
             if match and match["fluid"] == "brake fluid" and match["high"] == "maximum-full point":
                 alternatives[path] = _LEVEL_WORDINGS[facts]
-    return alternatives
+    return alternatives or reservoir_wording_alternatives(source, targets)
 
 
 def reservoir_preparation_facts(text):

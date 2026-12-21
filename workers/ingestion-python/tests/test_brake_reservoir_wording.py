@@ -7,10 +7,13 @@ from uuid import uuid4
 import pytest
 
 from autodata_ingestion import held_draft, phrase_edit, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
-from autodata_ingestion.article_lifecycle_types import PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_PASSAGE_FORMAT
-from autodata_ingestion.bankone_brake_recovery import recast_reservoir_filling, reservoir_wording_alternatives
+from autodata_ingestion.article_lifecycle_types import PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_PASSAGE_FORMAT, digest_json
+from autodata_ingestion.bankone_brake_recovery import (
+    brake_level_alternatives, recast_reservoir_filling, reservoir_wording_alternatives,
+)
 from autodata_ingestion.retained_held_patch import _check_recovered_document
 from autodata_ingestion.workshop_quality import wording_correction_paths
+from test_procedure_rewrite_full import Draft
 from test_procedure_rewrite_recovery import _reservoir_filling_draft
 
 
@@ -51,8 +54,24 @@ def test_reservoir_feedback_replays_original_prompt_and_reaches_publication_qual
     assert selected["replacements"][-1] == saved["replacements"][-1]
     assert before == (source, old, context)
 
-    for options in ({"prompt_version": version, "profile_version": profile},
-                    {"prompt_version": held_draft._plan(source)["prompt_version"]}):
+    # The same archived suggestions still select the old draft without the new
+    # binding. New feedback can use reviewed alternatives in its own column.
+    bound = brake_level_alternatives(source, iter(feedback["targets"]))
+    assert bound == choices
+    marker = {**marker, "brake_level_hash": digest_json(bound)}
+    current = rewrite.rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)
+    result = rewrite.rewrite_ordered_document(source, context=current, profile_version=profile, client=Draft(old))
+    assert result.error_code is None and result.raw_response == old
+    assert result.prompt_hash != saved_hash
+    assert auto._auto_prompt_version(source, context=current, profile_version=profile, prompt_hash=saved_hash) is None
+    assert rewrite.resolve_rewrite_response(source, old, profile, current) == selected
+    assert rewrite.resolve_rewrite_response(source, old, profile, context) == saved
+    with pytest.raises(ValueError, match="^PUBLISHED_REWRITE_STALE$"):
+        rewrite.resolve_rewrite_response(source, old, profile, {**current, "brake_level_hash": "0" * 64})
+
+    feedback_options = {"prompt_version": version, "profile_version": profile}
+    assert result.document == auto.render_auto(source, selected, **feedback_options)
+    for options in (feedback_options, {"prompt_version": held_draft._plan(source)["prompt_version"]}):
         document = auto.render_auto(source, selected, **options)
         validation = auto.validate_auto(source, document, response=selected, **options)
         assert validation.passed
