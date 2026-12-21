@@ -18,6 +18,7 @@ _MAX_SPANS = 99_000
 _MAX_PNG_GIF_SPANS = 225_000
 _MAX_RULED_SPANS = 330_000
 _MAX_INDEXED_GIF_SPANS = 525_000
+_MAX_DENSE_GIF_SPANS = 675_000
 _MAX_BYTES = 4 * 1024 * 1024
 _PIXEL_RUN = re.compile(rb"(.{4})\1*", re.DOTALL)
 
@@ -216,9 +217,9 @@ def _white_paper(color):
     return color[3] == 255 and min(color[:3]) >= 240
 
 
-def _has_ruled_lines(image, *, transparent=False):
-    """Find separated long ink strokes in both directions on a light sheet."""
-    def separated_lines(plane):
+def _ruled_bands(image, *, transparent=False, limit=3):
+    """Count separated long strokes shared by both axes, capped at the required density."""
+    def separated_lines(plane, target):
         width = plane.width
         stroke = bytes(max(32, width // 5))
         pixels = plane.tobytes()
@@ -230,10 +231,10 @@ def _has_ruled_lines(image, *, transparent=False):
             present = pixels.find(stroke, start, start + width) >= 0
             if present and not on_line:
                 bands += 1
-                if bands == 3:
-                    return True
+                if bands == target:
+                    return bands
             on_line = present
-        return False
+        return bands if bands >= 3 else 0
 
     if transparent:
         # Test visible ink against white paper without flattening the trace.
@@ -242,7 +243,10 @@ def _has_ruled_lines(image, *, transparent=False):
     else:
         ink = image.convert("L")
     ink = ink.point([0] * 96 + [255] * 160)
-    return separated_lines(ink) and separated_lines(ink.transpose(Image.Transpose.TRANSPOSE))
+    horizontal = separated_lines(ink, limit)
+    if not horizontal:
+        return 0
+    return separated_lines(ink.transpose(Image.Transpose.TRANSPOSE), horizontal)
 
 
 def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> bytes | None:
@@ -296,14 +300,20 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
         sheet_pixels += max((n for n, color in colors if _white_paper(color)), default=0)
     elif white_sheet and background is None:
         sheet_pixels += sum(n for n, color in colors if color[3] == 0)
-    ruled_sheet = (clear_sheet or white_sheet) and sheet_pixels * 5 >= width * height * 3
-    # Colored circuit panels can cover most of an indexed sheet. Count one
-    # dominant paper color and require the whole palette to be opaque.
+    area = width * height
+    ruled_sheet = (clear_sheet or white_sheet) and sheet_pixels * 5 >= area * 3
+    # Colored panels on dense indexed sheets can leave only 32% white paper.
+    # Require eight separate rails in each direction for this larger allowance.
     indexed_sheet = (format_name == "GIF" and white_sheet and background is not None
-                     and len(colors) <= 256 and count * 3 >= width * height)
-    if ((indexed_sheet or ruled_sheet) and width * height > max_spans
-            and _has_ruled_lines(rgba, transparent=background is None)):
-        max_spans = _MAX_INDEXED_GIF_SPANS if indexed_sheet else _MAX_RULED_SPANS
+                     and len(colors) <= 256 and count * 25 >= area * 8)
+    if (indexed_sheet or ruled_sheet) and area > max_spans:
+        bands = _ruled_bands(rgba, transparent=background is None, limit=8 if indexed_sheet else 3)
+        if indexed_sheet and bands >= 8:
+            max_spans = _MAX_DENSE_GIF_SPANS
+        elif indexed_sheet and bands >= 3 and count * 3 >= area:
+            max_spans = _MAX_INDEXED_GIF_SPANS
+        elif ruled_sheet and bands >= 3:
+            max_spans = _MAX_RULED_SPANS
     paths = _trace(rgba, background, max_spans=max_spans)
     if not paths:
         return None
