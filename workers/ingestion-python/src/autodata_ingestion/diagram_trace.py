@@ -153,7 +153,9 @@ def _trace(image, background, *, max_spans):
     columns = False
     if image.width * image.height > _MAX_RUNS:
         row_runs = _estimate_runs(image, transparent=transparent, columns=False)
-        if row_runs > _MAX_RUNS:
+        # Sampling can miss the ends of a diagonal. Compare axes before
+        # reaching the cap, but avoid sorting column vertices on sparse sheets.
+        if row_runs > _MAX_RUNS * 3 // 4:
             columns = _estimate_runs(image, transparent=transparent, columns=True) < row_runs
     paths = defaultdict(list)
     remaining_runs = _MAX_RUNS
