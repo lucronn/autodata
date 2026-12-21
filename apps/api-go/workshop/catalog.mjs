@@ -439,6 +439,17 @@ function workshopBlocks(document) {
   });
 }
 
+function bulletinSearchTerms(blocks, index) {
+  const heading = blocks[index];
+  if (!index || !plainParagraph(heading) || heading.href || heading.text !== 'Additional SI Keywords') return false;
+  const terms = blocks[index + 1];
+  if (!plainParagraph(terms) || terms.href || (blocks[index + 2] && blocks[index + 2].type !== 'table')) return false;
+  // These bulletins append a plain search vocabulary. Keep sentences,
+  // instructions, standalone numeric values and any ambiguous material.
+  return /^[A-Za-z0-9]+(?: [A-Za-z0-9]+){7,}$/.test(terms.text) &&
+    !/\b(?:\d+|if|when|before|after|unless|never|must|should|only|danger|warning|caution|notice|avoid|do|the|be|not)\b/i.test(terms.text);
+}
+
 function serviceBullet(block) {
   return plainParagraph(block) && !block.href && block[workshopRole] !== 'summary' &&
     /^\^ [A-Za-z]/.test(block.text);
@@ -476,6 +487,8 @@ function procedureLayout(blocks) {
         const role = block[workshopRole] && blockRoles.get(part?.type);
         result.push(role ? { ...part, [workshopRole]: role } : part);
       }
+    } else if (bulletinSearchTerms(blocks, i)) {
+      i++;
     } else if (serviceBullet(block) && serviceBullet(blocks[i + 1])) {
       const items = [block.text.slice(2)];
       while (serviceBullet(blocks[i + 1])) {

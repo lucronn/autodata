@@ -8113,6 +8113,24 @@ test('service lists preserve different paths, qualifiers, bound links, media, an
   assert.deepEqual(articlePresentation(mediaArticle(blocks)).documentBlocks, blocks);
 });
 
+test('bulletin search metadata stays out of the guide while technical text and references remain visible', () => {
+  const header = { type: 'paragraph', text: 'Additional SI Keywords' };
+  const terms = { type: 'paragraph', text: 'trim noise clicking intermittent dash buzz rattle passenger' };
+  const note = { type: 'paragraph', text: 'Confirm the noise before removal.' };
+  const end = { type: 'table', rows: [['Revision', '2']] };
+  const show = blocks => articlePresentation(mediaArticle(blocks)).documentBlocks;
+  assert.deepEqual(show([note, header, terms, end]), [note, end]);
+  assert.deepEqual(show([note, header, terms]), [note]);
+  assert.deepEqual(show([header, terms]), [header, terms]);
+  for (const value of [note, { ...terms, text: 'Do not remove the insulation before checking for noise' },
+    { ...terms, text: 'Check for 15 mm clearance between the panels' },
+    { ...terms, images: [{ asset_id: 'wire' }] }, { ...terms, target_article_id: 'next' },
+    { ...terms, article_links: [{ label: 'trim', target_article_id: 'next' }] }]) {
+    const input = [note, header, value, end];
+    assert.deepEqual(show(input), input);
+  }
+});
+
 test('bulletin labels and publication marks are removed only from plain text, keeping restricted fitment tables', () => {
   const paragraph = text => ({ type: 'paragraph', text });
   const grid = { type: 'table', rows: [
