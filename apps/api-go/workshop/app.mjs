@@ -335,9 +335,9 @@ function invalidate() {
   $("check-order").hidden = true;
   clearProtected();
 }
-async function operation(work, retry = null) {
-  const g = navigation.next();
-  viewGeneration = g;
+async function operation(work, retry = null, request = null) {
+  const g = request ?? navigation.next();
+  if (!request) viewGeneration = g;
   try {
     await work(g);
   } catch (error) {
@@ -347,6 +347,8 @@ async function operation(work, retry = null) {
       vehicle?.region === paidOrder.region;
     if (confirmedPaid && error.code !== "ENTITLEMENT_REVOKED") rememberOrderRoute(currentOrder);
     if ([401, 403, 410].includes(error.status)) {
+      // Denial on a child request also ends any concurrent reads for that view.
+      if (request) navigation.clear();
       clearProtected();
       show("welcome");
       if (error.status === 401) {
@@ -3335,12 +3337,12 @@ function showArticleReadStatus(id, article, timedOut = false) {
 }
 async function loadArticle(id, g, options) {
   if ((!openDemo && !session.state.authenticated) || !g.current()) return;
-  const order = articleDetailOrder(g, id);
-  order.loading = true;
+  const order = articleDetailOrder(options?.readerGeneration ?? g, id);
+  order.loading = g;
   try {
     return await loadArticleView(id, g, order, options);
   } finally {
-    order.loading = false;
+    if (order.loading === g) order.loading = false;
   }
 }
 function canReturnToRelatedArticle(id) {
@@ -3353,7 +3355,7 @@ function canReturnToRelatedArticle(id) {
 async function loadArticleView(id, g, order, {
   savedLink = false, refreshOnly = false, preferRetained = false, verifiedDetail = null,
   initialDemoDetail = null, indexedArticle = null, initialRetainedReader = null,
-  referenceTitle = "",
+  referenceTitle = "", readerGeneration = g,
 } = {}) {
   const sameArticle = currentArticle?.id === id;
   let refreshVisibleArticle = sameArticle && !$("reader").hidden && readableArticle(currentArticle);
@@ -3501,8 +3503,12 @@ async function loadArticleView(id, g, order, {
     if (prepare && article.id === id && !article.source_revision_id &&
         (phase === "queued" || phase === "fetching_source") && article.processing.job_id)
       captureJob = article.processing.job_id;
-    renderArticle(article, g, refreshVisibleArticle && !verifiedDetail);
-    rememberIndexArticleReadiness(response, g);
+    // Keep a live reader's controls, zoom and decoded images. A failed drawing
+    // replaced by a placeholder needs a new element even on the same revision.
+    const redraw = refreshVisibleArticle && !verifiedDetail &&
+      (readerGeneration === g || deferredArticleFigures?.figures.some(({ img }) => !img.isConnected));
+    renderArticle(article, readerGeneration, redraw);
+    rememberIndexArticleReadiness(response, readerGeneration);
     rememberRetainedReader(response);
     refreshVisibleArticle = false;
     if (readerAlignment && readable) {
@@ -3751,6 +3757,9 @@ async function loadArticleView(id, g, order, {
 function openArticle(id, indexLink = null, {
   refreshOnly = false, preferRetained = false, referenceTitle = "", referenceFigure = "",
 } = {}) {
+  if (refreshOnly && currentArticle?.id === id && readableArticle(currentArticle) &&
+      !$("reader").hidden && viewGeneration?.current())
+    return refreshOpenArticle(id, viewGeneration);
   const indexURL = location.href;
   const params = (indexLink || referenceTitle) && new URL(indexURL).searchParams;
   const sameVehicle = params && params.get("configuration") === vehicle?.id && params.get("region") === vehicle?.region;
@@ -3793,6 +3802,27 @@ function openArticle(id, indexLink = null, {
     },
     () => openArticle(id, null, { refreshOnly, preferRetained, referenceTitle, referenceFigure }),
   );
+}
+async function refreshOpenArticle(id, readerGeneration) {
+  // A refresh belongs to the existing reader. Canceling or replacing the
+  // request must leave its links, image listeners and Back destination alive.
+  const order = articleDetailOrder(readerGeneration, id);
+  order.refresh?.abort();
+  const refresh = new AbortController();
+  order.refresh = refresh;
+  const signal = AbortSignal.any([readerGeneration.signal, refresh.signal]);
+  const selected = scope();
+  const csrf = session.state.csrf;
+  try {
+    await operation(
+      g => loadArticle(id, g, { refreshOnly: true, readerGeneration }),
+      () => openArticle(id, null, { refreshOnly: true }),
+      { signal, current: () => !signal.aborted && readerGeneration.current() &&
+        session.state.authenticated && session.state.csrf === csrf && sameScope(scope(), selected) },
+    );
+  } finally {
+    if (order.refresh === refresh) order.refresh = null;
+  }
 }
 function recentMediaURLs(issuedAt, now) {
   return issuedAt <= now && now - issuedAt < 30_000;
@@ -4932,6 +4962,12 @@ $("search").addEventListener("keydown", (event) => {
 $("article-category").addEventListener("change", () => chooseArticleCategory($("article-category").value));
 $("retry").addEventListener("click", () => retryAction?.());
 $("cancel").addEventListener("click", (event) => {
+  const refresh = articleDetailOrders.get(viewGeneration?.signal)?.refresh;
+  if (refresh && readableArticle(currentArticle)) {
+    refresh.abort();
+    showArticleReadStatus(currentArticle.id, currentArticle, true);
+    return;
+  }
   const retry = retryOnCancelAction ?? (() => restoreRoute());
   const restoreFocus = retryOnCancelAction && document.activeElement === event.currentTarget;
   navigation.clear();
