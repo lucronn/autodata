@@ -10,6 +10,7 @@ from autodata_ingestion import procedure_rewrite as rewrite
 from autodata_ingestion import procedure_rewrite_auto as auto
 from autodata_ingestion import workshop_quality as quality
 from autodata_ingestion.article_lifecycle_types import PUBLISHED_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE
+from autodata_ingestion.retained_held_patch import reviewed_labels
 from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
 from test_procedure_rewrite_full import Draft, document, response
 
@@ -123,6 +124,48 @@ def test_protected_labels_leave_only_the_surrounding_prose_to_score(original, ch
     assert report["phrases"] == report["new_phrases"] == 3
     with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
         quality.require_workshop_revision(source, document(original), uuid4())
+
+
+@pytest.mark.parametrize("action, side, title_side", [
+    ("Install", " - Right Side", " - Right Side"),
+    ("Remove", " - Left Side", ""),
+    ("Install", "", " - Right Side"),
+])
+def test_required_replacement_title_is_scored_separately_from_the_action(action, side, title_side):
+    title = f"Rear Door Trim Plate Replacement{title_side}"
+    original = f"Rear Door Trim Plate{side} (1) » {action} — {title}"
+    rewritten = f"{action} the plate (1) for the rear door as directed in {title}."
+    source = document(original)
+    label_paths = {"paths": ["/blocks/0/text"], "rollout": {}}
+    labels = reviewed_labels(source, label_paths)
+    assert labels == {"/blocks/0/text": [title]}
+    assert reviewed_labels(source, {"paths": label_paths["paths"]}) == {}
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
+        quality.require_workshop_revision(source, document(rewritten), uuid4())
+    report = quality.require_workshop_revision(source, document(rewritten), uuid4(), retained_labels=labels)
+    assert report["phrases"] == report["new_phrases"] > 0
+    assert quality.wording_overlaps(source, response(rewritten)["replacements"], retained_labels=labels) == (
+        report["new_phrases"], report["phrases"], {},
+    )
+    copied = f"{action} the Rear Door Trim Plate{side} (1) per {title}."
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
+        quality.require_workshop_revision(source, document(copied), uuid4(), retained_labels=labels)
+
+
+@pytest.mark.parametrize("source_step, title, suffix", [
+    ("Inspect — ", "Rear Door Trim Plate Replacement", ""),
+    ("Remove — ", "Side Door Trim Plate Replacement", ""),
+    ("Remove — ", "Rear Door Trim Plate Replacement - Left Side", ""),
+    ("Install — ", "Rear Door Trim Plate Replacement. Save the clips", ""),
+    ("Remove — ", "Rear Door Trim Plate Replacement", "s"),
+    ("Remove — ", "Rear Door Trim Plate Replacement", ". See Rear Door Trim Plate Replacement"),
+])
+def test_unbound_or_duplicated_reference_does_not_exempt_prose(source_step, title, suffix):
+    original = f"Rear Door Trim Plate - Right Side (1) » {source_step}{title}"
+    draft = f"Detach the plate following {title}{suffix}."
+    labels = reviewed_labels(document(original), {"paths": ["/blocks/0/text"], "rollout": {}})
+    terms = labels.get("/blocks/0/text", ())
+    assert quality._editable_words(original, draft, terms) == (quality._words(original), quality._words(draft))
 
 
 def test_an_ordinary_quotation_cannot_mask_copied_prose():
