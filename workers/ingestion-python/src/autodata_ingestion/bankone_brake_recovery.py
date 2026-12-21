@@ -84,8 +84,81 @@ _LEVEL_WORDINGS = {
 }
 
 
+# These complete alternatives are reserved for the matching brake instructions.
+# Keep the original recovery wording and the prompt-bound midpoint choices stable.
+_RESERVOIR_BINDINGS = {
+    "fluid": "brake fluid", "system": "brake system", "container": "master cylinder reservoir",
+    "half": "half-full", "limit": "maximum-fill level", "cap": "cap", "seal": "diaphragm",
+}
+_RESERVOIR_LEVEL_WORDINGS = {
+    _RESERVOIR_INSPECTION: (
+        "A routine brake fluid reading of half full or less calls for inspecting the brake system "
+        "for possible leaks of brake fluid and signs of wear.",
+        ("inspect_for_wear_and_leaks", "at_or_below", "half_full", True, False, False, False),
+    ),
+    _RESERVOIR_FILL_AFTER_INSPECTION: (
+        "If a routine check shows brake fluid at half full or less and a brake system inspection finds "
+        "neither wear nor leaks of brake fluid, you may add brake fluid up to its maximum-fill level.",
+        ("allow_refill_to_maximum", "at_or_below", "half_full", True, False, True, False),
+    ),
+    _RESERVOIR_ABOVE_HALF: (
+        "When brake fluid stands above half full, adding more is discouraged under normal conditions.",
+        ("discourage_refill", "above", "half_full", False, True, False, False),
+    ),
+}
+_RESERVOIR_PREPARATION_WORDINGS = {
+    _RESERVOIR_FILL_AFTER_SERVICE: (
+        "Immediately after servicing the brake system, you may add brake fluid up to its maximum-fill level.",
+        ("refill_after_service", "brake system", "brake fluid", "maximum-fill level"),
+    ),
+    _RESERVOIR_CLEAN_BEFORE_OPENING: (
+        "If you plan to add brake fluid, clean the master cylinder reservoir’s outside surface "
+        "on and around its cap prior to taking off the cap and the diaphragm.",
+        ("clean_before_opening", "master cylinder reservoir", "brake fluid", "cap", "diaphragm"),
+    ),
+}
+_RESERVOIR_WORDINGS = _RESERVOIR_LEVEL_WORDINGS | _RESERVOIR_PREPARATION_WORDINGS
+_RESERVOIR_SOURCES = {
+    wording.casefold(): syntax
+    for syntax, (wording, _) in _RESERVOIR_WORDINGS.items()
+}
+
+
+def _matches_reservoir_source(syntax, original):
+    match = syntax.fullmatch(original)
+    return match is not None and match.groupdict().items() <= _RESERVOIR_BINDINGS.items()
+
+
+def reservoir_wording_alternatives(source, targets):
+    """Offer the exact editorial wording only for fully bound source passages."""
+    from .procedure_rewrite_full import _get
+
+    alternatives = {}
+    for path in targets:
+        original = _get(source, path)
+        for syntax, (wording, _) in _RESERVOIR_WORDINGS.items():
+            if _matches_reservoir_source(syntax, original):
+                alternatives[path] = wording
+                break
+    return alternatives
+
+
+def reservoir_wording_mismatch(original, replacement):
+    """An approved sentence cannot replace a partial match or a different component."""
+    if not isinstance(replacement, str) or replacement == original:
+        return False
+    normalized = replacement.casefold()
+    if "brake" not in normalized:
+        return False
+    syntax = _RESERVOIR_SOURCES.get(" ".join(normalized.split()))
+    return syntax is not None and not _matches_reservoir_source(syntax, original)
+
+
 def reviewed_level_facts(text):
     """Recognize only the complete reviewed condition, action and timing together."""
+    for wording, facts in _RESERVOIR_LEVEL_WORDINGS.values():
+        if text == wording.casefold():
+            return facts
     for (action, relation), wording in _LEVEL_WORDINGS.items():
         if text == wording.casefold():
             return action, relation, "midpoint_between_limits", False, False, False, True
@@ -93,9 +166,10 @@ def reviewed_level_facts(text):
 
 
 def brake_level_alternatives(source, targets):
-    """Bind feedback alternatives to exact source instructions, including both limits."""
+    """Preserve the original midpoint selection hash, even on mixed brake procedures."""
     from .procedure_rewrite_full import _get
 
+    targets = tuple(targets)
     alternatives = {}
     for path in targets:
         original = _get(source, path)
@@ -103,11 +177,14 @@ def brake_level_alternatives(source, targets):
             match = syntax.fullmatch(original)
             if match and match["fluid"] == "brake fluid" and match["high"] == "maximum-full point":
                 alternatives[path] = _LEVEL_WORDINGS[facts]
-    return alternatives
+    return alternatives or reservoir_wording_alternatives(source, targets)
 
 
 def reservoir_preparation_facts(text):
     """Recognize complete instructions that bind servicing or cleaning order."""
+    for wording, facts in _RESERVOIR_PREPARATION_WORDINGS.values():
+        if text == wording:
+            return facts
     if text.startswith("When "):
         text = "If " + text.removeprefix("When ")
     for syntax in (_RESERVOIR_FILL_AFTER_SERVICE, *_REFILL_AFTER_SERVICE_WORDING):
