@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -334,6 +335,19 @@ func TestCatalogDiagramAuthorizedDeliveryAndWithdrawal(t *testing.T) {
 	}
 }
 
+func TestCatalogDiagramGeometryTiming(t *testing.T) {
+	s, store, _, reader, principal, ref := diagramMediaFixture()
+	store.diagram.Kind = "geometry"
+	store.diagram.SHA256 = paidCatalogSourceHash(testGeometrySVG)
+	reader.vector.body = []byte(testGeometrySVG)
+	w := diagramMediaRequest(t, s, principal, ref, "image/svg+xml")
+	timing := w.Header().Values("Server-Timing")
+	if w.Code != http.StatusOK || w.Body.String() != testGeometrySVG ||
+		!slices.Contains(timing, "workshop-figure-svg") || slices.Contains(timing, "workshop-figure-trace") {
+		t.Fatalf("unexpected geometry response %d with timing %v", w.Code, timing)
+	}
+}
+
 func TestCatalogDiagramRasterRetryChecksTheSameArticleAccess(t *testing.T) {
 	s, store, grant, reader, principal, ref := diagramMediaFixture()
 	s.workshopOpenDemoHost = "cars.example"
@@ -359,14 +373,16 @@ func TestCatalogDiagramRasterRetryChecksTheSameArticleAccess(t *testing.T) {
 		return w
 	}
 	vector := diagramMediaRequest(t, s, principal, ref, "image/svg+xml")
-	if !strings.Contains(strings.Join(vector.Header().Values("Server-Timing"), ","), "workshop-figure-svg") {
-		t.Fatal("missing SVG timing marker")
+	timing := vector.Header().Values("Server-Timing")
+	if !slices.Contains(timing, "workshop-figure-svg") || !slices.Contains(timing, "workshop-figure-trace") {
+		t.Fatalf("missing trace timing markers: %v", timing)
 	}
 	checkRaster := func() {
 		t.Helper()
 		w := retry()
+		timing := w.Header().Values("Server-Timing")
 		if w.Code != 200 || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != string(reader.original.body) ||
-			strings.Contains(strings.Join(w.Header().Values("Server-Timing"), ","), "workshop-figure-svg") || store.reads != 1 {
+			slices.Contains(timing, "workshop-figure-svg") || slices.Contains(timing, "workshop-figure-trace") || store.reads != 1 {
 			t.Fatal("raster retry failed or renegotiated the cached diagram")
 		}
 	}
@@ -446,6 +462,9 @@ func TestCatalogDiagramFallsBackToOriginal(t *testing.T) {
 			if w.Code != 200 || w.Header().Get("Content-Encoding") != "" || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != string(r.original.body) || r.original.calls.Load() != 1 {
 				t.Fatalf("lost original: status %d", w.Code)
 			}
+			if slices.Contains(w.Header().Values("Server-Timing"), "workshop-figure-trace") {
+				t.Fatal("original response advertised an exact trace")
+			}
 			if (reason == "Original" || reason == "no explicit SVG") && (c.reads != 0 || r.vector.calls.Load() != 0) {
 				t.Fatal("ineligible request attempted a derivative lookup")
 			}
@@ -474,6 +493,7 @@ func TestCatalogDiagramGzip(t *testing.T) {
 		w := diagramMediaRequest(t, s, p, ref, "image/svg+xml", tc.accepted...)
 		if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != tc.want ||
 			w.Header().Get("Content-Length") != strconv.Itoa(w.Body.Len()) ||
+			!slices.Contains(w.Header().Values("Server-Timing"), "workshop-figure-trace") ||
 			w.Header().Get("Server-Timing") != `workshop-figure-size;desc="`+strconv.Itoa(len(testTraceSVG))+`"` ||
 			w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("Vary") != "Accept, Accept-Encoding" {
 			t.Fatalf("invalid diagram encoding for %q: %d %v", tc.accepted, w.Code, w.Header())

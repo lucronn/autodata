@@ -413,6 +413,9 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	if image.diagram.Version != 0 {
 		// ResourceTiming.contentType is unavailable in some browsers.
 		w.Header().Add("Server-Timing", "workshop-figure-svg")
+		if image.diagram.Kind == "trace" {
+			w.Header().Add("Server-Timing", "workshop-figure-trace")
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
