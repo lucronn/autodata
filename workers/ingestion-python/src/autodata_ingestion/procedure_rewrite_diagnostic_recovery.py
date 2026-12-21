@@ -15,6 +15,42 @@ _CALL_PREPARATION = re.compile(
     r"(?P<references>[a-zA-Z0-9 ()./#-]{1,100}) when calling into (?P<target>[A-Z][A-Z0-9 ]{0,30})\."
 )
 
+_UNIT_REFERRAL = re.compile(
+    r"Replace the ABS control unit\. \(Refer to (?P<section>[0-9]{2}) - Brakes, ABS/"
+    r"Hydraulic/Mechanical/Integrated Control Unit \(ICU\) */Removal and Installation\)\.", re.I,
+)
+
+
+def recast_unit_referral(text):
+    """Keep the replacement directive separate from the cited procedure."""
+    match = _UNIT_REFERRAL.fullmatch(text)
+    if not match:
+        return None
+    return (
+        "Replace the control unit for the ABS. For removal and installation, see "
+        "the ICU (integrated control unit) procedure under Hydraulic/Mechanical "
+        f"in section {match['section']} (Brakes, ABS)."
+    )
+
+
+def diagnostic_answer_labels(source):
+    """Bind only complete question, Yes/list, No/list groups in that order."""
+    blocks = source["blocks"]
+    labels = {}
+    for index, question in enumerate(blocks):
+        if (question.get("type") != "paragraph" or not question["text"].rstrip().endswith("?")
+                or index + 4 >= len(blocks)):
+            continue
+        yes, positive, no, negative = blocks[index + 1:index + 5]
+        if (yes.get("type") == no.get("type") == "paragraph"
+                and not yes.get("protected_text") and not no.get("protected_text")
+                and yes["text"].strip().casefold() == "yes" and no["text"].strip().casefold() == "no"
+                and positive.get("type") == negative.get("type") == "unordered_list"
+                and positive["items"] and negative["items"]):
+            labels[f"/blocks/{index + 1}/text"] = "If so"
+            labels[f"/blocks/{index + 3}/text"] = "Otherwise"
+    return labels
+
 
 def scan_reading_instruction(text):
     match = _SCAN_READINGS.fullmatch(text)

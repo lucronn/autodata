@@ -15,6 +15,7 @@ from .held_rewrite import _key, _verify_held_binding, _verify_rejected_candidate
 from .openai_terra import OPENAI_MODEL
 from .procedure_normalize import normalize_captured_document
 from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
+from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
 from .procedure_rewrite_full import _get
 from .retained_note_label_repair import _Plan, _publish_archived_reply_repair, _source_evidence
 from .retained_procedure_repair import _valid_audit
@@ -113,21 +114,31 @@ def _numbered_step(original):
     return None
 
 
-def _recast_numbered_steps(source, raw, context):
+def _recast_held_steps(source, raw, context):
     reply = resolve_rewrite_response(source, raw, HELD_FEEDBACK_PROFILE, context)
     repeated = wording_correction_paths(source, reply["replacements"])
-    paths = []
-    for row in reply["replacements"]:
-        path = row["path"]
-        if row["action"] != "rewrite" or path not in repeated:
+    # Replay prior numbered-step repairs exactly before considering a diagnostic repair.
+    for recast in (_numbered_step, recast_unit_referral):
+        changes = {}
+        for row in reply["replacements"]:
+            path = row["path"]
+            if row["action"] != "rewrite" or path not in repeated:
+                continue
+            replacement = recast(_get(source, path))
+            if replacement and replacement != row["text"]:
+                changes[path] = replacement
+        if not changes:
             continue
-        replacement = _numbered_step(_get(source, path))
-        if replacement and replacement != row["text"]:
-            row["text"] = replacement
-            paths.append(path)
-    if not paths:
-        raise ValueError(_INVALID)
-    return reply, paths
+        if recast is recast_unit_referral:
+            changes.update(diagnostic_answer_labels(source))
+        paths = []
+        for row in reply["replacements"]:
+            path = row["path"]
+            if path in changes and row["action"] == "rewrite" and row["text"] != changes[path]:
+                row["text"] = changes[path]
+                paths.append(path)
+        return reply, paths
+    raise ValueError(_INVALID)
 
 
 def _verify_failure(cur, prior, candidate, attempt):
@@ -207,7 +218,7 @@ def _rebuild(cur, article, prior, *, lock):
     profile = prior["rewrite_profile_version"]
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
     if failure == (HELD_FEEDBACK_PROFILE, "needs_review", "publishing", WORDING_LOW):
-        select = _recast_numbered_steps
+        select = _recast_held_steps
     elif (failure == (HELD_PATCH_PROFILE, "dead_letter", "validating", _UNCHANGED)
           and marker.get("draft_format") == "held-passages-v2"):
         select = _recover_compact_sides

@@ -22,6 +22,7 @@ from .article_lifecycle_types import (
     SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
 )
 from .bankone_brake_recovery import reservoir_preparation_facts
+from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
 from .procedure_rewrite_fidelity import (
     applicability_condition_changed, brake_fluid_level_facts, component_installation_modality_changed,
     component_installation_states,
@@ -2398,7 +2399,7 @@ _PHRASE_GUIDANCE = (
 
 
 def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True,
-                     component_actions=False, pump_actions=True, phrase_guidance=False):
+                     component_actions=False, pump_actions=True, phrase_guidance=False, diagnostic_source=None):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     if component_actions:
@@ -2406,6 +2407,12 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
     slots = payload["slots"]
     if not slots:
         return prompt
+    if diagnostic_source is not None:
+        labels = diagnostic_answer_labels(diagnostic_source)
+        for slot in slots:
+            if slot["required_action"] == "rewrite" and "required_text" not in slot:
+                if wording := labels.get(slot["path"]) or recast_unit_referral(slot["text"]):
+                    slot["required_text"] = wording
     rules = [
         "Return one JSON object with introduction and replacements only. Include every slot once in order. "
         "Each row has exactly five keys with string values: block_id, path, action, text, reason. "
@@ -2562,8 +2569,9 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
     # Historical callers reproduce saved attempts without the current drafting guidance.
     if not include_unique_tokens:
         return prompt
+    guided = profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE)
     return _workshop_prompt(
-        prompt, component_actions=True, phrase_guidance=profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE),
+        prompt, component_actions=True, phrase_guidance=guided, diagnostic_source=document if guided else None,
     )
 
 
@@ -2931,9 +2939,13 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     base = _base_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
     current_version = json.loads(base)["prompt_version"]
     if profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE):
-        guided = _workshop_prompt(base, component_actions=True, phrase_guidance=True)
-        if sha256(guided.encode()).hexdigest() == prompt_hash:
-            return json.loads(guided)["prompt_version"]
+        # Previous guided drafts left diagnostic labels and referrals to the model.
+        for diagnostic_source in (document, None):
+            guided = _workshop_prompt(
+                base, component_actions=True, phrase_guidance=True, diagnostic_source=diagnostic_source,
+            )
+            if sha256(guided.encode()).hexdigest() == prompt_hash:
+                return json.loads(guided)["prompt_version"]
     if current_version in _COMPONENT_ACTION_VERSIONS:
         current = _workshop_prompt(base, component_actions=True)
         if sha256(current.encode()).hexdigest() == prompt_hash:

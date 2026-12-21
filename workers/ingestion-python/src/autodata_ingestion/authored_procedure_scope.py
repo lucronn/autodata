@@ -3,6 +3,7 @@
 import re
 
 from .procedure_rewrite_auto import require_proximity_scope
+from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
 from .procedure_rewrite_full import _get
 from .service_procedure_scope import service_procedure_facts
 
@@ -218,5 +219,10 @@ def require_authored_passage_scope(original, wording):
 def require_authored_procedure_scope(source, document, *, rewritten_paths):
     """Check new publications without changing validation of historical replies."""
     candidate = {"blocks": document["blocks"][1:]}
+    labels = diagnostic_answer_labels(source)
     for path in rewritten_paths:
-        require_authored_passage_scope(_get(source, path), _get(candidate, path))
+        original, wording = _get(source, path), _get(candidate, path)
+        require_authored_passage_scope(original, wording)
+        required = labels.get(path) or recast_unit_referral(original)
+        if required and wording != required:
+            raise ValueError("REWRITE_CLAUSE_MUTATION")
