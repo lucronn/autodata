@@ -3801,6 +3801,50 @@ test('a changed startup route discards early selector rows and reads only its ow
   assert.deepEqual(h.context.names.map(name => h.element(name).value), ['2025', '', '', '']);
 });
 
+test('browser Back revalidates a purchased index independently of the public vehicle picker', async () => {
+  for (const scenario of ['current', 'retry', 'account', 'during sign-in', 'marker', 'local', 'deep link']) {
+    const h = loginRouteHarness(selectedCheckoutRoute + '&category=brakes', { selectorRead: () => ({ items: [] }) });
+    const { context, calls } = h;
+    context.location = new URL(context.location.search, 'https://cars.example/workshop');
+    context.session.state = { mode: 'firebase', authenticated: true, csrf: 'fixture-current' };
+    context.articleIndexHistorySession = { marker: 'tab', csrf: 'fixture-current', positions: new Map() };
+    context.history.state = { workshopArticleIndex: {
+      marker: scenario === 'marker' ? 'expired' : 'tab', indexURL: context.location.href, articleID: routeArticle,
+    } };
+    runInNewContext(appSection('function rememberIndexArticleReadiness(', '$("reader-sections")?.addEventListener'), context);
+    if (scenario === 'account') context.session.state.csrf = 'replacement';
+    if (scenario === 'local') context.session.state.mode = 'local';
+    if (scenario === 'during sign-in')
+      context.sessionRequest = Promise.resolve().then(() => { context.session.state.csrf = 'replacement'; });
+    let retry;
+    const operation = context.operation;
+    context.operation = (work, action) => {
+      retry = action;
+      return operation(work);
+    };
+    const restore = scenario === 'deep link' ? context.restoreRoute() : context.restoreHistoryEntry();
+    if (scenario !== 'current' && scenario !== 'retry') {
+      await assert.rejects(restore, /Unavailable choice/, scenario);
+      assert.equal(calls.selectorReads.length, 4, scenario);
+      assert.equal(calls.selections.length, 0);
+      continue;
+    }
+    await restore;
+    if (scenario === 'retry') await retry();
+    assert.equal(calls.selections.length, scenario === 'retry' ? 2 : 1);
+    for (const [i, options] of calls.selectionOptions.entries()) {
+      assert.equal(options.focusArticle, routeArticle);
+      assert.equal(options.indexAnchor, routeArticle);
+      assert.equal(options.quoteMode, 'if-needed');
+      assert.deepEqual(calls.selections[i], { configuration: routeConfiguration, region: 'US', article: '' });
+    }
+    assert.equal(context.articleCategory, 'brakes');
+    assert.equal(calls.selectorReads.length, 0);
+    context.session.state.csrf = 'replacement';
+    await assert.rejects(retry(), /Unavailable choice/);
+  }
+});
+
 test('a complete saved vehicle overlaps public reads but validates parents before opening the exact scope', async () => {
   const year = deferredAuthOperation();
   const h = loginRouteHarness(selectedCheckoutRoute, { selectorRead(path) {
@@ -5679,6 +5723,94 @@ test('Back to articles from a linked reader refocuses its parent row within the 
   }
 });
 
+function nestedIndexHarness(responses, { openDemo = false } = {}) {
+  const h = articleIndexHarness(responses, { openDemo });
+  const { context } = h;
+  context.names = [];
+  context.location = new URL('https://cars.example/workshop');
+  context.vehicle = responses[0].configuration;
+  context.session.state = { authenticated: !openDemo, csrf: 'fixture-current', mode: 'firebase' };
+  context.crypto = { randomUUID: () => 'tab-key' };
+  context.history = {
+    state: null,
+    replaceState(state, _, path) {
+      this.state = state;
+      if (path) context.location = new URL(path, context.location);
+    },
+    pushState(state, _, path) { this.replaceState(state, _, path); },
+  };
+  runInNewContext(
+    appSection('function updateURL(', 'function rememberOrderRoute(') +
+    appSection('function openArticle(', 'function recentMediaURLs(') +
+    appSection('function canReturnToRelatedArticle(', 'async function loadArticleView('),
+    context,
+  );
+  return h;
+}
+
+test('linked readers reuse only scoped readiness and keep newly available index rows on Back', async () => {
+  for (const scenario of ['canonical', 'source', 'preview', 'pending', 'off page', 'account', 'region', 'marker', 'no marker', 'stale']) {
+    const root = { id: routeArticle, title: 'Pump', availability: 'pending' };
+    const child = { id: routeOrder, title: 'Cover', availability: 'available', content_origin: 'canonical',
+      canonical_revision_id: routeArticle };
+    if (scenario === 'source' || scenario === 'preview') Object.assign(child, {
+      content_origin: 'source', canonical_revision_id: null, source_body_preview: scenario === 'preview',
+      source_revision_id: scenario === 'source' ? routeArticle : null,
+    });
+    if (scenario === 'pending') child.availability = 'pending';
+    const h = nestedIndexHarness([{
+      ...indexResponse('completed', { complete: true, items: scenario === 'off page' ? [root] : [root, child] }),
+      configuration: { id: routeConfiguration, region: 'US' },
+    }]);
+    const { context, $ } = h;
+    if (scenario === 'no marker') context.crypto = {};
+    const opens = [];
+    context.loadArticle = async (id, g, options) => opens.push({ id, options });
+    context.updateURL();
+    await h.load();
+    const row = context.articleIndexLink(root.id);
+    row.events.click({ button: 0, preventDefault() {} });
+    const markReady = article => {
+      context.currentArticle = { ...article, availability: 'available', content_origin: 'canonical',
+        source_body_preview: false, canonical_revision_id: routeOrder,
+        document: { blocks: [{ type: 'paragraph', text: 'Checked body.' }] } };
+      context.rememberIndexArticleReadiness(
+        { status: 200, data: { configuration: context.vehicle, article: context.currentArticle } }, context.viewGeneration,
+      );
+    };
+    markReady(root);
+    if (scenario === 'account') context.session.state.csrf = 'different';
+    if (scenario === 'region') context.vehicle.region = 'CA';
+    if (scenario === 'marker') context.history.state.workshopIndexRow.marker = 'different';
+    if (scenario === 'stale') h.navigation.clear();
+    context.openArticle(child.id, null, { referenceTitle: 'Cover instructions' });
+    const { id, options } = opens[1];
+    assert.equal(id, child.id);
+    const retained = ['canonical', 'source'].includes(scenario);
+    const eligible = retained || scenario === 'preview' || scenario === 'pending';
+    assert.equal(options.preferRetained, retained, scenario);
+    assert.equal(options.indexedArticle?.id, eligible ? child.id : undefined, scenario);
+    if (eligible) {
+      const detail = mediaArticle([{ type: 'paragraph', text: 'Cover instructions.' }], [], { id });
+      const reader = retainedReaderHarness(() => ({ status: 200, data: { article: detail, configuration: reader.configuration } }));
+      reader.context.access = 'owned';
+      assert.equal(await reader.context.loadArticle(id, reader.g, options), true);
+      assert.deepEqual(reader.calls.map(call => call.method || 'GET'), [scenario === 'pending' ? 'POST' : 'GET'], scenario);
+    }
+    if (!eligible && scenario !== 'off page') {
+      assert.equal(root.availability, 'pending', scenario);
+      continue;
+    }
+    markReady(child);
+    await $('back').events.click();
+    assert.equal(h.requests.length, 1);
+    assert.equal(context.document.activeElement, row);
+    assert.equal(row.dataset.retained, 'true', scenario);
+    if (eligible) assert.equal(context.articleIndexLink(child.id).dataset.retained, 'true', scenario);
+    for (const item of context.articles) assert.equal(item.document, undefined);
+  }
+});
+
 test('Back to articles keeps the filtered index row across nested readers, history and reloads', async () => {
   const root = { id: routeArticle, title: 'Disc pads', category: 'brakes', availability: 'available' };
   const child = { id: routeOrder, title: 'Wheel', category: 'wheels', availability: 'available' };
@@ -5690,27 +5822,8 @@ test('Back to articles keeps the filtered index row across nested readers, histo
   });
   for (const change of ['cached', 'previous', 'reload', 'paged', 'paged reload', 'removed', 'category', 'query', 'vehicle', 'session']) {
     const fresh = index(change === 'removed' ? [other] : [other, root, child]);
-    const h = articleIndexHarness([index([root, other, child]), fresh], { openDemo: change === 'reload' });
+    const h = nestedIndexHarness([index([root, other, child]), fresh], { openDemo: change === 'reload' });
     const { context, $ } = h;
-    context.names = [];
-    context.location = new URL('https://cars.example/workshop');
-    context.vehicle = fresh.configuration;
-    context.session.state = { authenticated: !context.openDemo, csrf: 'fixture-current' };
-    context.crypto = { randomUUID: () => 'tab-key' };
-    context.history = {
-      state: null,
-      replaceState(state, _, path) {
-        this.state = state;
-        if (path) context.location = new URL(path, context.location);
-      },
-      pushState(state, _, path) { this.replaceState(state, _, path); },
-    };
-    runInNewContext(
-      appSection('function updateURL(', 'function rememberOrderRoute(') +
-      appSection('function openArticle(', 'function recentMediaURLs(') +
-      appSection('function canReturnToRelatedArticle(', 'async function loadArticleView('),
-      context,
-    );
     const paged = change.startsWith('paged');
     if (!paged) $('search').value = 'disc';
     context.articleCategory = 'brakes';
@@ -6967,6 +7080,35 @@ test('a paid index remains immediately pageable while another provider runs', as
   assert.equal(h.$('articles').firstElementChild.children.at(-1).dataset.articleId, added.id);
   assert.deepEqual(h.requests.map(({ path }) => new URL(path, 'https://cars.example').searchParams.get('offset')),
     [null, null, '100', '200', '200']);
+});
+
+test('browser Back still checks the exact index grant and clears a revoked vehicle', async () => {
+  const h = articleIndexHarness([() => {
+    throw Object.assign(new Error('Revoked'), { status: 403, code: 'ENTITLEMENT_REVOKED' });
+  }]);
+  const { context } = h;
+  const location = new URL(selectedCheckoutRoute + '&category=brakes', 'https://cars.example/workshop');
+  Object.assign(context, {
+    location, names: [], sessionRequest: null, access: 'owned',
+    vehicle: { id: routeConfiguration, region: 'US' }, articles: [{ id: routeArticle }],
+    currentArticle: { id: routeArticle, body: 'Old body' },
+    articleIndexHistorySession: { marker: 'tab', csrf: 'current', positions: new Map() },
+    history: { state: { workshopArticleIndex: { marker: 'tab', indexURL: location.href, articleID: routeArticle } } },
+    articlePath: () => '/v1/catalog/vehicles/' + context.vehicle.id + '/articles',
+  });
+  context.session.state = { mode: 'firebase', authenticated: true, csrf: 'current' };
+  runInNewContext(
+    appSection('async function selectVehicle(', 'function hasSettledPartialSearch(') +
+    appSection('async function restoreRoute(', 'for (const [index, name] of names.entries())'),
+    context,
+  );
+  await context.restoreHistoryEntry();
+  assert.deepEqual(h.requests.map(r => r.path),
+    [`/v1/catalog/vehicles/${routeConfiguration}/articles?anchor=${routeArticle}&category=brakes&region=US`]);
+  assert.equal(context.access, 'revoked');
+  assert.equal(context.articles.length, 0);
+  assert.equal(context.currentArticle, null);
+  assert.equal(h.shown.at(-1), 'welcome');
 });
 
 test('paged reader Back reuses its index in-app and anchors a fresh browser history read', async () => {
