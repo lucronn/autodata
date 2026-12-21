@@ -9262,6 +9262,39 @@ test('printing in the illustration viewer restores the underlying reader positio
   assert.deepEqual(moves.at(-1), { top: 0, left: 0, behavior: 'instant' });
 });
 
+test('closing a viewer after reflow reveals only an offscreen opener and preserves inline pan', () => {
+  function closeAt(bounds, { fullSize = false, aborted = false, connected = true, visualViewport } = {}) {
+    const opener = new ArticleMediaNode(fullSize ? 'img' : 'a');
+    const frame = new ArticleMediaNode('div');
+    if (connected) new ArticleMediaNode('body').append(frame);
+    frame.append(opener);
+    frame.getBoundingClientRect = () => bounds;
+    opener.closest = selector => fullSize && selector === '.figure-viewport[data-full-size]' ? frame : null;
+    opener.getBoundingClientRect = () => fullSize ? { top: -600, bottom: 340 } : bounds;
+    const context = {
+      controls: new AbortController(), observer: { disconnect() {} }, surface: {},
+      signal: { aborted }, dialog: { close() {}, remove() {} }, restore: null, onClose() {},
+      returnTo: opener, window: { innerWidth: 844, innerHeight: 390, visualViewport },
+      document: { querySelector: () => ({ getBoundingClientRect: () => ({ bottom: 60 }) }) },
+    };
+    runInNewContext(appSection('function close()', 'function pinchPosition()', 'figure-viewer.mjs'), context);
+    context.close();
+    assert.equal(opener.focusCalls || 0, connected && !aborted ? 1 : 0);
+    if (fullSize) assert.equal(opener.lastScroll, undefined);
+    return (fullSize ? frame : opener).lastScroll?.block;
+  }
+  assert.equal(closeAt({ top: 150, bottom: 180 }), undefined);
+  assert.equal(closeAt({ top: -300, bottom: 125 }, { fullSize: true }), undefined);
+  assert.equal(closeAt({ top: -1053, bottom: -562 }, { fullSize: true }), 'center');
+  assert.equal(closeAt({ top: 1285, bottom: 1625 }), 'center');
+  assert.equal(closeAt({ top: 20, bottom: 45 }), 'center');
+  const visualViewport = { offsetLeft: 210, offsetTop: 100, width: 422, height: 195 };
+  assert.equal(closeAt({ top: 160, bottom: 180, left: 80, right: 140 }, { visualViewport }), 'center');
+  assert.equal(closeAt({ top: 160, bottom: 180, left: 340, right: 390 }, { visualViewport }), undefined);
+  assert.equal(closeAt({ top: 600, bottom: 620 }, { aborted: true }), undefined);
+  assert.equal(closeAt({ top: 600, bottom: 620 }, { connected: false }), undefined);
+});
+
 test('held Enter and Space activate a figure once across the change in focus to the viewer', () => {
   const h = articleMediaHarness();
   const content = h.render(mediaArticle([{ type: 'image', asset_id: 'diagram' }], [{ id: 'diagram', url: mediaURL('diagram') }]));
