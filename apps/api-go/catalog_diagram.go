@@ -74,7 +74,7 @@ func acceptsCatalogDiagram(header http.Header) bool {
 	return false
 }
 
-func (s *Server) readCatalogDiagram(ctx context.Context, original string) cachedCatalogImage {
+func (s *Server) readCatalogDiagram(ctx context.Context, original string, acceptGzip bool) cachedCatalogImage {
 	store, ok := s.catalog.(catalogDiagramStore)
 	if !ok {
 		return cachedCatalogImage{}
@@ -87,6 +87,9 @@ func (s *Server) readCatalogDiagram(ctx context.Context, original string) cached
 		return cachedCatalogImage{}
 	}
 	key := "sources/" + diagram.SHA256[:16] + "/" + diagram.SHA256
-	entry, _ := s.catalogImageCache.read(ctx, s.catalogImageReader, key, diagram)
+	entry, err := s.catalogImageCache.readForEncoding(ctx, s.catalogImageReader, key, diagram, acceptGzip)
+	if err != nil || ctx.Err() != nil {
+		return cachedCatalogImage{}
+	}
 	return entry
 }

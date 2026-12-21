@@ -384,11 +384,13 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	// and direct byte requests must read the pinned object on every request.
 	var image cachedCatalogImage
 	var cache *catalogImageCache
+	var acceptGzip bool
 	if articleProjection && r.URL.RawQuery != catalogRasterQuery && acceptsCatalogDiagram(r.Header) {
 		cache = s.catalogImageCache
-		image = s.readCatalogDiagram(readCtx, ref.ObjectKey)
+		acceptGzip = r.Header.Get("Range") == "" && acceptsWorkshopGzip(r.Header.Values("Accept-Encoding"))
+		image = s.readCatalogDiagram(readCtx, ref.ObjectKey, acceptGzip)
 	}
-	if image.body == nil {
+	if !image.present() {
 		image, err = cache.read(readCtx, s.catalogImageReader, ref.ObjectKey, catalogDiagram{})
 	}
 	if err != nil {
@@ -400,7 +402,7 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 		return
 	}
 	body := image.body
-	if image.gzip != nil && r.Header.Get("Range") == "" && acceptsWorkshopGzip(r.Header.Values("Accept-Encoding")) {
+	if acceptGzip && image.gzip != nil {
 		body = image.gzip
 		w.Header().Set("Content-Encoding", "gzip")
 	}
@@ -409,7 +411,7 @@ func (s *Server) servePaidCatalogImageWithAccess(w http.ResponseWriter, r *http.
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Add("Server-Timing", fmt.Sprintf("workshop-figure-size;desc=\"%d\"", len(image.body)))
+	w.Header().Add("Server-Timing", fmt.Sprintf("workshop-figure-size;desc=\"%d\"", image.decodedSize()))
 	if image.diagram.Version != 0 {
 		// ResourceTiming.contentType is unavailable in some browsers.
 		w.Header().Add("Server-Timing", "workshop-figure-svg")

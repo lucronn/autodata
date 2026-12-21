@@ -479,7 +479,14 @@ func TestCatalogDiagramFallsBackToOriginal(t *testing.T) {
 }
 
 func TestCatalogDiagramGzip(t *testing.T) {
-	s, c, _, r, p, ref := diagramMediaFixture()
+	t.Run("small", func(t *testing.T) { checkCatalogDiagramGzip(t, len(testTraceSVG)) })
+	t.Run("compact", func(t *testing.T) { checkCatalogDiagramGzip(t, catalogLargeTraceBytes) })
+}
+
+func checkCatalogDiagramGzip(t *testing.T, size int) {
+	s, c, grant, r, p, ref := diagramMediaFixture()
+	s.catalogImageCache.capacity = catalogImageCacheBytes
+	c.diagram, r.vector.body = cacheTestTrace(size)
 	for _, tc := range []struct {
 		accepted []string
 		want     string
@@ -494,14 +501,18 @@ func TestCatalogDiagramGzip(t *testing.T) {
 		if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != tc.want ||
 			w.Header().Get("Content-Length") != strconv.Itoa(w.Body.Len()) ||
 			!slices.Contains(w.Header().Values("Server-Timing"), "workshop-figure-trace") ||
-			w.Header().Get("Server-Timing") != `workshop-figure-size;desc="`+strconv.Itoa(len(testTraceSVG))+`"` ||
+			w.Header().Get("Server-Timing") != `workshop-figure-size;desc="`+strconv.Itoa(size)+`"` ||
 			w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("Vary") != "Accept, Accept-Encoding" {
 			t.Fatalf("invalid diagram encoding for %q: %d %v", tc.accepted, w.Code, w.Header())
 		}
 		var payload io.Reader = w.Body
 		if tc.want == "gzip" {
-			if w.Body.Len() >= len(testTraceSVG) || s.catalogImageCache.size != w.Body.Len()+len(testTraceSVG) {
-				t.Fatal("compressed diagram was not smaller or cached with the original")
+			stored := w.Body.Len()
+			if size < catalogLargeTraceBytes {
+				stored += size
+			}
+			if w.Body.Len() >= size || s.catalogImageCache.size != stored {
+				t.Fatal("wrong compressed size or cache accounting")
 			}
 			reader, err := gzip.NewReader(w.Body)
 			if err != nil {
@@ -511,11 +522,31 @@ func TestCatalogDiagramGzip(t *testing.T) {
 			payload = reader
 		}
 		decoded, err := io.ReadAll(payload)
-		if err != nil || string(decoded) != testTraceSVG {
+		if err != nil || !bytes.Equal(decoded, r.vector.body) {
 			t.Fatal("diagram bytes changed", err)
 		}
 	}
-	if r.vector.calls.Load() != 1 || c.reads != 5 {
+	if r.vector.calls.Load() != 1 || r.original.calls.Load() != 0 || c.reads != 5 || grant.calls.Load() != 10 {
 		t.Fatal("encoding change bypassed reauthorization or fetched new bytes")
+	}
+
+	token, err := sealPaidCatalogImageReference(ref, s.catalogImageKey, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/v1/catalog/images/"+token, nil)
+	req.SetPathValue("token", token)
+	req.Header.Set("Accept", "image/svg+xml")
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Range", "bytes=0-31")
+	w := httptest.NewRecorder()
+	s.servePaidCatalogImage(w, req, p)
+	if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != "" ||
+		!bytes.Equal(w.Body.Bytes(), r.vector.body) || r.vector.calls.Load() != 1 {
+		t.Fatal("range request lost the original identity response")
+	}
+	grant.errorAfterFirst = ErrVehicleGrantRevoked
+	if w := diagramMediaRequest(t, s, p, ref, "image/svg+xml", "gzip"); w.Code != 403 || c.reads != 6 {
+		t.Fatal("revoked grant reached the warm cache")
 	}
 }
