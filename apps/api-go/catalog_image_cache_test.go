@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,6 +176,33 @@ func cacheTestTrace(size int) (catalogDiagram, []byte) {
 	return catalogDiagram{Version: 1, SHA256: paidCatalogSourceHash(svg), Kind: "trace", Width: 24, Height: 16}, []byte(svg)
 }
 
+// Vary offsets and span lengths so the encoder has to search for matches
+// as it does with the many small contours on a wiring sheet.
+func BenchmarkCatalogImageCacheColdWiringTrace(b *testing.B) {
+	random := rand.New(rand.NewPCG(42, 7))
+	var path strings.Builder
+	for path.Len() < 2_660_000 {
+		width := random.IntN(16) + 1
+		fmt.Fprintf(&path, "m%d %dh%dv1h-%dZ", random.IntN(45)-22, random.IntN(11)-5, width, width)
+	}
+	drawing := strings.Replace(testTraceSVG, "M0 0H24V16H0Z", path.String(), 1)
+	reader := &paidMediaReader{body: []byte(drawing), contentType: "image/svg+xml"}
+	diagram := catalogDiagram{Version: 1, SHA256: paidCatalogSourceHash(drawing), Kind: "trace", Width: 24, Height: 16}
+	key := "sources/" + diagram.SHA256
+	b.SetBytes(int64(len(drawing)))
+	b.ReportAllocs()
+	var encoded int
+	for b.Loop() {
+		cache := &catalogImageCache{capacity: catalogImageCacheBytes}
+		image, err := cache.readForEncoding(b.Context(), reader, key, diagram, true)
+		if err != nil || len(image.gzip) == 0 {
+			b.Fatal("missing compressed trace", err)
+		}
+		encoded = len(image.gzip)
+	}
+	b.ReportMetric(float64(encoded), "gzip-bytes/op")
+}
+
 func TestCatalogImageCacheRepeatedWiringArticle(t *testing.T) {
 	// Twelve distinct 2.6 MB traces and three originals exceed the budget
 	// if decoded copies survive. A second sequential read then evicts its
@@ -287,9 +315,9 @@ func TestCatalogImageCacheDamagedTrace(t *testing.T) {
 
 func TestCatalogImageCacheTraceIdentityRequiresExactLengthTrailerAndDigest(t *testing.T) {
 	diagram, body := cacheTestTrace(catalogLargeTraceBytes + 32)
-	encoded, err := encodeWorkshopGzipLevel(body, 5)
-	if err != nil {
-		t.Fatal(err)
+	encoded := encodeLargeCatalogTrace(body)
+	if len(encoded) == 0 {
+		t.Fatal("missing compressed trace")
 	}
 	for _, tc := range []struct {
 		name   string

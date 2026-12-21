@@ -323,15 +323,8 @@ func buildWorkshopAssetsHandler() func(http.ResponseWriter, *http.Request, works
 }
 
 func encodeWorkshopGzip(data []byte) ([]byte, error) {
-	return encodeWorkshopGzipLevel(data, gzip.DefaultCompression)
-}
-
-func encodeWorkshopGzipLevel(data []byte, level int) ([]byte, error) {
 	var encoded bytes.Buffer
-	writer, err := gzip.NewWriterLevel(&encoded, level)
-	if err != nil {
-		return nil, err
-	}
+	writer := gzip.NewWriter(&encoded)
 	if _, err := writer.Write(data); err != nil {
 		return nil, err
 	}
