@@ -8840,6 +8840,54 @@ test('PDF bullets render as readable text without breaking notices, figure capti
   assert.deepEqual(articlePresentation(mediaArticle(literal)).documentBlocks, literal);
 });
 
+test('PDF links follow their leading marker through whitespace and warning styling', () => {
+  const reader = articleMediaHarness({
+    openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+  });
+  const target = '55555555-5555-4555-8555-555555555555';
+  const linked = (text, label) => ({ type: 'paragraph', text, article_links: [{ label, target_article_id: target }] });
+  const article = mediaArticle([
+    linked(' \uf0fc\u00a0Pump test', '\uf0fc\u00a0Pump test'),
+    linked('\t\uf0b7See pump test. Keep dry.', '\uf0b7See pump test.'),
+    linked('\uf0fc Warning: Disconnect the pump.', '\uf0fc Warning: Disconnect the pump.'),
+    linked(' \uf0b7 Caution: Inspect the relay.', '\uf0b7 Caution: Inspect the relay.'),
+    linked('\uf0fc Note: See the seal test.', 'seal test'),
+  ], [], { id: routeArticle });
+  const original = structuredClone(article);
+  const content = reader.render(article);
+  const links = mediaDescendants(content, 'a');
+  assert.deepEqual(links.map(node => node.textContent), [
+    '✓ Pump test', '• See pump test.', 'Disconnect the pump.', 'Inspect the relay.', 'seal test',
+  ]);
+  for (const link of links) {
+    const url = new URL(link.href, reader.context.location.origin);
+    assert.equal(url.searchParams.get('article'), target);
+  }
+  assert.equal(content.children[1].textContent, '• See pump test. Keep dry.');
+  const warning = content.children[2];
+  assert.equal(warning.dataset.safety, '');
+  assert.equal(warning.children[0].tagName, 'strong');
+  assert.equal(warning.textContent, 'Warning: Disconnect the pump.');
+  assert.deepEqual(article, original);
+});
+
+test('PDF marker cleanup does not assign a repeated, mismatched or competing label to a new destination', () => {
+  const reader = articleMediaHarness({
+    openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+  });
+  const ref = (label, target = routeArticle) => ({ label, target_article_id: target });
+  const repeated = '\uf0fc Check the pump.';
+  const warning = '\uf0b7 Warning: Replace the seal.';
+  const content = reader.render(mediaArticle([
+    { type: 'paragraph', text: repeated + ' ' + repeated, article_links: [ref(repeated)] },
+    { type: 'paragraph', text: '\uf0fc Check. ✓ Seal service.', article_links: [ref('\uf0fc Seal service.')] },
+    { type: 'paragraph', text: warning, article_links: [ref(warning), ref(warning, routeOrder)] },
+    { type: 'paragraph', text: warning, article_links: [ref(warning), ref('seal', routeOrder)] },
+    { type: 'paragraph', text: '\uf0fc Danger:', article_links: [ref('\uf0fc Danger:')] },
+  ]));
+  assert.equal(mediaDescendants(content, 'a').length, 0);
+});
+
 test('PDF check marks keep their meaning in role lists, steps and linked text', () => {
   const paragraph = text => ({ type: 'paragraph', text });
   const linked = label => ({ ...paragraph(label), article_links: [{ label, target_article_id: routeArticle }] });
