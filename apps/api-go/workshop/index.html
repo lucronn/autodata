@@ -251,7 +251,9 @@
             if (available && performance.now() < makeSnapshotExpires) {
               if (makePicker) {
                 makePlaceholder = new Option('Select', '');
-                makePicker.replaceChildren(makePlaceholder, ...available.items.map(item => new Option(item.name, item.id)));
+                // Keep the first menu identical to selectorLabel('make', item) during startup.
+                makePicker.replaceChildren(makePlaceholder, ...available.items.map(item =>
+                  new Option(item.id === 'bmw' ? 'BMW' : item.name, item.id)));
                 makePicker.disabled = false;
                 makeYear = year;
               }

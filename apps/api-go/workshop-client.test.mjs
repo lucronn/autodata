@@ -2921,6 +2921,55 @@ function loginRouteHarness(search, { authenticate = true, signInError = null, lo
   return { context, calls, element };
 }
 
+test('the startup year hands an open Make menu to the app without disabling it or replacing its options', async () => {
+  const snapshot = { items: [{ year: 2021 }], complete: true };
+  const makes = { items: [{ id: 'bmw', name: 'Bmw' }], complete: true };
+  const models = { items: [{ id: '430i', name: '430i' }], complete: true };
+  const refreshed = { items: [{ id: 'jeep', name: 'Jeep' }], complete: true };
+  for (const state of ['open', 'selected', 'expired', 'other year', 'private', 'stale selection']) {
+    const { context, calls, element } = loginRouteHarness('', { selectorRead: () => refreshed });
+    const statuses = [];
+    Object.assign(context, {
+      readCollection, performance: { now: () => 100 }, stage() {}, updateURL() {},
+      status(text, options) { statuses.push({ text, ...options }); },
+    });
+    runInNewContext(appSection('async function loadOptions(', 'function retryPicker('), context);
+    element('workshop-catalog-module').dataset = { publicSelectors: String(state !== 'private') };
+    const selectedMake = state === 'selected' ? 'bmw' : '';
+    context.populate('year', snapshot.items, '2021');
+    context.populate('make', makes.items, selectedMake);
+    const make = element('make');
+    const option = make.options[1];
+    if (state === 'stale selection') make.value = 'bmw';
+    const changes = [];
+    let disabled = make.disabled;
+    Object.defineProperty(make, 'disabled', {
+      get() { return disabled; },
+      set(value) { if (disabled !== value) changes.push(value); disabled = value; },
+    });
+    await context.restoreRoute(null, { initialYearPicker: {
+      snapshot, selectedMake, makeSnapshotExpires: state === 'expired' ? 100 : 30000,
+      makeSnapshots: new Map([[state === 'other year' ? '2020' : '2021', makes]]),
+      modelRead: selectedMake ? { response: Promise.resolve(models), abort() {} } : null,
+    } });
+    assert.equal(element('year').value, '2021');
+    assert.equal(make.value, selectedMake, state);
+    assert.equal(make.disabled, false, state);
+    if (state === 'open' || state === 'selected') {
+      assert.deepEqual(changes, [], state);
+      assert.equal(make.options[1], option, state);
+      assert.equal(option.text, 'BMW');
+      assert.equal(context.pickerStates.get('make').path, '/v1/catalog/years/2021/makes?region=US');
+      assert.equal(element('model').disabled, !selectedMake);
+      assert.deepEqual(calls.selectorReads, []);
+    } else if (state !== 'stale selection') {
+      assert.equal(make.options[1].value, 'jeep', state);
+      assert.equal(calls.selectorReads.length, 1, state);
+    }
+    assert.deepEqual(statuses.at(-1), { text: 'Choose your vehicle to continue.', announceOnly: true });
+  }
+});
+
 test('the engine picker opens only once a selectable configuration arrives', () => {
   const h = loginRouteHarness('');
   const select = h.element('configuration');
