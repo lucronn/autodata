@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from shutil import which
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 import pytest
@@ -16,7 +17,7 @@ from autodata_ingestion import source_adapters
 from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
-    PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT,
+    PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
     PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_DASH_CAPTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
@@ -568,13 +569,14 @@ def test_labelled_pins_stay_in_the_drawing_across_capture_and_replay(capture_fix
 
 @requires_layout
 @requires_rendering
+@pytest.mark.parametrize("code", ["A1", "A-01"])
 @pytest.mark.parametrize("case", ["late", "instruction", "misaligned", "duplicate", "invisible", "ambiguous"])
-def test_labels_painted_after_the_caption_need_a_visible_unique_pin(case):
+def test_labels_painted_after_the_caption_need_a_visible_unique_pin(case, code):
     def draw(pdf):
         _pump_wiring(pdf)
         if case == "invisible":
             pdf.setFillColor("white")
-        value = "Unplug first." if case == "instruction" else "A1"
+        value = "Unplug first." if case == "instruction" else code
         pdf.drawCentredString(140, 581 if case == "misaligned" else 606, value)
         if case == "duplicate":
             pdf.drawCentredString(162, 606, "A2")
@@ -792,6 +794,147 @@ def test_published_grouped_wiring_replays_without_connector_paths(capture_fixtur
     assert prior.source_document["blocks"][:3] == current.source_document["blocks"][:3]
     assert len(prior.source_images) == 1 and len(current.source_images) == 2
     assert "A1" in prior.source_body and "A1" not in current.source_body
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+
+
+def _terminal_harness(pdf, draw, *, paint="S", ink="white", hyphens=False, case="labelled"):
+    def terminal(x, y, radius):
+        path = pdf.beginPath()
+        path.circle(x, y, radius)
+        pdf.saveState()
+        pdf.setFillColor(ink)
+        pdf.addLiteral(path.getCode() + " " + paint)
+        pdf.restoreState()
+
+    centered = pdf.drawCentredString
+
+    def label(x, y, text):
+        if hyphens and len(text) == 2 and text[0] in "AB":
+            text = text[0] + "-0" + text[1]
+        centered(x, y, text)
+
+    with patch.object(pdf, "circle", terminal), patch.object(pdf, "drawCentredString", label):
+        draw(pdf, case)
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("draw", [_pump_wiring, _stacked_wiring])
+@pytest.mark.parametrize("paint", ["B", "B*", "b", "b*"])
+def test_white_filled_terminals_preserve_the_original_harness_and_caption(draw, paint):
+    # Lowercase b also closes the path, which changes antialiasing at the join.
+    reference = "h S" if paint.startswith("b") else "S"
+    expected = _read(_create_pdf(lambda pdf: _terminal_harness(pdf, draw, paint=reference)))
+    result = _read(_create_pdf(lambda pdf: _terminal_harness(pdf, draw, paint=paint)))
+    assert result["native_wiring_terminals"] and result["native_pin_labels"]
+    assert result["blocks"] == expected["blocks"]
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("draw, box", [(_pump_wiring, (104, 148, 508, 306)), (_stacked_wiring, (227, 148, 385, 552))])
+@pytest.mark.parametrize("paint, hyphens", [("S", True), ("B*", True), ("B*", False)])
+def test_terminal_ink_and_hyphenated_labels_survive_exact_tracing(draw, box, paint, hyphens):
+    from autodata_ingestion.diagram_render import _trace_matches, render_diagram
+    from autodata_ingestion.pdf_figure_order import _render_labelled_crop
+
+    case = "labelled" if hyphens else "connected"
+    data = _create_pdf(lambda pdf: _terminal_harness(pdf, draw, paint=paint, ink="black", hyphens=hyphens, case=case))
+    result = _read(data)
+    assert result["native_wiring_terminals"] and bool(result.get("native_pin_labels")) == hyphens
+    before, figure, after = result["blocks"]
+    assert before["text"].endswith(figure["caption"].split(":")[0] + ".")
+    assert after["text"] == "Connect both plugs."
+    png = base64.b64decode(figure["url"].split(",", 1)[1])
+    trace = render_diagram(png)
+    assert trace and trace.kind == "trace"
+    with Image.open(BytesIO(_render_labelled_crop(data, 1, box))) as original:
+        assert _trace_matches(original, trace.svg)
+
+
+@requires_layout
+@pytest.mark.parametrize("paint, case", [
+    ("B", "gap"), ("b*", "missing-pin"), ("B*", "dashed"), ("b", "invisible"),
+    ("B*", "offset"), ("B*", "disconnected"), ("f*", "connected"),
+])
+def test_unproven_filled_terminal_paths_keep_the_original_text(monkeypatch, paint, case):
+    def reject(*_):
+        pytest.fail("unproven terminals reached the renderer")
+
+    monkeypatch.setattr("autodata_ingestion.pdf_figure_order._render_labelled_crop", reject)
+    result = _read(_create_pdf(lambda pdf: _terminal_harness(pdf, _pump_wiring, paint=paint, case=case)))
+    assert [block["text"] for block in result["blocks"]] == [
+        "Check the pump harness routing in Figure 7.", "Figure 7: Pump harness wiring", "Connect both plugs.",
+    ]
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["housing", "wire", "crossed"])
+def test_only_closed_terminal_arcs_can_use_fill_and_stroke(monkeypatch, case):
+    def reject(*_):
+        pytest.fail("an unproven fill reached the renderer")
+
+    monkeypatch.setattr("autodata_ingestion.pdf_figure_order._render_labelled_crop", reject)
+
+    def draw(pdf):
+        def housing(x, y, width, height):
+            pdf.rect(x, y, width, height, stroke=1, fill=int(case == "housing"))
+
+        def wire(x, y, right, bottom):
+            pdf.addLiteral(f"n {x} {y} m {right} {bottom} l B*")
+
+        def crossed(x, y, r):
+            # All cardinal points and bounds are present, but opposite points
+            # are joined across the terminal instead of around its perimeter.
+            path = pdf.beginPath()
+            path.moveTo(x + r, y)
+            for u, v in ((x - r, y), (x, y + r), (x, y - r), (x + r, y)):
+                path.curveTo(x, y, u, v, u, v)
+            pdf.drawPath(path, stroke=1, fill=1)
+
+        if case == "crossed":
+            monkeypatch.setattr(pdf, "circle", crossed)
+        _pump_wiring(pdf, emit_housing=housing, emit_wire=wire if case == "wire" else None)
+
+    assert all(block["kind"] == "text" for block in _read(_create_pdf(draw))["blocks"])
+
+
+@requires_layout
+@pytest.mark.parametrize("label", ["1-3", "A--2", "A-1234", "A-01V", "AB-01"])
+def test_non_pin_hyphenated_text_is_never_consumed(label):
+    def draw(pdf):
+        _pump_wiring(pdf)
+        pdf.drawCentredString(140, 606, label)
+
+    result = _read(_create_pdf(draw))
+    assert not result.get("native_pdf_drawings")
+    assert result["blocks"][-1]["text"] == label
+
+
+@requires_layout
+@requires_rendering
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_published_v6_replays_without_filled_terminals_or_hyphenated_labels(capture_fixture, container):
+    def draw(pdf):
+        _path_harness(pdf, _pump_wiring)
+        pdf.showPage()
+        _terminal_harness(pdf, _stacked_wiring, paint="B*", ink="black")
+        pdf.showPage()
+        _terminal_harness(pdf, _pump_wiring, hyphens=True)
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_wiring_terminal_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for capture, layout in [(prior, PDF_CONNECTOR_PATH_LAYOUT), (current, PDF_WIRING_TERMINAL_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_native_drawing_layout"] == layout
+    assert prior.source_document["blocks"][:3] == current.source_document["blocks"][:3]
+    assert len(prior.source_images) == 1 and len(current.source_images) == 3
+    for code in ("A1", "B3", "A-01", "B-03"):
+        assert code in prior.source_body and code not in current.source_body
     assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
     assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
 
@@ -1423,7 +1566,7 @@ def _layered_harness(pdf, case="inline"):
         pdf.setFillColor(color)
         pdf.setStrokeColor(color)
         pdf.setLineWidth(2)
-        pdf.drawString(202, y - 4, f"A{pin}")
+        pdf.drawString(202, y - 4, f"A-{pin:02}" if case == "hyphenated" else f"A{pin}")
         if case == "invisible" and pin == 2:
             pdf.setFillColor("white")
         pdf.drawString(348, y - 4, f"B{pin}")
@@ -1509,7 +1652,7 @@ def test_version_one_figure_marks_replay_on_mixed_pages(capture_fixture):
 
 @requires_layout
 @pytest.mark.parametrize("case", [
-    "crossing", "overlap", "instruction", "duplicate", "no-caption", "invisible", "renderer-failed",
+    "crossing", "overlap", "instruction", "duplicate", "no-caption", "invisible", "renderer-failed", "hyphenated",
 ])
 def test_unverified_layered_pictures_preserve_the_prior_text_projection(monkeypatch, case):
     from autodata_ingestion import pdf_figure_order
