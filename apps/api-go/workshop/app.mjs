@@ -2989,7 +2989,14 @@ function articleParagraph(block, g) {
   if (safetyLabel.test(notice[1])) paragraph.dataset.safety = "";
   paragraph.append(element("strong", notice[0]));
   const remainder = block.text.slice(notice[0].length);
-  if (remainder) paragraph.append(articleLinkText({ ...block, text: remainder }, "span", g));
+  if (!remainder) return paragraph;
+  const content = { ...block, text: remainder };
+  const links = block.article_links;
+  // The notice prefix is already in the strong element. A whole-notice
+  // reference overlaps any other link, so only carry it over when unique.
+  if (Array.isArray(links) && links.some(link => link?.label === block.text))
+    content.article_links = links.length === 1 ? [{ ...links[0], label: remainder }] : [];
+  paragraph.append(articleLinkText(content, "span", g));
   return paragraph;
 }
 

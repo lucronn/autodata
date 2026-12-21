@@ -678,8 +678,18 @@ function readerParagraph(block) {
   const prefix = /^(?:fig(?:ure)?\b|(?:warning|danger|caution|important|notice|note|hint):)/i.test(body) ? '' : symbol;
   const visible = { ...block, text: prefix + body };
   if (Array.isArray(block.article_links)) {
-    visible.article_links = block.article_links.map(link => typeof link?.label === 'string' && link.label.startsWith(marker[0])
-      ? { ...link, label: prefix + link.label.slice(marker[0].length) } : link);
+    // A printed marker can be inside the link while its leading space is outside.
+    // Check uniqueness before replacing it so a second occurrence cannot inherit the link.
+    const markerStart = block.text.indexOf(marker[1]);
+    visible.article_links = block.article_links.flatMap(link => {
+      const label = link?.label;
+      if (typeof label !== 'string' || !label.includes(marker[1])) return [link];
+      const start = block.text.indexOf(label);
+      if (start < 0 || start > markerStart) return [link];
+      const labelBody = label.slice(marker[0].length - start);
+      if (!labelBody || block.text.lastIndexOf(label) !== start) return [];
+      return [{ ...link, label: prefix + labelBody }];
+    });
   }
   return visible;
 }
