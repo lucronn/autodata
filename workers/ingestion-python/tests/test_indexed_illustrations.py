@@ -13,7 +13,8 @@ from autodata_ingestion.svg_rasterization import rasterize_svg
 
 def _png(image):
     output = BytesIO()
-    image.save(output, format="PNG")
+    # The archive has physical resolution metadata that rasterization drops.
+    image.save(output, format="PNG", dpi=(144, 144))
     return output.getvalue()
 
 

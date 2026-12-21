@@ -281,7 +281,7 @@ def _shaded_illustration(image, colors, embedded_png):
     # The SVG must display its embedded drawing at exactly the captured pixels.
     with Image.open(BytesIO(embedded_png), formats=["PNG", "JPEG"]) as source:
         if (source.format != "PNG" or source.mode not in {"P", "L"} or source.size != image.size
-                or source.is_animated or source.convert("RGBA") != image):
+                or source.is_animated or source.convert("RGBA").tobytes() != image.tobytes()):
             return False
 
     # A framed dithered photograph can share that histogram. Require at
