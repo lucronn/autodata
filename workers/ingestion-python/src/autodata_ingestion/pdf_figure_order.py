@@ -119,12 +119,117 @@ def _layout_line_text(line):
     return " ".join(word.text or "" for word in line.findall("{*}word"))
 
 
+_PRINTED_BULLETIN = re.compile(
+    r"(?P<clock>[0-9]{1,2}/[0-9]{1,2}/[0-9]{2}, [0-9]{1,2}:[0-9]{2} [AP]M)[ \n]"
+    r"(?P<title>[0-9]{2} [0-9]{2} [0-9]{2}_[^\n]{1,220})\n(?P<url>about:blank[ \n])?"
+)
+_COPYRIGHT_LINE = re.compile(r"Copyright ©(?:19|20)[0-9]{2} [A-Za-z0-9 &'.,-]{1,100}, (?:Inc|LLC)\.")
+
+
+class PrintedBulletin(NamedTuple):
+    header: tuple[str, str]
+    extra_title: str
+    toolbar: str
+    url: str
+    notice: str
+    pages: list[tuple[int, str]]
+
+    def preview(self):
+        pages = list(self.pages)
+        if self.extra_title:
+            pages[0] = (1, self.extra_title + "\n" + pages[0][1])
+        if self.notice:
+            pages[-1] = (len(pages), pages[-1][1] + "\n" + self.notice)
+        return tuple(pages)
+
+    def trim_layout(self, layout, page):
+        """Remove the same lines from the placement evidence, including split fields."""
+        if layout is None:
+            return
+        locations = {}
+        for block in layout.findall(".//{*}block"):
+            for line in block.findall("{*}line"):
+                locations.setdefault(_layout_line_text(line), []).append((block, line))
+        fields = [self.header, (self.url, f"{page}/{len(self.pages)}")]
+        if self.notice:
+            fields.append((self.notice,))
+        if page == 1 and self.toolbar:
+            fields.append((self.toolbar,))
+        for group in fields:
+            parts = [part for part in group if part]
+            whole = " ".join(parts)
+            if whole in locations:
+                parts = [whole]
+            if all(len(locations.get(text, ())) == 1 for text in parts):
+                for text in parts:
+                    (block, line), = locations[text]
+                    block.remove(line)
+
+
+def printed_bulletin(page_texts, page_count):
+    """Only a complete native print run can establish the repeated browser margins."""
+    if page_count < 2 or len(page_texts) != page_count:
+        return None
+    first = page_texts[0][1]
+    match = _PRINTED_BULLETIN.match(first)
+    if not match or not match["title"].isupper():
+        return None
+    try:
+        datetime.strptime(match["clock"], "%m/%d/%y, %I:%M %p")
+    except ValueError:
+        return None
+    prefix = match[0]
+    pages = []
+    for expected, (index, text) in enumerate(page_texts, 1):
+        # Chrome can paint the footer immediately after the header, ahead
+        # of the article. A fraction anywhere else can be a specification.
+        margin = f"{prefix}{index}/{page_count}"
+        if index != expected or not (text.startswith(margin + "\n") or text == margin):
+            return None
+        pages.append((index, text[len(margin) + 1:]))
+    notice = first.rsplit("\n", 1)[-1]
+    if _COPYRIGHT_LINE.fullmatch(notice) and all(body.rsplit("\n", 1)[-1] == notice for _, body in pages):
+        pages = [(i, body.rpartition("\n")[0]) for i, body in pages]
+    else:
+        notice = ""
+    if not any(body for _, body in pages):
+        return None
+
+    # Some prints include the viewer controls just above the actual SIB
+    # headings. Only those exact headings prove both the ID and the title.
+    title = match["title"]
+    number, name = title.split("_", 1)
+    first_lines = pages[0][1].split("\n", 3)
+    controls = re.fullmatch(r"arrow_back\s*print\s*share\s*star_border", first_lines[0])
+    headings = first_lines[1:3] if controls else first_lines[:2]
+    toolbar = ""
+    if len(headings) == 2 and headings[0].removeprefix("- ") == f"SIB {number}" and headings[1] == name:
+        title = ""
+        if controls:
+            toolbar = first_lines[0]
+            pages[0] = (1, pages[0][1].partition("\n")[2])
+    return PrintedBulletin((match["clock"], match["title"]), title, toolbar,
+                           (match["url"] or "").strip(), notice, pages)
+
+
 _DATE_LINE = re.compile(r"(?:[A-Za-z]{3,9} \d{1,2},? \d{4}|\d{1,2} [A-Za-z]{3,9} \d{4})")
 _DATE_FORMATS = ("%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y", "%d %B %Y", "%d %b %Y")
 
 
-def native_pdf_document_dates(layout, segments):
+def native_pdf_document_dates(layout, segments, *, bulletin=None):
     """Identify exact standalone date values in the first page header."""
+    if bulletin and not bulletin.extra_title and len(segments) >= 3:
+        # The existing SIB number and name prove the adjacent issue date slot.
+        issue = segments[2].get("text", "")
+        source_lines = bulletin.pages[0][1].split("\n", 3)
+        if (len(source_lines) >= 3 and source_lines[2] == issue and segments[2].get("kind") == "text"
+                and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", issue)):
+            try:
+                datetime.strptime(issue, "%Y-%m-%d")
+            except ValueError:
+                pass
+            else:
+                return [2]
     if layout is None:
         return []
     try:

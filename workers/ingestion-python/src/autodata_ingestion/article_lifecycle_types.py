@@ -84,6 +84,7 @@ PDF_FAST_PNG_ENCODING = "png-level-3-v1"
 PDF_LEGACY_FIGURE_LAYOUT = "legacy-pdf-figures-v1"
 PDF_READING_LAYOUT = "pdf-reading-order-v1"
 PDF_SOFT_WRAP_LAYOUT = "pdf-soft-wrap-v1"
+PDF_PRINT_MARGIN_LAYOUT = "pdf-print-margins-v1"
 PDF_CAPTION_PAIR_LAYOUT = "pdf-caption-pair-v1"
 PDF_CAPTION_ROW_LAYOUT = "pdf-caption-pair-v2"
 PDF_WRAPPED_CAPTION_LAYOUT = "pdf-caption-pair-v3"
@@ -285,6 +286,7 @@ class SourceArticleContext:
     legacy_published_pdf_caption_instruction_roots: frozenset[str] = frozenset()
     legacy_published_pdf_paired_action_roots: frozenset[str] = frozenset()
     legacy_published_pdf_rowwise_caption_roots: frozenset[str] = frozenset()
+    legacy_published_pdf_print_margin_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

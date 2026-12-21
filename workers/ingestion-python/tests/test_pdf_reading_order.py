@@ -18,7 +18,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_ROWWISE_CAPTION_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
-    PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
+    PDF_PRINT_MARGIN_LAYOUT, PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
@@ -2074,3 +2074,165 @@ def test_ocr_joins_nearby_words_only_within_the_same_row_and_page(monkeypatch):
     result = _read(_create_pdf(draw))
     assert result["pdf_reading_layout"]
     assert [b["text"] for b in result["blocks"]] == expected + ["Fit the seal."]
+
+
+_BULLETIN = "01 02 03_EXAMPLE REPAIR FIXTURE CHECK"
+_COPYRIGHT = "Copyright ©2025 ABC of North America, Inc."
+
+
+def _printed_bulletin(pdf, *, footer="about:blank ", split=False, case="normal"):
+    count = 3 if footer else 4
+    for page in range(1, count + 1):
+        pdf.setFont("Helvetica", 8)
+        stamp = "12/12/25, 9:48 AM"
+        title = _BULLETIN
+        number = page
+        if case == "service-date":
+            title = "SERVICE DATE"
+        if case == "invalid-date":
+            stamp = "2/30/25, 9:48 AM"
+        if page == 2:
+            if case == "changed-title":
+                title += " REVISION"
+            if case == "changed-time":
+                stamp = "12/12/25, 9:49 AM"
+            if case == "wrong-folio":
+                number = 1
+        # Browser print engines paint the footer before the article itself.
+        if split:
+            pdf.drawString(16, 775, stamp)
+            pdf.drawCentredString(306, 775, title)
+            if footer:
+                pdf.drawString(16, 12, footer.strip())
+            pdf.drawRightString(596, 12, f"{number}/{count}")
+        else:
+            pdf.drawString(16, 775, stamp + " " + title)
+            pdf.drawString(16, 12, f"{footer}{number}/{count}")
+        pdf.setFont("Helvetica", 12)
+        if page == 1:
+            pdf.drawString(52, 720, "Service date: 1/2/25, 9:48 AM")
+            pdf.drawString(52, 700, "Inspect the connector in Figure 1.")
+            _picture(pdf, _image(9))
+            pdf.drawCentredString(282, 486, "Figure 1: Circuit connector")
+            pdf.drawString(52, 440, "Warning: Disconnect the power supply.")
+        elif not footer:
+            pdf.drawString(52, 720, f"Inspect terminal {page}.")
+            pdf.drawString(52, 692, "1/4")
+        notice = _COPYRIGHT
+        if page == 2 and case == "distinct":
+            notice = "Copyright ©2024 ABC of North America, Inc."
+        pdf.drawString(52, 52, notice)
+        if page < count:
+            pdf.showPage()
+
+
+@requires_layout
+@pytest.mark.parametrize("footer, split", [("about:blank ", False), ("", False), ("about:blank ", True)])
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_printed_bulletin_keeps_service_content_and_replays(capture_fixture, container, footer, split):
+    data = _create_pdf(lambda pdf: _printed_bulletin(pdf, footer=footer, split=split))
+    context, root, options = _provide_pdf(capture_fixture, container, data)
+    digest = sha256(root).hexdigest()
+    result = capture_source_article(context, **options)
+    assert "12/12/25" not in result.source_body and "about:blank" not in result.source_body
+    blocks = result.source_document["blocks"]
+    title, date, instruction, picture, warning, *more, notice = blocks
+    assert title["type"] == "heading" and title["text"] == _BULLETIN
+    assert date["text"] == "Service date: 1/2/25, 9:48 AM"
+    assert instruction["text"] == "Inspect the connector in Figure 1."
+    assert picture["caption"] == "Figure 1: Circuit connector"
+    assert warning["text"] == "Warning: Disconnect the power supply."
+    assert [b["text"] for b in more] == ([] if footer else [
+        "Inspect terminal 2.", "1/4", "Inspect terminal 3.", "1/4", "Inspect terminal 4.", "1/4",
+    ])
+    assert notice["text"] == _COPYRIGHT and notice["protected_text"]
+    assert result.source_body.count(_COPYRIGHT) == result.source_body.count(_BULLETIN) == 1
+    raster, _ = capture_fixture.objects.data[picture["storage_key"]]
+    with Image.open(BytesIO(raster)) as image:
+        assert image.convert("RGB").tobytes() == _image(9).getRGBData()
+    assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
+    normalized = normalize_procedure_article({
+        "title": "Repair fixture", "normalized_document": result.source_document,
+        "steps": result.source_steps, "body": result.source_body,
+    }, resource_manifest=result.resource_manifest)
+    assert normalized["normalized_document"] == result.source_document
+    pinned = replace(context, legacy_published_pdf_print_margin_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    assert prior.source_body.count(_BULLETIN) == (3 if footer else 4)
+    assert all("pdf_print_margin_layout" not in r for r in prior.resource_manifest)
+    parent, = [r for r in result.resource_manifest if r.get("sha256") == digest]
+    assert parent["pdf_print_margin_layout"] == PDF_PRINT_MARGIN_LAYOUT
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == result.source_fingerprint
+
+
+@pytest.mark.parametrize("case", ["service-date", "invalid-date", "changed-title", "changed-time", "wrong-folio"])
+def test_printed_bulletin_requires_an_exact_complete_sequence(case):
+    data = _create_pdf(lambda pdf: _printed_bulletin(pdf, footer="", case=case))
+    assert _read(data) == _read(data, clean_pdf_print_margins=False)
+
+
+def test_printed_bulletin_keeps_different_notices_and_cleans_native_preview():
+    data = _create_pdf(lambda pdf: _printed_bulletin(pdf, case="distinct"))
+    previews = []
+    result = _read(data, on_native_text=previews.append)
+    preview = "\n".join(text for _, text in previews[0])
+    assert "about:blank" not in preview and "12/12/25" not in preview
+    assert preview.count(_BULLETIN) == 1 and "1/2/25, 9:48 AM" in preview
+    notices = [b["text"] for b in result["blocks"] if b.get("text", "").startswith("Copyright")]
+    assert notices == [_COPYRIGHT, _COPYRIGHT.replace("2025", "2024"), _COPYRIGHT]
+
+
+def _printed_sib(pdf, toolbar, heading="- SIB 01 02 03", title="EXAMPLE REPAIR FIXTURE CHECK"):
+    for page in range(1, 4):
+        pdf.setFont("Helvetica", 8)
+        pdf.drawString(16, 775, f"1/2/25, 9:48 AM {_BULLETIN}")
+        pdf.drawString(16, 12, f"about:blank {page}/3")
+        if page == 1:
+            pdf.setFont("Helvetica", 12)
+            if toolbar:
+                pdf.drawString(52, 740, toolbar)
+            pdf.drawString(52, 720, heading)
+            pdf.drawString(52, 700, title)
+            pdf.drawString(52, 680, "2025-01-02")
+            pdf.drawString(52, 655, "Inspect the wiring.")
+        pdf.drawString(52, 52, _COPYRIGHT)
+        if page < 3:
+            pdf.showPage()
+
+
+@pytest.mark.parametrize("toolbar", ["arrow_back  print share  star_border", "arrow_backprintsharestar_border", ""])
+def test_printed_sib_retains_existing_headings_and_issue_date(capture_fixture, toolbar):
+    data = _create_pdf(lambda pdf: _printed_sib(pdf, toolbar))
+    context, _, options = _provide_pdf(capture_fixture, "linked", data)
+    result = capture_source_article(context, **options)
+    assert [(block["type"], block["text"]) for block in result.source_document["blocks"]] == [
+        ("heading", "SIB 01 02 03"), ("heading", "EXAMPLE REPAIR FIXTURE CHECK"),
+        ("paragraph", "2025-01-02"), ("paragraph", "Inspect the wiring."), ("paragraph", _COPYRIGHT),
+    ]
+    assert [b["text"] for b in result.source_document["blocks"] if b.get("protected_text")] == [
+        "2025-01-02", _COPYRIGHT,
+    ]
+    preview = []
+    _read(data, on_native_text=preview.append)
+    body = "\n".join(text for _, text in preview[0])
+    assert "arrow_back" not in body and body.count("EXAMPLE REPAIR FIXTURE CHECK") == 1
+    assert body.count("SIB 01 02 03") == body.count("2025-01-02") == body.count(_COPYRIGHT) == 1
+
+
+def test_printed_sib_protects_issue_date_without_layout(capture_fixture):
+    data = _create_pdf(lambda pdf: _printed_sib(pdf, ""))
+    context, _, options = _provide_pdf(capture_fixture, "linked", data)
+    with patch("autodata_ingestion.pdf_figure_order.native_pdf_layout", return_value={}):
+        result = capture_source_article(context, **options)
+    protected = [block["text"] for block in result.source_document["blocks"] if block.get("protected_text")]
+    assert protected == ["2025-01-02", _COPYRIGHT]
+
+
+@pytest.mark.parametrize("override", [
+    {"heading": "- SIB 01 02 04"}, {"title": "ANOTHER FIXTURE"}, {"toolbar": "arrow_back print share star_border STOP"},
+])
+def test_printed_sib_preserves_ambiguous_toolbar_text(override):
+    values = {"toolbar": "arrow_back print share star_border", **override}
+    data = _create_pdf(lambda pdf: _printed_sib(pdf, **values))
+    assert values["toolbar"] in [block.get("text") for block in _read(data)["blocks"]]

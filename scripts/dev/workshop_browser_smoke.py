@@ -1066,17 +1066,20 @@ class APIObservations:
         if request.method != 'GET' or (response is not None and response.status != 503):
             return False
         preferences = {value.strip().lower() for value in getattr(request, 'headers', {}).get('prefer', '').split(',')}
-        if not preferences.intersection({'workshop-early-source-check', 'workshop-retained-reader-session'}):
-            return False
         target = urlsplit(request.url)
         configuration, article = self.scope.get('configuration'), self.scope.get('article')
         if (not configuration or not article or
                 target.path != f'/v1/catalog/vehicles/{configuration}/articles/{article}' or
                 parse_qs(target.query, keep_blank_values=True) != {'region': ['US']}):
             return False
+        early_read = not preferences.isdisjoint({'workshop-early-source-check', 'workshop-retained-reader-session'})
         if response is None:
-            # Explicit pre-header aborts reported by Chromium, Firefox, and WebKit.
-            return getattr(request, 'failure', None) in ('net::ERR_ABORTED', 'NS_BINDING_ABORTED', 'cancelled')
+            # Short preview polls can hit their header deadline before the next scheduled read.
+            short_preview = {'workshop-short-source-check', 'workshop-preview-source-check'} <= preferences
+            aborted = getattr(request, 'failure', None) in ('net::ERR_ABORTED', 'NS_BINDING_ABORTED', 'cancelled')
+            return aborted and (early_read or short_preview)
+        if not early_read:
+            return False
         try:
             parsed = api21_body(await response.body(), 'playwright-response-body')['parsed']
         except Exception:

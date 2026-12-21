@@ -560,6 +560,45 @@ function generatedTaskSummary(block, text, blocks) {
   return blocks.some(item => item?.type === 'ordered_list' || item?.type === 'step');
 }
 
+// Browser-printed bulletins repeat a timestamped title and page count. A
+// fraction is only a page mark in a complete run of these exact pairs.
+function printedBulletin(blocks, title) {
+  const text = block => plainParagraph(block) && !block.href ? block.text : null;
+  const first = text(blocks[0]);
+  if (!first) return blocks;
+  const header = /^\d{1,2}\/\d{1,2}\/\d{2}, \d{1,2}:\d{2} [AP]M (\d{2} \d{2} \d{2})_(\S.*)$/.exec(first);
+  if (!header) return blocks;
+  const marker = /^(about:blank )?1\/([1-9]\d*)$/.exec(text(blocks[1]));
+  if (!marker || marker[2] === '1') return blocks;
+  const [, id, name] = header;
+  const label = normalizedArticleText(name).toLowerCase() === normalizedArticleText(title).toLowerCase()
+    ? 'Bulletin ' + id : id + componentSeparator + name;
+  const last = text(blocks.at(-1));
+  const copyright = /^Copyright ©\d{4} .+\.$/.test(last) ? last : null;
+  const visible = [];
+  let page = 0;
+  for (let index = 0; index < blocks.length; index++) {
+    if (text(blocks[index]) !== first) {
+      visible.push(blocks[index]);
+      continue;
+    }
+    page++;
+    if (text(blocks[index + 1]) !== (marker[1] || '') + page + '/' + marker[2]) return blocks;
+    if (page === 1) visible.push({ ...blocks[index], text: label });
+    else if (copyright && text(blocks[index - 1]) === copyright) visible.pop();
+    index++;
+  }
+  if (page !== Number(marker[2])) return blocks;
+
+  // Prefer the bulletin's own headings. The normal introduction cleanup can
+  // now compare its title with the reader's title, just as for a fresh import.
+  if (/^arrow_back\s*print\s*share\s*star_border$/.test(text(visible[1]))) visible.splice(1, 1);
+  const [, code, heading] = visible;
+  if (code?.type === 'heading' && code.text === 'SIB ' + id &&
+      heading?.type === 'heading' && heading.text === name) visible.shift();
+  return visible;
+}
+
 // Only collapse text-only title repeats in the introduction. Titles elsewhere
 // can identify sections, and even a repeated heading can carry a diagram.
 function readerBlocks(blocks, title) {
@@ -577,7 +616,7 @@ function readerBlocks(blocks, title) {
          (plainParagraph(blocks[index + 2]) && blocks[index + 3]?.type === 'table'))) return false;
     if (index === 0 && plainParagraph(block) && blocks[1]?.type === 'heading' &&
         normalizedArticleText(blocks[1].text) === normalizedArticleText(block.text)) return false;
-    if (index > 1 || !['paragraph', 'heading'].includes(block?.type) || block.asset_id || block.image_id ||
+    if (index > 1 || !['paragraph', 'heading'].includes(block?.type) || block.href || block.asset_id || block.image_id ||
         block.images?.length || block.article_links?.length || block.target_article_id) return true;
     const text = normalizedArticleText(block.text);
     if (index === 0 && (generatedTaskSummary(block, text, blocks) ||
@@ -723,7 +762,7 @@ export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
   const document = workshopBlocks(article.document);
   const pages = article.service_schedule ? document : diagramSheets(document, article.title);
-  const visible = readerBlocks(pages, article.title);
+  const visible = readerBlocks(printedBulletin(pages, article.title), article.title);
   const canonical = article.content_origin === 'canonical';
   const procedure = !article.service_schedule && (canonical ||
     document[0]?.block_id?.startsWith('full-prose:introduction:'));

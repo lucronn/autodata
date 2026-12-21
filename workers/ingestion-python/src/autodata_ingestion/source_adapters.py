@@ -881,6 +881,7 @@ def _adapt_pdf_resource(
     keep_typed_pdf_layout: bool = False,
     keep_pdf_reading_order: bool = False,
     keep_pdf_soft_wraps: bool = True,
+    clean_pdf_print_margins: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -912,7 +913,7 @@ def _adapt_pdf_resource(
         clipped_figure_text_gap, figure_text_gaps,
         is_single_wordless_figure, leading_figure_text_gap, native_pdf_document_dates, native_pdf_header_fields,
         native_pdf_layout, measured_figure_slots, native_pdf_paragraph_continuations, native_pdf_soft_wraps,
-        normalized_native_pdf_text,
+        normalized_native_pdf_text, printed_bulletin,
     )
     from .pdf_tables import native_pdf_tables
 
@@ -994,19 +995,29 @@ def _adapt_pdf_resource(
 
     page_inputs = read_pages()
     parallel_figures = False
-    if (on_native_text is not None and len(pages) <= _MAX_BOUND_EMBEDDED_PDF_PAGES
-            and len(resource.payload) <= _MAX_BOUND_EMBEDDED_PDF_BYTES):
+    bulletin = None
+    preview = (on_native_text is not None and len(pages) <= _MAX_BOUND_EMBEDDED_PDF_PAGES
+               and len(resource.payload) <= _MAX_BOUND_EMBEDDED_PDF_BYTES)
+    check_margins = keep_pdf_reading_order and clean_pdf_print_margins and len(pages) > 1
+    if preview or check_margins:
         # Scan the text layer once. OCR-needed or uncertain pages cannot
         # contribute to a provisional native-text document.
         page_inputs = list(page_inputs)
-        if page_texts and len(native_text_pages | blank_pages) == len(pages):
-            on_native_text(tuple(page_texts))
+        if check_margins:
+            bulletin = printed_bulletin(page_texts, len(pages))
+            if bulletin:
+                page_texts = bulletin.pages
+        if preview and page_texts and len(native_text_pages | blank_pages) == len(pages):
+            on_native_text(bulletin.preview() if bulletin else tuple(page_texts))
             parallel_figures = True
 
     layouts = native_pdf_layout(resource.payload, len(pages)) if (keep_typed_pdf_layout or keep_pdf_reading_order) else {}
 
     def figure_pages():
         for index, page, text in page_inputs:
+            if bulletin:
+                text = page_texts[index - 1][1]
+                bulletin.trim_layout(layouts.get(index), index)
             single_line = bool(text) and "\n" not in text and keep_single_line_compact_figures
             allow_compact = (
                 bool(text) and figure_gaps is not None and (keep_compact_pdf_figures or single_line)
@@ -1018,9 +1029,11 @@ def _adapt_pdf_resource(
         figure_pages(), parallel=parallel_figures, fast_png=fast_png,
     ):
         layout = layouts.get(index)
+        # A matched bulletin header can establish the issue date without Poppler.
+        bulletin_header = index == 1 and bulletin is not None and not bulletin.extra_title
         segments = (
             segment_plain_article_text(text, step_parser=step_parser)
-            if text and (layout is not None or figure_gaps is not None and extracted_images) else []
+            if text and (bulletin_header or layout is not None or figure_gaps is not None and extracted_images) else []
         )
         joins = native_pdf_paragraph_continuations(layout, segments, join_instructions=keep_pdf_reading_order)
         if joins:
@@ -1034,7 +1047,7 @@ def _adapt_pdf_resource(
         if tables := native_pdf_tables(page, layout, segments):
             page_tables[index] = tables
         if index == 1:
-            first_page_dates = native_pdf_document_dates(layout, segments)
+            first_page_dates = native_pdf_document_dates(layout, segments, bulletin=bulletin)
             first_page_header = native_pdf_header_fields(layout, segments, first_page_dates)
         measured_gaps = {}
         drawing_page = keep_native_pdf_drawings and not page_image_keys and not tables
@@ -1314,6 +1327,8 @@ def _adapt_pdf_resource(
     ]
     for index, text in page_texts:
         payload = {"text": text}
+        if index == 1 and bulletin:
+            payload["printed_bulletin"] = (bulletin.extra_title, bulletin.notice)
         if index in paragraph_continuations:
             payload["paragraph_continuations"] = paragraph_continuations[index]
         if index in soft_wraps:
@@ -2232,6 +2247,7 @@ def adapt_bound_article(
     keep_compact_pdf_figures: bool = False,
     keep_pdf_reading_order: bool = False,
     keep_pdf_soft_wraps: bool = True,
+    clean_pdf_print_margins: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -2492,6 +2508,7 @@ def adapt_bound_article(
                         keep_compact_pdf_figures=keep_compact_pdf_figures,
                         keep_pdf_reading_order=keep_pdf_reading_order,
                         keep_pdf_soft_wraps=keep_pdf_soft_wraps,
+                        clean_pdf_print_margins=clean_pdf_print_margins,
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
@@ -2573,6 +2590,7 @@ def adapt_bound_article(
                         keep_compact_pdf_figures=keep_compact_pdf_figures,
                         keep_pdf_reading_order=keep_pdf_reading_order,
                         keep_pdf_soft_wraps=keep_pdf_soft_wraps,
+                        clean_pdf_print_margins=clean_pdf_print_margins,
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
@@ -2678,6 +2696,7 @@ def adapt_bound_article(
             keep_compact_pdf_figures=keep_compact_pdf_figures,
             keep_pdf_reading_order=keep_pdf_reading_order,
             keep_pdf_soft_wraps=keep_pdf_soft_wraps,
+            clean_pdf_print_margins=clean_pdf_print_margins,
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
@@ -2722,6 +2741,7 @@ def adapt_bound_pdf_embed(
     keep_typed_pdf_layout: bool = False,
     keep_pdf_reading_order: bool = False,
     keep_pdf_soft_wraps: bool = True,
+    clean_pdf_print_margins: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -2757,6 +2777,7 @@ def adapt_bound_pdf_embed(
         keep_typed_pdf_layout=keep_typed_pdf_layout,
         keep_pdf_reading_order=keep_pdf_reading_order,
         keep_pdf_soft_wraps=keep_pdf_soft_wraps,
+        clean_pdf_print_margins=clean_pdf_print_margins,
         keep_native_pdf_drawings=keep_native_pdf_drawings,
         keep_pdf_wiring=keep_pdf_wiring,
         keep_axis_wiring=keep_axis_wiring,
@@ -2783,6 +2804,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_compact_pdf_figures=False, skip_blank_pages=False,
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
                      keep_typed_pdf_layout=False, keep_pdf_reading_order=False, keep_pdf_soft_wraps=True,
+                     clean_pdf_print_margins=True,
                      keep_native_pdf_drawings=True,
                      keep_pdf_wiring=True, keep_axis_wiring=True, keep_pin_labels=True, keep_grouped_wires=True,
                      keep_connector_paths=True,
@@ -2815,6 +2837,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_typed_pdf_layout=keep_typed_pdf_layout,
             keep_pdf_reading_order=keep_pdf_reading_order,
             keep_pdf_soft_wraps=keep_pdf_soft_wraps,
+            clean_pdf_print_margins=clean_pdf_print_margins,
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
@@ -2866,6 +2889,7 @@ def _bound_pdf_blocks(
     paragraph_continuations: dict[int, set[int]] = {}
     soft_wraps: dict[int, set[int]] = {}
     joined_soft_wrap = False
+    print_margins = None
     page_tables: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
     unplaced = []
     images = {}
@@ -2875,6 +2899,9 @@ def _bound_pdf_blocks(
              else ((candidate, candidate.data.get("text", "")) for candidate in text_candidates))
     for candidate, line in lines:
         reading_layout |= line != candidate.data.get("text", "")
+        if "printed_bulletin" in candidate.data:
+            print_margins = candidate.data["printed_bulletin"]
+            reading_layout = True
         segments = segment_plain_article_text(line, step_parser=step_parser)
         page = re.match(r"^page:(\d+)(?:$|:)", candidate.locator)
         if page:
@@ -2995,8 +3022,16 @@ def _bound_pdf_blocks(
                 blocks.append(block)
         blocks.extend(at_gap.get(len(text), ()) if at_gap else figures)
     blocks.extend(unplaced)
+    if print_margins:
+        # Insert protected publication details outside all measured page gaps.
+        title, notice = print_margins
+        if title:
+            blocks.insert(0, {"kind": "heading", "level": 2, "text": title})
+        if notice:
+            blocks.append(NativePdfHeaderText(notice, date=False))
     return {
         "blocks": blocks,
+        **({"pdf_print_margins": True} if print_margins else {}),
         **({"pdf_reading_layout": True} if reading_layout or joined_soft_wrap else {}),
         **({"pdf_soft_wraps": True} if joined_soft_wrap else {}),
         **({"retained_pdf_document_dates": True} if document_dates else {}),
