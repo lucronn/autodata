@@ -7,9 +7,10 @@ from uuid import uuid4
 
 import pytest
 
-from autodata_ingestion import held_draft, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
+from autodata_ingestion import held_draft, phrase_edit, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
 from autodata_ingestion.article_lifecycle_types import (
-    HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE as PROFILE, PUBLISHED_REWRITE_PROFILE,
+    HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
+    HELD_REWRITE_PROFILE as PROFILE, PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILE,
 )
 from autodata_ingestion.authored_procedure_scope import require_authored_procedure_scope
 from autodata_ingestion.held_rewrite import schedule_held_rewrite
@@ -359,6 +360,69 @@ def test_targeted_correction_carries_verified_passages_and_repairs_only_repeated
     assert auto._auto_prompt_version(
         source, context=patch, prompt_hash=result.prompt_hash, profile_version=HELD_PATCH_PROFILE,
     ) is None
+
+
+@pytest.mark.parametrize(("profile", "previous_hash"), [
+    (PUBLISHED_FEEDBACK_PROFILE, "2076452204db6125e1d23b07b42c7a9c2edb0856981060bd44dedf80cb126180"),
+    (HELD_FEEDBACK_PROFILE, "24c3594892e1dd29bcd41cc28626c6e5ec16418f4b2d26bb641a1ac19731b23f"),
+], ids=["published", "held"])
+def test_feedback_replays_original_checks_and_guides_rejected_actions_and_qualifiers(profile, previous_hash, monkeypatch):
+    source = document("Inspect the seal for cracks.")
+    patch = held_draft.patch_plan(source, _reply(["Check the seal for cracks."] * 3))
+    reply = {"rewrites": [{"slot": 1, "candidates": [
+        "Check the seal for corrosion.", "Remove the seal.", "Check the seal for cracks.",
+    ]}]}
+    published = profile == PUBLISHED_FEEDBACK_PROFILE
+    key = "publication_patch" if published else "patch"
+    feedback = phrase_edit.feedback_plan(source, patch["draft"], reply, {key: patch}, labels={} if published else None)
+    assert feedback["feedback"] == {"/blocks/0/text": ["REWRITE_ACTION_MUTATION", "REWRITE_QUALIFIER_MUTATION"]}
+    marker = {key: feedback, "draft_format": PUBLISHED_PASSAGE_FORMAT if published else HELD_PASSAGE_FORMAT}
+    if published:
+        marker["link_labels"] = {}
+    context = rewrite.rewrite_prompt_context(profile, {"source_bound_rewrite": marker}, None)
+    prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=profile)
+    current = json.loads(prompt)
+    [passage] = current["passages"]
+    checks = passage["previous_checks"]
+    assert len(checks) == 2
+    assert any("original action verbs" in check for check in checks)
+    assert any("inspection" in check and "condition" in check for check in checks)
+    assert "corrosion" not in prompt and "Remove the seal." not in prompt
+    assert rewrite.resolve_rewrite_response(source, reply, profile, context) == patch["draft"]
+
+    replay = partial(auto._auto_prompt_version, source, context=context, profile_version=profile)
+    assert replay(prompt_hash=previous_hash) == current["prompt_version"]
+    assert replay(prompt_hash=sha256(prompt.encode()).hexdigest()) == current["prompt_version"]
+    partial_context = {**context, "feedback": {"/blocks/0/text": ["REWRITE_ACTION_MUTATION"]}}
+    partial_prompt = rewrite.build_rewrite_prompt(source, context=partial_context, profile_version=profile)
+    assert replay(prompt_hash=sha256(partial_prompt.encode()).hexdigest()) is None
+    hazards = {**context, "feedback": {"/blocks/0/text": ["REWRITE_SAFETY_MUTATION", "REWRITE_TECHNICAL_MUTATION"]}}
+    hazard_prompt = rewrite.build_rewrite_prompt(source, context=hazards, profile_version=profile)
+    [hazard_passage] = json.loads(hazard_prompt)["passages"]
+    guidance = hazard_passage["previous_checks"]
+    assert len(guidance) == 2
+    assert any("prerequisite" in check and "warning" in check for check in guidance)
+    assert any("literals" in check and "order" in check for check in guidance)
+    assert replay(prompt_hash=sha256(hazard_prompt.encode()).hexdigest()) is None
+    neutral = {**context, "feedback": {"/blocks/0/text": []}}
+    baseline = rewrite.build_rewrite_prompt(source, context=neutral, profile_version=profile)
+    assert sha256(baseline.encode()).hexdigest() == previous_hash
+
+    monkeypatch.setattr(auto, "_MAX_PROMPT_BYTES", len(prompt.encode()) - 1)
+    bounded = rewrite.build_rewrite_prompt(source, context=context, profile_version=profile)
+    assert sha256(bounded.encode()).hexdigest() == previous_hash
+
+
+def test_action_and_qualifier_feedback_does_not_change_the_earlier_rejection_prompt():
+    source = document("Inspect the seal for cracks.")
+    patch = held_draft.patch_plan(source, _reply(["Check the seal for cracks."] * 3))
+    marker = {
+        "patch": patch, "draft_format": HELD_PASSAGE_FORMAT, "rejected_paths": patch["targets"],
+        "rejection_codes": {"/blocks/0/text": ["REWRITE_ACTION_MUTATION", "REWRITE_QUALIFIER_MUTATION"]},
+    }
+    context = rewrite.rewrite_prompt_context(HELD_EDIT_PROFILE, {"source_bound_rewrite": marker}, None)
+    prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=HELD_EDIT_PROFILE)
+    assert sha256(prompt.encode()).hexdigest() == "ef73efea1a7a9eccdb8553e24a3c0cddabc4a07a597d4b9fec1bea053028b6f1"
 
 
 def test_targeted_retry_retains_a_better_prior_choice_but_never_publishes_an_unresolved_placeholder():
