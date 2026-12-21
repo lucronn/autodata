@@ -2091,6 +2091,12 @@ function retryFailedFigure(g, img) {
 }
 function watchFigureLoads(figures, g, secondFigure = null) {
   if (typeof IntersectionObserver !== "function") return;
+  // A browser can start native lazy images several screens in advance.
+  // Only queue placements with a known footprint, so scrolling stays stable.
+  const nearby = figures.some(({ img }) => !img.src) ? new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries)
+      if (isIntersecting) figureWatches.get(target)?.start();
+  }, { rootMargin: "600px 0px" }) : null;
   const firstImage = figures[0].img;
   const startedAt = Date.now();
   const observer = new IntersectionObserver((entries) => {
@@ -2107,22 +2113,32 @@ function watchFigureLoads(figures, g, secondFigure = null) {
         if (top >= viewport && top - boundingClientRect.top > 2 * viewport) {
           secondFigure.fetchPriority = "low";
           secondFigure.loading = "eager";
+          figureWatches.get(secondFigure)?.start();
         }
       }
     }
   });
-  for (const { img } of figures) {
+  for (const { img, url } of figures) {
     let timer;
-    let assignedURL = img.src, assignedAt = Date.now(), checkedExpiry = false;
+    let assignedURL = img.src || url, assignedAt = Date.now(), checkedExpiry = false;
     const clear = () => clearTimeout(timer);
     const watch = {
       visible: false,
       previewing: false,
+      queuedURL: img.src ? "" : url,
       clear,
+      start() {
+        if (!watch.queuedURL || !g.current() || !img.isConnected) return;
+        nearby.unobserve(img);
+        img.src = watch.queuedURL;
+        watch.queuedURL = "";
+      },
       arm() {
         clear();
-        if (img.src !== assignedURL) {
-          assignedURL = img.src;
+        if (watch.visible || watch.previewing) watch.start();
+        const currentURL = watch.queuedURL || img.src;
+        if (currentURL !== assignedURL) {
+          assignedURL = currentURL;
           assignedAt = Date.now();
           checkedExpiry = false;
         }
@@ -2145,12 +2161,14 @@ function watchFigureLoads(figures, g, secondFigure = null) {
     img.addEventListener("load", clear);
     img.addEventListener("error", clear);
     observer.observe(img);
+    if (watch.queuedURL) nearby.observe(img);
   }
   let stopped = false;
   const stop = () => {
     if (stopped) return;
     stopped = true;
     observer.disconnect();
+    nearby?.disconnect();
     for (const { img } of figures) {
       const watch = figureWatches.get(img);
       watch.clear();
@@ -2176,11 +2194,14 @@ function loadedArticleFigureURLs(view, g) {
 }
 function startArticleFigures(figures, g, loaded = null, { loadSecond = false } = {}) {
   if (!figures.length) return null;
-  const loadNearViewport = new Set(figures.map(({ url }) => url)).size >= 7;
+  const distinct = new Set(figures.map(({ url }) => url)).size;
+  const loadNearViewport = distinct >= 7;
+  const queueDrawings = distinct >= 3 && typeof IntersectionObserver === "function";
   const [first, second] = figures;
   const secondFigure = loadNearViewport && loadSecond && first.url !== second.url ? second.img : null;
   for (const { img, url, digest } of figures) {
-    if (loadNearViewport) {
+    const queue = queueDrawings && img !== first.img && "rasterPending" in img.dataset;
+    if (loadNearViewport || queue) {
       img.loading = img === first.img ? "eager" : "lazy";
       img.dataset.figurePending = "";
       img.addEventListener("load", () => { delete img.dataset.figurePending; }, { once: true });
@@ -2190,7 +2211,7 @@ function startArticleFigures(figures, g, loaded = null, { loadSecond = false } =
       issuedFigureURLs.set(img, url);
       img.addEventListener("load", () => issuedFigureURLs.delete(img), { once: true });
     }
-    img.src = previousURL || url;
+    if (!queue || previousURL) img.src = previousURL || url;
   }
   const stopWatching = watchFigureLoads(figures, g, secondFigure);
   return {
@@ -2203,8 +2224,11 @@ function startArticleFigures(figures, g, loaded = null, { loadSecond = false } =
   };
 }
 function releaseArticleFigures(group) {
-  for (const { img } of group?.figures || [])
-    if (img.isConnected && img.loading === "lazy") img.loading = "eager";
+  for (const { img } of group?.figures || []) {
+    if (!img.isConnected || img.loading !== "lazy") continue;
+    img.loading = "eager";
+    figureWatches.get(img)?.start();
+  }
 }
 async function waitForPrintFigures(pending, g, signal) {
   let timer, renewed = false;
@@ -3860,18 +3884,20 @@ function refreshPendingFigures(view, images, failed = null) {
   const now = Date.now();
   if (recentMediaURLs(view.imagesRefreshedAt, now)) return false;
   const pending = view.figures.filter(({ img }) => "figurePending" in img.dataset && !img.dataset.rasterFallback &&
-    (!failed || img !== failed && !img.complete));
+    (!failed || img !== failed && (!img.complete || figureWatches.get(img)?.queuedURL)));
   if (!pending.length) return false;
   // Lazy figures may make their first request after the earlier signed URLs
   // have expired. Leave downloaded figures in place and use the fresh read.
   view.imagesRefreshedAt = now;
   for (const { img } of pending) {
     const url = localImageURL(images.get(img.dataset.assetId)?.url, location.origin, { authMode: session.state.mode });
-    if (!url || img.src === url) continue;
+    const watch = figureWatches.get(img);
+    if (!url || (watch?.queuedURL || img.src) === url) continue;
     issuedFigureURLs.delete(img);
     delete img.dataset.replacement;
-    img.src = url;
-    figureWatches.get(img)?.arm();
+    if (watch?.queuedURL) watch.queuedURL = url;
+    else img.src = url;
+    watch?.arm();
   }
   return true;
 }
