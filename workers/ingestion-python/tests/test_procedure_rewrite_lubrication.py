@@ -14,6 +14,8 @@ from test_procedure_rewrite_auto import PROFILE, _scoped_prose_response, _scoped
 _APPLY = "Apply silicone grease to the caliper slide pins."
 _LUBRICATE = "Lubricate the caliper slide pins with silicone grease."
 _GREASE = "Grease the caliper slide pins with silicone grease."
+_FILTER_GASKET = "Apply fresh engine oil to the NEW oil filter gasket."
+_RECAST_GASKET = "Fresh engine oil must be applied to the NEW gasket for this oil filter."
 _WRONG_MATERIAL = "Lubricate the caliper slide pins with copper grease."
 _WRONG_RECIPIENT = "Lubricate the brake pad friction surfaces with silicone grease."
 _NO_GREASE = "Apply no grease to the brake pad friction surfaces."
@@ -39,6 +41,12 @@ def _response(prompt, draft):
 @pytest.mark.parametrize("original,draft", [
     (_APPLY, _WRONG_MATERIAL),
     (_APPLY, _WRONG_RECIPIENT),
+    (_FILTER_GASKET, _RECAST_GASKET.replace("NEW ", "")),
+    (_FILTER_GASKET, _RECAST_GASKET.replace("NEW gasket for this", "gasket for this NEW")),
+    (_FILTER_GASKET, _RECAST_GASKET.replace("oil filter", "fuel filter")),
+    (_FILTER_GASKET, _RECAST_GASKET.replace("Fresh engine oil", "Engine oil")),
+    (_FILTER_GASKET, _RECAST_GASKET.replace("must", "may")),
+    (_FILTER_GASKET, _RECAST_GASKET.replace("filter.", "filter before installation.")),
     (_APPLY, "Lubricate the caliper slide pins without silicone grease."),
     (_APPLY, "Lubricate the caliper slide pins."),
     (_LUBRICATE, "Apply silicone grease to the caliper boots."),
@@ -62,6 +70,7 @@ def test_rewrite_rejects_changed_lubricant_or_recipient(in_cell, original, draft
 @pytest.mark.parametrize("original,draft", [
     (_APPLY, _LUBRICATE),
     (_APPLY, _GREASE),
+    (_FILTER_GASKET, _RECAST_GASKET),
     (_LUBRICATE, _APPLY),
     (_GREASE, _APPLY),
     ("Apply clean engine oil to the O-ring.", "Lubricate the O-ring with clean engine oil."),

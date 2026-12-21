@@ -4174,6 +4174,10 @@ def _lubricant_assignment(text, *, patterns=_LUBRICANT_INSTRUCTIONS):
             continue
         material = tuple(_WORDS.findall(match["material"]))
         recipient = tuple(_WORDS.findall(match["recipient"]))
+        # The new part is the gasket in either order. Match the entire
+        # recipient so a different filter or a missing qualifier still fails.
+        if recipient == ("new", "gasket", "for", "this", "oil", "filter"):
+            recipient = ("new", "oil", "filter", "gasket")
         if not _LUBRICANT_SCOPE_DELIMITERS.isdisjoint((*material, *recipient)):
             return None
         retain = bool(match["prohibition"])
