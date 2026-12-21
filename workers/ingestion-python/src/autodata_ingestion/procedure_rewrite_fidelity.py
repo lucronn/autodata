@@ -154,6 +154,7 @@ _INSTALL_TO_STOP = re.compile(rf"Install the (?P<part>{_PHRASE}) until {_CONTACT
 _REFIT_TO_STOP = re.compile(
     rf"(?:Install|Fit|Seat) the (?P<part>{_PHRASE})(?:\. Continue)? until {_CONTACT}\.", _FLAGS,
 )
+_CAP_TO_STOP = re.compile(rf"Install the cap on the (?P<vessel>{_PHRASE}) until it touches its hard stop\.", _FLAGS)
 _THERMAL_STATE = rf"the (?P<primary>{_PHRASE}) (?:reaches|has reached) (?P<threshold>{_PHRASE})"
 _OPEN_STATE = rf"the (?P<secondary>{_PHRASE}) is fully open"
 _OPEN_VERIFICATION = (
@@ -163,6 +164,13 @@ _OPEN_VERIFICATION = (
 _START_AND_IDLE = re.compile(
     rf"Start the (?P<part>{_PHRASE}) and let it idle until the "
     rf"(?P<primary>{_PHRASE}) reaches (?P<threshold>{_PHRASE}) and {_OPEN_STATE}\. {_OPEN_VERIFICATION}",
+    _FLAGS,
+)
+_IDLE_CONFIRMATION = re.compile(
+    rf"Start the (?P<part>{_PHRASE})\. Keep it idling until the (?P<secondary>{_PHRASE}) opens fully "
+    rf"and the (?P<primary>{_PHRASE}) is at its (?P<threshold>{_PHRASE})\. "
+    rf"At least one activation of the (?P<indicator>{_PHRASE}) confirms that the (?P<verified>{_PHRASE}) "
+    r"has opened fully\.",
     _FLAGS,
 )
 _IDLING = re.compile(
@@ -181,6 +189,7 @@ _VERIFY_STATE = re.compile(
 _COUNTED_STEPS = rf"(?P<counted>Steps (?P<first>{_COUNT}) through (?P<last>{_COUNT}) a total of (?P<count>{_COUNT}) times)"
 _REPEAT_TO_REMOVE = re.compile(rf"Repeat {_COUNTED_STEPS} to remove (?P<contents>{_PHRASE})\.", _FLAGS)
 _REMOVE_BY_REPEAT = re.compile(rf"Remove (?P<contents>{_PHRASE}) by repeating {_COUNTED_STEPS}\.", _FLAGS)
+_TRAPPED_AIR = re.compile(rf"any air still trapped within the (?P<system>{_PHRASE})", _FLAGS)
 
 _FLUID_ACTION = re.compile(
     rf"(?P<action>Drain|Empty(?: out)?|Fill) the (?P<target>{_PHRASE})\.", _FLAGS,
@@ -206,8 +215,8 @@ def _contact_instruction(text):
     return match if match and _object_name(match["part"]) else None
 
 
-def _idle_instruction(text):
-    match = _START_AND_IDLE.fullmatch(text)
+def _idle_instruction(text, pattern=_START_AND_IDLE):
+    match = pattern.fullmatch(text)
     if match and (match["secondary"].casefold() == match["verified"].casefold()
                   and all(_object_name(match[key]) for key in ("part", "primary", "threshold", "secondary", "indicator"))):
         return match
@@ -234,7 +243,7 @@ def _fluid_facts(text, *, allow_drain_subject):
 
 
 def _idle_facts(text):
-    if source := _idle_instruction(text):
+    if source := _idle_instruction(text) or _idle_instruction(text, _IDLE_CONFIRMATION):
         return ("idle", *(source[key] for key in ("part", "primary", "threshold", "secondary", "indicator")))
     if not (draft := _IDLING.fullmatch(text)):
         return None
@@ -265,8 +274,13 @@ def procedure_facts(text: str, *, allow_drain_subject: bool = True) -> tuple[str
     if contact := _REFIT_TO_STOP.fullmatch(text):
         if _object_name(contact["part"]) and _object_name(contact["stop"]):
             return "contact", contact["part"], contact["stop"]
+    if (cap := _CAP_TO_STOP.fullmatch(text)) and _object_name(cap["vessel"]):
+        return "contact", f"{cap['vessel']} cap", "hard stop"
     if repeat := _repeat_instruction(text) or _repeat_instruction(text, _REMOVE_BY_REPEAT):
-        return ("repeat", *(repeat[key] for key in ("first", "last", "count", "contents")))
+        contents = repeat["contents"]
+        if air := _TRAPPED_AIR.fullmatch(contents):
+            contents = f"any remaining air trapped in the {air['system']}"
+        return "repeat", repeat["first"], repeat["last"], repeat["count"], contents
     return _idle_facts(text)
 
 
