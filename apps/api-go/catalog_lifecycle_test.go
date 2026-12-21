@@ -52,10 +52,14 @@ func TestCatalogDocumentLabelRequiresMatchingSource(t *testing.T) {
 			t.Fatalf("unexpected document projection for %q: %+v", candidate.Text, doc)
 		}
 	}
-	for _, name := range []string{"Record identifier", "Record number", "Reference number", "Article identifier"} {
+	for _, name := range []string{"Record identifier", "Record number", "Reference number", "Article identifier", "Identification number"} {
 		candidate := label
 		candidate.Text = name + ": 001234"
 		check(intro, candidate, source, source.Text)
+		// A matching number can also describe the component itself.
+		component := source
+		component.Text = "Part identification number: 001234"
+		check(intro, candidate, component, candidate.Text)
 	}
 	for _, text := range []string{"Reference number: 1234", "Reference number: 001234-A", "Reference number: 001234. Check the seal.", "Part number: 001234"} {
 		candidate := label
