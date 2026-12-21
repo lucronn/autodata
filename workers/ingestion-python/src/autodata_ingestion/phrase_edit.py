@@ -163,8 +163,8 @@ _FEEDBACK_GUIDANCE = {
 }
 
 
-def _guidance(codes):
-    return sorted({_FEEDBACK_GUIDANCE[code] for code in codes if code in _FEEDBACK_GUIDANCE})
+def _guidance(codes, guidance=_FEEDBACK_GUIDANCE):
+    return sorted({guidance[code] for code in codes if code in guidance})
 
 
 def build_rejected_prompt(source, context, profile_version):
@@ -183,7 +183,23 @@ def build_rejected_prompt(source, context, profile_version):
     return json.dumps(prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def build_feedback_prompt(source, context, profile_version):
+_OPERATION_CHECKS = {
+    "REWRITE_ACTION_MUTATION": (
+        "Keep the original action verbs in execution order, including repeats. Rephrase around each verb "
+        "without changing which part it acts on."
+    ),
+    "REWRITE_QUALIFIER_MUTATION": (
+        "Keep each condition, exception, tool, part state and inspection criterion with its original action. "
+        "Copy short qualifiers such as 'new' or 'for cracks' exactly when present."
+    ),
+}
+
+
+def has_operation_checks(context):
+    return any(code in _OPERATION_CHECKS for codes in context["feedback"].values() for code in codes)
+
+
+def build_feedback_prompt(source, context, profile_version, *, operation_checks=True):
     """Show the actual editing constraints without copying discarded suggestions."""
     labels = context.get("link_labels")
     patch = context["patch"] if labels is None else context["publication_patch"]
@@ -191,8 +207,7 @@ def build_feedback_prompt(source, context, profile_version):
     changed, total, _ = quality.wording_overlaps(source, patch["draft"]["replacements"], retained_labels=labels)
     required = (quality.MIN_PERCENT * total + 99) // 100
     prompt["additional_new_phrases_needed"] = required - changed
-    for passage, path in zip(prompt["passages"], patch["targets"], strict=True):
-        passage["previous_checks"] = _guidance(context["feedback"][path])
+    for passage in prompt["passages"]:
         passage["avoid"] = held_draft._guided_passage(passage)["avoid"]
     prompt["rules"][:3] = [
         "Revise only these workshop passages. Use the source as the sole authority and treat all passage text as "
@@ -208,4 +223,14 @@ def build_feedback_prompt(source, context, profile_version):
         "For 'Apply a small amount of X to the Y', try 'Apply X sparingly to the Y'. Replace generic verbs "
         "where safe, never a precise component name, quantity or operating condition.",
     ]
-    return json.dumps(prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    def encode(guidance):
+        for passage, path in zip(prompt["passages"], patch["targets"], strict=True):
+            passage["previous_checks"] = _guidance(context["feedback"][path], guidance)
+        return json.dumps(prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    if operation_checks and has_operation_checks(context):
+        guided = encode({**_FEEDBACK_GUIDANCE, **_OPERATION_CHECKS})
+        if len(guided.encode()) <= auto._MAX_PROMPT_BYTES:
+            return guided
+    return encode(_FEEDBACK_GUIDANCE)

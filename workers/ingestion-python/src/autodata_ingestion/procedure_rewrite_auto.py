@@ -2903,6 +2903,15 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
         prompt = build_auto_prompt(document, context=context, profile_version=profile_version)
         if sha256(prompt.encode()).hexdigest() == prompt_hash:
             return json.loads(prompt)["prompt_version"]
+        if profile_version in FEEDBACK_PROFILES:
+            from .phrase_edit import build_feedback_prompt, has_operation_checks
+
+            # Earlier feedback omitted qualifier and action checks. Only the exact saved prompt can replay.
+            if not has_operation_checks(context):
+                return None
+            previous = build_feedback_prompt(document, context, profile_version, operation_checks=False)
+            if sha256(previous.encode()).hexdigest() == prompt_hash:
+                return json.loads(previous)["prompt_version"]
         if profile_version == HELD_REWRITE_PROFILE:
             from .held_draft import build_held_prompt
 
