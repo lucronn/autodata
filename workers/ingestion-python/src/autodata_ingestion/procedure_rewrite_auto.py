@@ -21,7 +21,7 @@ from .article_lifecycle_types import (
     PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_REWRITE_PROFILE, ValidationResult,
 )
-from .bankone_brake_recovery import reservoir_preparation_facts
+from .bankone_brake_recovery import reservoir_preparation_facts, reservoir_wording_mismatch
 from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
 from .procedure_rewrite_fidelity import (
     applicability_condition_changed, brake_fluid_level_facts, component_installation_modality_changed,
@@ -2726,16 +2726,18 @@ def _passage_procedure_facts(text, *, allow_drain_subject):
     return procedure_facts(text[len(label):] if label else text, allow_drain_subject=allow_drain_subject)
 
 
-def _require_brake_fluid_level(original, restored, path):
+def _require_brake_fluid_level(original, replacement):
+    if reservoir_wording_mismatch(original, replacement):
+        raise ValueError(PROCEDURE_CONDITION_MUTATION)
     if expected := brake_fluid_level_facts(original):
-        if expected != brake_fluid_level_facts(full._get(restored, path)):
+        if expected != brake_fluid_level_facts(replacement):
             raise ValueError("REWRITE_QUALIFIER_MUTATION")
 
 
 def _require_procedure_conditions(original, restored, path):
-    _require_brake_fluid_level(original, restored, path)
+    replacement = full._get(restored, path)
+    _require_brake_fluid_level(original, replacement)
     if expected_states := component_installation_states(original):
-        replacement = full._get(restored, path)
         if isinstance(replacement, str):
             actual_states = component_installation_states(replacement)
             changed = {part for part, states in expected_states.items()
@@ -2747,11 +2749,10 @@ def _require_procedure_conditions(original, restored, path):
                 if changed & (stated.keys() | restated.keys()):
                     raise ValueError(PROCEDURE_CONDITION_MUTATION)
     if "fluid" in original and (expected := reservoir_preparation_facts(original)):
-        replacement = full._get(restored, path)
         if not isinstance(replacement, str) or reservoir_preparation_facts(replacement) != expected:
             raise ValueError(PROCEDURE_CONDITION_MUTATION)
     if "remote start" in original and (reviewed := recast_reviewed_hood_precaution(original)):
-        if full._get(restored, path) not in (original, reviewed):
+        if replacement not in (original, reviewed):
             raise ValueError(PROCEDURE_CONDITION_MUTATION)
 
 
