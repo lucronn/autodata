@@ -11,6 +11,8 @@ from typing import Any, Mapping, NoReturn, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
+from .article_lifecycle_types import AUTOMATIC_REWRITE_PROFILE
+
 OPENAI_MODEL = "gpt-6.1-terra"
 OPENAI_MAX_TOKENS = 32768
 OPENAI_API_TIMEOUT_SECONDS = 60
@@ -104,8 +106,39 @@ class _NoRedirects(HTTPRedirectHandler):
         return None
 
 
+_FIRST_DRAFT_BLOCK_ID = re.compile(
+    r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+    r":block:[0-9]{4}(:item:[0-9]{4}:block:[0-9]{4})*$"
+)
+_FIRST_DRAFT_SHAPE = {"introduction": "string", "replacements": [
+    {"block_id": "string", "path": "string", "action": "rewrite|retain", "text": "string", "reason": "string"},
+]}
+
+
+def _first_draft_format(slots: Any) -> dict[str, Any]:
+    # Constrain only the ID syntax. The worker checks exact IDs and paths in
+    # source order, including list items that share a block ID.
+    if not isinstance(slots, list) or not slots or not all(
+        isinstance(slot, dict) and isinstance(slot.get("block_id"), str)
+        and _FIRST_DRAFT_BLOCK_ID.fullmatch(slot["block_id"]) for slot in slots
+    ):
+        return {"type": "json_object"}
+    fields = {
+        "block_id": {"type": "string", "pattern": _FIRST_DRAFT_BLOCK_ID.pattern},
+        "path": {"type": "string"},
+        "action": {"type": "string", "enum": ["rewrite", "retain"]},
+        "text": {"type": "string"},
+        "reason": {"type": "string"},
+    }
+    row = {"type": "object", "additionalProperties": False, "properties": fields, "required": list(fields)}
+    return _strict_format("workshop_first_draft", {
+        "introduction": {"type": "string"},
+        "replacements": {"type": "array", "items": row, "minItems": len(slots), "maxItems": len(slots)},
+    })
+
+
 def _response_format(prompt: str) -> dict[str, Any]:
-    """Bind numbered edits to the requested number of passages and alternatives."""
+    """Use strict schemas for recognized first drafts and numbered edits."""
     generic = {"type": "json_object"}
     try:
         task = json.loads(prompt)
@@ -113,8 +146,10 @@ def _response_format(prompt: str) -> dict[str, Any]:
         return generic
     if not isinstance(task, dict):
         return generic
-    rows = task.get("passages", task.get("statements"))
     shape = task.get("response_shape")
+    if task.get("profile_version") == AUTOMATIC_REWRITE_PROFILE and shape == _FIRST_DRAFT_SHAPE:
+        return _first_draft_format(task.get("slots"))
+    rows = task.get("passages", task.get("statements"))
     if not isinstance(rows, list) or not rows or not isinstance(shape, dict):
         return generic
     example = shape.get("rewrites")
@@ -143,10 +178,14 @@ def _response_format(prompt: str) -> dict[str, Any]:
     }
     if "introduction" in shape:
         properties["introduction"] = {"type": "string"}
+    return _strict_format("workshop_rewrites", properties)
+
+
+def _strict_format(name: str, properties: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "json_schema",
         "json_schema": {
-            "name": "workshop_rewrites", "strict": True,
+            "name": name, "strict": True,
             "schema": {
                 "type": "object", "additionalProperties": False,
                 "properties": properties, "required": list(properties),

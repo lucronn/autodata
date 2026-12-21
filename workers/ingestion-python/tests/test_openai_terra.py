@@ -1,5 +1,6 @@
 import io
 import json
+import re
 from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 
@@ -52,6 +53,85 @@ def test_terra_uses_only_the_openai_key_and_fixed_rewrite_settings(monkeypatch):
     assert (client.provider, client._model) == ("openai", "gpt-6.1-terra")
     assert client.complete_json(prompt) == result
     assert len(requests) == 1
+
+
+@pytest.fixture
+def first_draft():
+    from autodata_ingestion.article_document import _number_blocks
+    from autodata_ingestion.procedure_rewrite_auto import build_auto_prompt
+    from test_procedure_rewrite_full import document
+
+    source = document()
+    source["blocks"].append({
+        "type": "ordered_list", "evidence_ids": ["fixture"],
+        "items": ["Remove the cover.", {"text": "Inspect the cable.", "blocks": [
+            {"type": "paragraph", "text": "Clean the terminals.", "evidence_ids": ["fixture"]},
+        ]}],
+    })
+    _number_blocks(source["blocks"], "12345678-1234-4123-8123-123456789abc")
+    prompt = build_auto_prompt(source, context={}, include_unique_tokens=True)
+    return source, prompt
+
+
+def test_terra_constrains_first_draft_ids_without_repairing_the_reply(first_draft):
+    from autodata_ingestion.procedure_rewrite_full import render_full
+
+    source, prompt = first_draft
+    slots = json.loads(prompt)["slots"]
+    first, second, nested = slots
+    assert first["block_id"] == second["block_id"]
+    assert nested["block_id"] == first["block_id"] + ":item:0002:block:0001"
+    truncated = first["block_id"].replace("-4123", "")
+    reply = {"introduction": "This article covers cable inspection.", "replacements": [
+        {"block_id": slot["block_id"], "path": slot["path"], "action": "rewrite", "text": "Check it.", "reason": ""}
+        for slot in slots
+    ]}
+    reply["replacements"][0]["block_id"] = truncated
+
+    def transport(request, timeout):
+        payload = json.loads(request.data)
+        assert payload["messages"][-1]["content"] == prompt
+        formatting = payload["response_format"]
+        assert formatting["type"] == "json_schema" and formatting["json_schema"]["strict"] is True
+        schema = formatting["json_schema"]["schema"]
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == ["introduction", "replacements"]
+        replacements = schema["properties"]["replacements"]
+        assert replacements["minItems"] == replacements["maxItems"] == len(slots)
+        row = replacements["items"]
+        assert row["additionalProperties"] is False
+        assert row["required"] == ["block_id", "path", "action", "text", "reason"]
+        assert all(row["properties"][key]["type"] == "string" for key in row["required"])
+        assert row["properties"]["action"]["enum"] == ["rewrite", "retain"]
+        pattern = row["properties"]["block_id"]["pattern"]
+        assert not re.search(pattern, truncated)
+        encoded_format = json.dumps(formatting)
+        assert first["block_id"].split(":")[0] not in encoded_format
+        for slot in slots:
+            assert re.search(pattern, slot["block_id"])
+            assert all(slot[key] not in encoded_format for key in ("block_id", "path", "text"))
+        return io.BytesIO(completion(json.dumps(reply)))
+
+    raw = OpenAITerraClient(api_key="fixture", transport=transport).complete_json(prompt)
+    assert raw == reply
+    with pytest.raises(ValueError, match="REWRITE_SLOT_MISMATCH"):
+        render_full(source, raw)
+
+
+def test_first_draft_schema_requires_exact_profile_shape_and_standard_ids_throughout(first_draft):
+    from autodata_ingestion.openai_terra import _response_format
+
+    _, prompt = first_draft
+    task = json.loads(prompt)
+    generic = {"type": "json_object"}
+    assert _response_format(json.dumps({**task, "profile_version": "full-prose-auto-v2"})) == generic
+    other_shape = {**task["response_shape"], "other": "string"}
+    assert _response_format(json.dumps({**task, "response_shape": other_shape})) == generic
+    assert _response_format(json.dumps({**task, "slots": []})) == generic
+    nested = task["slots"][-1]["block_id"]
+    for block_id in (None, "p0", nested.replace("-4123", ""), nested + ":row:0001:cell:0001"):
+        task["slots"][-1]["block_id"] = block_id
+        assert _response_format(json.dumps(task)) == generic
 
 
 @pytest.mark.parametrize(("field", "count", "introduction"), [
