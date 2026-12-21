@@ -9795,6 +9795,96 @@ test('diagram links include a standalone figure prefix and preserve protected ar
   assert.equal(opened.length, 1);
 });
 
+test('dash figure titles keep the complete authorized link, printed text and preview number', () => {
+  const target = '55555555-5555-4555-8555-555555555555';
+  const h = articleMediaHarness({
+    openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
+  });
+  const previews = [];
+  h.context.showLinkedFigurePreview = (link, id, number, generation, modal) => previews.push([id, number, modal]);
+  const linked = (text, label) => ({ type: 'paragraph', text, article_links: [{ label, target_article_id: target }] });
+  const rows = [
+    linked('Fig. 4a – Seal position', 'Seal position'),
+    linked('Figure 5 - Left socket', 'Figure 5 - Left socket'),
+    { type: 'link', text: 'Figure 6 — Pump harness wiring', target_article_id: target },
+    linked('Figure 7 – Rear relay', 'relay'),
+    linked('Figure 8 – Inspect the relay', 'relay'),
+    linked('See Figure 9 – Rear relay', 'Rear relay'),
+  ];
+  const content = h.render(mediaArticle(rows, [], { id: routeArticle }));
+  const links = mediaDescendants(content, 'a');
+  assert.deepEqual(content.children.map(row => row.textContent), rows.map(row => row.text));
+  assert.deepEqual(links.map(link => link.textContent),
+    [...rows.slice(0, 3).map(row => row.text), 'relay', 'relay', 'Rear relay']);
+  assert.deepEqual(links.map(link => new URL(link.href, h.context.location.origin).hash),
+    ['#workshop-reference-4A', '#workshop-reference-5', '#workshop-reference-6', '', '', '']);
+  for (const link of links) link.dispatch('pointerenter', { pointerType: 'mouse' });
+  links[0].dispatch('click', { pointerType: 'touch', preventDefault() {} });
+  assert.deepEqual(previews, [[target, '4A', false], [target, '5', false], [target, '6', false], [target, '4A', true]]);
+});
+
+test('a standalone PDF dash caption identifies the same sheet in previews, jumps and local links', () => {
+  const h = articleMediaHarness({ openDemo: true, NodeFilter: { SHOW_TEXT: 4 },
+    scope: () => ({ configuration_id: routeConfiguration, region: 'US' }) });
+  h.context.document.createTreeWalker = () => ({ nextNode() { return false; } });
+  const images = ['other', 'sheet'].map(id => ({ id, url: mediaURL(id) }));
+  const pdf = { type: 'image', asset_id: 'sheet', alt: 'Figure from page 3' };
+  const photo = { type: 'image', asset_id: 'other', alt: 'Fixture' };
+  const reference = { type: 'link', text: 'Fig. 4a – Seal position', target_article_id: routeArticle };
+  for (const separator of [' - ', ' – ', ' — ', ': ', '. ']) {
+    const caption = { type: 'paragraph', text: 'Figure 4A' + separator + 'Seal position' };
+    const article = mediaArticle([reference, photo, caption, pdf], images, {
+      id: routeArticle, availability: 'available', view_revision: 'fixture-' + separator,
+    });
+    const original = structuredClone(article);
+    const shown = h.render(article);
+    const sheet = shown.querySelectorAll('figure')[1];
+    assert.equal(h.context.linkedDiagram(article, '4A').url, h.context.location.origin + mediaURL('sheet'));
+    assert.equal(h.context.figureFromFragment(shown, '#workshop-reference-4A'), sheet);
+    assert.equal(h.context.figureFromFragment(shown, '#workshop-reference-3'), undefined);
+    const [local] = mediaDescendants(shown, 'a');
+    assert.equal(local.href, '#workshop-figure-2');
+    local.dispatch('click', { pointerType: 'mouse', preventDefault() {} });
+    assert.equal(sheet.focusCalls, 1);
+    assert.deepEqual(article, original);
+
+    const one = mediaArticle([caption, pdf], images, { availability: 'available' });
+    assert.equal(h.context.linkedDiagram(one, '4A').url, h.context.location.origin + mediaURL('sheet'));
+    assert.equal(h.context.linkedDiagram(one, '7'), null);
+  }
+});
+
+test('ranges, part codes, prose and ambiguous PDF captions do not select a dash figure', () => {
+  const h = articleMediaHarness();
+  const images = ['left', 'right'].map(id => ({ id, url: mediaURL(id) }));
+  const pdf = { type: 'image', asset_id: 'left', alt: 'Figure from page 2' };
+  const caption = { type: 'paragraph', text: 'Figure 7 – Relay' };
+  const other = '55555555-5555-4555-8555-555555555555';
+  const check = blocks => {
+    const article = mediaArticle(blocks, images, { availability: 'available' });
+    const content = h.content(article);
+    for (const number of ['7', '8']) {
+      assert.ok(!h.context.figureTargets(content).get(number));
+      assert.equal(h.context.linkedDiagram(article, number), null);
+      assert.ok(!h.context.figureFromFragment(content, '#workshop-reference-' + number));
+    }
+  };
+  for (const text of [
+    'Figure 7 – 9', 'Figure 7-9', 'Fig. 7 - 3.5 Nm', 'Figure 7.2 – Seal', 'Figure 7-Pump',
+    'Figure 7 – Relay K10', 'Figure 7 – Part number', 'Figure 7 — Reinstall the plug', 'Fig. #7 – 8',
+    'Figure 7 – Check the relay', 'Figure 7 — Read the value', 'Fig. 7 – Rear harness 20 mm',
+    'Figure 7 – Warning: hot surface', 'Figure 7 - Disconnect the pump', 'Figure 7 – Torque bolts to 12 Nm',
+    'Figure 7 – Pump. Remove the cover', 'Figure 7 – Pump must be cold', 'Figure 7 – Relay and Figure 8',
+  ]) {
+    assert.equal(h.context.figureLabel(text, true), '', text);
+    check([{ type: 'paragraph', text }, pdf]);
+  }
+  check([{ ...caption, type: 'link', target_article_id: other }, pdf]);
+  check([{ ...caption, article_links: [{ label: 'Relay', target_article_id: other }] }, pdf]);
+  check([caption, pdf, { ...caption, text: 'Fig. 7 - Other relay' }, { ...pdf, asset_id: 'right' }]);
+  check([caption, { ...pdf, caption: 'Figure 8: Other relay' }]);
+});
+
 test('published diagram rows keep the full reference target alongside ordinary inline links', () => {
   const reader = articleMediaHarness({
     openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
