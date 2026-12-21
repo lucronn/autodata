@@ -918,6 +918,7 @@ def _adapt_pdf_resource(
         normalized_native_pdf_text, printed_bulletin,
     )
     from .pdf_tables import native_pdf_tables
+    from .pdf_bulletin_panel import bulletin_panel_candidate, native_pdf_bulletin_panel
 
     pages: list[Any] = []
     native_text_pages: set[int] = set()
@@ -1000,6 +1001,7 @@ def _adapt_pdf_resource(
     page_inputs = read_pages()
     parallel_figures = False
     bulletin = None
+    check_panel = False
     preview = (on_native_text is not None and len(pages) <= _MAX_BOUND_EMBEDDED_PDF_PAGES
                and len(resource.payload) <= _MAX_BOUND_EMBEDDED_PDF_BYTES)
     check_margins = keep_pdf_reading_order and clean_pdf_print_margins and len(pages) > 1
@@ -1011,8 +1013,11 @@ def _adapt_pdf_resource(
             bulletin = printed_bulletin(page_texts, len(pages))
             if bulletin:
                 page_texts = bulletin.pages
+            elif len(page_texts) == len(pages):
+                check_panel = bulletin_panel_candidate(page_texts[0][1])
         if preview and page_texts and len(native_text_pages | blank_pages) == len(pages):
-            on_native_text(bulletin.preview() if bulletin else tuple(page_texts))
+            if not check_panel:
+                on_native_text(bulletin.preview() if bulletin else tuple(page_texts))
             parallel_figures = True
 
     layouts = native_pdf_layout(resource.payload, len(pages)) if (keep_typed_pdf_layout or keep_pdf_reading_order) else {}
@@ -1335,8 +1340,26 @@ def _adapt_pdf_resource(
         }
         for image in kept_images
     ]
+    # Keep the native stream intact through all image, caption and table measurements.
+    # Reordering is safe only with empty text gaps except for a proven leading image.
+    panel = None
+    if check_panel and not first_page_dates and not first_page_header and not page_tables.keys() & {1, 2}:
+        figures = [image for image in figure_records if image["page"] <= 2]
+        if not figures or (len(figures) == 1 and figures[0]["page"] == 1 and "_pdf_consumed" not in figures[0]
+                           and figure_gaps and figure_gaps.get(figures[0]["image_id"], (-1,))[0] == 0):
+            panel = native_pdf_bulletin_panel(layouts, page_texts, step_parser=step_parser)
+    if panel:
+        page_texts[0] = (1, panel.text)
+        for joins in (paragraph_continuations, soft_wraps):
+            if 1 in joins:
+                joins[1] = panel.remap(joins[1])
+    if check_panel and preview:
+        on_native_text(panel.preview(page_texts) if panel else tuple(page_texts))
+
     for index, text in page_texts:
         payload = {"text": text}
+        if index == 1 and panel:
+            payload["bulletin_header_size"] = panel.header_size
         if index == 1 and bulletin:
             payload["printed_bulletin"] = (bulletin.extra_title, bulletin.notice)
         if index in paragraph_continuations:
@@ -2907,6 +2930,7 @@ def _bound_pdf_blocks(
     step_parser=None, keep_pdf_reading_order=False,
 ) -> dict[str, Any]:
     from .article_document import NativePdfHeaderText, segment_plain_article_text
+    from .pdf_bulletin_panel import bulletin_header_fields
     from .pdf_ocr import reader_ocr_lines
 
     text_candidates = [
@@ -2919,6 +2943,7 @@ def _bound_pdf_blocks(
     soft_wraps: dict[int, set[int]] = {}
     joined_soft_wrap = False
     print_margins = None
+    bulletin_header_size = 0
     page_tables: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
     unplaced = []
     images = {}
@@ -2928,6 +2953,8 @@ def _bound_pdf_blocks(
              else ((candidate, candidate.data.get("text", "")) for candidate in text_candidates))
     for candidate, line in lines:
         reading_layout |= line != candidate.data.get("text", "")
+        if "bulletin_header_size" in candidate.data:
+            bulletin_header_size = candidate.data["bulletin_header_size"]
         if "printed_bulletin" in candidate.data:
             print_margins = candidate.data["printed_bulletin"]
             reading_layout = True
@@ -3024,6 +3051,12 @@ def _bound_pdf_blocks(
         continuations = paragraph_continuations.get(page, set()) | extra
         tables = page_tables.get(page, {})
         next_index = 0
+        if page == 1 and bulletin_header_size:
+            blocks.extend(at_gap.get(0, ()))
+            fields = bulletin_header_fields([row["text"] for row in text[:bulletin_header_size]])
+            blocks.extend(NativePdfHeaderText(field, date=False) for field in fields)
+            document_header = True
+            next_index = bulletin_header_size
         for index, block in enumerate(text):
             if index < next_index:
                 continue
@@ -3042,8 +3075,10 @@ def _bound_pdf_blocks(
                 blocks.append(block)
                 document_dates |= block.date
                 document_header |= not block.date
-            elif (index in continuations and index != next_index and index not in at_gap and index - 1 not in consumed
-                  and not isinstance(blocks[-1], NativePdfHeaderText)):
+            elif (bulletin_header_size and page == 2 and index == 0) or (
+                index in continuations and index != next_index and index not in at_gap and index - 1 not in consumed
+                and not isinstance(blocks[-1], NativePdfHeaderText)
+            ):
                 blocks[-1] = {**blocks[-1], "text": blocks[-1]["text"] + " " + block["text"]}
                 joined_soft_wrap |= index in extra
             else:
@@ -3061,7 +3096,8 @@ def _bound_pdf_blocks(
     return {
         "blocks": blocks,
         **({"pdf_print_margins": True} if print_margins else {}),
-        **({"pdf_reading_layout": True} if reading_layout or joined_soft_wrap else {}),
+        **({"pdf_bulletin_panel": True} if bulletin_header_size else {}),
+        **({"pdf_reading_layout": True} if reading_layout or joined_soft_wrap or bulletin_header_size else {}),
         **({"pdf_soft_wraps": True} if joined_soft_wrap else {}),
         **({"retained_pdf_document_dates": True} if document_dates else {}),
         **({"retained_pdf_document_header": True} if document_header else {}),
