@@ -275,6 +275,58 @@ def test_indexed_sheet_allowance_requires_opaque_white_dominance_and_two_axes(mo
         assert trace_diagram(near_miss, source_format="GIF") is None
 
 
+def _dense_indexed_sheet(*, vertical=8, horizontal=8):
+    # Keep all 256 inks. Extending the panels puts the single paper color
+    # at exactly 64 of 200 columns, just under the ordinary one-third limit.
+    image = ImageOps.expand(_indexed_sheet((240, 250, 255)), (0, 0, 8, 0), fill="#ecbdd3")
+    draw = ImageDraw.Draw(image)
+    for i in range(vertical - 3):
+        x = 95 + 6 * i
+        draw.line((x, 1, x, 158), fill="black")
+    for i in range(horizontal - 3):
+        y = 20 + 12 * i
+        draw.line((65, y, 190, y), fill="black")
+    return image
+
+
+def test_dense_indexed_gif_accepts_eight_bands_per_axis_at_32_percent_paper(monkeypatch):
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
+    image = _dense_indexed_sheet()
+    output = BytesIO()
+    image.save(output, format="GIF")
+    with Image.open(BytesIO(output.getvalue())) as gif:
+        assert len(gif.getcolors()) == 256
+        assert max(image.getcolors()) == (image.width * image.height * 8 // 25, (240, 250, 255))
+        svg = trace_diagram(gif)
+        assert svg and _trace_matches(image, svg)
+    spans = _command_count(svg, "h")
+    assert diagram_trace._MAX_DENSE_GIF_SPANS == 675_000
+    monkeypatch.setattr(diagram_trace, "_MAX_DENSE_GIF_SPANS", spans)
+    assert trace_diagram(image, source_format="GIF") == svg
+    monkeypatch.setattr(diagram_trace, "_MAX_DENSE_GIF_SPANS", spans - 1)
+    assert trace_diagram(image, source_format="GIF") is None
+
+
+def test_dense_panel_requires_a_single_white_paper_and_eight_bands_on_each_axis(monkeypatch):
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
+    monkeypatch.setattr(diagram_trace, "_MAX_SPANS", 6)
+    image = _dense_indexed_sheet()
+    for source_format in ("PNG", "JPEG", "WEBP"):
+        assert trace_diagram(image, source_format=source_format) is None
+
+    short = image.copy()
+    short.putpixel((0, 0), (251, 253, 251))
+    transparent = image.convert("RGBA")
+    transparent.putpixel((92, 14), (0, 0, 0, 0))
+    extra = image.copy()
+    extra.putpixel((64, 0), (250, 172, 203))
+    tinted = image.copy()
+    tinted.paste((239, 255, 255), (0, 0, 64, 160))
+    for near_miss in (short, transparent, extra, tinted,
+                      _dense_indexed_sheet(vertical=7), _dense_indexed_sheet(horizontal=7)):
+        assert trace_diagram(near_miss, source_format="GIF") is None
+
+
 @pytest.mark.parametrize("paper,height,margin", [
     ((0, 0, 0, 0), 1350, None), ("white", 878, None), ("white", 878, (150, 171)),
 ], ids=["clear", "bordered", "wide-margins"])
@@ -352,7 +404,7 @@ def test_frame_around_a_photo_does_not_unlock_the_ruled_sheet_budget():
     output = BytesIO()
     image.save(output, format="JPEG")
     with Image.open(BytesIO(output.getvalue())) as decoded:
-        assert not diagram_trace._has_ruled_lines(decoded)
+        assert not diagram_trace._ruled_bands(decoded)
     assert render_diagram(output.getvalue()) is None
 
 
@@ -375,7 +427,7 @@ def test_ruled_jpeg_still_requires_pixel_exact_ink_and_separated_lines():
         assert not _trace_matches(decoded, diagram.svg)
     block = Image.new("L", (1024, 512), "white")
     ImageDraw.Draw(block).rectangle((10, 10, 280, 180), fill=0)
-    assert not diagram_trace._has_ruled_lines(block)
+    assert not diagram_trace._ruled_bands(block)
 
 
 def test_column_scan_keeps_transparent_contours_and_the_same_run_budget(monkeypatch):
