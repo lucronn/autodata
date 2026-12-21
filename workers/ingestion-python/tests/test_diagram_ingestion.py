@@ -99,6 +99,54 @@ def test_short_crisp_wire_keeps_its_contrast_next_to_a_terminal_label():
         assert _trace_matches(expected, result.svg)
 
 
+def _crisp_wire(gap, bridge, color="black"):
+    # Cairo drops crispEdges on export. The resulting faint stroke can
+    # close an intentional break or turn a connected wire into a gap.
+    path = f"M15 75.5H125M{125 + gap} 75.5H240" if bridge else "M15 75.5H240"
+    ink = color if bridge else "white"
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160">
+        <rect width="300" height="160" fill="white"/>
+        <path d="{path}" stroke="{color}" fill="none"/>
+        <path d="M125 75.5h{gap}" shape-rendering="crispEdges" stroke="{ink}"
+              stroke-width="0.2" fill="none"/></svg>""".encode()
+
+
+@pytest.mark.parametrize("gap", [1, 2])
+@pytest.mark.parametrize("bridge", [False, True])
+@pytest.mark.parametrize("color, level", [("black", 0), ("#666", 102)])
+def test_crisp_wire_keeps_a_short_break_or_bridge(gap, bridge, color, level):
+    svg = _crisp_wire(gap, bridge, color)
+    raster = rasterize_svg(svg)
+    result = render_diagram(raster, svg)
+    assert result and result.kind == "trace"
+    with Image.open(BytesIO(raster)) as original:
+        assert original.convert("L").getpixel((125, 75)) == (level if bridge else 255)
+        assert _trace_matches(original, result.svg)
+
+
+@pytest.mark.parametrize("step", [(1, 0), (0, 1), (1, 1), (-1, 1)])
+def test_geometry_keeps_continuity_on_colored_wires(step):
+    dx, dy = step
+    wire = Image.new("RGBA", (160, 160), "white")
+    pen = ImageDraw.Draw(wire)
+    pen.line((80 - 60 * dx, 80 - 60 * dy, 80 + 60 * dx, 80 + 60 * dy), fill="red")
+    broken = wire.copy()
+    broken.putpixel((80, 80), (255, 255, 255, 255))
+    assert not _same_ink(wire, broken)
+    assert not _same_ink(broken, wire)
+
+
+def test_geometry_allows_antialiasing_and_small_shifts_at_a_wire_crossing():
+    def crossing(offset, color):
+        sheet = Image.new("RGBA", (160, 160), "white")
+        pen = ImageDraw.Draw(sheet)
+        pen.line((20, 80 + offset, 140, 80 + offset), fill=color, width=3)
+        pen.line((80 + offset, 20, 80 + offset, 140), fill="blue", width=2)
+        return sheet
+
+    assert _same_ink(crossing(0, "#cc1100"), crossing(1, "#cc1302"))
+
+
 def test_geometry_distinguishes_isolated_edge_noise_from_a_faded_stroke():
     paper = Image.new("RGBA", (256, 160), "white")
     wire = paper.copy()
@@ -286,15 +334,21 @@ def test_compacting_old_traces_rechecks_input_and_skips_identical_or_larger_outp
     update.assert_called_once()
 
 
-def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_pointer(monkeypatch):
+@pytest.mark.parametrize("prior_check, expected_kind", [(None, "geometry"), (2, "geometry"), (2, "trace")])
+def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_pointer(
+        monkeypatch, prior_check, expected_kind):
     native = b"""<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160">
         <path d="M12 27H45V108" stroke="red" fill="none"/></svg>"""
+    if expected_kind == "trace":
+        native = _crisp_wire(2, bridge=False)
     objects = MemoryObjects(rasterize_svg(native))
     parent = sha256(native).hexdigest()
     objects.blobs[ingestion._key(parent)] = native
     original = {"role": "asset_original", "sha256": parent, "media_type": "image/svg+xml",
                 "object_key": ingestion._key(parent)}
     old = {"version": 1, "sha256": "a" * 64, "kind": "geometry", "width": 300, "height": 160}
+    if prior_check is not None:
+        old["ink_check"] = prior_check
     state = {
         objects.digest: {"vector": old, "media_type": "image/png"},
         parent: {"vector": None, "media_type": "image/svg+xml"},
@@ -306,7 +360,7 @@ def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_
 
     def eligible(conn, digests, *, lock=False):
         if lock and concurrent:
-            return {**state, objects.digest: {**state[objects.digest], "vector": {**old, "ink_check": 2}}}
+            return {**state, objects.digest: {**state[objects.digest], "vector": {**old, "ink_check": 3}}}
         return {digest: state[digest] for digest in digests}
 
     monkeypatch.setattr(ingestion, "_eligible", eligible)
@@ -323,7 +377,18 @@ def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_
     assert run([objects.asset, original]) == 1
     metadata, digest, _, previous, _ = update.call_args.args[1]
     assert previous.obj == old
-    assert metadata.obj["kind"] == "geometry" and metadata.obj["ink_check"] == 2
+    assert metadata.obj["kind"] == expected_kind
+    if expected_kind == "geometry":
+        assert metadata.obj["ink_check"] == 3
+    else:
+        assert "ink_check" not in metadata.obj
+        with Image.open(BytesIO(objects.blobs[objects.key])) as raster:
+            assert _trace_matches(raster, objects.blobs[ingestion._key(metadata.obj["sha256"])])
+    render = MagicMock()
+    monkeypatch.setattr(ingestion, "render_diagram", render)
     state[digest]["vector"] = metadata.obj
     assert run([objects.asset, original]) == 0
+    state[digest]["vector"] = {**old, "ink_check": 4}
+    assert run([objects.asset, original]) == 0
+    render.assert_not_called()
     update.assert_called_once()
