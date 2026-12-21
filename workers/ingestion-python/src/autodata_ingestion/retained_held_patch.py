@@ -1,9 +1,11 @@
 """Rebuild held Terra patches from verified replies and exact source instructions."""
 
+from hashlib import sha256
 import re
 from uuid import UUID
 
 from . import article_lifecycle_store as store
+from . import held_draft
 from . import procedure_rewrite_auto as auto
 from .article_document import project_ordered_document
 from .article_lifecycle_types import (
@@ -12,7 +14,9 @@ from .article_lifecycle_types import (
 )
 from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
 from .held_draft import _select_patch, resolve_patch
-from .held_rewrite import _key, _verify_held_binding, _verify_rejected_candidate, _verify_wording_hold
+from .held_rewrite import (
+    _key, _rejected_patch_binding, _verify_held_binding, _verify_rejected_candidate, _verify_wording_hold,
+)
 from .openai_terra import OPENAI_MODEL
 from .procedure_normalize import normalize_captured_document
 from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
@@ -170,6 +174,57 @@ def _recast_held_steps(source, raw, context):
     raise ValueError(_INVALID)
 
 
+def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits):
+    """Bind each edit to the exact selected passage, including any failed source placeholders."""
+    if not isinstance(wording_edits, dict) or not wording_edits:
+        raise ValueError(_INVALID)
+    source = prior["checkpoint"]["normalized_document"]
+    rejected = set()
+    if prior["error_code"] == _UNCHANGED:
+        binding = _rejected_patch_binding(cur, prior, candidate, attempt)
+        draft = binding["patch"]["draft"]
+        rejected = set(binding["rejected_paths"])
+        if (not rejected <= wording_edits.keys()
+                or any(_UNCHANGED not in context["feedback"].get(path, ()) for path in rejected)):
+            raise ValueError(_INVALID)
+    else:
+        draft = resolve_rewrite_response(source, attempt["response"], HELD_FEEDBACK_PROFILE, context)
+
+    plan = held_draft._plan(source, draft=draft)
+    paths = [slot["path"] for slot in plan["slots"] if held_draft._editable(slot) and slot["path"] in wording_edits]
+    if set(paths) != wording_edits.keys():
+        raise ValueError(_INVALID)
+    selected = held_draft._patch_rows(plan, {"draft": draft, "targets": paths})
+    for path in paths:
+        original = _get(source, path)
+        edit = wording_edits[path]
+        if (not isinstance(edit, dict) or set(edit) != {"source_sha256", "prior_sha256", "text"}
+                or not isinstance(edit["text"], str) or edit["text"] in (original, selected[path])
+                or sha256(original.encode()).hexdigest() != edit["source_sha256"]
+                or sha256(selected[path].encode()).hexdigest() != edit["prior_sha256"]):
+            raise ValueError(_INVALID)
+        selected[path] = edit["text"]
+
+    # Only reopen accepted passages if the actual placeholder repairs still leave a wording hold.
+    additional = wording_edits.keys() - rejected
+    if additional:
+        fixed = [
+            {**row, "text": selected[row["path"]]} if row["path"] in rejected else row
+            for row in draft["replacements"]
+        ]
+        if not additional <= wording_correction_paths(source, fixed):
+            raise ValueError(_INVALID)
+
+    # One exact column goes through the same checks as the archived alternatives.
+    reply, _ = held_draft._select(
+        source, plan, draft["introduction"], {path: [text] for path, text in selected.items()},
+        publication_scope=True, pooled=True,
+    )
+    if any(row["text"] != selected[row["path"]] for row in reply["replacements"] if row["path"] in selected):
+        raise ValueError(_INVALID)
+    return reply, paths
+
+
 def _verify_failure(cur, prior, candidate, attempt):
     checkpoint = prior["checkpoint"]
     revision = candidate["canonical_article_revision_id"]
@@ -204,7 +259,7 @@ def _verify_failure(cur, prior, candidate, attempt):
         "body": candidate["canonical_body"], "steps": candidate["canonical_steps"], "images": candidate["canonical_images"],
     }:
         raise ValueError(_INVALID)
-    if prior["rewrite_profile_version"] == HELD_FEEDBACK_PROFILE:
+    if prior["error_code"] == WORDING_LOW:
         if attempt["status"] != "succeeded" or attempt["error_code"] is not None:
             raise ValueError(_INVALID)
         _verify_wording_hold(cur, prior, candidate)
@@ -231,7 +286,7 @@ def _verify_failure(cur, prior, candidate, attempt):
     raise ValueError(_INVALID)
 
 
-def _rebuild(cur, article, prior, *, lock):
+def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     if (not prior or prior["job_kind"] != "article" or prior["retryable"] or prior["retry_count"] != 1
             or prior["lease_owner"] is not None or prior["next_attempt_at"] is not None
             or prior["source_revision_id"] != article["current_source_revision_id"]
@@ -246,7 +301,13 @@ def _rebuild(cur, article, prior, *, lock):
         raise ValueError(_INVALID)
     profile = prior["rewrite_profile_version"]
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
-    if failure == (HELD_FEEDBACK_PROFILE, "needs_review", "publishing", WORDING_LOW):
+    if wording_edits is not None:
+        if marker.get("draft_format") != HELD_PASSAGE_FORMAT or failure not in (
+            (HELD_FEEDBACK_PROFILE, "needs_review", "publishing", WORDING_LOW),
+            (HELD_FEEDBACK_PROFILE, "dead_letter", "validating", _UNCHANGED),
+        ):
+            raise ValueError(_INVALID)
+    elif failure == (HELD_FEEDBACK_PROFILE, "needs_review", "publishing", WORDING_LOW):
         select = _recast_held_steps
     elif (failure == (HELD_EDIT_PROFILE, "dead_letter", "validating", _UNCHANGED)
           and marker.get("draft_format") == HELD_PASSAGE_FORMAT):
@@ -283,11 +344,14 @@ def _rebuild(cur, article, prior, *, lock):
     if version is None:
         raise ValueError(_INVALID)
     saved_version = version
-    if select is _recover_model_legend:
-        if version != auto._PROSE_PROMPT_VERSION:
-            raise ValueError(_INVALID)
-        version = auto.MODEL_LEGEND_GUARD
-    reply, paths = select(source, attempt["response"], context)
+    if wording_edits is not None:
+        reply, paths = _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
+    else:
+        if select is _recover_model_legend:
+            if version != auto._PROSE_PROMPT_VERSION:
+                raise ValueError(_INVALID)
+            version = auto.MODEL_LEGEND_GUARD
+        reply, paths = select(source, attempt["response"], context)
     options = {"prompt_version": version, "profile_version": profile}
     document = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, document, response=reply, **options)
@@ -305,6 +369,8 @@ def _rebuild(cur, article, prior, *, lock):
         "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),
         "paths": paths, "new_model_dispatches": 0,
     }
+    if wording_edits is not None:
+        evidence["wording_edits"] = wording_edits
     if version != saved_version:
         evidence["prior_guard_version"] = saved_version
     return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), attempt, reply)
@@ -354,7 +420,7 @@ def resolve_held_patch_recovery(cur, job, article, candidate, *, publishing=Fals
     prior, evidence = _archived_held_parent(
         cur, job, candidate, profile=PROFILE, method=METHOD, checkpoint=CHECKPOINT, invalid=_INVALID,
     )
-    plan = _rebuild(cur, article, prior, lock=publishing)
+    plan = _rebuild(cur, article, prior, lock=publishing, wording_edits=evidence.get("wording_edits"))
     if (plan.evidence != evidence or job["request_generation"] != prior["request_generation"] + 1
             or job["transformation_key"] != plan.key or job["source_revision_id"] != prior["source_revision_id"]
             or job["canonical_article_id"] != prior["canonical_article_id"]
@@ -364,7 +430,7 @@ def resolve_held_patch_recovery(cur, job, article, candidate, *, publishing=Fals
 
 
 def recover_held_patch(repo, canonical_article_id, *, expected_job_id, expected_source_revision_id,
-                       actor, reason, expected_repaired_hash=None, apply=False, hooks=None):
+                       actor, reason, expected_repaired_hash=None, apply=False, hooks=None, wording_edits=None):
     """Preview a recovered document or publish the exact preview in a single transaction."""
     if not _valid_audit(actor, reason) or (apply and not expected_repaired_hash):
         raise ValueError(_INVALID)
@@ -388,7 +454,7 @@ def recover_held_patch(repo, canonical_article_id, *, expected_job_id, expected_
                 or cur.execute("""SELECT 1 FROM canonical_article_revisions WHERE canonical_article_id=%s
                                   AND source_revision_id=%s AND status='published' LIMIT 1""", (article_id, source_id)).fetchone()):
             raise ValueError(_STALE)
-        plan = _rebuild(cur, article, prior, lock=apply)
+        plan = _rebuild(cur, article, prior, lock=apply, wording_edits=wording_edits)
         output = plan.evidence["repaired_document_hash"]
         if expected_repaired_hash is not None and expected_repaired_hash != output:
             raise ValueError(_INVALID)
