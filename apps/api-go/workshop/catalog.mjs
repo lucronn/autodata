@@ -450,9 +450,35 @@ function bulletinSearchTerms(blocks, index) {
     !/\b(?:\d+|if|when|before|after|unless|never|must|should|only|danger|warning|caution|notice|avoid|do|the|be|not)\b/i.test(terms.text);
 }
 
+function serviceText(block) {
+  return plainParagraph(block) && !block.href && block[workshopRole] !== 'summary' ? block.text : '';
+}
+
 function serviceBullet(block) {
-  return plainParagraph(block) && !block.href && block[workshopRole] !== 'summary' &&
-    /^\^ [A-Za-z]/.test(block.text);
+  return /^\^ [A-Za-z]/.test(serviceText(block));
+}
+
+function inspectionParagraph(block) {
+  const text = serviceText(block);
+  return /^(?:\^ )?Inspect \S/.test(text) && !/[.!?]\s+\S/.test(text);
+}
+
+function serviceListEnd(blocks, start) {
+  // Rewrites can drop bullet marks. Look for separate groups of marked
+  // inspections with unmarked inspection sentences between them.
+  if (inspectionParagraph(blocks[start]) && !inspectionParagraph(blocks[start - 1])) {
+    let end = start;
+    let markedGroups = 0;
+    while (inspectionParagraph(blocks[end])) {
+      if (serviceBullet(blocks[end]) && !serviceBullet(blocks[end - 1])) markedGroups++;
+      end++;
+    }
+    // Never take the first bullet from an adjoining list.
+    if (markedGroups >= 2 && !(serviceBullet(blocks[end - 1]) && serviceBullet(blocks[end]))) return end;
+  }
+  let end = start;
+  while (serviceBullet(blocks[end])) end++;
+  return end;
 }
 
 function serviceList(items) {
@@ -489,15 +515,12 @@ function procedureLayout(blocks) {
       }
     } else if (bulletinSearchTerms(blocks, i)) {
       i++;
-    } else if (serviceBullet(block) && serviceBullet(blocks[i + 1])) {
-      const items = [block.text.slice(2)];
-      while (serviceBullet(blocks[i + 1])) {
-        i++;
-        items.push(blocks[i].text.slice(2));
-      }
-      result.push(serviceList(items));
     } else if (plainParagraph(block)) {
-      result.push(guideParagraph(block));
+      const end = serviceListEnd(blocks, i);
+      if (end > i + 1) {
+        result.push(serviceList(blocks.slice(i, end).map(item => item.text.replace(/^\^ /, ''))));
+        i = end - 1;
+      } else result.push(guideParagraph(block));
     } else {
       const years = modelYearRange(block);
       if (years && block[workshopRole]) years[workshopRole] = 'reading';
@@ -616,13 +639,19 @@ function pdfParagraph(block) {
   return visible;
 }
 
+function publicationMark(block) {
+  if (!plainParagraph(block) || block.href) return false;
+  const text = block.text.trim();
+  return /^(?:Document ID:\s*\d+|Document number(?::\s*|\s+)\d+\.?|Page \d+ of \d+)$/i.test(text) ||
+    /^(?:The\s+)?(?:ID|identifier|number)\s+(?:for|of)\s+this\s+document\s+is\s+\d+\.?$/i.test(text) ||
+    /^(?:(?:The\s+)?document|This\s+document['’]s)\s+(?:ID|identifier|number)\s+is\s+\d+\.?$/i.test(text);
+}
+
 // Only collapse text-only title repeats in the introduction. Titles elsewhere
 // can identify sections, and even a repeated heading can carry a diagram.
 function readerBlocks(blocks, title) {
   if (!blocks.length) return blocks;
   const heading = normalizedArticleText(title).toLowerCase();
-  const publicationMark = block => plainParagraph(block) && !block.href &&
-    /^(?:Document ID:\s*\d+|Document number(?::\s*|\s+)\d+\.?|Page \d+ of \d+)$/i.test(block.text.trim());
   const substantive = blocks.some(block => !publicationMark(block) &&
     (!['paragraph', 'heading'].includes(block?.type) || normalizedArticleText(block.text).toLowerCase() !== heading));
   return blocks.filter((block, index) => {
