@@ -322,6 +322,13 @@ _NETWORK_DEVICE_CHECK = re.compile(
 )
 
 
+_ISOLATED_DEVICE_CHECK = (
+    "if several smart devices are present, as illustrated below, each supplies a separate reference voltage. "
+    "in that case, disconnect every other smart device and the master controller before checking "
+    "that voltage at the device under test."
+)
+
+
 def conditional_service_facts(text: str) -> tuple[str, ...] | None:
     """Bind replacement conditions, required parts and diagnostic isolation to complete passages."""
     if not isinstance(text, str):
@@ -337,7 +344,7 @@ def conditional_service_facts(text: str) -> tuple[str, ...] | None:
                 return "axle_set", axle["pads"], axle["springs"]
     if "wheel stud" in text and any(syntax.fullmatch(text) for syntax in _THREAD_REPLACEMENT):
         return ("damaged_stud_threads",)
-    if "reference voltage" in text and _NETWORK_DEVICE_CHECK.fullmatch(text):
+    if "reference voltage" in text and (text == _ISOLATED_DEVICE_CHECK or _NETWORK_DEVICE_CHECK.fullmatch(text)):
         return ("isolate_reference_voltage",)
     return None
 
