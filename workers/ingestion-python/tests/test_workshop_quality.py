@@ -74,6 +74,28 @@ def test_short_commands_and_repeated_source_phrases_use_counts():
     assert (report["new_phrases"], report["phrases"]) == (2, 3)
 
 
+def test_joint_selection_keeps_the_existing_draft_if_grouped_changes_tie():
+    source = document(
+        "Remove the cover from the pump.", "Remove the cover from the pump.",
+        "Take the cover off.", "Inspect this pump cover.", "Inspect this pump cover.",
+    )
+    rows = response(
+        "Take the cover off.", "Take the cover off.", "Remove the cover.",
+        "Check the cover on this pump.", "Check the cover on this pump.",
+    )["replacements"]
+    # Two copies of two shared phrases or one shared phrase that occurs twice
+    # both count as two matches under the actual publication rules.
+    alternative = "Remove this pump cover."
+    changes = [{**row, "text": alternative} for row in rows[:2]]
+    approved = {
+        row["path"]: {row["text"]: row, alternative: changed}
+        for row, changed in zip(rows[:2], changes, strict=True)
+    }
+    for draft in (rows, [*changes, *rows[2:]]):
+        assert quality.wording_overlaps(source, draft)[:2] == (6, 9)
+    assert quality.select_pooled_wording(source, rows, approved, retained_labels={}, joint=True) == rows
+
+
 def test_nested_editable_text_counts_but_protected_warning_and_literals_do_not():
     source = document("Never lift the vehicle by the axle.", "Grid")
     source["blocks"][1].update(type="table", rows=[[

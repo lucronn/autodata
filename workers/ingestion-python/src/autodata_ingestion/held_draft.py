@@ -170,7 +170,7 @@ def _held_options(source, response, *, prompt_version=None):
 
 
 def _select(source, plan, introduction, options, *, localize=False, publication_scope=False, pooled=False,
-            failures_by_path=None):
+            failures_by_path=None, joint=False):
     slots = plan["slots"]
     labels = plan.get("authored_link_labels_by_path", {})
     best = {}
@@ -221,7 +221,7 @@ def _select(source, plan, introduction, options, *, localize=False, publication_
         else:
             raise ValueError(rejected[path])
     if pooled and not invalid and any(len(choices) > 1 for choices in approved.values()):
-        rows = quality.select_pooled_wording(source, rows, approved, retained_labels=labels)
+        rows = quality.select_pooled_wording(source, rows, approved, retained_labels=labels, joint=joint)
     return {"introduction": introduction, "replacements": rows}, invalid
 
 
@@ -277,9 +277,31 @@ def publication_patch_plan(source, publication, link_labels, *, publication_scop
     return {"draft": draft, "targets": targets}
 
 
+_JOINT_SELECTION = "shared-phrases-v1"
+
+
+def bind_selection(patch):
+    """Include the selector in the digest of new multi-passage prompts."""
+    if len(patch["targets"]) < 2:
+        return patch
+    return {**patch, "selection": _JOINT_SELECTION}
+
+
+def matches_patch_binding(marker, expected, key):
+    """Previously reserved jobs must replay with their original selector."""
+    if marker == expected:
+        return True
+    if "selection" not in expected.get(key, {}):
+        return False
+    legacy = dict(expected[key])
+    del legacy["selection"]
+    return marker == {**expected, key: legacy}
+
+
 def _patch_rows(plan, patch):
     invalid = "HELD_PATCH_INVALID"
-    if (not isinstance(patch, dict) or set(patch) != {"draft", "targets"}
+    if (not isinstance(patch, dict) or set(patch) - {"selection"} != {"draft", "targets"}
+            or ("selection" in patch and patch["selection"] != _JOINT_SELECTION)
             or not isinstance(patch["draft"], dict) or set(patch["draft"]) != {"introduction", "replacements"}
             or not isinstance(patch["draft"]["introduction"], str)
             or not isinstance(patch["targets"], list) or not patch["targets"]
@@ -401,6 +423,7 @@ def _select_patch(source, response, patch, *, published_labels, publication_scop
     return _select(
         source, plan, patch["draft"]["introduction"], options,
         localize=localize, publication_scope=publication_scope, pooled=pooled, failures_by_path=failures_by_path,
+        joint=patch.get("selection") == _JOINT_SELECTION,
     )
 
 

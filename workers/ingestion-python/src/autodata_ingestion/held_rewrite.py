@@ -10,7 +10,7 @@ from .article_lifecycle_types import (
     HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
     SCOPED_HELD_FORMATS, SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, digest_json, transformation_key,
 )
-from .held_draft import _held_options, patch_plan
+from .held_draft import _held_options, bind_selection, matches_patch_binding, patch_plan
 from .openai_terra import OPENAI_MODEL
 from .procedure_rewrite_auto import (
     _auto_prompt_version, failed_rewrite_passages, legacy_direction_spelling, render_auto,
@@ -347,6 +347,8 @@ def _binding(cur, article, prior, profile):
         ]),
         **patch,
     }
+    if "patch" in marker:
+        marker["patch"] = bind_selection(marker["patch"])
     if profile in (HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE):
         marker["draft_format"] = HELD_PASSAGE_FORMAT
     return marker, _key(article, source, profile)
@@ -354,17 +356,23 @@ def _binding(cur, article, prior, profile):
 
 def _matches_binding(job, expected):
     marker = job["checkpoint"].get("source_bound_rewrite")
-    if job["rewrite_profile_version"] == HELD_PATCH_PROFILE and isinstance(marker, dict) and "draft_format" in marker:
+    if not isinstance(marker, dict):
+        return False
+    patch = marker.get("patch")
+    if isinstance(patch, dict) and "selection" in patch and marker.get("draft_format") != HELD_PASSAGE_FORMAT:
+        return False
+    if job["rewrite_profile_version"] == HELD_PATCH_PROFILE and "draft_format" in marker:
         if marker["draft_format"] not in SCOPED_HELD_FORMATS:
             return False
         expected = {**expected, "draft_format": marker["draft_format"]}
-    if "wording_paths" in expected and isinstance(marker, dict) and "wording_paths" not in marker:
+    if "wording_paths" in expected and "wording_paths" not in marker:
         # Earlier edits requested just the failed rows. Reproduce their
         # exact ordinal mapping for retries and saved-reply validation.
         expected = dict(expected)
         del expected["wording_paths"]
         expected["patch"] = {**expected["patch"], "targets": expected["rejected_paths"]}
-    return marker == expected
+        expected["patch"].pop("selection", None)
+    return matches_patch_binding(marker, expected, "patch")
 
 
 def _verify_held_binding(cur, job, article):
