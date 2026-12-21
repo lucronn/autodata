@@ -1539,6 +1539,7 @@ const trimServices = new Map([
   ['2010/honda/cr-v-ex-l', { make: 'honda-truck', models: { 'CR-V 2WD': ['2.4'], 'CR-V 4WD': ['2.4'] } }],
   ['2011/toyota/prius-base', { make: 'toyota', models: { Prius: ['1.8'] } }],
   ['2015/mazda/cx-5-touring', { make: 'mazda-truck', models: { 'CX-5 AWD': ['2.5'], 'CX-5 FWD': ['2.5'] } }],
+  ['2018/fiat/500-ff', { make: 'fiat', models: { '500': ['1.4'] }, fallbackOnly: true }],
   // For the 2018 US Grand Cherokee, the 5.7 L is certified with 4WD only.
   ['2018/jeep/grand-cherokee-wk', {
     make: 'jeep-truck', models: {
@@ -1559,13 +1560,14 @@ function selectorSlug(value) {
 }
 
 export async function loadModelVariants(selection, {
-  makes, models, refreshModels, signal, onChoices, storedOnly = false, request = requestJSON,
+  makes, models, refreshModels, signal, onChoices, storedOnly = false, directAvailable = false, request = requestJSON,
 }) {
   const { year, make, model } = selection;
   if (storedOnly && /-(?:awd|fwd|rwd|2wd|4wd|4x2|4x4)$/.test(model)) return;
   const defender = defenderV8Variant(selection);
   const cruze = cruzeVinVariant(selection);
   const trim = trimServices.get(year + '/' + make + '/' + model);
+  if (trim?.fallbackOnly && directAvailable) return;
   const serviceModel = defender?.model ?? cruze?.model;
   const serviceModels = trim ? Object.keys(trim.models) : serviceModel ? [serviceModel] : null;
   const serviceMake = trim?.make ?? make;
@@ -1623,6 +1625,7 @@ export async function loadModelVariants(selection, {
           if (trim && (row.market_unverified || row.engine_variant || row.trim || row.drivetrain || row.body_style)) continue;
           const choice = { ...row, selector: target };
           if (trim) choice.model = serviceLabel;
+          if (trim?.fallbackOnly) choice.serviceFallback = true;
           if (defender) {
             if (!/^5\.0(?:\s*L)?$/i.test(row.engine) || (row.engine_variant && row.engine_variant !== 'V8')) continue;
             choice.variantLabel = configurationLabel({ ...row, engine_variant: 'V8', trim: defender.trim || row.trim });

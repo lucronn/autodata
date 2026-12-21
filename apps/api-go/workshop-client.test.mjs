@@ -13045,6 +13045,7 @@ test('reviewed US trims offer each confirmed body or drive with its own service 
     ['2015', 'mazda', 'cx-5-touring', 'mazda-truck', ['cx-5-awd', 'cx-5-fwd'], ['2.5']],
     ['2010', 'honda', 'cr-v-ex-l', 'honda-truck', ['cr-v-2wd', 'cr-v-4wd'], ['2.4']],
     ['2011', 'toyota', 'prius-base', 'toyota', ['prius'], ['1.8']],
+    ['2018', 'fiat', '500-ff', 'fiat', ['500'], ['1.4']],
     ['2018', 'subaru', 'outback-2-5i-limited', 'subaru', ['outback'], ['2.5']],
   ];
   for (const [year, make, model, serviceMake, serviceModels, engines] of cases) {
@@ -13056,7 +13057,7 @@ test('reviewed US trims offer each confirmed body or drive with its own service 
     const serviceNames = {
       'camry-coupe-2-door': 'Camry Coupe 2-Door', 'camry-sedan-4-door': 'Camry Sedan 4-Door',
       'camry-wagon': 'Camry Wagon', 'cx-5-awd': 'CX-5 AWD', 'cx-5-fwd': 'CX-5 FWD',
-      odyssey: 'Odyssey', elantra: 'Elantra', prius: 'Prius', outback: 'Outback',
+      odyssey: 'Odyssey', elantra: 'Elantra', prius: 'Prius', outback: 'Outback', '500': '500',
       'cr-v-2wd': 'CR-V 2WD', 'cr-v-4wd': 'CR-V 4WD',
     };
     const otherEngine = { mazda: '2.0', subaru: '3.6' };
@@ -13186,12 +13187,14 @@ test('saved CR-V and CX-5 service rows retain their model and drive lettering', 
 
 test('reviewed service choices are scoped to an exact year, make and trim', async () => {
   for (const [year, make, model] of [
+    ['2017', 'fiat', '500-ff'], ['2018', 'fiat', '500c-ff'], ['2018', 'fiat', '500e-battery-electric-ff'],
+    ['2018', 'fiat', '500-abarth'], ['2018', 'fiat', '500l-bg'], ['2018', 'fiat', '500x-fb'],
     ['1996', 'toyota', 'camry-le'], ['1995', 'other', 'camry-le'], ['1995', 'toyota', 'camry-se'],
     ['2010', 'honda', 'cr-v-lx'], ['2011', 'toyota', 'prius-v'], ['2018', 'subaru', 'outback-3-6r-limited'],
     ['2008', 'honda', 'odyssey-ex-l'], ['2015', 'mazda', 'cx-5-sport'], ['2004', 'hyundai', 'elantra-gls'],
   ]) {
     const requested = [];
-    const models = ['camry-wagon', 'odyssey', 'cx-5-awd', 'elantra', 'cr-v-4wd', 'prius', 'outback'].map(id => ({ id }));
+    const models = ['500', 'camry-wagon', 'odyssey', 'cx-5-awd', 'elantra', 'cr-v-4wd', 'prius', 'outback'].map(id => ({ id }));
     await loadModelVariants({ year, make, model }, {
       makes: [{ id: make + '-truck' }], models, signal: new AbortController().signal,
       onChoices: () => assert.fail('unexpected service choice'),
@@ -13201,6 +13204,83 @@ test('reviewed service choices are scoped to an exact year, make and trim', asyn
       },
     });
     assert.equal(requested.some(path => path.includes('/configurations?')), false);
+  }
+});
+
+const fiatEngine = {
+  id: routeConfiguration, year: 2018, make: 'Fiat', model: '500', region: 'US', engine: '1.4', complete: true,
+};
+const fiatDirect = { ...fiatEngine, id: 'direct-ff', model: '500 (FF)' };
+
+function fiatPicker(directRead, service = { items: [fiatEngine, fiatEngine], complete: false }) {
+  const h = selectorOptionsHarness(path => path.startsWith('/choices') ? directRead(path) : service);
+  h.$('year').value = '2018';
+  h.$('make').value = 'fiat';
+  h.$('model').value = '500-ff';
+  h.context.rows.make = [{ id: 'fiat' }];
+  h.context.rows.model = ['500-ff', '500', '500-abarth', '500c', '500e', '500x-fwd'].map(id => ({ id }));
+  return h;
+}
+
+test('2018 Fiat 500 (FF) keeps an existing direct engine without fetching the service model', async () => {
+  const h = fiatPicker(() => ({ items: [fiatDirect], complete: true }));
+  await h.load();
+  assert.deepEqual(h.requests, ['/choices']);
+  assert.deepEqual(Array.from(h.$('configuration').options, option => option.value), [fiatDirect.id]);
+});
+
+test('2018 Fiat 500 (FF) uses the exact fallback ID for the saved URL, price and article index', async () => {
+  const h = fiatPicker(() => ({ items: [], complete: false }));
+  await h.load();
+  assert.deepEqual(h.requests, ['/choices', '/v1/catalog/years/2018/makes/fiat/models/500/configurations?region=US&stored_only=1']);
+  const picker = h.$('configuration');
+  assert.deepEqual(Array.from(picker.options, option => option.value), [fiatEngine.id]);
+  picker.value = fiatEngine.id;
+  let link;
+  Object.assign(h.context, {
+    names: ['year', 'make', 'model', 'configuration'], vehicle: h.context.rows.configuration[0],
+    URLSearchParams, location: { pathname: '/workshop', search: '' },
+    history: { pushState(state, title, path) { link = path; } },
+  });
+  runInNewContext(appSection('const scope = () =>', 'function status(') +
+    appSection('function updateURL(', 'function rememberOrderRoute(') +
+    'updateURL(); this.priceScope = scope(); this.indexURL = articleRequestPath();', h.context);
+  assert.equal(link, '/workshop?year=2018&make=fiat&model=500&configuration=' + fiatEngine.id + '&region=US');
+  assert.deepEqual({ ...h.context.priceScope }, { configuration_id: fiatEngine.id, region: 'US' });
+  assert.equal(h.context.indexURL, '/v1/catalog/vehicles/' + fiatEngine.id + '/articles?region=US');
+});
+
+test('an outstanding Fiat service lookup cannot replace an available direct engine', async () => {
+  const service = deferredAuthOperation();
+  const h = fiatPicker(path => path === '/choices'
+    ? { items: [], complete: false, hydrating: true }
+    : { items: [fiatDirect], complete: true }, service.promise);
+  await h.load();
+  const picker = h.$('configuration');
+  picker.value = fiatDirect.id;
+  service.resolve({ items: [fiatEngine], complete: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(Array.from(picker.options, option => option.value), [fiatDirect.id]);
+  assert.equal(picker.value, fiatDirect.id);
+});
+
+test('2018 Fiat 500 (FF) gets one choice when the direct engine arrives during discovery or on reopen', async () => {
+  for (const reopen of [false, true]) {
+    for (const selected of [false, true]) {
+      const later = deferredAuthOperation();
+      const h = fiatPicker(path => path === '/choices' ? { items: [], complete: false, hydrating: !reopen } : later.promise);
+      const loading = h.load();
+      if (reopen) await loading;
+      else await new Promise(resolve => setImmediate(resolve));
+      const picker = h.$('configuration');
+      assert.deepEqual(Array.from(picker.options, option => option.value), [fiatEngine.id]);
+      if (selected) picker.value = fiatEngine.id;
+      later.resolve({ items: [fiatDirect], complete: true });
+      if (reopen) await h.context.refreshPicker('configuration');
+      else await loading;
+      assert.deepEqual(Array.from(picker.options, option => option.value), [selected ? fiatEngine.id : fiatDirect.id]);
+      assert.equal(picker.value, selected ? fiatEngine.id : '');
+    }
   }
 });
 
