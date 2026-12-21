@@ -1,5 +1,6 @@
 """Rebuild held Terra patches from verified replies and exact source instructions."""
 
+from datetime import timezone
 from hashlib import sha256
 import re
 from uuid import UUID
@@ -9,13 +10,13 @@ from . import held_draft
 from . import procedure_rewrite_auto as auto
 from .article_document import project_ordered_document
 from .article_lifecycle_types import (
-    HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
-    RETAINED_HELD_PATCH_PROFILE as PROFILE, digest_json,
+    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
+    HELD_REWRITE_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, digest_json,
 )
 from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
 from .held_draft import _select_patch, resolve_patch
 from .held_rewrite import (
-    _key, _rejected_patch_binding, _verify_held_binding, _verify_rejected_candidate, _verify_wording_hold,
+    _binding, _key, _rejected_patch_binding, _verify_held_binding, _verify_rejected_candidate, _verify_wording_hold,
 )
 from .openai_terra import OPENAI_MODEL
 from .procedure_normalize import normalize_captured_document
@@ -24,7 +25,7 @@ from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, rec
 from .procedure_rewrite_full import _get
 from .retained_note_label_repair import _Plan, _publish_archived_reply_repair, _source_evidence
 from .retained_procedure_repair import _valid_audit
-from .source_job_persistence import ACTIVE, _cursor, transform_owner_matches
+from .source_job_persistence import ACTIVE, RETAINED_NOTICE_REPROJECTION, _cursor, transform_owner_matches
 from .workshop_quality import WORDING_LOW, require_workshop_revision, wording_correction_paths
 
 
@@ -190,7 +191,8 @@ def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
     return _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
 
 
-def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=frozenset(), retained_labels=None):
+def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=frozenset(), retained_labels=None,
+                         preserve_reasons=False):
     """Apply only source-bound changes on editable overlaps and required placeholders."""
     if not isinstance(wording_edits, dict) or not wording_edits or not rejected <= wording_edits.keys():
         raise ValueError(invalid)
@@ -198,6 +200,12 @@ def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=froz
     paths = [slot["path"] for slot in plan["slots"] if held_draft._editable(slot) and slot["path"] in wording_edits]
     if set(paths) != wording_edits.keys():
         raise ValueError(invalid)
+    saved = draft["replacements"]
+    if preserve_reasons:
+        # The full v1 reply records free-form reasons. Selection uses the ordinal row format.
+        draft = {**draft, "replacements": [
+            held_draft._row(slot, row["text"]) for slot, row in zip(plan["slots"], saved, strict=True)
+        ]}
     selected = held_draft._patch_rows(plan, {"draft": draft, "targets": paths})
     for path in paths:
         original = _get(source, path)
@@ -224,8 +232,11 @@ def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=froz
         source, plan, draft["introduction"], {path: [text] for path, text in selected.items()},
         publication_scope=True, pooled=True,
     )
-    if any(row["text"] != selected[row["path"]] for row in reply["replacements"] if row["path"] in selected):
-        raise ValueError(invalid)
+    for previous, row in zip(saved, reply["replacements"], strict=True):
+        if preserve_reasons:
+            row["reason"] = previous["reason"]
+        if row != {**previous, "text": selected.get(previous["path"], previous["text"])}:
+            raise ValueError(invalid)
     return reply, paths
 
 
@@ -290,6 +301,55 @@ def _verify_failure(cur, prior, candidate, attempt):
     raise ValueError(_INVALID)
 
 
+def _rollout_binding(cur, article, prior):
+    """Prove the original admission and the resumed model claim on the same observation."""
+    from .new_article_worker import WorkerBlocked, _timestamp, _uuid
+
+    checkpoint = prior["checkpoint"]
+    rollout = checkpoint.get("new_article_rollout")
+    if (prior["request_generation"] != 0 or prior["max_attempts"] != 1 or prior["lease_token"] != 2
+            or prior["lease_expires_at"] is not None or prior["heartbeat_at"] is not None
+            or any(key in checkpoint for key in (
+                "source_bound_rewrite", "awaiting_model_configuration", RETAINED_NOTICE_REPROJECTION,
+                "source_only_reprojection", "bankone_exact_recovery", "content_review",
+            ))
+            or not isinstance(rollout, dict)
+            or set(rollout) != {"rollout_id", "cutoff", "source_sha", "max_model_attempts"}
+            or type(rollout["max_model_attempts"]) is not int or rollout["max_model_attempts"] != 1
+            or not isinstance(rollout["source_sha"], str) or not re.fullmatch("[a-f0-9]{40}", rollout["source_sha"])):
+        raise ValueError(_INVALID)
+    try:
+        _uuid(rollout["rollout_id"])
+        _uuid(checkpoint.get("rollout_model_observation_id"))
+        cutoff = _timestamp(rollout["cutoff"])
+    except WorkerBlocked as error:
+        raise ValueError(_INVALID) from error
+    if prior["created_at"] <= cutoff:
+        raise ValueError(_INVALID)
+    marker, _ = _binding(cur, article, prior, HELD_REWRITE_PROFILE)
+    if marker["source_observation_id"] != checkpoint["rollout_model_observation_id"]:
+        raise ValueError(_INVALID)
+    return marker
+
+
+def _rollout_evidence(prior, marker, captured, candidate, attempt, version):
+    metadata = {key: attempt[key] for key in ("provider", "model", "profile_version", "prompt_hash")}
+    if auto._keeps_authored_note_labels(version):
+        metadata["prompt_version"] = version
+    if (captured["source_fetch_job_id"] != prior["source_fetch_job_id"]
+            or captured["request_generation"] != prior["request_generation"]
+            or attempt["lease_token"] != prior["lease_token"] or candidate["model_metadata"] != metadata
+            or not prior["created_at"] <= captured["captured_at"] <= attempt["dispatched_at"]):
+        raise ValueError(_INVALID)
+    return {
+        "binding_hash": digest_json(marker), "model_metadata_hash": digest_json(metadata),
+        "vehicle_hash": digest_json(captured["captured_context"]["vehicle"]),
+        "lease_token": attempt["lease_token"], "request_generation": prior["request_generation"],
+        "dispatched_at": attempt["dispatched_at"].astimezone(timezone.utc).isoformat(),
+        "completed_at": attempt["completed_at"].astimezone(timezone.utc).isoformat(),
+    }
+
+
 def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     if (not prior or prior["job_kind"] != "article" or prior["retryable"] or prior["retry_count"] != 1
             or prior["lease_owner"] is not None or prior["next_attempt_at"] is not None
@@ -301,11 +361,15 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
             or prior["normalization_version"] != article["target_normalization_version"]):
         raise ValueError(_INVALID)
     marker = prior["checkpoint"].get("source_bound_rewrite")
-    if not isinstance(marker, dict):
-        raise ValueError(_INVALID)
     profile = prior["rewrite_profile_version"]
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
-    if wording_edits is not None:
+    rollout = profile == AUTOMATIC_REWRITE_PROFILE
+    if rollout:
+        if wording_edits is None or failure != (AUTOMATIC_REWRITE_PROFILE, "needs_review", "publishing", WORDING_LOW):
+            raise ValueError(_INVALID)
+    elif not isinstance(marker, dict):
+        raise ValueError(_INVALID)
+    elif wording_edits is not None:
         legacy_patch = ("draft_format" not in marker
                         and failure == (HELD_PATCH_PROFILE, "needs_review", "publishing", WORDING_LOW))
         scoped_edit = marker.get("draft_format") == HELD_PASSAGE_FORMAT and failure in (
@@ -328,7 +392,10 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     else:
         raise ValueError(_INVALID)
     try:
-        _verify_held_binding(cur, prior, article)
+        if rollout:
+            marker = _rollout_binding(cur, article, prior)
+        else:
+            _verify_held_binding(cur, prior, article)
     except ValueError as error:
         raise ValueError(_INVALID) from error
     descriptor = article["descriptor_source_snapshot_id"]
@@ -345,14 +412,23 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     attempt = rounds[0]
     _verify_failure(cur, prior, candidate, attempt)
     source = candidate["normalized_source_document"]
-    context = rewrite_prompt_context(profile, prior["checkpoint"], None)
+    vehicle = captured["captured_context"].get("vehicle") if rollout else None
+    if rollout and not isinstance(vehicle, dict):
+        raise ValueError(_INVALID)
+    context = rewrite_prompt_context(profile, prior["checkpoint"], vehicle)
     version = auto._auto_prompt_version(
         source, context=context, profile_version=profile, prompt_hash=attempt["prompt_hash"],
     )
     if version is None:
         raise ValueError(_INVALID)
     saved_version = version
-    if wording_edits is not None:
+    if rollout:
+        receipt = _rollout_evidence(prior, marker, captured, candidate, attempt, version)
+        draft = attempt["response"]
+        if auto._keeps_authored_note_labels(version):
+            draft = auto._restore_authored_note_labels(source, draft)
+        reply, paths = _apply_wording_edits(source, draft, wording_edits, invalid=_INVALID, preserve_reasons=True)
+    elif wording_edits is not None:
         reply, paths = _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
     else:
         if select is _recover_model_legend:
@@ -377,6 +453,8 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),
         "paths": paths, "new_model_dispatches": 0,
     }
+    if rollout:
+        evidence["rollout"] = receipt
     if wording_edits is not None:
         evidence["wording_edits"] = wording_edits
     if version != saved_version:
