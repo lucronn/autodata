@@ -80,12 +80,21 @@ def _verify_failed_correction(cur, prior, rounds):
         raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
 
 
+_REPLAY_ERRORS = frozenset({
+    "REWRITE_DIRECTION_MUTATION", "REWRITE_SAFETY_MUTATION", "REWRITE_TECHNICAL_MUTATION",
+    "REWRITE_ACTION_MUTATION", "REWRITE_PROSE_TOO_SIMILAR",
+})
+
+
 def _verify_rejected_candidate(prior, candidate, attempt):
     """A rejected reply leaves a building copy of the source, not the proposed prose."""
     checkpoint = prior["checkpoint"]
     source = checkpoint["normalized_document"]
+    allowed = {"REWRITE_UNCHANGED", "REWRITE_DIRECTION_MUTATION"}
+    if prior["rewrite_profile_version"] == HELD_REWRITE_PROFILE:
+        allowed.update(_REPLAY_ERRORS)
     if (prior["status"] != "dead_letter" or prior["phase"] != "validating"
-            or prior["error_code"] not in ("REWRITE_UNCHANGED", "REWRITE_DIRECTION_MUTATION")
+            or prior["error_code"] not in allowed
             or checkpoint.get("rewrite_error_code") != prior["error_code"]
             or checkpoint.get("workshop_quality") is not None or checkpoint.get("validation_hash") is not None
             or attempt["status"] != "failed" or attempt["error_code"] != prior["error_code"]
@@ -111,8 +120,8 @@ def _verify_rejected_draft(prior, candidate, attempt):
     raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
 
 
-def _verify_direction_targets(source, response, patch, *, prompt_version=None):
-    """Prove every rejected passage changed direction in all three saved alternatives."""
+def _verify_rejected_targets(source, response, patch, *, error_code, prompt_version=None):
+    """Reproduce the recorded error and every subsequent rejected passage."""
     plan, options = _held_options(source, response, prompt_version=prompt_version)
     draft = deepcopy(patch["draft"])
 
@@ -127,12 +136,17 @@ def _verify_direction_targets(source, response, patch, *, prompt_version=None):
             or not placeholders.keys() <= options.keys() or not placeholders.keys() <= set(patch["targets"])):
         raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
     rows = [row for row in draft["replacements"] if row["path"] in placeholders]
-    expected = dict.fromkeys(placeholders, "REWRITE_DIRECTION_MUTATION")
+    # The job records the first error in source order. Later passages may fail
+    # different checks, but each must reproduce its own reason on all three tries.
+    outcomes = []
     for column in zip(*(options[row["path"]] for row in rows), strict=True):
         for row, text in zip(rows, column, strict=True):
             row["text"] = text
-        if errors() != expected:
-            raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+        outcomes.append(errors())
+    first, second, third = outcomes
+    if (first.keys() != placeholders.keys() or first[rows[0]["path"]] != error_code
+            or not set(first.values()) <= _REPLAY_ERRORS or first != second or first != third):
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
 
 
 def _rejected_patch_binding(cur, prior, candidate, attempt):
@@ -259,8 +273,10 @@ def _patch_binding(cur, prior, candidate, rounds):
         if version is None:
             raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
         patch = patch_plan(source, attempt["response"], prompt_version=version)
-        if prior["error_code"] == "REWRITE_DIRECTION_MUTATION":
-            _verify_direction_targets(source, attempt["response"], patch, prompt_version=version)
+        if prior["error_code"] in _REPLAY_ERRORS:
+            _verify_rejected_targets(
+                source, attempt["response"], patch, error_code=prior["error_code"], prompt_version=version,
+            )
     return {**evidence, "patch": patch}
 
 
