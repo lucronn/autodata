@@ -4,7 +4,9 @@ import re
 
 
 _GUIDE = r"(?:lower|upper) (?:lh|rh) (?:primary|secondary) timing chain guide"
-_TOOL = r"en-\d+ balance shaft holding tool"
+_TOOL_ID = r"en-\d+"
+_TOOL = rf"{_TOOL_ID} balance shaft holding tool"
+_TOOL_DESCRIPTION = r"the holding tool for both balance shafts"
 _WEDGE = rf"{_TOOL} \(\d+\)"
 _SCREW = rf"{_TOOL} thumb screw \(\d+\)"
 _COVERAGE = r"bumper-to-bumper coverage \(canada base warranty coverage\)"
@@ -47,18 +49,24 @@ _SERVICE_STEPS = (
     ("install oil pump assembly", re.compile(
         r"(?:install the balancer shaft lower housing and oil pump as an assembly \(\d+\)"
         r"|fit the balancer shaft lower housing and oil pump together as an assembly \(\d+\)"
-        r"|fit the assembly \(\d+\) that consists of the balancer shaft lower housing and oil pump)\.?"
+        r"|fit the assembly \(\d+\) that consists of the balancer shaft lower housing and oil pump"
+        r"|fit the oil pump together with the lower balancer shaft housing as a single assembly \(\d+\))\.?"
     )),
     ("secure balance shafts", re.compile(
         rf"(?:slide the wedge of the {_WEDGE} (?:to|onto) the balance shaft weights(?: and|, then) tighten the {_SCREW}"
         r" to (?:hold|secure) the balance shafts in position"
         rf"|move the wedge on the {_WEDGE} by sliding it to the balance shaft weights\. "
-        rf"to keep the balance shafts in position, tighten the {_SCREW})\.?"
+        rf"to keep the balance shafts in position, tighten the {_SCREW}"
+        rf"|on {_TOOL_ID} \(\d+\), {_TOOL_DESCRIPTION}, "
+        rf"slide its wedge up to the weights on those shafts\. tighten {_TOOL_ID}['’]s thumb screw \(\d+\) "
+        r"so both shafts stay in place)\.?"
     )),
     ("loosen balance shaft holding tool", re.compile(
-        rf"loosen the {_SCREW}(?:, then slide the wedge of the {_WEDGE} away from the balance shaft weights"
+        rf"(?:loosen the {_SCREW}(?:, then slide the wedge of the {_WEDGE} away from the balance shaft weights"
         rf"| first\. then move the wedge of the {_WEDGE} by sliding it away from the balance shaft weights"
-        rf"| first\. afterward, slide the {_WEDGE} wedge away from the balance shaft weights)\.?"
+        rf"| first\. afterward, slide the {_WEDGE} wedge away from the balance shaft weights)"
+        rf"|on {_TOOL_ID}, {_TOOL_DESCRIPTION}, loosen thumb screw \(\d+\)\. "
+        rf"next, move the wedge on {_TOOL_ID} \(\d+\) by sliding it away from those shafts['’] weights)\.?"
     )),
     ("warranty labor operation", re.compile(
         rf"(?:for vehicles repaired under (?:the )?{_COVERAGE}, "
