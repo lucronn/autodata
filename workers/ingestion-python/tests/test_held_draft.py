@@ -396,6 +396,14 @@ def test_feedback_replays_original_checks_and_guides_rejected_actions_and_qualif
     partial_context = {**context, "feedback": {"/blocks/0/text": ["REWRITE_ACTION_MUTATION"]}}
     partial_prompt = rewrite.build_rewrite_prompt(source, context=partial_context, profile_version=profile)
     assert replay(prompt_hash=sha256(partial_prompt.encode()).hexdigest()) is None
+    hazards = {**context, "feedback": {"/blocks/0/text": ["REWRITE_SAFETY_MUTATION", "REWRITE_TECHNICAL_MUTATION"]}}
+    hazard_prompt = rewrite.build_rewrite_prompt(source, context=hazards, profile_version=profile)
+    [hazard_passage] = json.loads(hazard_prompt)["passages"]
+    guidance = hazard_passage["previous_checks"]
+    assert len(guidance) == 2
+    assert any("prerequisite" in check and "warning" in check for check in guidance)
+    assert any("literals" in check and "order" in check for check in guidance)
+    assert replay(prompt_hash=sha256(hazard_prompt.encode()).hexdigest()) is None
     neutral = {**context, "feedback": {"/blocks/0/text": []}}
     baseline = rewrite.build_rewrite_prompt(source, context=neutral, profile_version=profile)
     assert sha256(baseline.encode()).hexdigest() == previous_hash

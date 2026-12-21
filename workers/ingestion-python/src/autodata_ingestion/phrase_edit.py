@@ -184,6 +184,14 @@ def build_rejected_prompt(source, context, profile_version):
 
 
 _OPERATION_CHECKS = {
+    "REWRITE_SAFETY_MUTATION": (
+        "Preserve the original safety wording. Never add or remove a warning, prerequisite, "
+        "prohibition or exception. Keep positive instructions positive."
+    ),
+    "REWRITE_TECHNICAL_MUTATION": (
+        "Match all source literals in order, including repeated values, identifiers, units and spacing. "
+        "Rephrase the surrounding words without introducing new numbers or abbreviations."
+    ),
     "REWRITE_ACTION_MUTATION": (
         "Keep the original action verbs in execution order, including repeats. Rephrase around each verb "
         "without changing which part it acts on."
