@@ -8463,6 +8463,69 @@ test('service bullets present duplicate navigation labels once and keep warnings
   assert.equal(JSON.stringify(article), original);
 });
 
+test('a marked tools heading groups contiguous J labels before the illustration', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const tools = ['J 12345 Fixture', 'J 23456-17 1st/2nd gear adapter', 'J 34567'];
+  const blocks = [paragraph('^ Tools Required'), ...tools.map(text => paragraph('- ' + text)),
+    { type: 'image', asset_id: 'fixture', caption: 'Figure 2: Fixture position' }, paragraph('- J 45678 Gauge')];
+  for (const content_origin of ['source', 'canonical']) {
+    const article = mediaArticle(blocks, [{ id: 'fixture', url: mediaURL('fixture') }], { content_origin });
+    article.document.workshop_layout = ['reading', 'reading', 'reading', 'reading', 'diagram', 'reading'];
+    const original = structuredClone(article);
+    const content = articleMediaHarness().render(article);
+    assert.deepEqual(mediaTags(content), ['h3', 'ul', 'figure', 'p']);
+    assert.equal(content.children[0].textContent, 'Tools required');
+    assert.equal(content.children[0].dataset.layout, 'section');
+    assert.equal(content.children[1].dataset.layout, 'checklist');
+    assert.deepEqual(mediaDescendants(content, 'li').map(item => item.textContent), tools);
+    assert.deepEqual(mediaIDs(content), ['fixture']);
+    assert.equal(mediaDescendants(content, 'figcaption')[0].textContent, blocks[4].caption);
+    assert.equal(content.children[3].textContent, blocks[5].text);
+    assert.deepEqual(article, original);
+  }
+});
+
+test('a single marked conditional stays in place as canonical reading text', () => {
+  const condition = 'If the gauge reads below 0.5 mm, replace the spacer.';
+  const blocks = [{ type: 'step', number: 1, text: 'Measure the clearance.' },
+    { type: 'paragraph', text: '^ ' + condition }, { type: 'paragraph', text: 'Warning: Keep hands clear.' }];
+  const article = mediaArticle(blocks, [], { content_origin: 'canonical' });
+  article.document.workshop_layout = ['instruction', 'reading', 'reading'];
+  const original = structuredClone(article);
+  const content = articleMediaHarness().render(article);
+  assert.deepEqual(content.children.map(node => node.dataset.layout), ['instruction', 'reading', 'notice']);
+  assert.deepEqual(content.children.slice(1).map(node => node.textContent), [condition, blocks[2].text]);
+  assert.deepEqual(article, original);
+});
+
+test('tool lists and single conditionals require plain, complete, unambiguous text', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const heading = paragraph('^ Tools Required'), tool = paragraph('- J 12345 Socket');
+  const second = paragraph('- J 23456-17 Wrench'), condition = paragraph('^ If the seal leaks, replace it.');
+  const unchanged = (blocks, roles = blocks.map(() => 'reading'), origin = 'canonical') => {
+    const article = mediaArticle(blocks, [], { content_origin: origin });
+    article.document.workshop_layout = roles;
+    assert.deepEqual(structuredClone(articlePresentation(article).documentBlocks), blocks);
+  };
+  unchanged([heading, tool]);
+  unchanged([tool, second]);
+  unchanged([heading, tool, paragraph('- J 123456 Gauge')]);
+  unchanged([heading, tool, paragraph('- J 23456 Warning: Use a shield.')]);
+  unchanged([heading, tool, second], ['reading', 'summary', 'reading']);
+  unchanged([condition], ['summary']);
+  unchanged([condition], []);
+  unchanged([condition], ['reading'], 'source');
+  for (const text of ['^ Inspect the seal.', '^ If the seal leaks.', '^ If the seal leaks, replace it',
+    '^ If the seal leaks, replace it. Check again.', '^ If needed, Warning: Use a shield.']) unchanged([paragraph(text)]);
+  for (const detail of [{ images: [{ asset_id: 'seal' }] }, { asset_id: 'seal' }, { caption: 'Figure 1' },
+    { href: '/guide' }, { target_article_id: routeArticle }, { type: 'callout', label: 'Warning' },
+    { article_links: [{ label: 'seal', target_article_id: routeArticle }] }]) {
+    unchanged([{ ...heading, ...detail }, tool, second]);
+    unchanged([heading, tool, { ...second, ...detail }]);
+    unchanged([{ ...condition, ...detail }]);
+  }
+});
+
 test('interleaved Inspect bullets form one checklist separate from the symptom references', () => {
   const paragraph = text => ({ type: 'paragraph', text });
   const checks = ['Inspect the pedal for damage.', 'Inspect the pivot for wear.',
