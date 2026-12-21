@@ -2362,12 +2362,19 @@ function cancelOnReaderInput(cancel, signal) {
     window.addEventListener(type, cancel, { passive: true, signal });
 }
 
-function jumpToFigure(figure) {
+function jumpToFigure(figure, { preservePosition = false } = {}) {
+  // History can restore the figure's scroll position before the reader
+  // aligns. Restore its focus only if the reader is still looking at it.
+  const top = preservePosition ? figure.getBoundingClientRect().top : null;
+  if (preservePosition && (top < 0 || top >= window.innerHeight)) return;
   activeFigurePreview?.close();
   // A linked article can have a single unnumbered drawing.
   figure.tabIndex = -1;
   figure.focus({ preventScroll: true });
-  alignReaderTarget(figure, () => figure.scrollIntoView({ block: "start", behavior: "instant" }));
+  alignReaderTarget(figure, () => {
+    if (preservePosition) window.scrollBy({ top: figure.getBoundingClientRect().top - top, behavior: "instant" });
+    else figure.scrollIntoView({ block: "start", behavior: "instant" });
+  });
 }
 
 function alignReaderTarget(target, align) {
@@ -2375,21 +2382,29 @@ function alignReaderTarget(target, align) {
   // Older images may have no dimensions until they decode. Keep the focused
   // drawing or link in place until loading ends or the reader takes over.
   const group = deferredArticleFigures;
-  if (typeof ResizeObserver !== "function" ||
-      !group?.figures.some(({ img }) => !img.complete || "figurePending" in img.dataset)) return;
-  let top = target.getBoundingClientRect().top;
+  if (!group) return;
+  const watchPublication = currentArticle?.content_origin === "source" && figurePlacements.has(target);
+  const pending = typeof ResizeObserver === "function" &&
+    group.figures.some(({ img }) => !img.complete || "figurePending" in img.dataset);
+  if (!watchPublication && !pending) return;
   const controller = new AbortController();
-  const signal = AbortSignal.any([controller.signal, group.signal, AbortSignal.timeout(figureLoadTimeout)]);
+  const lifetime = AbortSignal.any([controller.signal, group.signal]);
+  const watching = pending && AbortSignal.any([lifetime, AbortSignal.timeout(figureLoadTimeout)]);
+  // Publication can outlast image loading. Retain only an uninterrupted jump.
+  const signal = watchPublication ? lifetime : watching;
   const cancel = () => controller.abort();
   cancelOnReaderInput(cancel, signal);
   target.addEventListener("blur", cancel, { signal });
+  if (watchPublication) group.jump = { target, signal };
+  if (!watching) return;
+  let top = target.getBoundingClientRect().top;
   const observer = new ResizeObserver(() => {
-    if (signal.aborted || document.activeElement !== target) return;
+    if (watching.aborted || document.activeElement !== target) return;
     if (Math.abs(target.getBoundingClientRect().top - top) < 1) return;
     align();
     top = target.getBoundingClientRect().top;
   });
-  signal.addEventListener("abort", () => observer.disconnect(), { once: true });
+  watching.addEventListener("abort", () => observer.disconnect(), { once: true });
   observer.observe($("article-content"));
 }
 
@@ -2648,6 +2663,15 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
   }
 }
 
+function placementLabels(figure) {
+  const { reference, image } = figurePlacements.get(figure);
+  const labels = [reference?.caption, reference?.alt, image?.caption, image?.alt]
+    .filter(value => typeof value === "string").map(value => figureLabel(value)).filter(Boolean);
+  const pdfLabel = pdfFigureLabel(figure, reference?.alt || image?.alt);
+  if (pdfLabel) labels.push(pdfLabel);
+  return labels;
+}
+
 // Resolve a printed number against actual placements, including nested cells,
 // lists and steps. A manifest entry alone cannot identify a drawing.
 function linkedFigure(content, number) {
@@ -2655,15 +2679,26 @@ function linkedFigure(content, number) {
   let match = null;
   for (const figure of figures) {
     const { reference, image, url } = figurePlacements.get(figure);
-    const labels = [reference?.caption, reference?.alt, image?.caption, image?.alt]
-      .filter(value => typeof value === "string").map(value => figureLabel(value)).filter(Boolean);
-    const pdfLabel = pdfFigureLabel(figure, reference?.alt || image?.alt);
-    if (pdfLabel) labels.push(pdfLabel);
+    const labels = placementLabels(figure);
     if (labels.length ? !labels.includes(number) : figures.length !== 1) continue;
     if (match || !url || labels.some(label => label !== number)) return null;
     match = { figure, url, layout: reference?.figure_layout, digest: image.content_sha256 };
   }
   return match;
+}
+
+function publishedJumpTarget(fragment, g) {
+  const group = deferredArticleFigures;
+  const jump = group?.jump;
+  if (!jump || group.signal !== g.signal || jump.signal.aborted || document.activeElement !== jump.target) return null;
+  // The rewritten procedure can move a drawing. Require the same uniquely
+  // identified placement and image rather than reusing its DOM ordinal.
+  const labels = placementLabels(jump.target);
+  const digest = figurePlacements.get(jump.target).image?.content_sha256;
+  if (!/^[a-f0-9]{64}$/.test(digest) || labels.some(label => label !== labels[0])) return null;
+  const match = linkedFigure(fragment, labels[0]);
+  if (match?.digest !== digest || placementLabels(match.figure)[0] !== labels[0]) return null;
+  return match.figure;
 }
 
 function linkedDiagram(article, number) {
@@ -3161,6 +3196,7 @@ function renderArticle(article, g, redraw = false) {
     currentArticle?.source_revision_id !== article.source_revision_id;
   const rebuildArticle = redraw || revision !== renderedRevision || sourceChanged;
   const processing = processingArticle(article);
+  let jumpTarget;
   if (rebuildArticle) {
     const fragment = document.createDocumentFragment();
     const figures = (openDemo || session.state.mode === "firebase") && article.document?.blocks?.length ? [] : null;
@@ -3169,6 +3205,7 @@ function renderArticle(article, g, redraw = false) {
     const publishingSameSource = !sourceChanged && uuid(article.source_revision_id) &&
       currentArticle?.content_origin === "source" && article.content_origin === "canonical";
     const loaded = publishingSameSource ? loadedArticleFigureURLs(deferredArticleFigures, g) : null;
+    if (publishingSameSource) jumpTarget = publishedJumpTarget(fragment, g);
     deferredArticleFigures?.stopWatching?.();
     activeFigurePreview?.close();
     $("article-content").replaceChildren(fragment);
@@ -3196,6 +3233,7 @@ function renderArticle(article, g, redraw = false) {
   $("print").disabled = !readable;
   document.body.dataset.printable = String(readable);
   document.title = `${title} | AutoData`;
+  if (jumpTarget) jumpToFigure(jumpTarget);
 }
 function showArticleReadStatus(id, article, timedOut = false) {
   if (!readableArticle(article)) {
@@ -3391,15 +3429,20 @@ async function loadArticleView(id, g, order, {
       readerAlignment = null;
       requestAnimationFrame(() => {
         if (controller.signal.aborted) return;
-        controller.abort();
-        if (!g.current() || document.activeElement !== heading) return;
-        if (restoreArticleReference(id) || heading.getBoundingClientRect().bottom <= 0) return;
-        // New tabs and reloads can resolve the fragment before the article arrives.
-        if (location.hash && new URLSearchParams(location.search).get("article") === id) {
-          const figure = figureFromFragment($("article-content"), location.hash);
-          if (figure) return jumpToFigure(figure);
+        if (!g.current() || document.activeElement !== heading) return controller.abort();
+        if (restoreArticleReference(id)) return controller.abort();
+        const hasFragment = location.hash && new URLSearchParams(location.search).get("article") === id;
+        const figure = hasFragment && figureFromFragment($("article-content"), location.hash);
+        // A text preview can arrive before the linked drawing. Keep the
+        // original input guard until it arrives or the reader moves on.
+        if (hasFragment && !figure && currentArticle?.source_body_preview && processingArticle(currentArticle)) {
+          readerAlignment = controller;
+          return;
         }
-        $("reader").scrollIntoView({ behavior: "instant", block: "start" });
+        controller.abort();
+        const pastHeading = heading.getBoundingClientRect().bottom <= 0;
+        if (figure) return jumpToFigure(figure, { preservePosition: pastHeading });
+        if (!pastHeading) $("reader").scrollIntoView({ behavior: "instant", block: "start" });
       });
     }
     if (paidOrder && article.id === id && readable &&
