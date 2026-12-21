@@ -8231,6 +8231,56 @@ test('bulletin labels and publication marks are removed only from plain text, ke
   assert.deepEqual(articlePresentation({ document: { blocks: [blocks[0]] } }).documentBlocks, [blocks[0]]);
 });
 
+test('printed bulletin pages keep one numbered title, the final copyright and all service content', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const copyright = 'Copyright ©2025 Example of North America, Inc.';
+  for (const prefix of ['about:blank ', '']) {
+    const stamp = prefix ? '12/12/25, 9:48 AM' : '1/2/25, 9:48 PM';
+    const header = stamp + ' 01 02 03_EXAMPLE REPAIR CHECK';
+    const pages = prefix ? 3 : 4;
+    const content = [paragraph('12/12/25'), paragraph('1/2'), paragraph('Check the connector.')];
+    const blocks = [];
+    for (let page = 1; page <= pages; page++) {
+      blocks.push({ ...paragraph(header), block_id: 'header' + page }, paragraph(prefix + page + '/' + pages));
+      if (page === 1) blocks.push(...content);
+      if (!prefix && page > 1) blocks.push(paragraph('Service step ' + page + '.'));
+      blocks.push({ ...paragraph(copyright), block_id: 'footer' + page });
+    }
+    const original = structuredClone(blocks);
+    const article = mediaArticle(blocks);
+    const shown = articlePresentation(article).documentBlocks;
+    const instructions = prefix ? content : [...content, ...[2, 3, 4].map(page => paragraph('Service step ' + page + '.'))];
+    assert.deepEqual(shown, [
+      { ...blocks[0], text: '01 02 03 · EXAMPLE REPAIR CHECK' }, ...instructions, blocks.at(-1),
+    ]);
+    const rendered = articleMediaHarness().render({ ...article, title: 'EXAMPLE REPAIR CHECK' });
+    assert.deepEqual(rendered.children.map(node => node.textContent),
+      ['Bulletin 01 02 03', ...instructions.map(item => item.text), copyright]);
+    assert.deepEqual(blocks, original);
+  }
+});
+
+test('printed bulletin cleanup requires a complete sequence of identical plain page headers', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const header = paragraph('1/2/25, 9:48 AM 01 02 03_EXAMPLE REPAIR CHECK');
+  const first = paragraph('1/2'), second = paragraph('2/2');
+  const date = paragraph('1/2/25, 9:48 AM Service interval starts here.');
+  const step = paragraph('Check all hoses.');
+  const show = blocks => articlePresentation(mediaArticle(blocks)).documentBlocks;
+  for (const blocks of [
+    [header, first, step], [header, first, step, header, first], [date, first, step, date, second],
+    [header, first, step, header, paragraph('about:blank 2/2')],
+    [header, first, step, { ...header, target_article_id: routeArticle }, second],
+    [header, first, step, header, { ...second, images: [{ asset_id: 'drawing' }] }],
+    [header, { ...first, href: 'service' }, step, header, second],
+    [header, first, step, { ...header, article_links: [{ label: 'CHECK', target_article_id: routeArticle }] }, second],
+  ]) assert.deepEqual(show(blocks), blocks);
+  const copyright = paragraph('Copyright ©2025 Example of North America, LLC.');
+  const attached = { ...copyright, images: [{ asset_id: 'drawing' }] };
+  assert.deepEqual(show([header, first, step, attached, header, second, copyright]),
+    [paragraph('01 02 03 · EXAMPLE REPAIR CHECK'), step, attached, copyright]);
+});
+
 test('reader keeps exact tool sizes and ranges together without changing instructions or referral links', () => {
   const linked = 'Use a 10 mm socket. See Seal removal. Tighten to 27 N⋅m (20 lb ft).';
   const text = 'Check 5 ± 0.5 mm at −12 °C. Wait 15 seconds.';

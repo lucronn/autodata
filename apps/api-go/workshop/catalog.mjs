@@ -560,6 +560,37 @@ function generatedTaskSummary(block, text, blocks) {
   return blocks.some(item => item?.type === 'ordered_list' || item?.type === 'step');
 }
 
+// Browser-printed bulletins repeat a timestamped title and page count. A
+// fraction is only a page mark in a complete run of these exact pairs.
+function printedBulletin(blocks, title) {
+  const text = block => plainParagraph(block) && !block.href ? block.text : null;
+  const first = text(blocks[0]);
+  if (!first) return blocks;
+  const header = /^\d{1,2}\/\d{1,2}\/\d{2}, \d{1,2}:\d{2} [AP]M (\d{2} \d{2} \d{2})_(\S.*)$/.exec(first);
+  if (!header) return blocks;
+  const marker = /^(about:blank )?1\/([1-9]\d*)$/.exec(text(blocks[1]));
+  if (!marker || marker[2] === '1') return blocks;
+  const [, id, name] = header;
+  const label = normalizedArticleText(name).toLowerCase() === normalizedArticleText(title).toLowerCase()
+    ? 'Bulletin ' + id : id + componentSeparator + name;
+  const last = text(blocks.at(-1));
+  const copyright = /^Copyright ©\d{4} .+\.$/.test(last) ? last : null;
+  const visible = [];
+  let page = 0;
+  for (let index = 0; index < blocks.length; index++) {
+    if (text(blocks[index]) !== first) {
+      visible.push(blocks[index]);
+      continue;
+    }
+    page++;
+    if (text(blocks[index + 1]) !== (marker[1] || '') + page + '/' + marker[2]) return blocks;
+    if (page === 1) visible.push({ ...blocks[index], text: label });
+    else if (copyright && text(blocks[index - 1]) === copyright) visible.pop();
+    index++;
+  }
+  return page === Number(marker[2]) ? visible : blocks;
+}
+
 // Only collapse text-only title repeats in the introduction. Titles elsewhere
 // can identify sections, and even a repeated heading can carry a diagram.
 function readerBlocks(blocks, title) {
@@ -723,7 +754,7 @@ export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
   const document = workshopBlocks(article.document);
   const pages = article.service_schedule ? document : diagramSheets(document, article.title);
-  const visible = readerBlocks(pages, article.title);
+  const visible = printedBulletin(readerBlocks(pages, article.title), article.title);
   const canonical = article.content_origin === 'canonical';
   const procedure = !article.service_schedule && (canonical ||
     document[0]?.block_id?.startsWith('full-prose:introduction:'));
