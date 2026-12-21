@@ -356,11 +356,16 @@ def _binding(cur, article, prior, profile):
 
 def _matches_binding(job, expected):
     marker = job["checkpoint"].get("source_bound_rewrite")
-    if job["rewrite_profile_version"] == HELD_PATCH_PROFILE and isinstance(marker, dict) and "draft_format" in marker:
+    if not isinstance(marker, dict):
+        return False
+    patch = marker.get("patch")
+    if isinstance(patch, dict) and "selection" in patch and marker.get("draft_format") != HELD_PASSAGE_FORMAT:
+        return False
+    if job["rewrite_profile_version"] == HELD_PATCH_PROFILE and "draft_format" in marker:
         if marker["draft_format"] not in SCOPED_HELD_FORMATS:
             return False
         expected = {**expected, "draft_format": marker["draft_format"]}
-    if "wording_paths" in expected and isinstance(marker, dict) and "wording_paths" not in marker:
+    if "wording_paths" in expected and "wording_paths" not in marker:
         # Earlier edits requested just the failed rows. Reproduce their
         # exact ordinal mapping for retries and saved-reply validation.
         expected = dict(expected)

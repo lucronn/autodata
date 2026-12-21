@@ -161,9 +161,13 @@ def _schedule(runtime, arguments):
 def _set_queued_format(runtime, job_id, draft_format):
     # Reproduce a job admitted by another worker release, before its first claim.
     with runtime.repo.connect() as conn:
-        updated = conn.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(checkpoint,
+        updated = conn.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(
+            CASE WHEN %s THEN checkpoint #- '{source_bound_rewrite,patch,selection}'
+                                         #- '{source_bound_rewrite,publication_patch,selection}'
+                 ELSE checkpoint END,
             '{source_bound_rewrite,draft_format}', to_jsonb(%s::text))
-            WHERE source_fetch_job_id=%s AND status='pending' AND retry_count=0""", (draft_format, job_id))
+            WHERE source_fetch_job_id=%s AND status='pending' AND retry_count=0""",
+            (draft_format.endswith("-v2"), draft_format, job_id))
         assert updated.rowcount == 1
 
 

@@ -319,11 +319,31 @@ def test_replay_accepts_earlier_patch_shape_but_rejects_unknown_selectors():
 
     check(patch, True)
     check(legacy, True)
+    for draft_format in (None, "published-passages-v1", "published-passages-v2"):
+        obsolete = dict(marker)
+        if draft_format is None:
+            del obsolete["draft_format"]
+        else:
+            obsolete["draft_format"] = draft_format
+        job = {"request_generation": 2, "checkpoint": {"source_bound_rewrite": obsolete}}
+        assert not published_rewrite._matches_replacement(article, row, job)
     check({**legacy, "targets": legacy["targets"][:1]}, False)
     for invalid in ({**legacy, "selection": None}, {**patch, "selection": "future"}, {**patch, "extra": True}):
         check(invalid, False)
         with pytest.raises(ValueError, match="^HELD_PATCH_INVALID$"):
             held_draft.build_patch_prompt(source, invalid, pooled=True)
+
+
+@pytest.mark.parametrize("format_fields", [{}, {"draft_format": "held-passages-v2"}])
+def test_legacy_held_formats_require_unmarked_selection(format_fields):
+    source, old = _shared_phrases()
+    legacy = held_draft.publication_patch_plan(source, old, {}, publication_scope=True)
+    patch = held_draft.bind_selection(legacy)
+    marker = {**format_fields, "patch": legacy}
+    job = {"rewrite_profile_version": HELD_PATCH_PROFILE, "checkpoint": {"source_bound_rewrite": marker}}
+    assert _matches_binding(job, {"patch": patch})
+    marker["patch"] = patch
+    assert not _matches_binding(job, {"patch": patch})
 
 
 def test_pooled_patch_keeps_the_incumbent_on_ties_and_ignores_rejected_actions():
