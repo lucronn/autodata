@@ -3,7 +3,7 @@ import { publicArticleCount } from './workshop/public-manuals.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { requestArticleJSON, requestInitialYears, startSavedSelectorReads } from './workshop/catalog.mjs';
+import { requestArticleJSON, requestInitialYears, selectorLabel, startSavedSelectorReads } from './workshop/catalog.mjs';
 import { readSessionBootstrap } from './workshop/auth.mjs';
 import { recoverSavedDemoBody } from './workshop/article-read.mjs';
 const source = name => readFileSync(new URL(`./workshop/${name}`, import.meta.url), 'utf8');
@@ -215,18 +215,20 @@ test('the early picker enables stored makes and hands off the current model read
     removeEventListener() { this.change = null; },
   });
   const yearPicker = picker(), makePicker = picker();
+  const makes = [
+    { id: 'ford-truck', name: 'Ford Truck' }, { id: 'chevy-truck', name: 'Chevy Truck', market_unverified: true },
+    { id: 'bmw', name: 'Bmw' },
+  ];
   const { context, parseYear, calls } = startHeadPicker('', true, {
     initialYears: JSON.stringify({ version: 'v1', complete: true, items: [{ year: 2016 }, { year: 2026 }] }),
-    initialMakes: JSON.stringify({ options: [
-      { id: 'ford-truck', name: 'Ford Truck' }, { id: 'chevy-truck', name: 'Chevy Truck', market_unverified: true },
-    ], years: { 2016: [0, 1] } }),
+    initialMakes: JSON.stringify({ options: makes, years: { 2016: [0, 1, 2] } }),
     yearPicker, makePicker,
   });
   parseYear();
   yearPicker.value = '2016';
   yearPicker.change();
   assert.equal(makePicker.disabled, false);
-  assert.deepEqual(makePicker.options.map(({ text }) => text), ['Select', 'Ford Truck', 'Chevy Truck']);
+  assert.deepEqual(makePicker.options.map(({ text }) => text), ['Select', ...makes.map(item => selectorLabel('make', item))]);
   assert.equal(calls.length, entrySettingsPaths.length);
   for (const make of ['ford-truck', 'chevy-truck']) {
     makePicker.value = make;

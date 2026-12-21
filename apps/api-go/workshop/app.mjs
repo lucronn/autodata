@@ -4486,7 +4486,9 @@ async function restoreRoute(initialYears = null, {
   if (!early) initialSelectors?.abort();
   const readerStartup = initialReaderRequest?.route === params.toString() ? initialReaderRequest : null;
   if (!readerStartup) initialReaderRequest?.controller.abort();
-  const startupMake = initialYearPicker?.selectedMake && performance.now() < initialYearPicker.makeSnapshotExpires
+  // The inline picker can already have an open Make menu before a make is chosen.
+  const startupMake = initialYearPicker && canCachePublicSelectors() &&
+    performance.now() < initialYearPicker.makeSnapshotExpires && $("make").value === (initialYearPicker.selectedMake ?? "")
     ? initialYearPicker.makeSnapshots.get($("year").value)
     : null;
   // URL state is authoritative on history, sign-in, and direct-link restores.
@@ -4531,9 +4533,13 @@ async function restoreRoute(initialYears = null, {
         };
         g.signal.addEventListener("abort", abortReads, { once: true });
         try {
-          if (!selectedMake) retry = retryPicker("make");
-          if (!startupMake)
+          if (!startupMake) {
+            if (!selectedMake) retry = retryPicker("make");
             await loadOptions("make", g, selectedMake, makeRead?.response, { initialIsLive: Boolean(makeRead), retry });
+          } else if (!selectedMake) {
+            stage("make");
+            status("Choose your vehicle to continue.", { announceOnly: true });
+          }
           if (g.current() && selectedMake && $("make").value === selectedMake) {
             updateURL();
             retry = retryPicker("model");
