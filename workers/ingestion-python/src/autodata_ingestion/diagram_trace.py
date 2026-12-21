@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from io import BytesIO
 import re
 
 from PIL import Image
@@ -251,7 +252,54 @@ def _ruled_bands(image, *, transparent=False, limit=3):
     return separated_lines(ink.transpose(Image.Transpose.TRANSPOSE), horizontal)
 
 
-def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> bytes | None:
+# Shaded parts illustrations use a six-bit gray ramp with a few colored
+# highlights. Quantization is a property of the input, never an output step.
+_GRAY_RAMP = frozenset(level * 255 // 63 for level in range(64))
+
+
+def _shaded_illustration(image, colors, embedded_png):
+    area = image.width * image.height
+    if area > _MAX_RUNS or len(colors) > 256:
+        return False
+    grays = {}
+    for count, (red, green, blue, alpha) in colors:
+        if alpha != 255:
+            return False
+        if red == green == blue:
+            if red not in _GRAY_RAMP:
+                return False
+            grays[red] = count
+    # Allow a few unused levels. Require both ends of the ramp and actual
+    # flat fills as well, to exclude smooth gradients and noisy shading.
+    if len(grays) < 56 or 0 not in grays or 255 not in grays:
+        return False
+    levels = sorted(grays.values(), reverse=True)
+    if sum(levels) * 10 < area * 9 or sum(levels[:8]) * 4 < area:
+        return False
+
+    # Decode a second PNG only for candidates that passed the palette gate.
+    # The SVG must display its embedded drawing at exactly the captured pixels.
+    with Image.open(BytesIO(embedded_png), formats=["PNG", "JPEG"]) as source:
+        if (source.format != "PNG" or source.mode not in {"P", "L"} or source.size != image.size
+                or source.is_animated or source.convert("RGBA").tobytes() != image.tobytes()):
+            return False
+
+    # A framed dithered photograph can share that histogram. Require at
+    # least a quarter of the pixels in uninterrupted runs of eight or more.
+    solid_pixels = 0
+    for line in _scanlines(image, transparent=False, columns=False):
+        for run in _PIXEL_RUN.finditer(line):
+            length = (run.end() - run.start()) // 4
+            if length >= 8:
+                solid_pixels += length
+        if solid_pixels * 4 >= area:
+            return True
+    return False
+
+
+def trace_diagram(
+    image: Image.Image, *, source_format: str | None = None, embedded_png: bytes | None = None,
+) -> bytes | None:
     """Emit a deterministic, unscaled SVG or leave the original raster in use."""
     width, height = image.size
     if (min(width, height) <= 0 or max(width, height) > _MAX_SIDE or width * height > _MAX_PIXELS
@@ -275,8 +323,12 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
                 return None
             translucent[bytes(color)] = fill
     count, dominant = max(colors)
-    if count * 4 < width * height:
-        return None
+    area = width * height
+    format_name = source_format or image.format
+    if count * 4 < area:
+        if (format_name != "PNG" or not embedded_png or count * 16 < area
+                or not _shaded_illustration(rgba, colors, embedded_png)):
+            return None
 
     # An opaque base saves tracing every foreground boundary twice. For
     # transparent artwork unpainted cells must stay transparent instead.
@@ -288,7 +340,6 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
 
     # Diagonal wire bundles create two horizontal edges per row per
     # conductor. Reserve the larger contour budget for PNG and GIF inputs.
-    format_name = source_format or image.format
     png_or_gif = format_name in ("PNG", "GIF")
     max_spans = _MAX_PNG_GIF_SPANS if png_or_gif else _MAX_SPANS
     # Multi-color ruled sheets have many tiny contours around printed labels.
@@ -302,7 +353,6 @@ def trace_diagram(image: Image.Image, *, source_format: str | None = None) -> by
         sheet_pixels += max((n for n, color in colors if _white_paper(color)), default=0)
     elif white_sheet and background is None:
         sheet_pixels += sum(n for n, color in colors if color[3] == 0)
-    area = width * height
     ruled_sheet = (clear_sheet or white_sheet) and sheet_pixels * 5 >= area * 3
     # Colored panels on dense indexed sheets can leave only 32% white paper.
     # Require eight separate rails in each direction for this larger allowance.
