@@ -18,7 +18,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
-    PDF_READING_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
+    PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_DASH_CAPTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
@@ -1694,6 +1694,147 @@ def test_graphic_includes_callouts_painted_after_prose(monkeypatch):
     assert [b["text"] for b in fallback["blocks"] if "text" in b] == [
         "Inspect the pump.", "Check for leaks.", "1", "2",
     ]
+
+
+def _tight_line(page, x, y, text, width):
+    line = page.beginText(x, y)
+    line.setFont("Helvetica", 14.4)
+    line.setHorizScale(100 * width / page.stringWidth(text, "Helvetica", 14.4))
+    line.textOut(text)
+    page.drawText(line)
+
+
+def _tight_page(page):
+    _tight_line(page, 77.6, 747, "Display configuration", 131.3)
+    _tight_line(page, 321, 747, "Select the item named “Maintenance", 198.5)
+    _tight_line(page, 321, 733.2, "Options”", 48.7)
+    page.showPage()
+    _tight_line(page, 72, 705, "Note: Before removing the pump, check the seal and mounting face for any signs of", 424)
+    _tight_line(page, 72, 691.2, "damage.", 39)
+    _picture(page, _image(8))
+    _tight_line(page, 90, 455, "1. After the engine cools, inspect the seal for any visible scratches and", 447)
+    _tight_line(page, 108, 441.2, "follow the recommended steps in the procedure identified in this manual as", 409)
+    _tight_line(page, 108, 427.4, "Pump Removal.", 86)
+    _tight_line(page, 90, 403.8, "2. Set the parking brake and make sure the vehicle is stationary.", 446)
+    _tight_line(page, 108, 390, "When changing the display, find the two control buttons labeled", 380)
+    _tight_line(page, 108, 376.2, "“Continue” and “Cancel” and choose the former (the control on", 408.5)
+    _tight_line(page, 108, 362.4, "the left side).", 75)
+    _tight_line(page, 90, 325, "Note: Perform the following check after the vehicle has completely cooled and", 438)
+    _tight_line(page, 90, 311.2, "all surfaces are clean. Inspect the gasket around its entire circumference for", 428)
+    _tight_line(page, 90, 297.4, "signs of wear.", 78)
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+def test_measured_soft_wraps_replay_the_original_lines_and_keep_the_figure(capture_fixture, container):
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(_tight_page))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_soft_wrap_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    parent, = [entry for entry in prior.resource_manifest if entry["sha256"] == digest]
+    assert parent["pdf_reading_layout"] == PDF_READING_LAYOUT and "pdf_soft_wrap_layout" not in parent
+    assert current.resource_manifest == [
+        {**entry, "pdf_soft_wrap_layout": PDF_SOFT_WRAP_LAYOUT} if entry == parent else entry
+        for entry in prior.resource_manifest
+    ]
+    old = prior.source_document["blocks"]
+    blocks = current.source_document["blocks"]
+    assert len(old) == 13
+    assert [block["type"] for block in blocks] == [
+        "paragraph", "callout", "image", "step", "step", "paragraph", "callout",
+    ]
+    assert blocks[1]["label"] == blocks[6]["label"] == "Note"
+    assert blocks[2]["storage_key"] == old[4]["storage_key"]
+    assert blocks[0]["text"].endswith("“Maintenance Options”")
+    assert blocks[3]["text"].endswith("as Pump Removal.")
+    assert blocks[5]["text"].endswith("(the control on the left side).")
+    normalized = normalize_procedure_article({
+        "title": "Display configuration", "normalized_document": current.source_document,
+        "steps": current.source_steps, "body": current.source_body,
+    }, resource_manifest=current.resource_manifest)
+    assert normalized["normalized_document"] == current.source_document
+    for new, originals in [(0, (0, 1)), (1, (2, 3)), (3, (5, 6)), (4, (7,)), (5, (8, 9, 10)), (6, (11, 12))]:
+        assert blocks[new]["text"] == " ".join(old[index]["text"] for index in originals)
+    assert prior.source_fingerprint != current.source_fingerprint
+    for replay, original in ((pinned, prior), (context, current)):
+        captured = capture_source_article(replay, **options)
+        assert captured.source_fingerprint == original.source_fingerprint
+        assert captured.source_document == original.source_document
+
+
+@requires_layout
+@pytest.mark.parametrize("case", ["left-text", "other-row", "third-column", "unaligned", "gap", "duplicate"])
+def test_split_quotation_requires_full_unique_baseline_evidence(monkeypatch, case):
+    from autodata_ingestion import pdf_figure_order
+
+    def draw(page):
+        for y in ([747, 680] if case == "duplicate" else [747]):
+            _tight_line(page, 77.6, y, "Display configuration", 131.3)
+            if case == "third-column":
+                _tight_line(page, 245, y, "Menu", 40)
+            _tight_line(page, 321, y, "Select the item named “Maintenance", 198.5)
+            _tight_line(page, 324 if case == "unaligned" else 321, y - (16 if case == "gap" else 13.8), "Options”", 48.7)
+
+    data = _create_pdf(draw)
+    if case in ("left-text", "other-row"):
+        layout = pdf_figure_order.native_pdf_layout(data, 1)
+        first = layout[1].find(".//{*}line")
+        if case == "left-text":
+            first.find("{*}word").text = "Different"
+        else:
+            first.set("yMin", str(float(first.get("yMin")) - 1))
+        monkeypatch.setattr(pdf_figure_order, "native_pdf_layout", lambda *_: layout)
+    result = _read(data)
+    assert "pdf_soft_wraps" not in result
+    assert result["blocks"][-1]["text"] == "Options”"
+
+
+@requires_layout
+@pytest.mark.parametrize("before, after", [
+    ("Note: Check the seal and the mounting surface.", "damage."),
+    ("Note: Check the seal and mounting face for signs of", "2. Remove the seal."),
+    ("Note: Check the seal and mounting face for signs of", "Caution: Hot components."),
+    ("Note: Check the seal and mounting face for signs of", "Pump Removal."),
+    ("Note: Check the seal and mounting face for signs of", "Figure 4: Seal position"),
+    ("Note: Check the seal and mounting face for signs of", "Service"),
+])
+def test_soft_wrap_keeps_separate_notes_steps_headings_and_captions(before, after):
+    def draw(page):
+        _tight_line(page, 72, 705, before, 424)
+        _tight_line(page, 72, 691.2, after, 130)
+
+    result = _read(_create_pdf(draw))
+    assert len(result["blocks"]) == 2 and "pdf_soft_wraps" not in result
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_soft_wrap_ignores_blank_rows(blank):
+    from xml.etree.ElementTree import Element
+    from autodata_ingestion.pdf_figure_order import native_pdf_soft_wraps
+
+    lines = [blank, "Options”"]
+    segments = [{"kind": "text", "text": line} for line in lines]
+    assert native_pdf_soft_wraps(Element("page", width="612"), "\n".join(lines), segments, []) == []
+
+
+@pytest.mark.parametrize("gap, consumed, expected", [
+    (1, None, ["note", "image", "text"]),
+    (0, ((), (0,)), ["image", "text"]),
+    (2, ((1,), ()), ["note", "image"]),
+])
+def test_soft_wrap_cannot_cross_a_figure_or_consume_its_labels(gap, consumed, expected):
+    figure = {"page": 1, "image_id": "diagram"}
+    if consumed:
+        figure["_pdf_consumed"] = consumed
+    data = {"text": "Note: Inspect the seal for\ndamage.", "soft_wraps": [1], "images": [figure]}
+    row = source_adapters.NormalizationCandidate("document_text", "fixture", data, "page:1")
+    artifact = source_adapters.SourceArtifact(
+        "document", "fixture", "fixture", "application/pdf", "fixture", {}, b"", {}, (row,),
+    )
+    result = source_adapters._bound_pdf_blocks(artifact, {"diagram": (gap, 2, 0)}, keep_pdf_reading_order=True)
+    assert [block["kind"] for block in result["blocks"]] == expected
+    assert "pdf_soft_wraps" not in result and "pdf_reading_layout" not in result
 
 
 @requires_layout

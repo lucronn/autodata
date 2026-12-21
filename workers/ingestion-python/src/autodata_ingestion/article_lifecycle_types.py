@@ -78,6 +78,7 @@ PDF_COMPACT_FIGURE_LAYOUT = "compact-pdf-figures-v1"
 PDF_FAST_PNG_ENCODING = "png-level-3-v1"
 PDF_LEGACY_FIGURE_LAYOUT = "legacy-pdf-figures-v1"
 PDF_READING_LAYOUT = "pdf-reading-order-v1"
+PDF_SOFT_WRAP_LAYOUT = "pdf-soft-wrap-v1"
 PDF_CAPTION_PAIR_LAYOUT = "pdf-caption-pair-v1"
 PDF_CAPTION_ROW_LAYOUT = "pdf-caption-pair-v2"
 PDF_WRAPPED_CAPTION_LAYOUT = "pdf-caption-pair-v3"
@@ -272,6 +273,7 @@ class SourceArticleContext:
     legacy_published_pdf_grouped_wire_roots: frozenset[str] = frozenset()
     legacy_published_pdf_connector_path_roots: frozenset[str] = frozenset()
     legacy_published_pdf_wiring_terminal_roots: frozenset[str] = frozenset()
+    legacy_published_pdf_soft_wrap_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

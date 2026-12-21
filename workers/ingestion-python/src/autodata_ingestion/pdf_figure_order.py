@@ -310,6 +310,102 @@ def native_pdf_paragraph_continuations(layout, segments, *, join_instructions=Fa
     return sorted(continuations)
 
 
+_QUOTED_TAIL = re.compile(r"[A-Z][a-z]+”[.!?,;:]?")
+_NUMBERED_LINE = re.compile(r"^\d+[.)]\s+")
+
+
+def _soft_wrap_candidate(lines, segments, index, joined):
+    before, after = lines[index - 1], lines[index]
+    previous, tail = segments[index - 1], segments[index]
+    if (previous.get("kind") not in ("text", "note") or tail.get("kind") != "text" or tail.get("text") != after
+            or _STRUCTURED_LINE.match(after) or _PRINTED_CAPTION.fullmatch(before) or _DASH_CAPTION.fullmatch(before)
+            or not before[-1].isalnum()):
+        return False
+    if _QUOTED_TAIL.fullmatch(after):
+        return before.count("“") == before.count("”") + 1 and before.rfind("“") > before.rfind("”")
+    if after[0].islower():
+        # A note loses its prefix during segmentation. Use the measured line
+        # to identify it, and leave the label on the original segment.
+        if _NUMBERED_LINE.match(before) or (_HEADER_NOTICE.match(before) and before.split()[0].endswith(":")):
+            return True
+        return (before.startswith("“") and "”" in before and before.count("“") == before.count("”")
+                and after.endswith(").") and "(" in before)
+    if after.startswith("“") and "”" in after and after.count("“") == after.count("”"):
+        return not _STRUCTURED_LINE.match(before)
+    # A second wrap can finish a named procedure in a numbered instruction.
+    return (index - 1 in joined and _NUMBERED_LINE.match(lines[index - 2])
+            and re.fullmatch(r"[A-Z][a-z]+ [A-Z][a-z]+\.", after))
+
+
+def native_pdf_soft_wraps(layout, text, segments, continuations):
+    """Recover tightly aligned continuations missed by the full-width paragraph pass."""
+    if layout is None or len(segments) < 2:
+        return []
+    lines = text.splitlines()
+    if len(lines) != len(segments) or any(not line.strip() for line in lines):
+        return []
+    joined = set(continuations)
+    pairs = {}
+    for index in range(1, len(lines)):
+        if index not in joined and _soft_wrap_candidate(lines, segments, index, joined):
+            pairs.setdefault((lines[index - 1], lines[index]), []).append(index)
+    if not pairs:
+        return []
+
+    try:
+        page_width = float(layout.attrib["width"])
+        if not math.isfinite(page_width) or page_width <= 0:
+            return []
+        groups = [
+            [(_layout_line_text(line), _rectangle(line.attrib[k] for k in ("xMin", "yMin", "xMax", "yMax")))
+             for line in block.findall("{*}line")]
+            for block in layout.findall(".//{*}block")
+        ]
+    except (KeyError, ValueError):
+        return []
+
+    # A PDF text stream can combine two columns on one baseline. Accept
+    # the right-hand fragment only when both runs reproduce the full line.
+    combined = {}
+    for row in _visual_rows(line for group in groups for line in group):
+        if len(row) != 2:
+            continue
+        (prefix, left), (suffix, right) = sorted(row, key=lambda line: line[1][0])
+        if (left[2] < right[0] and abs(left[1] - right[1]) <= 0.5 and abs(left[3] - right[3]) <= 0.5
+                and "“" in suffix):
+            combined[suffix, right] = prefix + " " + suffix
+
+    seen = set()
+    wraps = set()
+    for group in groups:
+        if len(group) < 2:
+            continue
+        width = max(box[2] - box[0] for _, box in group)
+        for (before, box), (after, following) in zip(group, group[1:]):
+            quoted = _QUOTED_TAIL.fullmatch(after)
+            if quoted:
+                before = combined.get((before, box), before)
+            positions = pairs.get((before, after))
+            if not positions or len(positions) != 1:
+                continue
+            position, = positions
+            if position in seen:
+                wraps.discard(position)
+                continue
+            seen.add(position)
+            x, y, right, bottom = box
+            next_x, next_y, next_right, next_bottom = following
+            height = bottom - y
+            if (abs(next_x - x) > 0.5 or abs(next_bottom - next_y - height) > 0.1 * height
+                    or not 0 <= next_y - bottom <= 0.1 * height):
+                continue
+            minimum = (max(page_width * 0.25, 2 * (next_right - next_x)) if quoted
+                       else max(page_width * 0.55, width * 0.8))
+            if right - x >= minimum:
+                wraps.add(position)
+    return sorted(wraps)
+
+
 NATIVE_WIRING_KEY = "native-wiring"
 AXIS_WIRING_KEY = "native-axis-wiring"
 PIN_LABEL_KEY = "native-wiring-pin-labels"
