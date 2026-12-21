@@ -9363,7 +9363,7 @@ test('returning from a diagram restores nested table scroll and recenters a clip
   outer.scrollLeft = 210;
   inner.scrollLeft = 480;
   const [clicked] = mediaDescendants(original, 'a');
-  clicked.getBoundingClientRect = () => ({ top: 310 });
+  clicked.getBoundingClientRect = () => ({ top: 72 });
   h.context.rememberArticlePosition(routeArticle, clicked);
   h.context.resetReaderContent();
   const content = h.render(source);
@@ -9373,7 +9373,10 @@ test('returning from a diagram restores nested table scroll and recenters a clip
   nested.getBoundingClientRect = () => ({ left: 20, right: 340 });
   restored.getBoundingClientRect = () => ({ left: 515 - nested.scrollLeft, right: 590 - nested.scrollLeft, top: 900, height: 30 });
   h.context.window.innerHeight = 800;
-  h.context.window.scrollBy = options => assert.equal(options.top, 590);
+  const nav = new ArticleMediaNode('nav');
+  h.nodes.get('reader').querySelector = selector => selector === '.reader-nav' ? nav : null;
+  nav.getBoundingClientRect = () => ({ height: 61 });
+  h.context.window.scrollBy = options => assert.equal(options.top, 828);
   assert.equal(h.context.restoreArticleReference(routeArticle), true);
   assert.deepEqual([wide.scrollLeft, nested.scrollLeft], [210, 480]);
 
@@ -9381,6 +9384,18 @@ test('returning from a diagram restores nested table scroll and recenters a clip
   assert.equal(h.context.restoreArticleReference(routeArticle), true);
   assert.deepEqual([wide.scrollLeft, nested.scrollLeft], [210, 640]);
   assert.equal(restored.focusCalls, 2);
+
+  // Rotation stacks Previous article on a second row. Zoom can also put
+  // the saved line outside the visible part of the layout viewport.
+  h.context.window.scrollBy = () => assert.fail('the saved offset would hide the link');
+  for (const [height, viewport] of [[105, null], [61, { offsetTop: 90, height: 400 }], [61, { offsetTop: 0, height: 96 }]]) {
+    nav.getBoundingClientRect = () => ({ height });
+    h.context.window.visualViewport = viewport;
+    restored.lastScroll = null;
+    assert.equal(h.context.restoreArticleReference(routeArticle), true);
+    assert.equal(restored.lastScroll?.block, 'center');
+    assert.deepEqual([wide.scrollLeft, nested.scrollLeft], [210, 640]);
+  }
 });
 
 test('returning to an article link holds its place while earlier drawings load until the user scrolls', () => {
