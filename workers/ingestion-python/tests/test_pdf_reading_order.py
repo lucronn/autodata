@@ -19,7 +19,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
     PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
-    PDF_DASH_CAPTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
+    PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
@@ -1282,7 +1282,7 @@ def test_ambiguous_caption_rows_preserve_the_previous_projection(case):
     assert _read(data) == prior
 
 
-def _wrapped_captions(pdf, columns=2, case="below", *, image_start=5):
+def _wrapped_captions(pdf, columns=2, case="below", *, image_start=5, tails=None):
     pdf.drawString(32, 735, "Compare the terminals.")
     width = 210 if columns == 2 else 164
     baseline = 668 if case == "above" else 492
@@ -1311,6 +1311,8 @@ def _wrapped_captions(pdf, columns=2, case="below", *, image_start=5):
             "harness": "unplug the harness",
             "wait": "wait for ten seconds",
         }.get(case, tail)
+        if tails is not None:
+            tail = tails[index]
         if case == "reversed":
             pdf.drawCentredString(center, baseline - 14, tail)
         pdf.drawCentredString(center, baseline, head)
@@ -1404,6 +1406,68 @@ def test_single_caption_preserves_adjacent_prose_and_unproven_wraps(case):
         keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_single_captions=False,
     )
     assert _read(data) == prior
+
+
+@requires_layout
+@pytest.mark.parametrize("columns", [2, 3])
+@pytest.mark.parametrize("case", [
+    "release", "conditional", "requirement", "torque", "fluid", "support", "protection", "harness", "wait",
+])
+def test_paired_captions_keep_repeated_service_instructions_as_text(columns, case):
+    result = _read(_create_pdf(lambda pdf: _wrapped_captions(pdf, columns, case)))
+    single = _read(_create_pdf(lambda pdf: _wrapped_captions(pdf, 1, case)))
+    assert result["pdf_caption_instructions"]
+    before, *items, after = result["blocks"]
+    assert before["text"] == "Compare the terminals." and after["text"] == "Seat the plugs."
+    assert len(items) == columns * 2
+    for index, label in enumerate(("Alternator", "Starter", "Battery")[:columns]):
+        picture, instruction = items[index * 2:index * 2 + 2]
+        assert picture["kind"] == "image" and picture["caption"] == f"Figure {index + 1}: {label} harness"
+        assert instruction == single["blocks"][2] and instruction["kind"] == "text"
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("side", ["above", "below"])
+def test_paired_caption_instructions_preserve_columns_and_replay(capture_fixture, container, side):
+    tails = ["torque bolts to 20 Nm", "connector at pin 2", "wear gloves"]
+
+    def draw(pdf):
+        _wrapped_captions(pdf, 3, side, tails=tails)
+        pdf.showPage()
+        _captioned(pdf, "Figure 4 - Seal position")
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    pinned = replace(context, legacy_published_pdf_caption_instruction_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    current = capture_source_article(context, **options)
+    for capture, layout in [(prior, PDF_DASH_CAPTION_LAYOUT), (current, PDF_CAPTION_INSTRUCTION_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_caption_pair_layout"] == layout
+        assert len(capture.source_images) == 4
+    old = prior.source_document["blocks"]
+    new = current.source_document["blocks"]
+    assert "_pdf_instruction" not in repr(new)
+    assert len(new) == len(old) + 2
+    assert [b["storage_key"] for b in new if b["type"] == "image"] == [
+        b["storage_key"] for b in old if b["type"] == "image"
+    ]
+    assert new[3]["caption"] == old[2]["caption"] == "Figure 2: Starter harness connector at pin 2"
+    assert new[-2]["caption"] == old[-2]["caption"] == "Figure 4 - Seal position"
+    for start, previous, tail in [(1, old[1], tails[0]), (4, old[3], tails[2])]:
+        first, second = new[start:start + 2]
+        text, picture = (first, second) if side == "above" else (second, first)
+        assert text["type"] == "paragraph" and text["text"] == tail
+        assert previous["caption"] == picture["caption"] + " " + tail
+        assert current.source_body.count(tail) == 1
+    normalized = normalize_procedure_article({
+        "title": "Harness connectors", "normalized_document": current.source_document,
+        "steps": current.source_steps, "body": current.source_body,
+    }, resource_manifest=current.resource_manifest)
+    assert normalized["normalized_document"] == current.source_document
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
 
 
 @requires_layout

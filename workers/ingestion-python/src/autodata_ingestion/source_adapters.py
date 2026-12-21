@@ -895,6 +895,7 @@ def _adapt_pdf_resource(
     keep_wrapped_captions: bool = True,
     keep_single_captions: bool = True,
     keep_dash_captions: bool = True,
+    keep_caption_instructions: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -1102,7 +1103,11 @@ def _adapt_pdf_resource(
                         figure_marks |= not slot.overlays
                         marked_labels |= slot.marked_labels
                 if slot.caption_lines or slot.overlays:
-                    image["_pdf_consumed"] = (slot.caption_lines, slot.overlays)
+                    caption_lines = slot.caption_lines
+                    if keep_caption_instructions and slot.instruction_above is not None:
+                        image["_pdf_instruction"] = (caption_lines[1], slot.instruction_above)
+                        caption_lines = caption_lines[:1]
+                    image["_pdf_consumed"] = (caption_lines, slot.overlays)
                     wrapped_captions |= len(slot.caption_lines) > 1
                     single_captions |= len(slot.caption_lines) > 1 and len(slots) == 1
                     dash_captions |= slot.dash_caption
@@ -1291,6 +1296,7 @@ def _adapt_pdf_resource(
             "content_sha256": image["content_sha256"],
             "page": image["page"],
             **({"_pdf_consumed": image["_pdf_consumed"]} if "_pdf_consumed" in image else {}),
+            **({"_pdf_instruction": image["_pdf_instruction"]} if "_pdf_instruction" in image else {}),
             **({"_retained_repeated_pdf_figure": True} if image["image_id"] in repeated_ids else {}),
             **({"_retained_pdf_figure_with_margins": True} if image["image_id"] in margin_ids else {}),
             **({"_clipped_pdf_figure": True} if image["image_id"] in clipped_ids else {}),
@@ -2232,6 +2238,7 @@ def adapt_bound_article(
     keep_wrapped_captions: bool = True,
     keep_single_captions: bool = True,
     keep_dash_captions: bool = True,
+    keep_caption_instructions: bool = True,
     keep_html_figure_captions: bool = False,
     keep_html_table_captions: bool = False,
     keep_html_media_table_headers: bool = False,
@@ -2486,6 +2493,7 @@ def adapt_bound_article(
                         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
                         keep_single_captions=keep_single_captions,
                         keep_dash_captions=keep_dash_captions,
+                        keep_caption_instructions=keep_caption_instructions,
                         keep_single_line_compact_figures=keep_pdf_reading_order,
                         keep_wordless_pdf_figures=keep_pdf_reading_order,
                         skip_blank_pages=keep_pdf_reading_order,
@@ -2564,6 +2572,7 @@ def adapt_bound_article(
                         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
                         keep_single_captions=keep_single_captions,
                         keep_dash_captions=keep_dash_captions,
+                        keep_caption_instructions=keep_caption_instructions,
                         keep_html_figure_captions=keep_html_figure_captions,
                         keep_html_table_captions=keep_html_table_captions,
                         keep_html_media_table_headers=keep_html_media_table_headers,
@@ -2666,6 +2675,7 @@ def adapt_bound_article(
             keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
             keep_single_captions=keep_single_captions,
             keep_dash_captions=keep_dash_captions,
+            keep_caption_instructions=keep_caption_instructions,
             keep_single_line_compact_figures=keep_pdf_reading_order,
             keep_wordless_pdf_figures=keep_pdf_reading_order,
             skip_blank_pages=keep_pdf_reading_order,
@@ -2710,6 +2720,7 @@ def adapt_bound_pdf_embed(
     keep_wrapped_captions: bool = True,
     keep_single_captions: bool = True,
     keep_dash_captions: bool = True,
+    keep_caption_instructions: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2739,6 +2750,7 @@ def adapt_bound_pdf_embed(
         keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
         keep_single_captions=keep_single_captions,
         keep_dash_captions=keep_dash_captions,
+        keep_caption_instructions=keep_caption_instructions,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2759,6 +2771,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_wrapped_captions=True,
                      keep_single_captions=True,
                      keep_dash_captions=True,
+                     keep_caption_instructions=True,
                      step_parser=None, on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
@@ -2791,6 +2804,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_caption_rows=keep_caption_rows, keep_wrapped_captions=keep_wrapped_captions,
             keep_single_captions=keep_single_captions,
             keep_dash_captions=keep_dash_captions,
+            keep_caption_instructions=keep_caption_instructions,
             step_parser=step_parser,
             on_native_text=on_native_text,
             fast_png=fast_png,
@@ -2868,6 +2882,7 @@ def _bound_pdf_blocks(
         figure.pop("_compact_pdf_figure", None)
         figure.pop("_single_line_pdf_figure", None)
         figure.pop("_pdf_consumed", None)
+        figure.pop("_pdf_instruction", None)
         page_number = image.get("page")
         if isinstance(page_number, int):
             pages.setdefault(page_number, [])
@@ -2881,6 +2896,7 @@ def _bound_pdf_blocks(
     positioned_compact_figures = False
     positioned_single_line_figures = False
     positioned_tables = False
+    caption_instructions = False
     document_dates = False
     document_header = False
     legacy_asset_order = []
@@ -2893,7 +2909,16 @@ def _bound_pdf_blocks(
         if figures and all(gap is not None and gap[1] == len(text) for gap in gaps.values()):
             for figure in sorted(figures, key=lambda f: gaps[f["image_id"]][2]):
                 image_id = figure["image_id"]
-                at_gap.setdefault(gaps[image_id][0], []).append(figure)
+                placed = at_gap.setdefault(gaps[image_id][0], [])
+                if "_pdf_instruction" in images[image_id]:
+                    # Keep the text next to its own diagram in visual order,
+                    # even when the PDF painted the right column first.
+                    row, above = images[image_id]["_pdf_instruction"]
+                    placed.extend((text[row], figure) if above else (figure, text[row]))
+                    consumed.add(row)
+                    caption_instructions = True
+                else:
+                    placed.append(figure)
                 if "_pdf_consumed" in images[image_id]:
                     caption_lines, overlays = images[image_id]["_pdf_consumed"]
                     if caption_lines:
@@ -2951,6 +2976,7 @@ def _bound_pdf_blocks(
         **({"retained_pdf_document_dates": True} if document_dates else {}),
         **({"retained_pdf_document_header": True} if document_header else {}),
         **({"positioned_pdf_tables": True} if positioned_tables else {}),
+        **({"pdf_caption_instructions": True} if caption_instructions else {}),
         **({"positioned_pdf_figures": True} if positioned else {}),
         **({"pdf_legacy_asset_order": legacy_asset_order} if legacy_asset_order else {}),
         **({"retained_repeated_pdf_figures": True}
