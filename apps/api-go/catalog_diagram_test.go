@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,6 +49,96 @@ func TestCatalogDiagramDimensions(t *testing.T) {
 		if d.valid() != size.valid {
 			t.Errorf("unexpected metadata validation for %dx%d", size.width, size.height)
 		}
+	}
+}
+
+func TestCatalogDiagramPathVocabulary(t *testing.T) {
+	previous := regexp.MustCompile(`^\s*[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9+.,\s-]+$`)
+	check := func(path string) {
+		t.Helper()
+		if got, want := validDiagramPath(path), previous.MatchString(path); got != want {
+			t.Fatalf("path %q accepted=%t, want %t", path, got, want)
+		}
+	}
+	for _, path := range []string{"", " ", "m", "\tm", "\t\n\f\r M.5,-1e+3Z", "m0\u00a0", "Ｍ1"} {
+		check(path)
+	}
+	// Exercise every byte before, in place of, and after the initial move.
+	for n := range 256 {
+		value := string([]byte{byte(n)})
+		check(value + "M0")
+		check(" " + value + "0")
+		check("m" + value)
+		check("M0" + value + "Z")
+	}
+}
+
+func BenchmarkCatalogDiagramLargeTrace(b *testing.B) {
+	path := strings.Repeat("m1 2h5v4h-5Z", 256*1024)
+	body := []byte(strings.Replace(testTraceSVG, "M1 1V4H5V1ZM8 8H12V12H8Z", path, 1))
+	d := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16}
+	b.Run("Path", func(b *testing.B) {
+		b.SetBytes(int64(len(path)))
+		for b.Loop() {
+			if !validDiagramPath(path) {
+				b.Fatal("rejected path")
+			}
+		}
+	})
+	b.Run("SVG", func(b *testing.B) {
+		b.SetBytes(int64(len(body)))
+		for b.Loop() {
+			if !validCatalogDiagram(body, d) {
+				b.Fatal("rejected trace")
+			}
+		}
+	})
+}
+
+func TestCatalogDiagramStoredTrace(t *testing.T) {
+	// Exercise the storage reader with the same large path size as a wiring sheet.
+	large := strings.Replace(testTraceSVG, "M0 0H24V16H0Z", strings.Repeat("M0 0H24V16H0Z", 90000), 1)
+	for _, tc := range []struct {
+		name, payload string
+		valid         bool
+	}{
+		{"large trace", large, true},
+		{"incomplete document", strings.TrimSuffix(testTraceSVG, "</svg>"), false},
+		{"duplicate drawing", testTraceSVG + testTraceSVG, false},
+		{"unexpected element", strings.Replace(testTraceSVG, "</svg>", "<title>extra</title></svg>", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "image/svg+xml")
+				w.Header().Set("Content-Length", strconv.Itoa(len(tc.payload)))
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				io.WriteString(w, tc.payload)
+			}))
+			defer server.Close()
+			reader := newMinioImageTestReader(t, server.Listener.Addr().String(), nil)
+			d := catalogDiagram{Version: 1, Kind: "trace", Width: 24, Height: 16, SHA256: paidCatalogSourceHash(tc.payload)}
+			key := "sources/" + d.SHA256[:16] + "/" + d.SHA256
+			cache := &catalogImageCache{capacity: catalogImageCacheBytes}
+			entry, err := cache.read(t.Context(), reader, key, d)
+			if !tc.valid {
+				if err == nil || entry.body != nil || cache.size != 0 {
+					t.Fatal("invalid drawing returned or cached")
+				}
+				return
+			}
+			if err != nil || string(entry.body) != tc.payload {
+				t.Fatalf("trace read failed: %v", err)
+			}
+			decoded, err := gzip.NewReader(bytes.NewReader(entry.gzip))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer decoded.Close()
+			body, err := io.ReadAll(decoded)
+			if err != nil || string(body) != tc.payload {
+				t.Fatal("compressed drawing changed")
+			}
+		})
 	}
 }
 

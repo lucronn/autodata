@@ -23,8 +23,32 @@ var (
 	diagramScalar = regexp.MustCompile(`^[+-]?[0-9]*\.?[0-9]+([eE][+-]?[0-9]+)?%?$`)
 	diagramMatrix = regexp.MustCompile(`^matrix\([0-9eE+., -]+\)$`)
 	diagramDashes = regexp.MustCompile(`^[0-9eE+., -]+$`)
-	diagramPath   = regexp.MustCompile(`^\s*[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9+.,\s-]+$`)
 )
+
+const diagramPathSpace = " \t\n\f\r"
+
+var diagramPathBytes = func() [256]bool {
+	// The exporters use ASCII commands, decimal and exponent notation, and separators.
+	const alphabet = "MmZzLlHhVvCcSsQqTtAaEe0123456789+.,-" + diagramPathSpace
+	var allowed [256]bool
+	for i := range len(alphabet) {
+		allowed[alphabet[i]] = true
+	}
+	return allowed
+}()
+
+func validDiagramPath(path string) bool {
+	path = strings.TrimLeft(path, diagramPathSpace)
+	if len(path) < 2 || path[0] != 'M' && path[0] != 'm' {
+		return false
+	}
+	for i := 1; i < len(path); i++ {
+		if !diagramPathBytes[path[i]] {
+			return false
+		}
+	}
+	return true
+}
 
 // Traces use exactly one eight-decimal representation of each nonzero
 // partial alpha byte. Opaque paths omit fill-opacity.
@@ -115,7 +139,7 @@ func validCatalogDiagram(body []byte, diagram catalogDiagram) bool {
 				}
 				if name != "path" || depth != 1 || elements > diagramMaxTracePaths+1 || len(attrs) != 3 ||
 					attrs["fill-rule"] != "evenodd" || !validTraceFill(attrs["fill"], alpha) ||
-					!diagramPath.MatchString(attrs["d"]) {
+					!validDiagramPath(attrs["d"]) {
 					return false
 				}
 				visible = true
@@ -204,7 +228,7 @@ func validCatalogShape(name string, attrs map[string]string) bool {
 				return false
 			}
 		case "d":
-			if name != "path" || !diagramPath.MatchString(value) {
+			if name != "path" || !validDiagramPath(value) {
 				return false
 			}
 		case "transform":
