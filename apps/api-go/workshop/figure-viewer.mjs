@@ -216,7 +216,19 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     restore?.();
     dialog.close();
     dialog.remove();
-    if (!signal.aborted && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
+    if (!signal.aborted && returnTo?.isConnected) {
+      returnTo.focus({ preventScroll: true });
+      // Rotation can move the opener out of view. Reveal a full-size drawing
+      // by its frame so the reader keeps the pan position inside it.
+      const target = returnTo.closest(".figure-viewport[data-full-size]") || returnTo;
+      const rect = target.getBoundingClientRect();
+      const view = window.visualViewport;
+      const left = view?.offsetLeft ?? 0, top = view?.offsetTop ?? 0;
+      const navBottom = document.querySelector(".reader-nav")?.getBoundingClientRect().bottom ?? 0;
+      if (rect.bottom <= Math.max(top, navBottom) || rect.top >= top + (view?.height ?? window.innerHeight) ||
+          rect.right <= left || rect.left >= left + (view?.width ?? window.innerWidth))
+        target.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" });
+    }
     onClose();
   }
   function pinchPosition() {
