@@ -32,6 +32,56 @@ func TestPublicProcessingErrorDistinguishesSourceReprojection(t *testing.T) {
 	}
 }
 
+func TestCatalogDocumentLabelRequiresMatchingSource(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	source := CatalogDocumentBlock{Type: "paragraph", SourceOrder: 1, BlockID: id, Text: "Document ID: 001234"}
+	intro := CatalogDocumentBlock{Type: "paragraph", SourceOrder: 1, BlockID: "full-prose:introduction:fixture", Text: "Summary."}
+	label := CatalogDocumentBlock{Type: "paragraph", SourceOrder: 2, BlockID: id, Text: "Reference number: 001234"}
+	next := CatalogDocumentBlock{Type: "paragraph", SourceOrder: 3, Text: "Warning: Wait for the fan to stop."}
+	check := func(first, candidate, original CatalogDocumentBlock, want string) {
+		t.Helper()
+		doc := &CatalogDocument{Blocks: []CatalogDocumentBlock{first, candidate, next}, WorkshopLayout: []string{"summary", "reading", "reading"}}
+		raw, err := json.Marshal(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restoreWorkshopDocumentLabel(doc, raw)
+		if len(doc.Blocks) != 3 || doc.Blocks[0].Text != first.Text || doc.Blocks[1].Text != want ||
+			doc.Blocks[1].BlockID != candidate.BlockID || doc.Blocks[2].Text != next.Text ||
+			strings.Join(doc.WorkshopLayout, ",") != "summary,reading,reading" {
+			t.Fatalf("unexpected document projection for %q: %+v", candidate.Text, doc)
+		}
+	}
+	for _, name := range []string{"Record identifier", "Record number", "Reference number", "Article identifier"} {
+		candidate := label
+		candidate.Text = name + ": 001234"
+		check(intro, candidate, source, source.Text)
+	}
+	for _, text := range []string{"Reference number: 1234", "Reference number: 001234-A", "Reference number: 001234. Check the seal.", "Part number: 001234"} {
+		candidate := label
+		candidate.Text = text
+		check(intro, candidate, source, text)
+	}
+	for _, change := range []func(*CatalogDocumentBlock){
+		func(b *CatalogDocumentBlock) { b.BlockID = "different" },
+		func(b *CatalogDocumentBlock) { b.SourceOrder++ },
+		func(b *CatalogDocumentBlock) { b.Type = "heading" },
+		func(b *CatalogDocumentBlock) { b.Label = "Warning" },
+		func(b *CatalogDocumentBlock) { b.Href = "#parts" },
+		func(b *CatalogDocumentBlock) { b.ArticleLinks = []CatalogArticleLink{{Label: "001234"}} },
+		func(b *CatalogDocumentBlock) { b.Images = []CatalogImage{{}} },
+	} {
+		candidate, original := label, source
+		change(&candidate)
+		change(&original)
+		check(intro, candidate, source, candidate.Text)
+		check(intro, label, original, label.Text)
+	}
+	check(label, label, source, label.Text)
+	source.Text = "Reference number: 001234"
+	check(intro, label, source, label.Text)
+}
+
 func TestCatalogDetailLifecycle(t *testing.T) {
 	for _, tc := range []struct {
 		name, state string
