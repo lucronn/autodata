@@ -293,6 +293,58 @@ def _dense_indexed_sheet(*, vertical=8, horizontal=8):
     return image
 
 
+def _harness_panel(ink):
+    image = Image.new("RGB", (256, 192), "white")
+    draw = ImageDraw.Draw(image)
+    for x in range(9, 240, 26):
+        draw.line((x, 8, x, 181), fill=ink, width=2)
+    for y in range(11, 181, 20):
+        draw.line((10, y, 241, y), fill=ink)
+        for x in range(18, 219, 26):
+            draw.rectangle((x, y + 4, x + 12, y + 14), fill="#efbd80")
+            draw.rectangle((x + 2, y + 6, x + 10, y + 10), fill="#4779c1")
+    return image
+
+
+def test_dense_harness_uses_a_bounded_run_allowance_only_for_opaque_indexed_panels(monkeypatch):
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 12)
+    monkeypatch.setattr(diagram_trace, "_MAX_RUNS", 500)
+    image = _harness_panel("black")
+    output = BytesIO()
+    image.save(output, format="GIF")
+    with Image.open(BytesIO(output.getvalue())) as gif:
+        svg = trace_diagram(gif)
+        assert svg and _trace_matches(image, svg)
+    # Single-ink contacts inside the panels must remain above their surrounding fills.
+    changed = image.copy()
+    changed.putpixel((20, 17), (255, 255, 255))
+    assert not _trace_matches(changed, svg)
+    assert trace_diagram(image, source_format="PNG") is None
+    transparent = image.convert("RGBA")
+    transparent.putpixel((20, 17), (0, 0, 0, 0))
+    assert trace_diagram(transparent, source_format="GIF") is None
+    with monkeypatch.context() as limit:
+        limit.setattr(diagram_trace, "_MAX_HARNESS_PIXELS", image.width * image.height - 1)
+        assert trace_diagram(image, source_format="GIF") is None
+    monkeypatch.setattr(diagram_trace, "_MAX_DENSE_GIF_RUNS", 500)
+    assert trace_diagram(image, source_format="GIF") is None
+
+
+def test_gray_rails_on_indexed_paper_keep_the_ordinary_run_and_indexed_span_limits(monkeypatch):
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 12)
+    image = _harness_panel("#808080")
+    assert diagram_trace._ruled_bands(image) == 0
+    svg = trace_diagram(image, source_format="GIF")
+    assert svg and _trace_matches(image, svg)
+    assert trace_diagram(image, source_format="PNG") is None
+    assert trace_diagram(_harness_panel("#a0a0a0"), source_format="GIF") is None
+    with monkeypatch.context() as limit:
+        limit.setattr(diagram_trace, "_MAX_INDEXED_GIF_SPANS", _command_count(svg, "h") - 1)
+        assert trace_diagram(image, source_format="GIF") is None
+    monkeypatch.setattr(diagram_trace, "_MAX_RUNS", 500)
+    assert trace_diagram(image, source_format="GIF") is None
+
+
 def test_dense_indexed_gif_accepts_eight_bands_per_axis_at_32_percent_paper(monkeypatch):
     monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
     image = _dense_indexed_sheet()
