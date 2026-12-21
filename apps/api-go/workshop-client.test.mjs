@@ -15021,6 +15021,58 @@ test('figure links use verified captions and avoid ambiguous numbers, measuremen
   assert.equal(figures[0].lastScroll.block, 'start');
 });
 
+test('grouped figure links use the printed labels and retain separators and preview actions', () => {
+  const h = articleMediaHarness({ NodeFilter: { SHOW_TEXT: 4 } });
+  const labels = ['3', '1', '4B', '7', '7', '12', '2020'];
+  const images = labels.map((label, index) => ({ id: 'sheet-' + index, url: mediaURL('sheet-' + index) }));
+  const content = h.content(mediaArticle(images.map(({ id }, index) =>
+    ({ type: 'image', asset_id: id, caption: 'Figure ' + labels[index] + ': Service drawing' })), images));
+  const figures = mediaDescendants(content, 'figure');
+  const rows = [
+    ['Compare Figures 1 and 3 before removal.', [1, 0]],
+    ['See Figs. 1, 3 and 4b to locate the shields.', [1, 0, 2]],
+    ['Figures #4B, #3, and #1 show the cover. See Fig. 3 and 1.', [2, 0, 1, 0, 1]],
+    ['(Figs.\u00a01 & 3) or Figures 4b or 1.', [1, 0, 2, 1]],
+    ['Figures 4B, 1, 3.', [2, 1, 0]],
+    ['See Figures 1, 7 and 3.', [1, 0]], // Two different drawings carry label 7.
+    ['Compare Figure 3 and Figure 1.', [0, 1]],
+    ['Figure 3 and 12 bolts. See Fig. 1, 3 mm.', [0, 1]],
+    ['Fig. 1 and 3.5 mm. Fig. 1 and 3/4 inch. Fig. 1 and 3-4.', [1, 1, 1]],
+    ['Figure 1 and 2020. Figure 1 and 3,000 rpm.', [1, 1]],
+    ['Figure 1 and 3 in. bolts. Figures 2020 and 3. Figs. 1 and 3 to 4.', [1]],
+    ['Figures 1 and 3 in the illustration.', [1, 0]],
+    ['Figures 1–3, Figures 1 to 3 and Figures 1, 3 through 4.', []],
+    ['Figs. 1 and 3–4. Figures 1 and 3 mm. Figures 1 and 3 bolts.', []],
+    ['Figures 1 and 3.', [], true],
+  ];
+  const links = [];
+  const nodes = rows.map(([data, , excluded], index) => ({
+    data, parentElement: { closest: () => excluded },
+    replaceWith(...parts) {
+      assert.equal(parts.map(part => typeof part === 'string' ? part : part.textContent).join(''), data);
+      links[index] = parts.filter(part => typeof part !== 'string');
+    },
+  }));
+  h.context.document.createTreeWalker = () => ({
+    nextNode() { this.currentNode = nodes.shift(); return this.currentNode; },
+  });
+  h.context.linkFigureReferences(content, h.g);
+  for (const [index, [data, expected]] of rows.entries())
+    assert.deepEqual((links[index] || []).map(link => link.href), expected.map(i => '#' + figures[i].id), data);
+
+  const last = links[1].at(-1);
+  assert.equal(last.textContent, '4b');
+  assert.equal(last.getAttribute('aria-label'), 'Figure 4b');
+  const previews = [];
+  h.context.showFigurePreview = (_link, target, _g, modal) => previews.push([target.figure, modal]);
+  last.dispatch('pointerenter', { pointerType: 'mouse' });
+  last.dispatch('click', { pointerType: 'touch', preventDefault() {} });
+  assert.deepEqual(previews, [[figures[2], false], [figures[2], true]]);
+  last.dispatch('click', { pointerType: 'mouse', preventDefault() {} });
+  assert.equal(figures[2].focusCalls, 1);
+  assert.equal(figures[2].lastScroll.block, 'start');
+});
+
 test('source and published viewers place each occurrence of a shared retained PDF figure', () => {
   const diagrams = [{ id: 'shared', url: mediaURL('shared-pdf') }];
   const blocks = [

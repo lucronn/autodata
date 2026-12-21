@@ -2308,7 +2308,42 @@ function articleReferenceLink(text, target, g, figure = "") {
 
 // A figure number is meaningful only within its article. Never infer it
 // from a page number, a component callout or the position of an image.
-const figureMention = /\bfig(?:ure)?(?:\.\s*|\s+)#?\s*(\d{1,5}[a-z]?|[a-z]{2}\d{2}[a-z]{3}\d{9})\b(?!\.\d|\s*[-–—/]\s*\d|[-/][a-z])/gi;
+const figureIdentifier = String.raw`(?:\.\s*|\s+)(?:#\s*)?(\d{1,5}[a-z]?|[a-z]{2}\d{2}[a-z]{3}\d{9})\b(?!\.\d|\s*[-–—/]\s*\d|[-/][a-z])`;
+const figureMention = new RegExp(String.raw`\bfig(?:ure)?${figureIdentifier}`, "gi");
+const proseFigureMention = new RegExp(String.raw`\bfig(?:ure)?(s?)${figureIdentifier}`, "gi");
+
+// A bare number following a figure can also be a quantity or measurement.
+// Accept a complete list only at punctuation or a clear return to prose.
+function endsFigureList(rest) {
+  if (/^(?:\s*$|[.,](?!\d)|[;:!?)\]])/.test(rest)) return true;
+  if (/^\s+to\s+(?:#\s*)?\d/i.test(rest)) return false;
+  return /^\s+(?:to|for|before|after|when|while|in\s+(?:the|this|that)|on|with|above|below|show|illustrate|identify|depict|indicate|are)\b/i.test(rest);
+}
+
+function proseFigureReferences(text) {
+  const references = [];
+  const modelYear = value => Number(value) >= 1886 && Number(value) <= 2100;
+  const list = /(?:,\s+(?:#\s*)?\d{1,5}[a-z]?\b)*(?:,?\s+(?:and|or|&)\s+(?:#\s*)?\d{1,5}[a-z]?\b)?/iy;
+  for (const match of text.matchAll(proseFigureMention)) {
+    const [label, plural, number] = match;
+    const first = { index: match.index, label, number };
+    if (!plural) references.push(first);
+    if (!/^\d/.test(number) || modelYear(number)) continue;
+
+    const start = match.index + label.length;
+    list.lastIndex = start;
+    const tail = list.exec(text)[0];
+    // A comma alone after a singular reference often introduces a separate value.
+    if (!tail || (!plural && !/(?:and|or|&)/i.test(tail))) continue;
+    if (!endsFigureList(text.slice(list.lastIndex))) continue;
+    const entries = [...tail.matchAll(/(?:#\s*)?(\d{1,5}[a-z]?)/gi)];
+    if (entries.some(([, value]) => modelYear(value))) continue;
+    if (plural) references.push(first);
+    for (const entry of entries)
+      references.push({ index: start + entry.index, label: entry[0], number: entry[1] });
+  }
+  return references;
+}
 
 function figureLabel(text = "", standalone = false) {
   const line = text.trim();
@@ -2441,7 +2476,7 @@ function linkFigureReferences(content, g, articleID) {
   // Replace long supplier codes consistently in links and captions. Never
   // renumber an article that also uses printed figure numbers.
   const numbered = [...targets.keys()].some(key => /^\d/.test(key)) ||
-    targets.size && /\bfig(?:ure)?\.?\s*#?\s*\d/i.test(content.textContent);
+    targets.size && /\bfig(?:ure)?s?\.?\s*#?\s*\d/i.test(content.textContent);
   let number = 0;
   for (const target of targets.values()) {
     if (!target) continue;
@@ -2491,11 +2526,13 @@ function linkFigureReferences(content, g, articleID) {
   for (const node of nodes) {
     const parts = [];
     let start = 0;
-    for (const match of node.data.matchAll(figureMention)) {
-      const target = targets.get(match[1].toUpperCase());
+    for (const { index, label, number } of proseFigureReferences(node.data)) {
+      const target = targets.get(number.toUpperCase());
       if (!target) continue;
-      parts.push(node.data.slice(start, match.index), localLink(match[0], target));
-      start = match.index + match[0].length;
+      const link = localLink(label, target);
+      if (/^[#\d]/.test(label)) link.setAttribute("aria-label", "Figure " + number);
+      parts.push(node.data.slice(start, index), link);
+      start = index + label.length;
     }
     if (parts.length) node.replaceWith(...parts, node.data.slice(start));
   }
