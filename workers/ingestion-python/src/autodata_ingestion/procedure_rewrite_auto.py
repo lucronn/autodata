@@ -14,6 +14,7 @@ from itertools import groupby
 import json
 import re
 
+from . import complete_service_passages
 from . import procedure_rewrite_full as full
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, FEEDBACK_PROFILES, HELD_EDIT_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE,
@@ -133,6 +134,15 @@ _COOLANT_SUFFIX = "-coolant-v1"
 _COOLANT_BASES = {
     f"full-prose-auto-prompt-v{version}{_COOLANT_SUFFIX}": f"full-prose-auto-prompt-v{version}"
     for version in range(55, 80)
+}
+_PASSAGE_SUFFIX = "-passages-v1"
+_PASSAGE_BASES = {
+    f"{base}{_PASSAGE_SUFFIX}": base
+    for base in (
+        _OPTIONAL_OBSERVATION_PROMPT_VERSION, _SPACED_ROTATION_PROMPT_VERSION, _SHORT_ACTION_PROMPT_VERSION,
+        SINGLE_USE_PARTS_PROMPT_VERSION, _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS,
+        *_COMPONENT_ACTION_GUARDS,
+    )
 }
 _COMPONENT_SECTION = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9,/-]* ){1,8}and Components:?", re.I)
 _SERVICE_LABEL = re.compile(
@@ -3559,6 +3569,38 @@ def recast_oil_filter_preparation(text):
     parts[clean_index] = f"Clean the part of the {clean['surface']} that seals against the gasket."
     parts[oil_index] = f"Coat the gasket lightly with {oil['oil']}. Then install the filter."
     return "".join(parts)
+
+
+def _passage_changes(slots):
+    changes = {}
+    for slot in slots:
+        previous = slot.get("required_text")
+        if slot["required_action"] != "rewrite" or not previous:
+            continue
+        text = slot["text"]
+        sentences = _SENTENCES.split(text)
+        if len(sentences) == 7 and previous == recast_oil_filter_preparation(text):
+            wording = complete_service_passages.filter_service(
+                sentences, _OIL_FILTER_CLEANING.fullmatch(sentences[1]), _OIL_FILTER_LUBRICATION.fullmatch(sentences[3]),
+            )
+        elif len(sentences) == 3 and previous == recast_optional_observation(text):
+            wording = complete_service_passages.lin_wake(sentences, _OPTIONAL_OBSERVATION.search(text))
+        else:
+            continue
+        if wording:
+            changes[slot["path"]] = (previous, wording)
+    return changes
+
+
+def complete_passage_recasts(source, archived_guard):
+    """Derive exact previous and successor prescriptions from a verified source."""
+    successor = f"{archived_guard}{_PASSAGE_SUFFIX}"
+    if successor not in _PASSAGE_BASES:
+        return archived_guard, {}
+    changes = _passage_changes(_auto_prompt_payload_v69(source, context={})["slots"])
+    if not changes:
+        return archived_guard, {}
+    return successor, changes
 
 
 def _component_words(text):
