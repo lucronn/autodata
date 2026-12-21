@@ -30,12 +30,16 @@ const adminComparisonFromSQL = adminComparisonJoinSQL + adminComparisonWhereSQL
 
 // The current view falls back to the source when a rewrite is missing or
 // rejected. Never present that fallback as a second, published document.
+const adminComparisonStateSQL = `
+    CASE WHEN c.processing_state='failed' AND ` + adminWaitingModelSQL + ` THEN 'waiting_model'
+         ELSE coalesce(c.processing_state,'') END`
+
 const adminComparisonSQL = `
     SELECT a.canonical_article_id::text, coalesce(a.title,''), a.provider_slug,
            coalesce(l.label,concat_ws(' ',v.model_year,v.make,v.model)),
            coalesce(a.vehicle_configuration_id::text,''), v.model_year, v.make, v.model, coalesce(v.region,''),
            sr.source_revision_id::text, sr.captured_at, sr.source_document, sr.source_images,
-           coalesce(c.processing_state,''), coalesce(c.processing_error_code,''),
+           ` + adminComparisonStateSQL + `, coalesce(c.processing_error_code,''),
            publication.published_at, CASE WHEN publication.published_at IS NOT NULL THEN c.document END,
            CASE WHEN j.checkpoint #>> '{workshop_quality,revision_id}'=publication.canonical_article_revision_id::text
                   OR (publication.published_at IS NULL AND j.status='needs_review'

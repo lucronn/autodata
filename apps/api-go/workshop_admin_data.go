@@ -134,6 +134,12 @@ const adminArticleJobOwnerSQL = `
             'prior_rewrite_profile',a.target_rewrite_profile_version)
     ))`
 
+// A retained source can wait for a model slot with a retryable failure.
+const adminWaitingModelSQL = `
+    j.job_kind='article' AND j.status='failed' AND j.retryable
+    AND j.error_code='MODEL_NOT_CONFIGURED'
+    AND j.checkpoint @> '{"awaiting_model_configuration":true}'::jsonb`
+
 const adminJobRowsSQL = `
     SELECT j.source_fetch_job_id AS id, j.job_kind AS kind, j.provider_slug AS provider,
            j.status, j.phase, coalesce(j.error_code,'') AS error,
@@ -150,9 +156,7 @@ const adminJobRowsSQL = `
                  sc.current_job_id IS DISTINCT FROM j.source_fetch_job_id
                  OR sc.generation IS DISTINCT FROM j.request_generation
              ) THEN 'history'
-             WHEN j.job_kind='article' AND j.status='failed' AND j.retryable
-                 AND j.error_code='MODEL_NOT_CONFIGURED'
-                 AND j.checkpoint @> '{"awaiting_model_configuration":true}'::jsonb THEN 'waiting_model'
+             WHEN ` + adminWaitingModelSQL + ` THEN 'waiting_model'
              WHEN j.status='failed' AND j.retryable AND j.retry_count<j.max_attempts
                  AND j.next_attempt_at IS NOT NULL THEN 'retry_scheduled'
              ELSE 'current'
@@ -337,7 +341,7 @@ matches AS (
     SELECT * FROM jobs
     WHERE concat_ws(' ',vehicle,title,error,detail,kind,phase,rewrite_model) ILIKE ALL ($1::text[])
       AND ($2='' OR provider=$2) AND ($3='' OR vehicle_id=$3)
-      AND ($4='' OR status=$4 OR ($4='attention' AND ` + adminAttentionSQL + `)
+      AND ($4='' OR (status=$4 AND disposition<>'waiting_model') OR ($4='attention' AND ` + adminAttentionSQL + `)
           OR ($4='history' AND disposition='history')
           OR ($4='waiting_model' AND disposition='waiting_model')
           OR ($4='active' AND (disposition IN ('waiting_model','retry_scheduled')
