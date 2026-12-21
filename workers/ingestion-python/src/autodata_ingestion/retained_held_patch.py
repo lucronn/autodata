@@ -27,7 +27,7 @@ from .openai_terra import OPENAI_MODEL
 from .procedure_normalize import normalize_captured_document
 from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
 from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
-from .procedure_rewrite_full import _get
+from .procedure_rewrite_full import _get, _TOKENS
 from .retained_compact_draft import select_compact_draft, verify_compact_parent
 from .retained_note_label_repair import _Plan, _publish_archived_reply_repair, _source_evidence
 from .retained_procedure_repair import _valid_audit
@@ -45,9 +45,12 @@ _STALE = "HELD_PATCH_RECOVERY_STALE"
 _CLAUSE = "REWRITE_CLAUSE_MUTATION"
 _UNCHANGED = "REWRITE_UNCHANGED"
 _DIRECTION = "REWRITE_DIRECTION_MUTATION"
+_TECHNICAL = "REWRITE_TECHNICAL_MUTATION"
+_TERMINAL = re.compile(r"\bterminal[ \t]+\Z", re.I)
 _ROLLOUT_ERRORS = frozenset({_UNCHANGED, _DIRECTION})
+_TERMINAL_ERRORS = frozenset({_TECHNICAL, _UNCHANGED, "REWRITE_PROSE_TOO_SIMILAR"})
 _BOUND_ERRORS = frozenset({_UNCHANGED, "REWRITE_PROSE_TOO_SIMILAR"})
-_BOUND_PASSAGE_ERRORS = _BOUND_ERRORS | {"REWRITE_ACTION_MUTATION", "REWRITE_TECHNICAL_MUTATION"}
+_BOUND_PASSAGE_ERRORS = _BOUND_ERRORS | {"REWRITE_ACTION_MUTATION", _TECHNICAL}
 _BOUND_LABEL_GUARDS = {
     auto.ASSEMBLY_LABEL_GUARD: ("retained_assembly_paths", "Preserve the authored shaft and component labels."),
     auto.DIAGNOSTIC_LABEL_GUARD: ("retained_diagnostic_paths", "Preserve the scan tool labels and rights notices."),
@@ -352,7 +355,7 @@ def _verify_failure(cur, prior, candidate, attempt):
         return
     profile, code = prior["rewrite_profile_version"], prior["error_code"]
     if (code == _UNCHANGED or (code == _DIRECTION and profile in (AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE))
-            or (code == _SLOT_MISMATCH and profile == AUTOMATIC_REWRITE_PROFILE)
+            or (code in (_SLOT_MISMATCH, _TECHNICAL) and profile == AUTOMATIC_REWRITE_PROFILE)
             or (profile == SOURCE_BOUND_REWRITE_PROFILE and code in _BOUND_ERRORS)):
         try:
             _verify_rejected_state(prior, candidate, attempt)
@@ -426,13 +429,45 @@ def _verify_rollout_rejection(source, raw, *, prompt_version, error_code, profil
         raise ValueError(_INVALID)
 
 
+def _terminal_prepositions_only(original, proposed):
+    """Identify a rejected draft for editing using the original token spans."""
+    before = list(_TOKENS.finditer(original))
+    after = list(_TOKENS.finditer(proposed))
+    if len(before) != len(after):
+        return False
+    changed = False
+    for old, new in zip(before, after, strict=True):
+        number = old.group()
+        if number == new.group():
+            continue
+        if (not re.fullmatch(r"[0-9]+", number)
+                or new.group() not in (number + " of", number + " at", number + " to")
+                or not _TERMINAL.search(original, 0, old.start())
+                or not _TERMINAL.search(proposed, 0, new.start())):
+            return False
+        changed = True
+    return changed
+
+
 def _failed_rollout_paths(source, raw, *, prompt_version, error_code):
     _verify_rollout_rejection(source, raw, prompt_version=prompt_version, error_code=error_code)
     # Rendering checks row structure before prose. A later unchanged row can
     # fail first even when an earlier row also mutates a direction.
     failures = auto.failed_rewrite_passages(source, raw, prompt_version=prompt_version)
     codes = {failure["code"] for failure in failures}
-    if error_code not in codes or not codes <= _ROLLOUT_ERRORS:
+    if error_code not in codes:
+        raise ValueError(_INVALID)
+    if error_code == _TECHNICAL:
+        # The raw v55 grammar absorbed a preposition after a terminal number.
+        # Every affected row still needs an edit that passes the original grammar.
+        if prompt_version != auto._PROSE_PROMPT_VERSION or not codes <= _TERMINAL_ERRORS:
+            raise ValueError(_INVALID)
+        texts = {row["path"]: row["text"] for row in raw["replacements"]}
+        for failure in failures:
+            path = failure["path"]
+            if failure["code"] == _TECHNICAL and not _terminal_prepositions_only(_get(source, path), texts[path]):
+                raise ValueError(_INVALID)
+    elif not codes <= _ROLLOUT_ERRORS:
         raise ValueError(_INVALID)
     return {failure["path"] for failure in failures}
 
@@ -824,7 +859,7 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     rollout = profile == AUTOMATIC_REWRITE_PROFILE
     failed_rollout = (
         rollout and prior["status"] == "dead_letter" and prior["phase"] == "validating"
-        and (prior["error_code"] in _ROLLOUT_ERRORS or prior["error_code"] == _SLOT_MISMATCH)
+        and (prior["error_code"] in _ROLLOUT_ERRORS or prior["error_code"] in (_SLOT_MISMATCH, _TECHNICAL))
         and "rewrite_failure" not in prior["checkpoint"]
     )
     compact = profile == HELD_REWRITE_PROFILE
