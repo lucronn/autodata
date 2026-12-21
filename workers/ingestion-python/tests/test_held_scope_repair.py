@@ -1,22 +1,27 @@
 """Recover a legacy held patch using only its proven, scope-preserving alternatives."""
 
+from copy import deepcopy
 from hashlib import sha256
 import json
 from uuid import uuid4
 
 import pytest
 
-from autodata_ingestion import procedure_rewrite_auto as auto
+from autodata_ingestion import held_draft, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
 from autodata_ingestion.article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION,
+    AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILE,
+    NORMALIZATION_VERSION,
 )
 from autodata_ingestion.authored_procedure_scope import require_authored_procedure_scope
 from autodata_ingestion.held_rewrite import schedule_held_rewrite
 from autodata_ingestion.openai_terra import OPENAI_MODEL
 from autodata_ingestion.procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
-from autodata_ingestion.retained_held_patch import CHECKPOINT, _numbered_step, _recast_held_steps, recover_held_patch
+from autodata_ingestion.retained_held_patch import (
+    CHECKPOINT, _check_recovered_document, _numbered_step, _recast_held_steps, _recover_model_legend,
+    recover_held_patch,
+)
 from autodata_ingestion.source_job_persistence import ensure_article_job
-from autodata_ingestion.workshop_quality import WORDING_LOW
+from autodata_ingestion.workshop_quality import QualityHold, WORDING_LOW
 from lifecycle_support import fresh_database, runtime
 from test_first_draft_recovery_worker import scope_fixture_article
 from test_held_rewrite import Draft, _first_draft
@@ -181,6 +186,122 @@ def test_recover_held_patch_rechecks_owner_and_provenance_on_apply(runtime):
     assert all_rows(runtime.repo) == forged
     assert runtime.read_current()["content_origin"] == "source"
     assert runtime.counters()["model"] == 0
+
+
+def _model_legend_edit(*, short=False):
+    labels = ["8 - F-Series.", "4 - Bronco.", "6 - E-Series."]
+    inspection = "Inspect the seal for cracks."
+    steps = [_SOURCE, inspection] * (1 if short else 2)
+    source = document("figure", labels[0], *steps, labels[1], *steps, labels[2], *steps)
+    image = source["blocks"][0]
+    del image["text"]
+    image.update(type="image", status="available", storage_key="fixture/legend.png", content_sha256="a" * 64)
+    approved = {_SOURCE: _REPLACEMENT, inspection: "Check for cracks in the seal."}
+    rows = [
+        held_draft._row(slot, approved.get(slot["text"], slot["text"]))
+        for slot in held_draft._plan(source)["slots"]
+    ]
+    draft = {"introduction": "Pump cover removal and seal inspection.", "replacements": rows}
+    targets = [row["path"] for row in rows if row["text"] in labels]
+    marker = {
+        "patch": {"draft": draft, "targets": targets}, "draft_format": HELD_PASSAGE_FORMAT,
+        "rejected_paths": targets, "rejection_codes": {path: ["REWRITE_UNCHANGED"] for path in targets},
+    }
+    context = rewrite.rewrite_prompt_context(HELD_EDIT_PROFILE, {"source_bound_rewrite": marker}, None)
+    raw = {"rewrites": [{"slot": n, "candidates": [label] * 3} for n, label in enumerate(labels, 1)]}
+    return source, raw, context
+
+
+def test_recover_only_the_three_exact_model_labels_after_replaying_the_saved_failure():
+    source, raw, context = _model_legend_edit()
+    before = deepcopy((source, raw, context))
+    prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=HELD_EDIT_PROFILE)
+    saved_hash = "4a09f941f83d91ccd720ebb50a3a63463e8618d19a37fc8243274716906048bf"
+    assert sha256(prompt.encode()).hexdigest() == saved_hash
+    version = auto._auto_prompt_version(
+        source, context=context, profile_version=HELD_EDIT_PROFILE, prompt_hash=saved_hash,
+    )
+    assert version == "full-prose-auto-prompt-v55"
+    with pytest.raises(ValueError, match="^REWRITE_UNCHANGED$"):
+        rewrite.resolve_rewrite_response(source, raw, HELD_EDIT_PROFILE, context)
+    reply, paths = _recover_model_legend(source, raw, context)
+    assert paths == ["/blocks/1/text", "/blocks/6/text", "/blocks/11/text"]
+    assert _recover_model_legend(source, raw, context) == (reply, paths)
+    assert (source, raw, context) == before
+    for original, row in zip(context["patch"]["draft"]["replacements"], reply["replacements"], strict=True):
+        if row["path"] in paths:
+            assert row["action"] == "retain" and row["text"] == original["text"]
+        else:
+            assert row == original
+    with pytest.raises(ValueError, match="^REWRITE_UNCHANGED$"):
+        auto.render_auto(source, reply, profile_version=HELD_EDIT_PROFILE, prompt_version=version)
+
+    options = {"profile_version": HELD_EDIT_PROFILE, "prompt_version": auto.MODEL_LEGEND_GUARD}
+    candidate = auto.render_auto(source, reply, **options)
+    validation = auto.validate_auto(source, candidate, response=reply, **options)
+    assert validation.passed and validation.report["retained_paths"] == paths
+    score = _check_recovered_document(source, candidate, validation, auto.MODEL_LEGEND_GUARD, uuid4())
+    assert (score["new_phrases"], score["phrases"]) == (36, 39)
+    swapped = deepcopy(candidate)
+    swapped["blocks"][2]["text"] = "8 - E-Series."
+    with pytest.raises(ValueError, match="^REWRITE_SERVICE_LABEL_MUTATION$"):
+        auto.require_current_publication_checks(source, swapped, saved_prompt_version=auto.MODEL_LEGEND_GUARD)
+    reply["replacements"][1]["text"] = "Install the pump cover."
+    with pytest.raises(ValueError, match="^REWRITE_ACTION_MUTATION$"):
+        auto.render_auto(source, reply, **options)
+
+
+@pytest.mark.parametrize("index,change", [
+    (0, {"status": "unavailable"}), (1, {"type": "step"}), (1, {"protected_text": True}),
+    (1, {"text": "4 - F-Series."}), (1, {"text": "8 - E-Series."}), (1, {"text": "18 - F-Series."}),
+    (1, {"text": "8 - Inspect."}), (1, {"text": "8 - F-Series. Remove the cover."}),
+    (2, {"text": "7 - Bronco."}),
+])
+def test_model_legend_needs_distinct_numbered_model_names_and_an_illustration(index, change):
+    source, _, _ = _model_legend_edit()
+    source["blocks"][index].update(change)
+    assert not auto.model_legend_paths(source)
+
+
+def test_model_legend_repair_keeps_a_successful_edit_from_the_same_reply():
+    source, raw, context = _model_legend_edit()
+    patch = context["patch"]
+    row = patch["draft"]["replacements"][1]
+    row["text"] = _SOURCE
+    patch["targets"].insert(1, row["path"])
+    context["rejection_codes"][row["path"]] = ["REWRITE_UNCHANGED"]
+    raw["rewrites"].insert(1, {"candidates": [_REPLACEMENT] * 3})
+    for slot, rewrite_row in enumerate(raw["rewrites"], 1):
+        rewrite_row["slot"] = slot
+    reply, paths = _recover_model_legend(source, raw, context)
+    assert row["path"] not in paths
+    assert reply["replacements"][1] == {**row, "text": _REPLACEMENT}
+
+    # If any legend entry was already selected, the failed group is incomplete.
+    raw["rewrites"][0]["candidates"] = ["8 - E-Series."] * 3
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        _recover_model_legend(source, raw, context)
+
+
+def test_recovery_rejects_missing_prior_failure_and_unrelated_placeholders():
+    source, raw, context = _model_legend_edit()
+    incomplete = {**context, "rejection_codes": {}}
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        _recover_model_legend(source, raw, incomplete)
+    context["patch"]["draft"]["replacements"][1]["text"] = _SOURCE
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        _recover_model_legend(source, raw, context)
+
+
+def test_model_labels_still_count_against_the_workshop_wording_threshold():
+    source, raw, context = _model_legend_edit(short=True)
+    reply, _ = _recover_model_legend(source, raw, context)
+    options = {"profile_version": HELD_EDIT_PROFILE, "prompt_version": auto.MODEL_LEGEND_GUARD}
+    candidate = auto.render_auto(source, reply, **options)
+    validation = auto.validate_auto(source, candidate, response=reply, **options)
+    assert validation.passed
+    with pytest.raises(QualityHold, match=WORDING_LOW):
+        _check_recovered_document(source, candidate, validation, auto.MODEL_LEGEND_GUARD, uuid4())
 
 
 _COMPACT = {

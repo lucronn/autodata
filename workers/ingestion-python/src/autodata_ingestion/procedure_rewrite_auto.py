@@ -86,6 +86,8 @@ _PROSE_PROMPT_V52 = "full-prose-auto-prompt-v52"
 _PROSE_PROMPT_V53 = "full-prose-auto-prompt-v53"
 _PROSE_PROMPT_V54 = "full-prose-auto-prompt-v54"
 _PROSE_PROMPT_VERSION = "full-prose-auto-prompt-v55"
+# A recovery guard, never a prompt for new drafts.
+MODEL_LEGEND_GUARD = "full-prose-auto-prompt-v55-model-legend-v1"
 _SUPERSCRIPT_PROMPT_VERSION = "full-prose-auto-prompt-v56"
 _COMPOUND_MEASUREMENT_PROMPT_VERSION = "full-prose-auto-prompt-v57"
 _FLUID_OUNCE_RATE_PROMPT_VERSION = "full-prose-auto-prompt-v58"
@@ -2200,6 +2202,27 @@ def single_use_part_slots(document):
 
 def _service_label(value):
     return _SERVICE_LABEL.fullmatch(value) is not None and _SINGLE_USE_DIRECTIVE.search(value) is None
+
+
+def model_legend_paths(document):
+    """Recognize one complete illustrated model key, even with prose between entries."""
+    blocks = document["blocks"]
+    if not any(block["type"] == "image" and block.get("status") == "available" for block in blocks):
+        return set()
+    numbers, models, paths = set(), set(), set()
+    for index, block in enumerate(blocks):
+        if block["type"] != "paragraph" or block.get("protected_text"):
+            continue
+        match = re.fullmatch(r"([0-9]) - (Bronco|E-Series|F-Series)\.", block["text"])
+        if not match:
+            continue
+        number, model = match.groups()
+        if number in numbers or model in models:
+            return set()
+        numbers.add(number)
+        models.add(model)
+        paths.add(f"/blocks/{index}/text")
+    return paths if len(paths) == 3 else set()
 
 
 def _authored_service_labels(document):
@@ -4765,7 +4788,7 @@ def _uses_prose_guards(prompt_version, slot_count):
     return bool(slot_count) and prompt_version in (
         None, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, _NOTE_LABEL_PROMPT_VERSION, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
-        *_COOLANT_BASES,
+        *_COOLANT_BASES, MODEL_LEGEND_GUARD,
         _SUPERSCRIPT_PROMPT_VERSION, _COMPOUND_MEASUREMENT_PROMPT_VERSION, _FLUID_OUNCE_RATE_PROMPT_VERSION,
         _SPATIAL_SCOPE_PROMPT_VERSION, _ASSEMBLY_LABEL_PROMPT_VERSION,
         _PROSE_PROMPT_V4, _PROSE_PROMPT_V5, _PROSE_PROMPT_V6, _PROSE_PROMPT_V7,
@@ -4781,7 +4804,7 @@ def _include_cell_blocks(prompt_version):
     return prompt_version in (
         None, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, _NOTE_LABEL_PROMPT_VERSION, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
-        *_COOLANT_BASES,
+        *_COOLANT_BASES, MODEL_LEGEND_GUARD,
         _SUPERSCRIPT_PROMPT_VERSION, _COMPOUND_MEASUREMENT_PROMPT_VERSION, _FLUID_OUNCE_RATE_PROMPT_VERSION,
         _SPATIAL_SCOPE_PROMPT_VERSION, _ASSEMBLY_LABEL_PROMPT_VERSION,
         _CELL_PROSE_PROMPT_V11, _PROSE_PROMPT_V12, _PROSE_PROMPT_V13,
@@ -4809,8 +4832,11 @@ def _require_changes(
     bankone_structure=None, verified_color_notes=False, allow_rotation_removal=False, allow_optional_observation=False,
     enforce_spaced_rotation=False, preserve_single_use_parts=False, preserve_filter_preparation=False,
     preserve_service_labels=False, preserve_note_labels=False, historical_brake_errors=False,
-    component_version=None, coolant_conditions=False,
+    component_version=None, coolant_conditions=False, preserve_model_legend=False,
 ):
+    if prompt_version == MODEL_LEGEND_GUARD:
+        preserve_model_legend = True
+        prompt_version = _PROSE_PROMPT_VERSION
     coolant_conditions = coolant_conditions or prompt_version is None or prompt_version in _COOLANT_BASES
     prompt_version = _COOLANT_BASES.get(prompt_version, prompt_version)
     # The introduced first block is the only offset in source paths.
@@ -4826,6 +4852,11 @@ def _require_changes(
     service_labels = _authored_service_labels(source) if preserve_service_labels else set()
     if preserve_service_labels and not service_labels:
         raise ValueError("REWRITE_SERVICE_LABEL_MUTATION")
+    if preserve_model_legend:
+        legend = model_legend_paths(source)
+        if not legend:
+            raise ValueError("REWRITE_SERVICE_LABEL_MUTATION")
+        service_labels.update(legend)
     if prompt_version == SINGLE_USE_PARTS_PROMPT_VERSION:
         preserve_single_use_parts = True
         prompt_version = _auto_prompt_payload_v67(source, context={})["prompt_version"]
@@ -5308,6 +5339,11 @@ def _require_changes(
 
 def require_current_publication_checks(source, candidate, *, saved_prompt_version, bankone_structure=None):
     """Apply current prose rules to the saved prompt's editable slots."""
+    preserve_model_legend = saved_prompt_version == MODEL_LEGEND_GUARD
+    if preserve_model_legend:
+        _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
+                         coolant_conditions=True)
+        saved_prompt_version = _PROSE_PROMPT_VERSION
     saved_prompt_version = _COOLANT_BASES.get(saved_prompt_version, saved_prompt_version)
     component_version = saved_prompt_version if saved_prompt_version in _COMPONENT_ACTION_GUARDS else None
     if component_version:
@@ -5408,7 +5444,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
         coolant_conditions=True, component_version=component_version, enforce_spaced_rotation=enforce_spaced_rotation,
         preserve_single_use_parts=preserve_single_use_parts,
         preserve_filter_preparation=preserve_filter_preparation, preserve_service_labels=preserve_service_labels,
-        preserve_note_labels=preserve_note_labels,
+        preserve_note_labels=preserve_note_labels, preserve_model_legend=preserve_model_legend,
     )
 
 
@@ -5530,6 +5566,7 @@ def validate_auto(source, candidate, *, response=None, prompt_version=None, prof
     validator_version = "full-prose-auto-validator-v1"
     if guard_prose:
         validator_version = {
+            MODEL_LEGEND_GUARD: "full-prose-model-legend-replay-validator-v1",
             _PROSE_PROMPT_V4: "full-prose-auto-validator-v2",
             _PROSE_PROMPT_V5: "full-prose-auto-validator-v3",
             _PROSE_PROMPT_V6: "full-prose-auto-validator-v4",

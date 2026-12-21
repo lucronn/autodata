@@ -7,7 +7,8 @@ from . import article_lifecycle_store as store
 from . import procedure_rewrite_auto as auto
 from .article_document import project_ordered_document
 from .article_lifecycle_types import (
-    HELD_FEEDBACK_PROFILE, HELD_PATCH_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, digest_json,
+    HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
+    RETAINED_HELD_PATCH_PROFILE as PROFILE, digest_json,
 )
 from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
 from .held_draft import _select_patch, resolve_patch
@@ -64,16 +65,44 @@ def _reselect(source, raw, patch):
     return reply, paths
 
 
-def _recover_compact_sides(source, raw, context):
-    """Reproduce the v2 failure before trying any of its saved alternatives."""
-    patch = context["patch"]
+def _verify_unchanged(source, raw, profile, context):
     try:
-        resolve_rewrite_response(source, raw, HELD_PATCH_PROFILE, context)
+        resolve_rewrite_response(source, raw, profile, context)
     except ValueError as error:
         if str(error) != _UNCHANGED:
             raise ValueError(_INVALID) from error
     else:
         raise ValueError(_INVALID)
+
+
+def _recover_model_legend(source, raw, context):
+    """Retain only the complete source legend rejected by both saved rounds."""
+    if not context.get("pooled") or not context.get("publication_scope"):
+        raise ValueError(_INVALID)
+    _verify_unchanged(source, raw, HELD_EDIT_PROFILE, context)
+    patch = context["patch"]
+    reply, rejected = _select_patch(
+        source, raw, patch, published_labels=None, publication_scope=True, pooled=True, localize=True,
+    )
+    codes = context.get("rejection_codes", {})
+    if (not rejected or rejected != auto.model_legend_paths(source)
+            or any(_UNCHANGED not in codes.get(path, ()) for path in rejected)):
+        raise ValueError(_INVALID)
+    paths = []
+    for prior, row in zip(patch["draft"]["replacements"], reply["replacements"], strict=True):
+        path = row["path"]
+        if path in rejected:
+            if row != prior or row["action"] != "rewrite" or row["text"] != _get(source, path):
+                raise ValueError(_INVALID)
+            row.update(action="retain", reason="Keep the vehicle model paired with its illustration number.")
+            paths.append(path)
+    return reply, paths
+
+
+def _recover_compact_sides(source, raw, context):
+    """Reproduce the v2 failure before trying any of its saved alternatives."""
+    patch = context["patch"]
+    _verify_unchanged(source, raw, HELD_PATCH_PROFILE, context)
     with auto.legacy_direction_spelling():
         _, rejected = _select_patch(
             source, raw, patch, published_labels=None, publication_scope=True, localize=True,
@@ -219,6 +248,9 @@ def _rebuild(cur, article, prior, *, lock):
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
     if failure == (HELD_FEEDBACK_PROFILE, "needs_review", "publishing", WORDING_LOW):
         select = _recast_held_steps
+    elif (failure == (HELD_EDIT_PROFILE, "dead_letter", "validating", _UNCHANGED)
+          and marker.get("draft_format") == HELD_PASSAGE_FORMAT):
+        select = _recover_model_legend
     elif (failure == (HELD_PATCH_PROFILE, "dead_letter", "validating", _UNCHANGED)
           and marker.get("draft_format") == "held-passages-v2"):
         select = _recover_compact_sides
@@ -250,6 +282,11 @@ def _rebuild(cur, article, prior, *, lock):
     )
     if version is None:
         raise ValueError(_INVALID)
+    saved_version = version
+    if select is _recover_model_legend:
+        if version != auto._PROSE_PROMPT_VERSION:
+            raise ValueError(_INVALID)
+        version = auto.MODEL_LEGEND_GUARD
     reply, paths = select(source, attempt["response"], context)
     options = {"prompt_version": version, "profile_version": profile}
     document = auto.render_auto(source, reply, **options)
@@ -268,6 +305,8 @@ def _rebuild(cur, article, prior, *, lock):
         "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),
         "paths": paths, "new_model_dispatches": 0,
     }
+    if version != saved_version:
+        evidence["prior_guard_version"] = saved_version
     return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), attempt, reply)
 
 
