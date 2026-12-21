@@ -2,7 +2,7 @@
 import pytest
 
 from autodata_ingestion.procedure_rewrite_auto import _require_conditional_service, require_coolant_condition
-from autodata_ingestion.procedure_rewrite_fidelity import conditional_service_facts
+from autodata_ingestion.procedure_rewrite_fidelity import conditional_service_facts, procedure_facts
 from autodata_ingestion.service_procedure_scope import service_procedure_facts
 
 
@@ -11,7 +11,7 @@ _ISOLATE = (
     "In that case, disconnect every other smart device and the master controller before checking "
     "that voltage at the device under test."
 )
-_FILL = "With a cold system, add the prepared coolant mix up to the fill mark on the radiator’s surge tank."
+_FILL = "With a cold system, add prepared coolant mix to reach the fill mark in the radiator’s surge tank."
 
 
 @pytest.mark.parametrize("before,after", [
@@ -34,7 +34,7 @@ def test_reference_voltage_requires_isolation_first(before, after):
     ("cold", "hot"),
     ("cold system", "cold engine"),
     ("coolant mix", "water"),
-    ("up to", "above"),
+    ("to reach", "to exceed"),
     ("fill mark", "drain mark"),
     ("surge tank", "inlet"),
 ])
@@ -44,3 +44,16 @@ def test_mixture_stays_bound_to_the_cold_system_and_radiator_tank(before, after)
     require_coolant_condition(original, _FILL)
     with pytest.raises(ValueError, match="REWRITE_QUALIFIER_MUTATION"):
         require_coolant_condition(original, _FILL.replace(before, after))
+
+
+@pytest.mark.parametrize("altered", [
+    "Drain coolant from the radiator.",
+    "Drain oil from the cooling circuit.",
+    "Fill the cooling system.",
+    "Drain coolant from the cooling circuit only if hot.",
+])
+def test_cooling_circuit_drain_retains_fluid_action_and_system(altered):
+    expected = procedure_facts("Drain the cooling system.")
+    assert expected == ("fluid", "drain", "cooling system")
+    assert procedure_facts("Drain coolant from the cooling circuit.") == expected
+    assert procedure_facts(altered) != expected

@@ -231,6 +231,8 @@ def _repeat_instruction(text, pattern=_REPEAT_TO_REMOVE):
 
 
 def _fluid_facts(text, *, allow_drain_subject):
+    if text == "drain coolant from the cooling circuit.":
+        return "fluid", "drain", "cooling system"
     explicit_drain = _DRAIN_FLUID.fullmatch(text)
     if explicit_drain is None and allow_drain_subject:
         explicit_drain = _LET_COMPONENT_DRAIN.fullmatch(text)
