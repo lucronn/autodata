@@ -8386,6 +8386,67 @@ test('service bullets present duplicate navigation labels once and keep warnings
   assert.equal(JSON.stringify(article), original);
 });
 
+test('interleaved Inspect bullets form one checklist separate from the symptom references', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const checks = ['Inspect the pedal for damage.', 'Inspect the pivot for wear.',
+    'Inspect the linkage for free movement.', 'Inspect the seal for leaks.'];
+  const references = ['Clutch drag', 'Clutch judder', 'Clutch slip', 'Clutch noise',
+    'Pedal travel', 'Pedal return', 'Pedal effort', 'Pedal vibration'];
+  const blocks = [
+    paragraph('Visual and physical checks'),
+    paragraph('^ ' + checks[0]), paragraph(checks[1]), paragraph('^ ' + checks[2]), paragraph(checks[3]),
+    { type: 'heading', text: 'Occasional symptoms' }, paragraph('Verify the reported condition.'),
+    { type: 'heading', text: 'Symptoms' }, paragraph('Select the applicable symptom.'),
+    ...references.map(text => paragraph('^ ' + text)),
+  ];
+  for (const variant of [{ source_body_preview: true, source_revision_id: null }, { content_origin: 'canonical' }]) {
+    const article = mediaArticle(blocks, [], variant);
+    article.document.workshop_layout = blocks.map(block => block.type === 'heading' ? 'section' : 'reading');
+    const original = structuredClone(article);
+    const content = articleMediaHarness().render(article);
+    assert.deepEqual(mediaTags(content), ['p', 'ul', 'h3', 'p', 'h3', 'p', 'ul']);
+    const lists = mediaDescendants(content, 'ul');
+    assert.deepEqual(lists.map(list => list.dataset.layout), ['checklist', 'checklist']);
+    assert.deepEqual(lists.map(list => mediaDescendants(list, 'li').map(item => item.textContent)), [checks, references]);
+    assert.deepEqual(content.children.filter(node => !lists.includes(node)).map(node => node.textContent),
+      ['Visual and physical checks', 'Occasional symptoms', 'Verify the reported condition.', 'Symptoms',
+        'Select the applicable symptom.']);
+    assert.deepEqual(article, original);
+  }
+});
+
+test('incomplete inspection lists require repeated markers within a single run of plain instructions', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const first = paragraph('^ Inspect the seal.');
+  const middle = paragraph('Inspect the pedal.');
+  const last = paragraph('^ Inspect the linkage.');
+  for (const boundary of [
+    paragraph('Check the pedal.'), paragraph('Inspection of the pedal.'), paragraph('Warning: Disconnect power.'),
+    paragraph('Inspect the pedal. Warning: Disconnect power.'),
+    { ...middle, type: 'heading' }, { ...middle, type: 'callout', label: 'Caution' },
+    { ...middle, href: '/guide' }, { ...middle, target_article_id: routeArticle },
+    { ...middle, article_links: [{ label: 'pedal', target_article_id: routeArticle }] },
+    { ...middle, images: [{ asset_id: 'pedal' }] }, { ...middle, asset_id: 'pedal' },
+  ]) {
+    const blocks = [first, boundary, last];
+    assert.deepEqual(articlePresentation(mediaArticle(blocks)).documentBlocks, blocks);
+  }
+  for (const blocks of [[first, middle], [middle, first, middle],
+    [paragraph('^ Check the seal.'), paragraph('Check the pedal.'), paragraph('^ Check the linkage.')]]) {
+    assert.deepEqual(articlePresentation(mediaArticle(blocks)).documentBlocks, blocks);
+  }
+  const adjacent = articlePresentation(mediaArticle([first, last, middle])).documentBlocks;
+  assert.deepEqual(adjacent[0].items, ['Inspect the seal.', 'Inspect the linkage.']);
+  assert.equal(adjacent[1], middle);
+  const joined = articlePresentation(mediaArticle([first, middle, last, paragraph('^ Pedal travel')])).documentBlocks;
+  assert.deepEqual(joined.slice(0, 2), [first, middle]);
+  assert.deepEqual(joined[2].items, ['Inspect the linkage.', 'Pedal travel']);
+  const summary = mediaArticle([first, middle, last]);
+  summary.document.workshop_layout = ['reading', 'summary', 'reading'];
+  assert.deepEqual(articlePresentation(summary).documentBlocks.map(block => block.text),
+    [first.text, middle.text, last.text]);
+});
+
 test('service lists preserve different paths, qualifiers, bound links, media, and standalone carets', () => {
   const paragraph = text => ({ type: 'paragraph', text });
   const first = '^ Switch See: Body, Sensors/Switches > Component testing > Switch';
