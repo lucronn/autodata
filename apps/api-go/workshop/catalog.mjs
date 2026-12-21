@@ -616,13 +616,19 @@ function pdfParagraph(block) {
   return visible;
 }
 
+function publicationMark(block) {
+  if (!plainParagraph(block) || block.href) return false;
+  const text = block.text.trim();
+  return /^(?:Document ID:\s*\d+|Document number(?::\s*|\s+)\d+\.?|Page \d+ of \d+)$/i.test(text) ||
+    /^(?:The\s+)?(?:ID|identifier|number)\s+(?:for|of)\s+this\s+document\s+is\s+\d+\.?$/i.test(text) ||
+    /^(?:(?:The\s+)?document|This\s+document['’]s)\s+(?:ID|identifier|number)\s+is\s+\d+\.?$/i.test(text);
+}
+
 // Only collapse text-only title repeats in the introduction. Titles elsewhere
 // can identify sections, and even a repeated heading can carry a diagram.
 function readerBlocks(blocks, title) {
   if (!blocks.length) return blocks;
   const heading = normalizedArticleText(title).toLowerCase();
-  const publicationMark = block => plainParagraph(block) && !block.href &&
-    /^(?:Document ID:\s*\d+|Document number(?::\s*|\s+)\d+\.?|Page \d+ of \d+)$/i.test(block.text.trim());
   const substantive = blocks.some(block => !publicationMark(block) &&
     (!['paragraph', 'heading'].includes(block?.type) || normalizedArticleText(block.text).toLowerCase() !== heading));
   return blocks.filter((block, index) => {

@@ -8463,6 +8463,35 @@ test('reader hides standalone document numbers while preserving numbered instruc
   assert.deepEqual(articlePresentation(mediaArticle(marks)).documentBlocks, marks);
 });
 
+test('reader hides standalone document ID sentences only in plain paragraphs with other content', () => {
+  const paragraph = text => ({ type: 'paragraph', text });
+  const marks = [
+    'The ID for this document is 1234567.', 'The identifier of this document is 1234567',
+    'The document number is 1234567.', 'This document’s ID is 1234567.', 'Document ID is\u00a01234567.',
+  ].map(paragraph);
+  const meaningful = [
+    paragraph('Refer to the service bulletin if the ID for this document is 1234567.'),
+    paragraph('The ID for this document is 1234567. Inspect the seal.'),
+    paragraph('The ID for this document is 1234567-A.'), paragraph('The ID for this document is 1234567 kPa.'),
+    paragraph('The ID for this control module is 1234567.'), paragraph('Electronic ID is 1234567.'),
+    paragraph('Warning: The ID for this document is 1234567.'),
+    { ...marks[0], type: 'callout', label: 'Warning' }, { ...marks[0], type: 'heading' },
+    { ...marks[0], href: '/guide' }, { ...marks[0], target_article_id: routeArticle },
+    { ...marks[0], article_links: [{ label: '1234567', target_article_id: routeArticle }] },
+    { ...marks[0], images: [{ asset_id: 'drawing' }] }, { ...marks[0], asset_id: 'drawing' },
+    { ...marks[0], image_id: 'drawing' },
+  ];
+  for (const variant of [{}, { source_body_preview: true, source_revision_id: null }, { content_origin: 'canonical' }]) {
+    const input = mediaArticle([...marks, ...meaningful], [], variant);
+    const original = structuredClone(input);
+    assert.deepEqual(articlePresentation(input).documentBlocks, meaningful);
+    assert.deepEqual(input, original);
+  }
+  assert.deepEqual(articlePresentation(mediaArticle(marks)).documentBlocks, marks);
+  const preview = { source_body_preview: true, body: marks[0].text + '\nInspect the seal.' };
+  assert.deepEqual(articlePresentation(preview).blocks, [paragraph('Inspect the seal.')]);
+});
+
 test('PDF bullets render as readable text without breaking notices, figure captions or linked procedures', () => {
   const reader = articleMediaHarness({
     openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }),
@@ -8475,6 +8504,7 @@ test('PDF bullets render as readable text without breaking notices, figure capti
   const article = mediaArticle([
     paragraph('Document number 7654321.'), paragraph('\uf0b7   Check the pump.'),
     paragraph(' \uf0b7\u00a0Warning: Allow the engine to cool.'),
+    paragraph('The ID for this document is 1234567.'),
     { ...paragraph('\uf0b7 Figure 12A: Pump'), images: [page] },
     { ...paragraph('\uf0b7 Figure 14: Relay diagram'), article_links: [ref('Relay diagram')] },
     { ...paragraph(follow), article_links: [ref(follow)] },
@@ -8484,7 +8514,7 @@ test('PDF bullets render as readable text without breaking notices, figure capti
   });
   const original = structuredClone(article);
   const content = reader.render(article);
-  assert.doesNotMatch(content.textContent, /Document number|\uf0b7/i);
+  assert.doesNotMatch(content.textContent, /Document number|ID for this document|\uf0b7/i);
   assert.match(content.textContent, /• Check the pump\./);
   assert.equal(content.children[1].className, 'notice');
   assert.deepEqual(mediaIDs(content), ['pump']);
