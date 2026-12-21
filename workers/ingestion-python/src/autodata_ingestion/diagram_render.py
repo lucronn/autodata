@@ -164,6 +164,44 @@ def _stroke_changed(error):
     return marked.filter(kernel).getextrema()[1] >= 10
 
 
+def _edge_changed(left, right, difference):
+    """Check for new or lost breaks even when both colors are still nearby."""
+    from PIL import ImageChops, ImageFilter
+
+    # Only examine large changes. Include both endpoints of each edge
+    # and one extra pixel to allow the same displacement as the ink proof.
+    bounds = difference.point(lambda value: 255 if value >= _STROKE_CONTRAST else 0).getbbox()
+    if not bounds:
+        return False
+    x0, y0, x1, y1 = bounds
+    x0, y0 = max(0, x0 - 2), max(0, y0 - 2)
+    x1, y1 = min(left.width, x1 + 2), min(left.height, y1 + 2)
+    # A few isolated antialiasing specks against plain paper have no
+    # persistent stroke. The existing ink test checks whole missing wires.
+    for channel in (left, right):
+        low, high = channel.crop((x0, y0, x1, y1)).getextrema()
+        if high - low < _STROKE_CONTRAST:
+            return False
+    # Compare adjacent pixels along each axis and both diagonals. A break
+    # along a wire must match another edge in that direction, even though
+    # the paper beside the wire has the same color as the break itself.
+    for dx, dy in ((1, 0), (0, 1), (1, 1), (-1, 1)):
+        if x1 - x0 <= abs(dx) or y1 - y0 <= dy:
+            continue
+        start = (x0 + max(0, -dx), y0, x1 - max(0, dx), y1 - dy)
+        end = (start[0] + dx, y0 + dy, start[2] + dx, y1)
+        original = ImageChops.difference(left.crop(start), left.crop(end))
+        exported = ImageChops.difference(right.crop(start), right.crop(end))
+        for first, second in ((original, exported), (exported, original)):
+            # Hinted glyph edges may soften. Accept a nearby edge that
+            # retains stroke contrast even when its exact level changes.
+            nearby = second.filter(ImageFilter.MaxFilter(3))
+            retained = nearby.point(lambda value: 255 if value >= _STROKE_CONTRAST else value)
+            if ImageChops.subtract(first, retained).getextrema()[1] >= _STROKE_CONTRAST:
+                return True
+    return False
+
+
 def _compare_channels(reference, rendered):
     from PIL import ImageChops, ImageFilter, ImageStat
 
@@ -172,7 +210,7 @@ def _compare_channels(reference, rendered):
             continue
         difference = ImageChops.difference(left, right)
         mean = ImageStat.Stat(difference).mean[0]
-        if mean > 6:
+        if mean > 6 or _edge_changed(left, right, difference):
             return False
         # The local errors can only be smaller than the direct difference.
         if mean <= 0.04 and not _stroke_changed(difference):

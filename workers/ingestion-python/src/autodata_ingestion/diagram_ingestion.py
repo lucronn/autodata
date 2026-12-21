@@ -14,6 +14,7 @@ from .source_media_replay import _key
 from .svg_rasterization import MAX_INPUT_BYTES
 
 _log = logging.getLogger(__name__)
+_GEOMETRY_INK_CHECK = 3
 _RASTER_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
 
 
@@ -54,7 +55,7 @@ def _publish(repo, objects, inputs, digest, diagram):
     metadata = {"version": 1, "sha256": vector, "kind": diagram.kind,
                 "width": diagram.width, "height": diagram.height}
     if diagram.kind == "geometry":
-        metadata["ink_check"] = 2
+        metadata["ink_check"] = _GEOMETRY_INK_CHECK
     previous = inputs[digest]["vector"]
     with repo.connect() as conn:
         if _eligible(conn, inputs, lock=True) != inputs:
@@ -90,14 +91,17 @@ def _derivative(objects, approved, resource, deadline, *, compact_traces=False):
     if digest not in approved or approved[digest]["media_type"] != resource["media_type"]:
         return None
     previous = approved[digest]["vector"]
-    # Ordinary ingestion reuses existing proofs, except geometry predating
-    # the dark-stroke check. Compacting old traces is a separate opt-in pass.
+    # Recheck older geometry against its original SVG. The first proof had
+    # no ink_check field. Exact traces only need the opt-in compaction pass.
     compact = False
     if previous is not None:
         if not isinstance(previous, dict) or previous.get("version") != 1:
             return None
         compact = compact_traces and previous.get("kind") == "trace"
-        if not compact and not (parent and previous.get("kind") == "geometry" and "ink_check" not in previous):
+        ink_check = previous.get("ink_check", 1)
+        recheck = (parent and previous.get("kind") == "geometry"
+                   and type(ink_check) is int and 1 <= ink_check < _GEOMETRY_INK_CHECK)
+        if not compact and not recheck:
             return None
     inputs = {digest: approved[digest]}
     svg = b""
