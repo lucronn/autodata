@@ -453,7 +453,7 @@ def test_direction_replay_proves_each_rejected_passage_before_correction():
         held_rewrite.render_auto(source, reply, profile_version=HELD_REWRITE_PROFILE)
     patch = held_draft.patch_plan(source, reply)
     assert patch["targets"] == [f"/blocks/{i}/text" for i in range(4)]
-    held_rewrite._verify_direction_targets(source, reply, patch)
+    held_rewrite._verify_rejected_targets(source, reply, patch, error_code="REWRITE_DIRECTION_MUTATION")
     with pytest.raises(ValueError, match="^REWRITE_UNCHANGED$"):
         held_draft.resolve_patch(source, {"rewrites": reply["rewrites"]}, patch, publication_scope=True, pooled=True)
 
@@ -470,7 +470,37 @@ def test_direction_replay_proves_each_rejected_passage_before_correction():
     # A single alternative with a different failure invalidates the entire proof.
     reply["rewrites"][-1]["candidates"][-1] = "Install the cap."
     with pytest.raises(ValueError, match="^HELD_REWRITE_EVIDENCE_INVALID$"):
-        held_rewrite._verify_direction_targets(source, reply, patch)
+        held_rewrite._verify_rejected_targets(source, reply, patch, error_code="REWRITE_DIRECTION_MUTATION")
+
+
+@pytest.mark.parametrize(("first_source", "first_reply", "error_code"), [
+    (_EXTRA_SOURCE, "Do not inspect the seal for cracks.", "REWRITE_SAFETY_MUTATION"),
+    ("Remove the cap.", "First, remove the cap.", "REWRITE_PROSE_TOO_SIMILAR"),
+])
+def test_rejected_targets_require_the_recorded_first_error_and_consistent_technical_failure(
+        first_source, first_reply, error_code):
+    from test_procedure_rewrite_full import document
+    from autodata_ingestion import held_draft
+
+    source = document(first_source, "Inspect the connector for corrosion.")
+    reply = {
+        "introduction": "Seal and connector inspection.",
+        "rewrites": [
+            {"slot": 1, "candidates": [first_reply] * 3},
+            {"slot": 2, "candidates": ["Check for corrosion on the connector at 25 Nm."] * 3},
+        ],
+    }
+    with pytest.raises(ValueError, match=f"^{error_code}$"):
+        held_rewrite.render_auto(source, reply, profile_version=HELD_REWRITE_PROFILE)
+    patch = held_draft.patch_plan(source, reply)
+    assert patch["targets"] == ["/blocks/0/text", "/blocks/1/text"]
+    held_rewrite._verify_rejected_targets(source, reply, patch, error_code=error_code)
+    with pytest.raises(ValueError, match="^HELD_REWRITE_EVIDENCE_INVALID$"):
+        held_rewrite._verify_rejected_targets(source, reply, patch, error_code="REWRITE_TECHNICAL_MUTATION")
+
+    reply["rewrites"][1]["candidates"][1] = "Do not inspect the connector for corrosion."
+    with pytest.raises(ValueError, match="^HELD_REWRITE_EVIDENCE_INVALID$"):
+        held_rewrite._verify_rejected_targets(source, reply, patch, error_code=error_code)
 
 
 def _direction_hold(runtime):
