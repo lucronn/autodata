@@ -23,6 +23,7 @@ from .procedure_normalize import normalize_captured_document
 from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
 from .procedure_rewrite_diagnostic_recovery import diagnostic_answer_labels, recast_unit_referral
 from .procedure_rewrite_full import _get
+from .retained_compact_draft import select_compact_draft, verify_compact_parent
 from .retained_note_label_repair import _Plan, _publish_archived_reply_repair, _source_evidence
 from .retained_procedure_repair import _valid_audit
 from .source_job_persistence import ACTIVE, RETAINED_NOTICE_REPROJECTION, _cursor, transform_owner_matches
@@ -317,7 +318,9 @@ def _verify_failure(cur, prior, candidate, attempt):
             raise ValueError(_INVALID)
         _verify_wording_hold(cur, prior, candidate)
         return
-    if prior["error_code"] == _UNCHANGED:
+    if prior["error_code"] == _UNCHANGED or (
+        prior["rewrite_profile_version"] == HELD_REWRITE_PROFILE and prior["error_code"] == "REWRITE_DIRECTION_MUTATION"
+    ):
         try:
             _verify_rejected_candidate(prior, candidate, attempt)
         except ValueError as error:
@@ -375,6 +378,19 @@ def _archived_metadata(attempt, version):
     if auto._keeps_authored_note_labels(version):
         metadata["prompt_version"] = version
     return metadata
+
+
+def _verified_candidate(cur, prior, *, lock):
+    suffix = " FOR UPDATE" if lock else ""
+    candidate = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s" + suffix,
+                            (prior["transformation_key"],)).fetchone()
+    rounds = cur.execute("SELECT * FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s" + suffix,
+                         (prior["source_fetch_job_id"],)).fetchall()
+    if not candidate or len(rounds) != 1:
+        raise ValueError(_INVALID)
+    attempt = rounds[0]
+    _verify_failure(cur, prior, candidate, attempt)
+    return candidate, attempt
 
 
 def _rollout_evidence(prior, marker, captured, candidate, attempt, version):
@@ -460,6 +476,7 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         return _repair_sentence_draft(cur, article, prior, lock=lock, wording_edits=wording_edits)
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
     rollout = profile == AUTOMATIC_REWRITE_PROFILE
+    compact = profile == HELD_REWRITE_PROFILE
     failed_selection = wording_edits is not None and failure in (
         (HELD_PATCH_PROFILE, "dead_letter", "validating", _UNCHANGED),
         (HELD_EDIT_PROFILE, "dead_letter", "validating", _UNCHANGED),
@@ -469,6 +486,9 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
             raise ValueError(_INVALID)
     elif not isinstance(marker, dict):
         raise ValueError(_INVALID)
+    elif compact:
+        if not wording_edits or prior["lease_token"] != 1 or prior["lease_expires_at"] is not None:
+            raise ValueError(_INVALID)
     elif failed_selection:
         if prior["lease_token"] != 1 or prior["lease_expires_at"] is not None:
             raise ValueError(_INVALID)
@@ -503,23 +523,19 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     try:
         if rollout:
             marker = _rollout_binding(cur, article, prior)
+        elif compact:
+            candidate, attempt = verify_compact_parent(cur, article, prior, lock=lock)
         else:
             _verify_held_binding(cur, prior, article)
     except ValueError as error:
         raise ValueError(_INVALID) from error
     descriptor = article["descriptor_source_snapshot_id"]
     captured = _source_evidence(cur, article, prior["source_revision_id"], descriptor, lock=lock)
-    suffix = " FOR UPDATE" if lock else ""
-    candidate = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s" + suffix,
-                            (prior["transformation_key"],)).fetchone()
-    rounds = cur.execute("SELECT * FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s" + suffix,
-                         (prior["source_fetch_job_id"],)).fetchall()
-    if (not candidate or len(rounds) != 1
-            or str(captured["source_observation_id"]) != marker["source_observation_id"]
+    if not compact:
+        candidate, attempt = _verified_candidate(cur, prior, lock=lock)
+    if (str(captured["source_observation_id"]) != marker["source_observation_id"]
             or normalize_captured_document(captured) != candidate["normalized_source_document"]):
         raise ValueError(_INVALID)
-    attempt = rounds[0]
-    _verify_failure(cur, prior, candidate, attempt)
     source = candidate["normalized_source_document"]
     vehicle = captured["captured_context"].get("vehicle") if rollout else None
     if rollout and not isinstance(vehicle, dict):
@@ -537,6 +553,9 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         if auto._keeps_authored_note_labels(version):
             draft = auto._restore_authored_note_labels(source, draft)
         reply, paths = _apply_wording_edits(source, draft, wording_edits, invalid=_INVALID, preserve_reasons=True)
+    elif compact:
+        draft, rejected = select_compact_draft(source, attempt["response"], prompt_version=version)
+        reply, paths = _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
     elif failed_selection:
         if candidate["model_metadata"] != _archived_metadata(attempt, version):
             raise ValueError(_INVALID)
@@ -550,7 +569,8 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
                 raise ValueError(_INVALID)
             version = auto.MODEL_LEGEND_GUARD
         reply, paths = select(source, attempt["response"], context)
-    options = {"prompt_version": version, "profile_version": profile}
+    # The compact selector has already resolved the ordinal choices into a full reply.
+    options = {"prompt_version": version, "profile_version": PROFILE if compact else profile}
     document = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, document, response=reply, **options)
     if not validation.passed:
@@ -562,14 +582,14 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         "descriptor_snapshot_id": str(descriptor), "source_observation_id": str(captured["source_observation_id"]),
         "prior_document_hash": candidate["rewrite_result_hash"], "prior_validation_hash": candidate["validation_hash"],
         "prior_checkpoint_hash": digest_json(prior["checkpoint"]), "prior_error_code": prior["error_code"],
-        "archived_attempt": store._correction_round_bindings(rounds)[0],
+        "archived_attempt": store._correction_round_bindings([attempt])[0],
         "archived_input_hash": attempt["input_hash"], "guard_version": version,
         "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),
         "paths": paths, "new_model_dispatches": 0,
     }
     if rollout:
         evidence["rollout"] = receipt
-    if failed_selection:
+    if failed_selection or compact:
         evidence.update(prior_draft_hash=digest_json(draft), rejected_paths=sorted(rejected))
     if wording_edits is not None:
         evidence["wording_edits"] = wording_edits
