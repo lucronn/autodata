@@ -9042,6 +9042,30 @@ function linkedPreviewHarness() {
   return Object.assign(h, { open, close: () => dialog.abort(), reads, decodes, response, image, article });
 }
 
+test('a queued scroll notification keeps a new hover open until the link moves', async () => {
+  for (const axis of ['top', 'left']) {
+    const h = linkedPreviewHarness();
+    Object.assign(h.context, { innerWidth: 1280, innerHeight: 800, delay: async () => {} });
+    h.context.document.addEventListener = () => {};
+    const link = new ArticleMediaNode('a');
+    link.closest = () => null;
+    h.context.document.body.append(link);
+    const bounds = { top: 220, bottom: 250, right: 220, left: 120, width: 100 };
+    link.getBoundingClientRect = () => ({ ...bounds });
+    const opening = h.context.showLinkedFigurePreview(link, routeArticle, '1', h.g, false, () => {}, h.g.current);
+    const box = h.context.document.body.children.at(-1);
+    // Chromium can deliver the scroll that exposed the link just after pointerenter.
+    h.context.window.dispatchEvent(new Event('scroll'));
+    await opening;
+    assert.equal(h.decodes.length, 1);
+    assert.ok(h.context.document.body.children.includes(box));
+    bounds[axis] -= 40;
+    h.context.window.dispatchEvent(new Event('scroll'));
+    assert.ok(!h.context.document.body.children.includes(box));
+    h.navigation.clear();
+  }
+});
+
 test('crossing a diagram link skips the read unless the pointer reaches the preview or returns', async () => {
   for (const destination of ['away', 'preview', 'link']) {
     const h = linkedPreviewHarness();
