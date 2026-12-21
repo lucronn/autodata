@@ -80,6 +80,7 @@ def _verify_failed_correction(cur, prior, rounds):
     )
     if replay.document is not None or replay.error_code != prior["error_code"]:
         raise ValueError("HELD_REWRITE_CORRECTION_INVALID")
+    return replay
 
 
 _REPLAY_ERRORS = frozenset({
@@ -313,7 +314,12 @@ def _key(article, source, profile):
 
 
 def _binding(cur, article, prior, profile):
-    """Bind to the original observation and only the allowed predecessor of each profile."""
+    marker, key, _, _ = _binding_evidence(cur, article, prior, profile)
+    return marker, key
+
+
+def _binding_evidence(cur, article, prior, profile, *, lock=False):
+    """Share the verified transcript with editors without replaying the correction twice."""
     allowed = {
         HELD_REWRITE_PROFILE: (AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE),
         HELD_PATCH_PROFILE: (HELD_REWRITE_PROFILE,),
@@ -361,7 +367,7 @@ def _binding(cur, article, prior, profile):
     rounds = cur.execute("""
         SELECT * FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s
         ORDER BY attempt_number, lease_token
-    """, (prior["source_fetch_job_id"],)).fetchall()
+    """ + (" FOR UPDATE" if lock else ""), (prior["source_fetch_job_id"],)).fetchall()
     if not rounds or any(
         (profile == HELD_REWRITE_PROFILE and row["status"] != "succeeded")
         or row["model"] != OPENAI_MODEL or row["provider"] != "openai" or not isinstance(row["response"], dict)
@@ -371,10 +377,11 @@ def _binding(cur, article, prior, profile):
     candidate = cur.execute("SELECT * FROM canonical_article_revisions WHERE transformation_key=%s",
                             (prior["transformation_key"],)).fetchone()
     patch = {}
+    replay = None
     if profile != HELD_REWRITE_PROFILE:
         patch = _patch_binding(cur, prior, candidate, rounds)
     elif candidate is None:
-        _verify_failed_correction(cur, prior, rounds)
+        replay = _verify_failed_correction(cur, prior, rounds)
     else:
         _verify_wording_hold(cur, prior, candidate)
     marker = {
@@ -392,7 +399,7 @@ def _binding(cur, article, prior, profile):
         marker["patch"] = bind_selection(marker["patch"])
     if profile in (HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE):
         marker["draft_format"] = HELD_PASSAGE_FORMAT
-    return marker, _key(article, source, profile)
+    return marker, _key(article, source, profile), rounds, replay
 
 
 def _matches_binding(job, expected):

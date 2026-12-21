@@ -11,7 +11,7 @@ from . import procedure_rewrite_auto as auto
 from .article_document import project_ordered_document
 from .article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PASSAGE_FORMAT, HELD_PATCH_PROFILE,
-    HELD_REWRITE_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, digest_json,
+    HELD_REWRITE_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, SOURCE_BOUND_CORRECTION_PROFILE, digest_json,
 )
 from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
 from .held_draft import _select_patch, resolve_patch
@@ -393,6 +393,57 @@ def _rollout_evidence(prior, marker, captured, candidate, attempt, version):
     }
 
 
+def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
+    """Reopen the exact terminal response when both correction rounds predate a candidate."""
+    from .held_rewrite import _binding_evidence
+
+    checkpoint = prior["checkpoint"]
+    allowed = {_UNCHANGED, "REWRITE_PROSE_TOO_SIMILAR"}
+    if (prior["status"] != "dead_letter" or prior["phase"] != "rewriting" or prior["error_code"] not in allowed
+            or prior["max_attempts"] != 1 or prior["lease_token"] != 1 or prior["lease_expires_at"] is not None
+            or prior["heartbeat_at"] is not None or not wording_edits
+            or set(checkpoint) != {"normalized_document", "normalized_hash", "source_bound_rewrite"}):
+        raise ValueError(_INVALID)
+
+    # This checks the upstream draft, delivery receipts, prompt hashes and terminal error.
+    marker, _, rounds, replay = _binding_evidence(cur, article, prior, HELD_REWRITE_PROFILE, lock=lock)
+    if (replay is None or len(rounds) != 2 or replay.evidence["guard_version"] != auto._PROSE_PROMPT_VERSION
+            or replay.evidence["draft_hash"] != digest_json(replay.response)):
+        raise ValueError(_INVALID)
+    descriptor = article["descriptor_source_snapshot_id"]
+    captured = _source_evidence(cur, article, prior["source_revision_id"], descriptor, lock=lock)
+    source = checkpoint["normalized_document"]
+    if (marker["source_observation_id"] != str(captured["source_observation_id"])
+            or normalize_captured_document(captured) != source):
+        raise ValueError(_INVALID)
+    draft = replay.response
+    version = replay.evidence["guard_version"]
+    failures = auto.failed_rewrite_passages(source, draft, prompt_version=version)
+    if (not failures or failures[0]["code"] != prior["error_code"]
+            or any(failure["code"] not in allowed for failure in failures)):
+        raise ValueError(_INVALID)
+    rejected = {failure["path"] for failure in failures}
+    reply, paths = _apply_wording_edits(
+        source, draft, wording_edits, rejected=rejected, invalid=_INVALID, preserve_reasons=True,
+    )
+    options = {"prompt_version": version, "profile_version": SOURCE_BOUND_CORRECTION_PROFILE}
+    document = auto.render_auto(source, reply, **options)
+    validation = auto.validate_auto(source, document, response=reply, **options)
+    if not validation.passed:
+        raise ValueError(_INVALID)
+    _check_recovered_document(source, document, validation, version, article["canonical_article_id"])
+    evidence = {
+        "prior_job_id": str(prior["source_fetch_job_id"]), "prior_error_code": prior["error_code"],
+        "descriptor_snapshot_id": str(descriptor), "source_observation_id": marker["source_observation_id"],
+        "prior_evidence_hash": marker["prior_evidence_hash"], "prior_draft_hash": replay.evidence["draft_hash"],
+        "correction_hash": digest_json(replay.evidence), "archived_attempts": store._correction_round_bindings(rounds),
+        "guard_version": version, "rejected_paths": sorted(rejected), "wording_edits": wording_edits,
+        "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),
+        "paths": paths, "new_model_dispatches": 0,
+    }
+    return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), rounds[-1], reply)
+
+
 def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     if (not prior or prior["job_kind"] != "article" or prior["retryable"] or prior["retry_count"] != 1
             or prior["lease_owner"] is not None or prior["next_attempt_at"] is not None
@@ -405,6 +456,8 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         raise ValueError(_INVALID)
     marker = prior["checkpoint"].get("source_bound_rewrite")
     profile = prior["rewrite_profile_version"]
+    if profile == SOURCE_BOUND_CORRECTION_PROFILE:
+        return _repair_sentence_draft(cur, article, prior, lock=lock, wording_edits=wording_edits)
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
     rollout = profile == AUTOMATIC_REWRITE_PROFILE
     failed_selection = wording_edits is not None and failure in (
