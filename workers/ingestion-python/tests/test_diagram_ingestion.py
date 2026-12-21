@@ -99,16 +99,24 @@ def test_short_crisp_wire_keeps_its_contrast_next_to_a_terminal_label():
         assert _trace_matches(expected, result.svg)
 
 
-def _crisp_wire(gap, bridge, color="black"):
+def _crisp_wire(gap, bridge, color="black", *, branch=False, vertical=False):
     # Cairo drops crispEdges on export. The resulting faint stroke can
     # close an intentional break or turn a connected wire into a gap.
     path = f"M15 75.5H125M{125 + gap} 75.5H240" if bridge else "M15 75.5H240"
     ink = color if bridge else "white"
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160">
-        <rect width="300" height="160" fill="white"/>
-        <path d="{path}" stroke="{color}" fill="none"/>
-        <path d="M125 75.5h{gap}" shape-rendering="crispEdges" stroke="{ink}"
-              stroke-width="0.2" fill="none"/></svg>""".encode()
+    if branch:
+        # The break starts beside a branch, or straddles the crossing itself.
+        x = 124 if gap == 1 else 125
+        path += f"M{x}.5 40V110"
+    width, height = (160, 300) if vertical else (300, 160)
+    transform = 'transform="matrix(0 1 1 0 0 0)"' if vertical else ""
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
+        <rect width="{width}" height="{height}" fill="white"/>
+        <g {transform}>
+          <path d="{path}" stroke="{color}" fill="none"/>
+          <path d="M125 75.5h{gap}" shape-rendering="crispEdges" stroke="{ink}"
+                stroke-width="0.2" fill="none"/>
+        </g></svg>""".encode()
 
 
 @pytest.mark.parametrize("gap", [1, 2])
@@ -122,6 +130,36 @@ def test_crisp_wire_keeps_a_short_break_or_bridge(gap, bridge, color, level):
     with Image.open(BytesIO(raster)) as original:
         assert original.convert("L").getpixel((125, 75)) == (level if bridge else 255)
         assert _trace_matches(original, result.svg)
+
+
+@pytest.mark.parametrize("gap, bridge", [(1, False), (2, False), (1, True)])
+@pytest.mark.parametrize("vertical", [False, True])
+def test_geometry_preserves_crisp_breaks_at_branch_edges(gap, bridge, vertical):
+    svg = _crisp_wire(gap, bridge, branch=True, vertical=vertical)
+    raster = rasterize_svg(svg)
+    result = render_diagram(raster, svg)
+    assert result and result.kind == "trace"
+    with Image.open(BytesIO(raster)) as original:
+        expected = original.convert("L")
+        for x in range(125, 125 + gap):
+            assert expected.getpixel((75, x) if vertical else (x, 75)) == (0 if bridge else 255)
+        assert _trace_matches(original, result.svg)
+
+
+@pytest.mark.parametrize("gap", [0, 1, 2])
+def test_whole_junction_can_shift_one_pixel_with_its_break(gap):
+    def drawing(dx, dy):
+        image = Image.new("RGBA", (180, 120), "white")
+        pen = ImageDraw.Draw(image)
+        pen.line((20 + dx, 50 + dy, 160 + dx, 50 + dy), fill="black")
+        pen.line((80 + dx, 20 + dy, 80 + dx, 90 + dy), fill="black")
+        for offset in range(gap):
+            image.putpixel((81 + dx + offset, 50 + dy), (255, 255, 255, 255))
+        return image
+
+    original = drawing(0, 0)
+    for dx, dy in ((1, 0), (0, 1), (-1, 1)):
+        assert _same_ink(original, drawing(dx, dy))
 
 
 @pytest.mark.parametrize("step", [(1, 0), (0, 1), (1, 1), (-1, 1)])
@@ -334,13 +372,15 @@ def test_compacting_old_traces_rechecks_input_and_skips_identical_or_larger_outp
     update.assert_called_once()
 
 
-@pytest.mark.parametrize("prior_check, expected_kind", [(None, "geometry"), (2, "geometry"), (2, "trace")])
+@pytest.mark.parametrize("prior_check, expected_kind", [
+    (None, "geometry"), (2, "geometry"), (2, "trace"), (3, "geometry"), (3, "trace"),
+])
 def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_pointer(
         monkeypatch, prior_check, expected_kind):
     native = b"""<svg xmlns="http://www.w3.org/2000/svg" width="300" height="160">
         <path d="M12 27H45V108" stroke="red" fill="none"/></svg>"""
     if expected_kind == "trace":
-        native = _crisp_wire(2, bridge=False)
+        native = _crisp_wire(2, bridge=False, branch=prior_check == 3)
     objects = MemoryObjects(rasterize_svg(native))
     parent = sha256(native).hexdigest()
     objects.blobs[ingestion._key(parent)] = native
@@ -360,7 +400,7 @@ def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_
 
     def eligible(conn, digests, *, lock=False):
         if lock and concurrent:
-            return {**state, objects.digest: {**state[objects.digest], "vector": {**old, "ink_check": 3}}}
+            return {**state, objects.digest: {**state[objects.digest], "vector": {**old, "ink_check": 4}}}
         return {digest: state[digest] for digest in digests}
 
     monkeypatch.setattr(ingestion, "_eligible", eligible)
@@ -379,7 +419,7 @@ def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_
     assert previous.obj == old
     assert metadata.obj["kind"] == expected_kind
     if expected_kind == "geometry":
-        assert metadata.obj["ink_check"] == 3
+        assert metadata.obj["ink_check"] == 4
     else:
         assert "ink_check" not in metadata.obj
         with Image.open(BytesIO(objects.blobs[objects.key])) as raster:
@@ -388,7 +428,7 @@ def test_old_geometry_gets_one_new_proof_with_the_original_parent_and_unchanged_
     monkeypatch.setattr(ingestion, "render_diagram", render)
     state[digest]["vector"] = metadata.obj
     assert run([objects.asset, original]) == 0
-    state[digest]["vector"] = {**old, "ink_check": 4}
+    state[digest]["vector"] = {**old, "ink_check": 5}
     assert run([objects.asset, original]) == 0
     render.assert_not_called()
     update.assert_called_once()
