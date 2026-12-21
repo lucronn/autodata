@@ -1,14 +1,17 @@
-"""Re-select prior, proven wording for a held patch that lost authored procedure scope."""
+"""Rebuild held Terra patches from verified replies and exact source instructions."""
 
+import re
 from uuid import UUID
 
 from . import article_lifecycle_store as store
 from . import procedure_rewrite_auto as auto
 from .article_document import project_ordered_document
-from .article_lifecycle_types import HELD_PATCH_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, digest_json
+from .article_lifecycle_types import (
+    HELD_FEEDBACK_PROFILE, HELD_PATCH_PROFILE, RETAINED_HELD_PATCH_PROFILE as PROFILE, digest_json,
+)
 from .authored_procedure_scope import require_authored_passage_scope, require_authored_procedure_scope
 from .held_draft import _select_patch, resolve_patch
-from .held_rewrite import _key, _verify_held_binding, _verify_rejected_candidate
+from .held_rewrite import _key, _verify_held_binding, _verify_rejected_candidate, _verify_wording_hold
 from .openai_terra import OPENAI_MODEL
 from .procedure_normalize import normalize_captured_document
 from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
@@ -16,7 +19,7 @@ from .procedure_rewrite_full import _get
 from .retained_note_label_repair import _Plan, _publish_archived_reply_repair, _source_evidence
 from .retained_procedure_repair import _valid_audit
 from .source_job_persistence import ACTIVE, _cursor, transform_owner_matches
-from .workshop_quality import require_workshop_revision
+from .workshop_quality import WORDING_LOW, require_workshop_revision, wording_correction_paths
 
 
 METHOD = "retained-held-patch-scope-v1"
@@ -87,6 +90,46 @@ def _recover_compact_sides(source, raw, context):
     return reply, paths
 
 
+_FASTENER_STEP = re.compile(
+    r"(?P<component>Steering Knuckle|Ball Joint|Tie Rod End|Stabilizer Link) "
+    r"(?P<fastener>Nut|Bolt) *(?P<number>\(\d+\)) *» *(?P<action>Remove|Install and Tighten)\.?", re.I,
+)
+_ARM_POSITION = re.compile(
+    r"Position the (?P<end>front|rear) (?P<level>lower|upper) control arm *"
+    r"(?P<number>\(\d+\)) on the vehicle\.", re.I,
+)
+
+
+def _numbered_step(original):
+    """Preserve the callout's owner and the full operation, including tightening."""
+    if match := _FASTENER_STEP.fullmatch(original):
+        part = f"{match['fastener'].lower()} {match['number']} for this {match['component'].lower()}"
+        if match["action"].lower() == "remove":
+            return f"Remove {part}."
+        return f"Install {part} and tighten it."
+    if match := _ARM_POSITION.fullmatch(original):
+        arm = f"{match['level'].lower()} {match['end'].lower()} control arm"
+        return f"Place the {arm} {match['number']} in position on your vehicle."
+    return None
+
+
+def _recast_numbered_steps(source, raw, context):
+    reply = resolve_rewrite_response(source, raw, HELD_FEEDBACK_PROFILE, context)
+    repeated = wording_correction_paths(source, reply["replacements"])
+    paths = []
+    for row in reply["replacements"]:
+        path = row["path"]
+        if row["action"] != "rewrite" or path not in repeated:
+            continue
+        replacement = _numbered_step(_get(source, path))
+        if replacement and replacement != row["text"]:
+            row["text"] = replacement
+            paths.append(path)
+    if not paths:
+        raise ValueError(_INVALID)
+    return reply, paths
+
+
 def _verify_failure(cur, prior, candidate, attempt):
     checkpoint = prior["checkpoint"]
     revision = candidate["canonical_article_revision_id"]
@@ -102,13 +145,13 @@ def _verify_failure(cur, prior, candidate, attempt):
             or attempt["input_hash"] != candidate["normalized_source_hash"]
             or not isinstance(attempt["response"], dict) or attempt["response_hash"] != digest_json(attempt["response"])
             or attempt["prompt_hash"] != candidate["model_metadata"].get("prompt_hash")
-            or candidate["model_metadata"].get("profile_version") != HELD_PATCH_PROFILE
+            or candidate["model_metadata"].get("profile_version") != prior["rewrite_profile_version"]
             or not store._matches_rewrite_model(attempt, candidate["model_metadata"])
             or candidate["rewrite_result_hash"] != digest_json(candidate["canonical_document"])
             or candidate["validation_hash"] != digest_json(candidate["validation_report"])
             or candidate["model_metadata"].get("transformation_method") is not None
             or attempt["source_fetch_job_id"] != prior["source_fetch_job_id"]
-            or attempt["profile_version"] != HELD_PATCH_PROFILE
+            or attempt["profile_version"] != prior["rewrite_profile_version"]
             or attempt["canonical_article_revision_id"] != revision or attempt["attempt_number"] != 1
             or not 1 <= attempt["lease_token"] <= prior["lease_token"]
             or attempt["model"] != OPENAI_MODEL or attempt["provider"] != "openai"
@@ -121,6 +164,11 @@ def _verify_failure(cur, prior, candidate, attempt):
         "body": candidate["canonical_body"], "steps": candidate["canonical_steps"], "images": candidate["canonical_images"],
     }:
         raise ValueError(_INVALID)
+    if prior["rewrite_profile_version"] == HELD_FEEDBACK_PROFILE:
+        if attempt["status"] != "succeeded" or attempt["error_code"] is not None:
+            raise ValueError(_INVALID)
+        _verify_wording_hold(cur, prior, candidate)
+        return
     if prior["error_code"] == _UNCHANGED:
         try:
             _verify_rejected_candidate(prior, candidate, attempt)
@@ -144,9 +192,7 @@ def _verify_failure(cur, prior, candidate, attempt):
 
 
 def _rebuild(cur, article, prior, *, lock):
-    if (not prior or prior["rewrite_profile_version"] != HELD_PATCH_PROFILE
-            or prior["status"] != "dead_letter"
-            or prior["job_kind"] != "article" or prior["retryable"] or prior["retry_count"] != 1
+    if (not prior or prior["job_kind"] != "article" or prior["retryable"] or prior["retry_count"] != 1
             or prior["lease_owner"] is not None or prior["next_attempt_at"] is not None
             or prior["source_revision_id"] != article["current_source_revision_id"]
             or prior["canonical_article_id"] != article["canonical_article_id"]
@@ -158,9 +204,16 @@ def _rebuild(cur, article, prior, *, lock):
     marker = prior["checkpoint"].get("source_bound_rewrite")
     if not isinstance(marker, dict):
         raise ValueError(_INVALID)
-    failure = (prior["phase"], prior["error_code"])
-    scoped = failure == ("validating", _UNCHANGED) and marker.get("draft_format") == "held-passages-v2"
-    if not scoped and (failure != ("publishing", _CLAUSE) or "draft_format" in marker):
+    profile = prior["rewrite_profile_version"]
+    failure = (profile, prior["status"], prior["phase"], prior["error_code"])
+    if failure == (HELD_FEEDBACK_PROFILE, "needs_review", "publishing", WORDING_LOW):
+        select = _recast_numbered_steps
+    elif (failure == (HELD_PATCH_PROFILE, "dead_letter", "validating", _UNCHANGED)
+          and marker.get("draft_format") == "held-passages-v2"):
+        select = _recover_compact_sides
+    elif failure == (HELD_PATCH_PROFILE, "dead_letter", "publishing", _CLAUSE) and "draft_format" not in marker:
+        select = _reselect
+    else:
         raise ValueError(_INVALID)
     try:
         _verify_held_binding(cur, prior, article)
@@ -180,15 +233,14 @@ def _rebuild(cur, article, prior, *, lock):
     attempt = rounds[0]
     _verify_failure(cur, prior, candidate, attempt)
     source = candidate["normalized_source_document"]
-    context = rewrite_prompt_context(HELD_PATCH_PROFILE, prior["checkpoint"], None)
+    context = rewrite_prompt_context(profile, prior["checkpoint"], None)
     version = auto._auto_prompt_version(
-        source, context=context, profile_version=HELD_PATCH_PROFILE, prompt_hash=attempt["prompt_hash"],
+        source, context=context, profile_version=profile, prompt_hash=attempt["prompt_hash"],
     )
     if version is None:
         raise ValueError(_INVALID)
-    select = _recover_compact_sides if scoped else _reselect
     reply, paths = select(source, attempt["response"], context)
-    options = {"prompt_version": version, "profile_version": HELD_PATCH_PROFILE}
+    options = {"prompt_version": version, "profile_version": profile}
     document = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, document, response=reply, **options)
     if not validation.passed:
