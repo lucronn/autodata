@@ -8308,6 +8308,67 @@ test('Workshop layout ignores incomplete, incompatible and unrecognized roles', 
   }
 });
 
+const longDescription = [
+  'The controller compares the front sensor signal with the rear sensor signal while the vehicle is moving at a steady speed.',
+  'Each reading includes the direction of rotation and the time elapsed since the last complete turn of the wheel.',
+  'The gap shown in Fig. 2 is 0.25–0.50 mm at the reference mark on the hub and remains constant throughout the measurement.',
+  'The connector marked No. A carries both sensor signals through separate terminals on the lower side of the mounting bracket.',
+  'Before the next reading, the controller checks that both wheels have completed the same number of turns in the same direction.',
+  'If the signals differ, the controller records the difference and stores a separate reading for each wheel for later comparison.',
+].join('  ');
+
+test('long Workshop prose renders in shorter paragraphs with its exact wording, figures and measurements', () => {
+  for (const content_origin of ['source', 'canonical']) {
+    const article = mediaArticle([
+      { type: 'paragraph', text: longDescription, block_id: 'description', source_order: 1 },
+      { type: 'image', asset_id: 'drawing', caption: 'Figure 2: Sensor gap' },
+    ], [{ id: 'drawing', url: mediaURL('drawing') }], { content_origin });
+    article.document.workshop_layout = ['reading', 'diagram'];
+    const original = structuredClone(article);
+    const h = articleMediaHarness();
+    const content = h.render(article);
+    assert.deepEqual(mediaTags(content), ['p', 'p', 'p', 'figure']);
+    const paragraphs = mediaDescendants(content, 'p');
+    assert.ok(paragraphs.every(p => p.dataset.layout === 'reading' && p.textContent.length < 350));
+    assert.equal(paragraphs.map(p => p.textContent).join(''), longDescription);
+    assert.match(paragraphs[1].textContent, /Fig\. 2 .*No\. A/);
+    assert.deepEqual(mediaDescendants(content, 'span').filter(span => span.className === 'service-value')
+      .map(span => span.textContent), ['0.25–0.50 mm']);
+    assert.deepEqual(mediaIDs(content), ['drawing']);
+    assert.deepEqual(article, original);
+  }
+});
+
+test('paragraph breaks preserve authored links, notices, attached images and ambiguous technical text', () => {
+  const h = articleMediaHarness({ openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }) });
+  const article = (changes, role = 'reading') => {
+    const value = mediaArticle([{ type: 'paragraph', text: longDescription, ...changes }],
+      [{ id: 'drawing', url: mediaURL('drawing') }]);
+    value.document.workshop_layout = [role];
+    return value;
+  };
+  const label = 'front sensor signal';
+  const linked = h.content(article({ article_links: [{ label, target_article_id: routeArticle }] }));
+  assert.deepEqual(mediaTags(linked), ['p']);
+  assert.equal(mediaDescendants(linked, 'a')[0].dataset.articleTarget, routeArticle);
+  assert.equal(linked.textContent, longDescription);
+  const warning = h.content(article({ text: 'Warning: ' + longDescription }));
+  assert.deepEqual(mediaTags(warning), ['p']);
+  assert.equal(warning.children[0].dataset.safety, '');
+  assert.deepEqual(mediaTags(h.content(article({ images: [{ asset_id: 'drawing' }] }))), ['p', 'figure']);
+  for (const value of [
+    article({}, 'summary'), article({}, ''), article({ target_article_id: routeArticle }),
+    article({ text: longDescription.replace('The gap', 'Important: The gap') }),
+    article({ text: longDescription.replace('The gap', '\nThe gap') }),
+    article({ text: 'Figure 2: ' + longDescription }), article({ items: ['Technical note'] }),
+    article({ text: longDescription.replace('The gap', '(First test. The gap').replace('measurement.', 'measurement.)') }),
+    article({ text: longDescription.replace('The gap', '“First test. The gap').replace('measurement.', 'measurement.”') }),
+    article({ text: 'Measure approx. Adjust temp. Check assy. Repeat with spec. A. '.repeat(12) }),
+    article({ text: 'Check ref. A and part No. B in Fig. 2 at 12.5 mm. '.repeat(14) }),
+    article({ text: 'Inspect the sensor. Repeat the test. Compare the signals. Record the result.' }),
+  ]) assert.deepEqual(mediaTags(h.content(value)), ['p']);
+});
+
 test('reader removes introductory duplicates without dropping technical content or illustrations', () => {
   const title = 'Cover inspection';
   const blocks = [
