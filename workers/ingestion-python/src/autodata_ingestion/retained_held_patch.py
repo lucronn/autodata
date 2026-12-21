@@ -80,6 +80,44 @@ def _verify_unchanged(source, raw, profile, context):
         raise ValueError(_INVALID)
 
 
+def _failed_selection(source, raw, profile, context, *, prompt_version):
+    """Replay an unscoped patch or a rejected-only edit with the archived selector."""
+    if profile == HELD_PATCH_PROFILE:
+        if prompt_version != auto._NOTE_LABEL_PROMPT_VERSION or set(context) != {"draft", "targets"}:
+            raise ValueError(_INVALID)
+        patch = context
+    elif profile == HELD_EDIT_PROFILE:
+        if (prompt_version != auto._PROSE_PROMPT_VERSION or not context.get("publication_scope")
+                or not context.get("pooled") or not context.get("rejection_codes")):
+            raise ValueError(_INVALID)
+        patch = context["patch"]
+    else:
+        raise ValueError(_INVALID)
+
+    _verify_unchanged(source, raw, profile, context)
+    if profile == HELD_EDIT_PROFILE:
+        codes = context["rejection_codes"]
+        placeholders = {
+            row["path"] for row in patch["draft"]["replacements"]
+            if row["action"] == "rewrite" and row["text"] == _get(source, row["path"])
+        }
+        if (placeholders != codes.keys() or placeholders != set(patch["targets"])
+                or any(_UNCHANGED not in errors for errors in codes.values())):
+            raise ValueError(_INVALID)
+    draft, rejected = _select_patch(
+        source, raw, patch, published_labels=None, localize=True,
+        publication_scope=context.get("publication_scope", False), pooled=context.get("pooled", False),
+    )
+    failures = auto.failed_rewrite_passages(source, draft, prompt_version=prompt_version)
+    if (not rejected or not rejected.issubset(patch["targets"]) or rejected & auto.model_legend_paths(source)
+            or {row["path"]: row["code"] for row in failures} != dict.fromkeys(rejected, _UNCHANGED)):
+        raise ValueError(_INVALID)
+    for before, after in zip(patch["draft"]["replacements"], draft["replacements"], strict=True):
+        if after["path"] in rejected and after != before:
+            raise ValueError(_INVALID)
+    return draft, rejected
+
+
 def _recover_model_legend(source, raw, context):
     """Retain only the complete source legend rejected by both saved rounds."""
     if not context.get("pooled") or not context.get("publication_scope"):
@@ -332,10 +370,15 @@ def _rollout_binding(cur, article, prior):
     return marker
 
 
-def _rollout_evidence(prior, marker, captured, candidate, attempt, version):
+def _archived_metadata(attempt, version):
     metadata = {key: attempt[key] for key in ("provider", "model", "profile_version", "prompt_hash")}
     if auto._keeps_authored_note_labels(version):
         metadata["prompt_version"] = version
+    return metadata
+
+
+def _rollout_evidence(prior, marker, captured, candidate, attempt, version):
+    metadata = _archived_metadata(attempt, version)
     if (captured["source_fetch_job_id"] != prior["source_fetch_job_id"]
             or captured["request_generation"] != prior["request_generation"]
             or attempt["lease_token"] != prior["lease_token"] or candidate["model_metadata"] != metadata
@@ -364,11 +407,24 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     profile = prior["rewrite_profile_version"]
     failure = (profile, prior["status"], prior["phase"], prior["error_code"])
     rollout = profile == AUTOMATIC_REWRITE_PROFILE
+    failed_selection = wording_edits is not None and failure in (
+        (HELD_PATCH_PROFILE, "dead_letter", "validating", _UNCHANGED),
+        (HELD_EDIT_PROFILE, "dead_letter", "validating", _UNCHANGED),
+    )
     if rollout:
         if wording_edits is None or failure != (AUTOMATIC_REWRITE_PROFILE, "needs_review", "publishing", WORDING_LOW):
             raise ValueError(_INVALID)
     elif not isinstance(marker, dict):
         raise ValueError(_INVALID)
+    elif failed_selection:
+        if prior["lease_token"] != 1 or prior["lease_expires_at"] is not None:
+            raise ValueError(_INVALID)
+        if profile == HELD_PATCH_PROFILE:
+            if "draft_format" in marker or marker.get("prior_rewrite_profile") != HELD_REWRITE_PROFILE:
+                raise ValueError(_INVALID)
+        elif (marker.get("draft_format") != HELD_PASSAGE_FORMAT or marker.get("prior_rewrite_profile") != HELD_PATCH_PROFILE
+              or not marker.get("rejected_paths") or "wording_paths" in marker):
+            raise ValueError(_INVALID)
     elif wording_edits is not None:
         legacy_patch = ("draft_format" not in marker
                         and failure == (HELD_PATCH_PROFILE, "needs_review", "publishing", WORDING_LOW))
@@ -428,6 +484,11 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         if auto._keeps_authored_note_labels(version):
             draft = auto._restore_authored_note_labels(source, draft)
         reply, paths = _apply_wording_edits(source, draft, wording_edits, invalid=_INVALID, preserve_reasons=True)
+    elif failed_selection:
+        if candidate["model_metadata"] != _archived_metadata(attempt, version):
+            raise ValueError(_INVALID)
+        draft, rejected = _failed_selection(source, attempt["response"], profile, context, prompt_version=version)
+        reply, paths = _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
     elif wording_edits is not None:
         reply, paths = _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
     else:
@@ -455,6 +516,8 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
     }
     if rollout:
         evidence["rollout"] = receipt
+    if failed_selection:
+        evidence.update(prior_draft_hash=digest_json(draft), rejected_paths=sorted(rejected))
     if wording_edits is not None:
         evidence["wording_edits"] = wording_edits
     if version != saved_version:
