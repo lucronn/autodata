@@ -483,12 +483,13 @@ def _rejected_patch(runtime, *, text=_REPLACEMENT, legacy=False):
     return {**arguments, "expected_job_id": job.job_id, "edit": True}
 
 
-@pytest.mark.parametrize("text,rear,error", [
-    (_REPLACEMENT, _REAR, None),
-    (_REPLACEMENT, _WRONG_SIDE, "REWRITE_UNCHANGED"),
-    (_PUBLISHED, _REAR, WORDING_LOW),
+@pytest.mark.parametrize("text,proposal,rear,error", [
+    (_REPLACEMENT, _SOURCE, _REAR, None),
+    (_REPLACEMENT, _SOURCE, _WRONG_SIDE, "REWRITE_UNCHANGED"),
+    (_PUBLISHED, _PUBLISHED, _REAR, WORDING_LOW),
+    (_PUBLISHED, _REPLACEMENT, _REAR, None),
 ])
-def test_held_edit_only_reopens_rejected_patch_placeholders(runtime, text, rear, error):
+def test_held_edit_repairs_rejected_placeholders_and_wording_overlaps(runtime, text, proposal, rear, error):
     arguments = _rejected_patch(runtime, text=text)
     before = all_rows(runtime.repo)
     assert schedule_held_rewrite(runtime.repo, runtime.article_id, **arguments) is None
@@ -498,20 +499,23 @@ def test_held_edit_only_reopens_rejected_patch_placeholders(runtime, text, rear,
     assert job.created and not joined.created and job.job_id == joined.job_id
     marker = source_job(runtime, job.job_id)["checkpoint"]["source_bound_rewrite"]
     paths = ["/blocks/3/text", "/blocks/4/text"]
-    assert marker["rejected_paths"] == marker["patch"]["targets"] == paths
+    repeated = ["/blocks/0/text"] if text == _PUBLISHED else []
+    assert marker["rejected_paths"] == paths
+    assert marker.get("wording_paths", []) == repeated
+    assert marker["patch"]["targets"] == repeated + paths
     assert marker["rejection_codes"] == {
         path: ["REWRITE_DIRECTION_MUTATION", "REWRITE_UNCHANGED"] for path in paths
     }
     draft = marker["patch"]["draft"]
     assert [row["text"] for row in draft["replacements"]] == [text, _TORQUE, _ACCEPTED, *_REAR]
-    model = Draft(_SOURCE, rear=rear)
+    model = Draft(proposal, rear=rear)
     assert not run_job(runtime, None, model)
     assert run_job(runtime, job.job_id, model)
     assert not run_job(runtime, job.job_id, model)
     [prompt] = model.prompts
     assert prompt["profile_version"] == HELD_EDIT_PROFILE
-    assert [item["source"] for item in prompt["passages"]] == list(_REAR)
-    for passage in prompt["passages"]:
+    assert [item["source"] for item in prompt["passages"]] == ([_SOURCE] if repeated else []) + list(_REAR)
+    for passage in prompt["passages"][len(repeated):]:
         assert "draft" not in passage
         assert any("direction" in hint for hint in passage["previous_checks"])
         assert _WRONG_SIDE[passage["source"]] not in json.dumps(passage)
@@ -523,7 +527,7 @@ def test_held_edit_only_reopens_rejected_patch_placeholders(runtime, text, rear,
     else:
         assert current["content_origin"] == "canonical"
         assert [block["text"] for block in current["document"]["blocks"]] == [
-            draft["introduction"], text, _TORQUE, _ACCEPTED, *_REAR.values(),
+            draft["introduction"], _REPLACEMENT, _TORQUE, _ACCEPTED, *_REAR.values(),
         ]
 
 

@@ -23,7 +23,7 @@ from .source_job_persistence import (
     ACTIVE, STAGED_MEDIA_REFRESH, _cursor, _insert_source_bound_job, _result,
     source_bound_rewrite_source_allowed, transform_owner_matches,
 )
-from .workshop_quality import WORDING_LOW, assess_workshop_revision
+from .workshop_quality import WORDING_LOW, assess_workshop_revision, wording_correction_paths
 
 
 def _verify_wording_hold(cur, prior, candidate):
@@ -136,7 +136,7 @@ def _verify_direction_targets(source, response, patch, *, prompt_version=None):
 
 
 def _rejected_patch_binding(cur, prior, candidate, attempt):
-    """Reopen only source placeholders that failed strict selection in a pooled v6 patch."""
+    """Prove every rejected placeholder before planning a pooled v6 correction."""
     from .held_draft import _select_patch
     from .procedure_rewrite import resolve_rewrite_response, rewrite_prompt_context
 
@@ -177,12 +177,28 @@ def _rejected_patch_binding(cur, prior, candidate, attempt):
     for previous, row in zip(patch["draft"]["replacements"], draft["replacements"], strict=True):
         if row["path"] in rejected and row != previous:
             raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
-    targets = [path for path in patch["targets"] if path in rejected]
-    return {
+    return _rejected_edit_plan(source, draft, rejected, codes)
+
+
+def _rejected_edit_plan(source, draft, rejected, codes):
+    """Keep accepted passages unless perfect placeholder repairs would still fall short."""
+    from .held_draft import _editable, _plan
+
+    overlap = wording_correction_paths(source, draft["replacements"], reopening=rejected)
+    slots = _plan(source, draft=draft)["slots"]
+    requested = rejected | overlap
+    targets = [slot["path"] for slot in slots if _editable(slot) and slot["path"] in requested]
+    failures = [path for path in targets if path in rejected]
+    if set(failures) != rejected:
+        raise ValueError("HELD_REWRITE_EVIDENCE_INVALID")
+    result = {
         "patch": {"draft": draft, "targets": targets},
-        "rejected_paths": targets,
-        "rejection_codes": {path: sorted(codes[path]) for path in targets},
+        "rejected_paths": failures,
+        "rejection_codes": {path: sorted(codes[path]) for path in failures},
     }
+    if targets != failures:
+        result["wording_paths"] = [path for path in targets if path not in rejected]
+    return result
 
 
 def _patch_binding(cur, prior, candidate, rounds):
@@ -342,6 +358,12 @@ def _matches_binding(job, expected):
         if marker["draft_format"] not in SCOPED_HELD_FORMATS:
             return False
         expected = {**expected, "draft_format": marker["draft_format"]}
+    if "wording_paths" in expected and isinstance(marker, dict) and "wording_paths" not in marker:
+        # Earlier edits requested just the failed rows. Reproduce their
+        # exact ordinal mapping for retries and saved-reply validation.
+        expected = dict(expected)
+        del expected["wording_paths"]
+        expected["patch"] = {**expected["patch"], "targets": expected["rejected_paths"]}
     return marker == expected
 
 

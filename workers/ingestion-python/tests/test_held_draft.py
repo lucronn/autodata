@@ -13,7 +13,7 @@ from autodata_ingestion.article_lifecycle_types import (
     HELD_REWRITE_PROFILE as PROFILE, PUBLISHED_FEEDBACK_PROFILE, PUBLISHED_PASSAGE_FORMAT, PUBLISHED_REWRITE_PROFILE,
 )
 from autodata_ingestion.authored_procedure_scope import require_authored_procedure_scope
-from autodata_ingestion.held_rewrite import schedule_held_rewrite
+from autodata_ingestion.held_rewrite import _matches_binding, _rejected_edit_plan, schedule_held_rewrite
 from autodata_ingestion.published_media_repair import repair_published_media
 from autodata_ingestion.retained_inline_article_links import INLINE_LINKS_FIELD
 from autodata_ingestion.workshop_quality import assess_workshop_revision, require_workshop_revision
@@ -423,6 +423,59 @@ def test_action_and_qualifier_feedback_does_not_change_the_earlier_rejection_pro
     context = rewrite.rewrite_prompt_context(HELD_EDIT_PROFILE, {"source_bound_rewrite": marker}, None)
     prompt = rewrite.build_rewrite_prompt(source, context=context, profile_version=HELD_EDIT_PROFILE)
     assert sha256(prompt.encode()).hexdigest() == "ef73efea1a7a9eccdb8553e24a3c0cddabc4a07a597d4b9fec1bea053028b6f1"
+
+
+def test_held_edit_combines_failed_actions_and_required_wording_edits_in_source_order():
+    source = document("Inspect the seal for cracks.", "Tighten the bolts to 25 Nm.", "Remove the cover from the pump.")
+    draft = held_draft.patch_plan(source, _reply(
+        ["Check the seal for cracks."] * 3, ["Remove the cover from the pump."] * 3,
+    ))["draft"]
+    repeated, rejected = "/blocks/0/text", "/blocks/2/text"
+    marker = {
+        "draft_format": HELD_PASSAGE_FORMAT,
+        **_rejected_edit_plan(source, draft, {rejected}, {rejected: {"REWRITE_ACTION_MUTATION"}}),
+    }
+    assert marker["patch"]["targets"] == [repeated, rejected]
+    assert marker["wording_paths"] == [repeated]
+    assert marker["rejected_paths"] == [rejected]
+    assert marker["rejection_codes"] == {rejected: ["REWRITE_ACTION_MUTATION"]}
+    checkpoint = {"source_bound_rewrite": marker}
+    context = rewrite.rewrite_prompt_context(HELD_EDIT_PROFILE, checkpoint, None)
+    prompt = json.loads(rewrite.build_rewrite_prompt(source, context=context, profile_version=HELD_EDIT_PROFILE))
+    assert [p["source"] for p in prompt["passages"]] == [source["blocks"][i]["text"] for i in (0, 2)]
+    assert "repeated" in prompt["passages"][0]["previous_checks"][0]
+    assert "action" in prompt["passages"][1]["previous_checks"][0]
+    assert all("draft" not in passage for passage in prompt["passages"])
+    choices = _reply(["Check for cracks in the seal."] * 3, ["Take the pump cover off."] * 3)
+    del choices["introduction"]
+    result = rewrite.rewrite_ordered_document(
+        source, client=Draft(choices), context=context, profile_version=HELD_EDIT_PROFILE,
+    )
+    assert result.error_code is None
+    assert not require_workshop_revision(source, result.document, uuid4())["below_minimum"]
+    assert result.document["blocks"][2]["text"] == "Tighten the bolts to 25 Nm."
+    choices["rewrites"][1]["candidates"] = ["Install the cover on the pump."] * 3
+    with pytest.raises(ValueError, match="REWRITE_UNCHANGED"):
+        rewrite.resolve_rewrite_response(source, choices, HELD_EDIT_PROFILE, context)
+
+    # Stored narrow edits must keep their ordinal response shape and original proof.
+    job = {"rewrite_profile_version": HELD_EDIT_PROFILE, "checkpoint": checkpoint}
+    assert _matches_binding(job, marker)
+    narrow = deepcopy(marker)
+    del narrow["wording_paths"]
+    narrow["patch"]["targets"] = [rejected]
+    checkpoint["source_bound_rewrite"] = narrow
+    assert _matches_binding(job, marker)
+    old = rewrite.rewrite_prompt_context(HELD_EDIT_PROFILE, checkpoint, None)
+    narrow_prompt = rewrite.build_rewrite_prompt(source, context=old, profile_version=HELD_EDIT_PROFILE)
+    assert len(json.loads(narrow_prompt)["passages"]) == 1
+    narrow["patch"]["targets"] = [repeated]
+    assert not _matches_binding(job, marker)
+    for altered in ([rejected], [repeated, repeated], [], ["/blocks/1/text"]):
+        checkpoint["source_bound_rewrite"] = {**marker, "wording_paths": altered}
+        assert not _matches_binding(job, marker)
+        with pytest.raises(ValueError, match="HELD_PATCH_INVALID"):
+            rewrite.rewrite_prompt_context(HELD_EDIT_PROFILE, checkpoint, None)
 
 
 def test_targeted_retry_retains_a_better_prior_choice_but_never_publishes_an_unresolved_placeholder():

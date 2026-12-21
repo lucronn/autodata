@@ -42,6 +42,20 @@ def test_thresholds_are_independent_and_inclusive():
         assert "housing" not in json.dumps(caught.value.report)
 
 
+def test_reopening_failed_passages_only_adds_wording_targets_when_even_perfect_edits_fall_short():
+    # The two fixed rows have no local matches, but swap each other's wording.
+    fixed = ("Inspect the housing.", "Remove the cover.")
+    for free in (17, 18):
+        texts = [*fixed, *(["Inspect the seal."] * free)]
+        rows = response(*fixed[::-1], *texts[2:])["replacements"]
+        reopening = {row["path"] for row in rows[2:]}
+        original = deepcopy(rows)
+        extra = quality.wording_correction_paths(document(*texts), rows, reopening=reopening)
+        assert extra == ({"/blocks/0/text", "/blocks/1/text"} if free == 17 else set())
+        assert rows == original
+        assert quality.wording_correction_paths(document(*texts), rows) == {row["path"] for row in rows}
+
+
 def test_intro_padding_case_punctuation_and_moved_text_do_not_earn_credit():
     source = document("Inspect the housing.", "Remove the cover.")
     draft = document("REMOVE the cover, carefully.", "Inspect THE housing!")

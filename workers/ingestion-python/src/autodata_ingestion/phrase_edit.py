@@ -172,14 +172,28 @@ def build_rejected_prompt(source, context, profile_version):
     patch = context["patch"]
     prompt = json.loads(held_draft.build_patch_prompt(source, patch, publication_scope=True, pooled=True))
     prompt["profile_version"] = profile_version
+    checks = context["rejection_codes"]
+    mixed = len(checks) < len(patch["targets"])
+    guidance = {**_FEEDBACK_GUIDANCE, **_OPERATION_CHECKS} if mixed else _FEEDBACK_GUIDANCE
     for passage, path in zip(prompt["passages"], patch["targets"], strict=True):
-        passage["previous_checks"] = _guidance(context["rejection_codes"][path])
-    prompt["rules"].insert(0, (
-        "Every previous alternative for these passages failed review. Rebuild each from the source. "
-        "For short labels try an equivalent noun phrase, a possessive, and a reordered description. "
-        "Never change a quoted control, part identifier, directional qualifier, or required technical term. "
-        "Do not complete a fragment by guessing missing context."
-    ))
+        if path in checks:
+            passage["previous_checks"] = _guidance(checks[path], guidance)
+        else:
+            passage["previous_checks"] = ["Recast repeated wording while preserving the operation and all qualifiers."]
+    if mixed:
+        instruction = (
+            "Some passages failed technical review. Others repeat wording that would keep the complete article "
+            "below 90% new phrases even after those repairs. Rewrite each from its source. Follow the checks "
+            "for that passage. Keep short labels concise and never guess missing context."
+        )
+    else:
+        instruction = (
+            "Every previous alternative for these passages failed review. Rebuild each from the source. "
+            "For short labels try an equivalent noun phrase, a possessive, and a reordered description. "
+            "Never change a quoted control, part identifier, directional qualifier, or required technical term. "
+            "Do not complete a fragment by guessing missing context."
+        )
+    prompt["rules"].insert(0, instruction)
     return json.dumps(prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
