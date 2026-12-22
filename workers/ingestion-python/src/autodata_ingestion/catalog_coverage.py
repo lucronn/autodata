@@ -497,9 +497,14 @@ def _banktwo_model_absence(client, selector):
         catalog = client.catalog("configurations", query, timeout=6)
     except SourceConnectorError:
         return None
-    if isinstance(catalog, SourceCatalogAbsence) and catalog.missing_field == "model":
-        return catalog
-    return None
+    if not isinstance(catalog, SourceCatalogAbsence) or catalog.missing_field != "model":
+        return None
+    # A missing model is conclusive only within the requested year and
+    # the supplier's resolved make, including every page of the roster.
+    if any(item.get("year") != query["year"] or item.get("make") != catalog.parent_selector["make"]
+           for page in catalog.pages for item in page.body["items"]):
+        return None
+    return catalog
 
 
 def _resolve_catalog_vehicle(repo, client, scope, selector, configuration):
@@ -524,7 +529,8 @@ def _resolve_catalog_vehicle(repo, client, scope, selector, configuration):
     try:
         resolution = client.resolve_vehicle(selector)
     except SourceConnectorError as error:
-        if (scope["provider_slug"] == "banktwo" and configuration is not None and configuration["engine_variant"]
+        if (scope["provider_slug"] == "banktwo" and configuration is not None
+                and (configuration["engine_variant"] or configuration["trim"])
                 and error.code == "UPSTREAM_UNAVAILABLE" and not error.retry_after_seconds):
             absence = _banktwo_model_absence(client, selector)
             if absence is not None:

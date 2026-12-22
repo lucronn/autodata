@@ -128,11 +128,12 @@ def test_provider_retry_restores_only_the_failed_side_of_a_paid_index(blocked_pa
     assert not before["complete"]
     assert [row["source_article_ref"] for row in before["items"]] == ["retained"]
     article_id = before["items"][0]["canonical_article_id"]
+    # A specification table can publish without model prose. A lone
+    # protected note would be held as unscorable before the retry.
     capture_fixture.servers["banktwo"].body(
-        b'<maintenance_schedule title="Cover references"><operation id="OP-1" name="Inspection">'
-        b'<component id="CP-1" name="Cover"><notes>Source inspection reference.</notes></component>'
-        b'</operation></maintenance_schedule>',
-        media_type="application/xml",
+        b'<h2>Cover bolt tightening torques</h2><table><tr><th>Fastener</th><th>Torque</th></tr>'
+        b'<tr><td>Cover bolt</td><td>75 N m</td></tr></table>',
+        media_type="text/html",
     )
     article_job = ensure_article_job(
         repo, article_id, normalization_version=NORMALIZATION_VERSION,
