@@ -226,6 +226,71 @@ def test_rollout_model_lane_rechecks_source_permission_at_dispatch(fresh_databas
     assert row["dispatched_at"] is None
 
 
+def test_immutable_first_draft_keeps_the_source_readable_without_booking_a_model_slot(fresh_database):
+    from autodata_ingestion.article_lifecycle_store import load_article_state
+    from test_procedure_rewrite_full import Draft
+
+    repo = fresh_database()
+    snapshot = rollout()
+    paragraphs = ("Remove the cover.", "Tighten the bolts to 18 N·m.", "Nut torque: 24 N·m.", "Screw torque: 10 N·m.")
+    job, _ = parked_job(repo, snapshot, provider="banktwo", source_body=paragraphs)
+    lease = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    assert lease.job_id == job and "universal_extraction" not in lease.checkpoint
+    model = Draft({})
+    run_article_job(repo, lease, registry={}, object_store=None, model_client=model,
+                    model_slot=lambda: pytest.fail("blocked draft entered the model lane"))
+    assert model.calls == 0
+    with repo.connect() as conn:
+        held = conn.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (job,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s",
+                                (job,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM canonical_article_revisions WHERE transformation_key=%s",
+                                (held["transformation_key"],)).fetchone()
+    assert (held["status"], held["phase"], held["error_code"]) == (
+        "needs_review", "rewriting", "REWRITE_IMMUTABLE_PROSE",
+    )
+    assert not held["retryable"]
+    assert all(held[key] is None for key in ("lease_owner", "lease_expires_at", "heartbeat_at", "next_attempt_at"))
+    checkpoint = held["checkpoint"]
+    assert checkpoint["immutable_prose_fields"] == ["system_theory/0/points/1"]
+    assert checkpoint["universal_extraction"]["extraction_hash"]
+    assert not {"candidate_revision_id", "workshop_quality", "awaiting_model_configuration"} & checkpoint.keys()
+    state = load_article_state(repo, held["canonical_article_id"])
+    assert state["content_origin"] == "source" and state["availability"] == "available"
+    assert state["document"] == document(*paragraphs)
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+
+
+def test_immutable_prose_hold_requires_the_live_lease_exact_input_and_no_prior_attempt(fresh_database):
+    from dataclasses import replace
+    from autodata_ingestion.article_lifecycle_store import load_source_revision, save_normalized_input
+    from autodata_ingestion.source_job_persistence import LeaseLost, hold_immutable_prose
+    from autodata_ingestion.universal_validation import prepare_extraction
+
+    repo = fresh_database()
+    snapshot = rollout()
+    job, _ = parked_job(repo, snapshot, source_body="Tighten the bolts to 18 N·m.")
+    lease = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    assert lease.job_id == job
+    source = load_source_revision(repo, lease.source_revision_id)
+    doc = lease.checkpoint["normalized_document"]
+    normalized = {"normalized_document": doc, "universal_extraction": prepare_extraction(source, doc)}
+    save_normalized_input(repo, lease, normalized)
+    fields = ["system_theory/0/points/0"]
+    with pytest.raises(LeaseLost):
+        hold_immutable_prose(repo, replace(lease, token=lease.token - 1), normalized, fields)
+    with pytest.raises(LeaseLost):
+        hold_immutable_prose(repo, lease, {**normalized, "normalized_document": document("Inspect the seal.")}, fields)
+    with pytest.raises(LeaseLost):
+        hold_immutable_prose(repo, replace(lease, checkpoint={}), normalized, fields)
+    add_attempt(repo, job, lease_token=lease.token)
+    assert not hold_immutable_prose(repo, lease, normalized, fields)
+    with repo.connect() as conn:
+        row = conn.execute("SELECT status,checkpoint FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                           (job,)).fetchone()
+    assert row["status"] == "processing" and "immutable_prose_fields" not in row["checkpoint"]
+
+
 class CopiedFirstDraft:
     _model = "fixture-first-draft"
 
@@ -332,7 +397,10 @@ def test_automatic_correction_rejects_unbound_or_protected_blanks(fresh_database
     snapshot = rollout()
     payload = response(" ")
     payload["replacements"][0].update(change)
-    prior = rejected_terra_draft(repo, snapshot, source_text, payload)
+    # These saved blank responses predate the first-draft retention check.
+    with monkeypatch.context() as legacy:
+        legacy.setattr("autodata_ingestion.universal_validation.immutable_prose_fields", lambda *a, **kw: [])
+        prior = rejected_terra_draft(repo, snapshot, source_text, payload)
     assert prior["error_code"] == "REWRITE_SLOT_MISMATCH"
     grant_scope(repo, prior["vehicle_configuration_id"], monkeypatch)
     assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None

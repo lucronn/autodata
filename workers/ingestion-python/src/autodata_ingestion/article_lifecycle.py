@@ -1,4 +1,5 @@
 """Durable article worker. SQL phases, leases and saved results are authority."""
+import json
 import logging
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -10,9 +11,9 @@ from psycopg.errors import ConnectionTimeout, LockNotAvailable, QueryCanceled
 from psycopg.rows import dict_row
 from . import article_lifecycle_store as store
 from .source_job_persistence import (claim_source_job, heartbeat_source_job, lock_live_lease,
-                                     fail_source_job, park_automatic_for_model, LeaseLost)
+                                     fail_source_job, hold_immutable_prose, park_automatic_for_model, LeaseLost)
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILES, ArticleKey, BANKONE_DEFINITION_HEADING_LAYOUT, BANKONE_HTML_FLOW_LAYOUT,
+    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, ArticleKey, BANKONE_DEFINITION_HEADING_LAYOUT, BANKONE_HTML_FLOW_LAYOUT,
     BANKONE_LIST_BOUNDARY_LAYOUT, BANKTWO_DOTTED_LIST_START_LAYOUT, BANKTWO_LIST_NOTICE_LAYOUT, HTML_DOCUMENT_LINK_LAYOUT,
     HELD_REWRITE_PROFILES, HTML_INLINE_ARTICLE_LINK_LAYOUT, PUBLISHED_REWRITE_PROFILES,
     HTML_FIGURE_CAPTION_LAYOUT, HTML_FLOW_FIGURE_CAPTION_LAYOUT,
@@ -468,6 +469,18 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
                     prompt_context = rewrite_prompt_context(profile, lease.checkpoint, source.vehicle)
                     prompt=build_rewrite_prompt(document,context=prompt_context,profile_version=profile)
                     if len(prompt.encode())>200*1024:raise ValueError("REWRITE_INPUT_LIMIT")
+                    # Only the metered model lane claims a retained observation.
+                    # Direct CLI jobs still validate the actual candidate response.
+                    if (profile == AUTOMATIC_REWRITE_PROFILE and lease.checkpoint.get("rollout_model_observation_id")
+                            and normalized.get("universal_extraction")):
+                        from .universal_validation import immutable_prose_fields
+
+                        fields = immutable_prose_fields(
+                            document, universal_extraction=normalized["universal_extraction"],
+                            prompt_slots=json.loads(prompt)["slots"],
+                        )
+                        if fields and hold_immutable_prose(repo, lease, normalized, fields):
+                            return
                     with (model_slot() if model_slot is not None else nullcontext(True)) as can_dispatch:
                         if lost.is_set():raise LeaseLost("heartbeat lost before model dispatch")
                         if not can_dispatch:

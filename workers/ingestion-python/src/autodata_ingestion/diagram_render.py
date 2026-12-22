@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 import os
@@ -316,6 +317,23 @@ def _geometry(image, payload):
     return None
 
 
+def _matches_placement(image, payload, embedded):
+    """Confirm the SVG's clipping and scaling produced the captured PNG."""
+    import cairosvg
+    from PIL import Image
+
+    from .svg_rasterization import _embedded_fetcher
+
+    if cairosvg.__version__ != "2.9.1":
+        return False
+    rendered = cairosvg.surface.PNGSurface.convert(
+        bytestring=payload, unsafe=False, url_fetcher=_embedded_fetcher(embedded),
+        output_width=image.width, output_height=image.height,
+    )
+    with Image.open(BytesIO(rendered)) as reference:
+        return _same_pixels(reference.convert("RGBA"), image)
+
+
 def _render(raster, original):
     from PIL import Image
     from .diagram_trace import trace_diagram
@@ -327,7 +345,7 @@ def _render(raster, original):
             return None
         source_format = source.format
         image = source.convert("RGBA")
-    embedded_png = None
+    embedded_raster = verify_placement = None
     if original:
         payload, svg_width, svg_height, embedded = _prepare_svg(original)
         if (svg_width, svg_height) == image.size:
@@ -336,8 +354,10 @@ def _render(raster, original):
                 if svg:
                     return Diagram("geometry", width, height, svg)
             elif source_format == "PNG" and len(embedded) == 1:
-                embedded_png = next(iter(embedded.values()))
-    svg = trace_diagram(image, source_format=source_format, embedded_png=embedded_png)
+                embedded_raster = next(iter(embedded.values()))
+                verify_placement = partial(_matches_placement, image, payload, embedded)
+    svg = trace_diagram(image, source_format=source_format, embedded_png=embedded_raster,
+                        verify_placement=verify_placement)
     if svg and _trace_matches(image, svg):
         return Diagram("trace", width, height, svg)
     return None

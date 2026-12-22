@@ -6,7 +6,7 @@ import unicodedata
 from . import procedure_rewrite_full as full
 from . import workshop_quality as quality
 from .article_lifecycle_types import digest_json
-from .universal_article import _split_intro, _vehicle_scope, extract_article, service_blocks
+from .universal_article import _section, _split_intro, _vehicle_scope, extract_article, service_blocks
 
 
 # Match identifiers before quantities. A suffix is part of the ID in J-35616,
@@ -228,6 +228,42 @@ def _prepare_extraction(descriptor, vehicle, captured, document):
     # Keep supplier text in its immutable source revision. Reconstruct the
     # extraction from the same normalized input and verify it before use.
     return {"metadata": metadata, "extraction_hash": digest_json(result)}
+
+
+def immutable_prose_fields(source, *, universal_extraction, prompt_slots):
+    """Find independently scored fields that a first draft must copy verbatim."""
+    if not universal_extraction or not prompt_slots or _split_intro(source)[0] is not None:
+        return []
+    fixed = {slot["path"] for slot in prompt_slots
+             if slot["required_action"] == "retain" and "required_text" not in slot}
+    editable = {slot["path"] for slot in prompt_slots} - fixed
+    # Callouts and protected paragraphs are outside the replacement contract.
+    # A rewritten section heading could be folded into the text of an alert.
+    editable_heading = False
+    for index, block in enumerate(source["blocks"]):
+        path = f"/blocks/{index}/text"
+        protected = block["type"] == "callout" or (block["type"] == "paragraph" and block.get("protected_text") is True)
+        if protected and path not in editable:
+            fixed.add(path)
+        elif block["type"] == "paragraph" and path not in fixed and _section(block["text"].strip()):
+            editable_heading = True
+    if not fixed:
+        return []
+
+    origins = {}
+    article = checked_extraction(
+        source, metadata=universal_extraction["metadata"], expected_hash=universal_extraction["extraction_hash"],
+        origins=origins,
+    )
+    if article is None:
+        return []
+    # Generated introductions can extend summaries. For every other scored
+    # passage, exact retention yields zero new phrases if it contains prose.
+    return [
+        field for field, text in _prose(article)
+        if field != "summary" and not (editable_heading and field.startswith("safety_and_alerts/"))
+        and origins.get(field) and origins[field] <= fixed and _words(text)
+    ]
 
 
 def field_correction_paths(source, replacements, *, universal_extraction, introduction, require_all=False):

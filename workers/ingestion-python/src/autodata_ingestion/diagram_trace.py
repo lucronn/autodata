@@ -237,11 +237,11 @@ def _white_paper(color):
     return color[3] == 255 and min(color[:3]) >= 240
 
 
-def _ruled_bands(image, *, transparent=False, limit=3, cutoff=96):
+def _ruled_bands(image, *, transparent=False, limit=3, cutoff=96, divisor=5):
     """Count separated long strokes shared by both axes, capped at the required density."""
     def separated_lines(plane, target):
         width = plane.width
-        stroke = bytes(max(32, width // 5))
+        stroke = bytes(max(32, width // divisor))
         pixels = plane.tobytes()
         # A frame around a photo contributes two bands on each axis.
         # Require a third separated band, regardless of stroke thickness.
@@ -314,8 +314,77 @@ def _shaded_illustration(image, colors, embedded_png):
     return False
 
 
+def _scaled_illustration(image, embedded):
+    # Resampling creates intermediate shades and translucent margins. Check
+    # the gray ramp on the indexed source and the linework on the final page.
+    with Image.open(BytesIO(embedded), formats=["PNG", "JPEG"]) as source:
+        if (source.format != "PNG" or source.mode not in {"P", "L"} or source.is_animated
+                or source.width <= image.width or source.height <= image.height
+                or source.width * source.height > _MAX_HARNESS_PIXELS):
+            return False
+        colors = source.convert("RGBA").getcolors(256)
+        grays = [count for count, (r, g, b, a) in colors if a == 255 and r == g == b and r in _GRAY_RAMP]
+        if len(grays) < 48 or sum(grays) * 4 < source.width * source.height * 3:
+            return False
+    return _ruled_bands(image, transparent=True, cutoff=192) >= 3
+
+
+def _svg(size, paths, ordered, translucent, background=None):
+    width, height = size
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">']
+    if background is not None:
+        parts.append(f'<path fill="#{background[:3].hex()}" fill-rule="evenodd" d="m0 0h{width}v{height}h-{width}Z"/>')
+    for color in ordered:
+        path = _path(paths[color])
+        if not path:
+            return None
+        opacity = f' fill-opacity="{color[3] / 255:.8f}"' if color[3] < 255 else ""
+        fill = translucent.get(color) or "#" + color[:3].hex()
+        parts.append(f'<path fill="{fill}"{opacity} fill-rule="evenodd" d="{path}"/>')
+    parts.append("</svg>")
+    svg = "".join(parts).encode("ascii")
+    return svg if len(svg) <= _MAX_BYTES else None
+
+
+def _trace_jpeg_sheet(image, embedded, verify_placement):
+    """Rebuild high-color linework without quantizing the captured pixels."""
+    from PIL import ImageChops
+
+    area = image.width * image.height
+    if area > _MAX_RUNS:
+        return None
+    with Image.open(BytesIO(embedded), formats=["PNG", "JPEG"]) as source:
+        if source.format != "JPEG" or source.size != image.size:
+            return None
+    red, green, blue, alpha = image.split()
+    opacity = alpha.histogram()
+    if opacity[0] + opacity[255] != area:
+        return None
+    # Compression adds many near-white shades around ink. Require a solid
+    # white base, ample visible paper and distinct lines in both directions.
+    paper = ImageChops.darker(ImageChops.darker(red, green), ImageChops.darker(blue, alpha)).histogram()
+    if paper[255] * 4 < area or sum(paper[240:]) * 3 < area * 2:
+        return None
+    if _ruled_bands(image, transparent=True, cutoff=144, divisor=6) < 3 or not verify_placement():
+        return None
+
+    # Each plane has at most 16 ** 3 colors. Source-over at 15/255
+    # yields (17 * high) * 16/17 + (17 * low) / 17, exactly 16 * high + low.
+    # Leave clear pixels out of both planes and share the contour limits.
+    high = image.point([17 * (v >> 4) for v in range(256)] * 3 + list(range(256)))
+    low = image.point([17 * (v & 15) for v in range(256)] * 3 + [0] * 255 + [15])
+    base = _trace(high, None, max_runs=_MAX_RUNS // 2, max_spans=_MAX_SHADED_SPANS // 4)
+    if not base:
+        return None
+    detail = _trace(low, None, max_runs=_MAX_RUNS // 2, max_spans=_MAX_SHADED_SPANS * 3 // 4)
+    if not detail or len(base) + len(detail) > _MAX_COLORS:
+        return None
+    return _svg(image.size, base | detail, sorted(base) + sorted(detail), {})
+
+
 def trace_diagram(
     image: Image.Image, *, source_format: str | None = None, embedded_png: bytes | None = None,
+    verify_placement=None,
 ) -> bytes | None:
     """Emit a deterministic, unscaled SVG or leave the original raster in use."""
     width, height = image.size
@@ -329,6 +398,9 @@ def trace_diagram(
         return None
     rgba = image if image.mode == "RGBA" else image.convert("RGBA")
     colors = _palette(rgba)
+    format_name = source_format or image.format
+    if colors is None and format_name == "PNG" and embedded_png and verify_placement:
+        return _trace_jpeg_sheet(rgba, embedded_png, verify_placement)
     if not colors or len(colors) < 2:
         return None
     # Reject lossy translucent colors before spending the contour budget.
@@ -341,12 +413,14 @@ def trace_diagram(
             translucent[bytes(color)] = fill
     count, dominant = max(colors)
     area = width * height
-    format_name = source_format or image.format
-    layered = count * 4 < area
-    if layered:
-        if (format_name != "PNG" or not embedded_png or count * 16 < area
-                or not _shaded_illustration(rgba, colors, embedded_png)):
+    layered = False
+    if count * 4 < area:
+        if format_name != "PNG" or not embedded_png or count * 16 < area or area > _MAX_RUNS:
             return None
+        layered = _shaded_illustration(rgba, colors, embedded_png)
+        if not layered:
+            if not verify_placement or not _scaled_illustration(rgba, embedded_png) or not verify_placement():
+                return None
 
     # An opaque base saves tracing every foreground boundary twice. For
     # transparent artwork unpainted cells must stay transparent instead.
@@ -406,17 +480,5 @@ def trace_diagram(
     paths = _trace(rgba, background, max_runs=max_runs, max_spans=max_spans, paint_order=paint_order)
     if not paths:
         return None
-    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">']
-    if background is not None:
-        parts.append(f'<path fill="#{background[:3].hex()}" fill-rule="evenodd" d="m0 0h{width}v{height}h-{width}Z"/>')
     ordered = sorted(paths, key=paint_order.get) if paint_order is not None else sorted(paths)
-    for color in ordered:
-        path = _path(paths[color])
-        if not path:
-            return None
-        opacity = f' fill-opacity="{color[3] / 255:.8f}"' if color[3] < 255 else ""
-        fill = translucent[color] if color[3] < 255 else "#" + color[:3].hex()
-        parts.append(f'<path fill="{fill}"{opacity} fill-rule="evenodd" d="{path}"/>')
-    parts.append("</svg>")
-    svg = "".join(parts).encode("ascii")
-    return svg if len(svg) <= _MAX_BYTES else None
+    return _svg(rgba.size, paths, ordered, translucent, background)
