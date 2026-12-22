@@ -6998,6 +6998,90 @@ test('an empty first index read announces loading once and keeps search and canc
   assert.equal(h.$('cancel').hidden, true);
 });
 
+test('a search can show the first matching title while the owned index is still empty', async () => {
+  const firstPage = deferredAuthOperation();
+  const pending = {
+    ...indexResponse('running', { hydrating: true }),
+    progress: { status: 'running', phase: 'indexing', processed: 0, total: 2 },
+  };
+  const hit = { id: routeArticle, title: 'Oil pump', availability: 'unavailable', content_status: 'list_only' };
+  const ready = indexResponse('completed', { complete: true, items: [hit] });
+  const h = articleIndexHarness([pending, pending, { ...pending, items: [hit] }, ready, ready],
+    { wait: () => firstPage.promise });
+  const { context, $ } = h;
+  const opening = h.load();
+  await new Promise(setImmediate);
+  $('search').value = 'oil filter';
+  $('search').events.input({ inputType: 'insertFromPaste' });
+  await new Promise(setImmediate);
+  assert.equal($('activity-text').textContent, 'Finding articles for this vehicle…');
+  assert.equal($('catalog-count').textContent, '');
+  assert.equal($('no-results').hidden, true);
+  assert.equal($('cancel').hidden, false);
+
+  $('search').value = 'oil pump';
+  $('search').events.input({ inputType: 'insertFromPaste' });
+  await new Promise(setImmediate);
+  assert.equal(context.articles.length, 0);
+  assert.ok(context.articleIndexLink(hit.id));
+  assert.equal($('loading-progress').hidden, true);
+  assert.equal(context.document.body.dataset.busy, 'false');
+  assert.equal($('cancel').hidden, false);
+  assert.match($('catalog-count').textContent, /1 article so far/);
+  firstPage.resolve();
+  await opening;
+  assert.equal($('cancel').hidden, true);
+  assert.ok(context.articleIndexLink(hit.id));
+});
+
+test('a cold saved search waits for a page and keeps off-page matches during refresh', async () => {
+  const page = pagedIndexResponse(0, { hydrating: true });
+  const empty = { ...indexResponse('running', { hydrating: true }), configuration: page.configuration };
+  const hit = pageFixtureArticles.at(-1);
+  for (const clear of [false, true]) {
+    const poll = deferredAuthOperation();
+    const refresh = deferredAuthOperation();
+    const h = articleIndexHarness([
+      empty, empty, page, { ...empty, items: [hit] }, pagedIndexResponse(0), () => refresh.promise,
+    ], { wait: () => poll.promise });
+    const { context, $ } = h;
+    context.vehicle = page.configuration;
+    const request = context.requestJSON;
+    context.requestJSON = (path, options) => {
+      if (h.requests.length === 1)
+        options.onResponseStatus?.(200, new Headers({ 'Workshop-Index-Wait': '1' }));
+      return request(path, options);
+    };
+    $('search').value = hit.title;
+    const opening = context.loadSavedSearch(h.navigation.next(), hit.title);
+    await new Promise(setImmediate);
+    assert.equal(h.requests[1].prefer, paidPagePreferences);
+    assert.equal(h.requests[2].prefer, paidPagePreferences + ', workshop-index-wait-for-first-rows');
+    assert.equal(h.requests[3].path, h.requests[0].path);
+    assert.equal(context.articles.length, 100);
+    assert.equal($('loading-progress').hidden, true);
+    const link = context.articleIndexLink(hit.id);
+    assert.ok(link);
+    poll.resolve();
+    await opening;
+    assert.equal(h.requests[4].prefer, paidPagePreferences);
+    assert.equal(h.requests[5].path, h.requests[0].path);
+    assert.ok(context.articleIndexLink(hit.id) === link);
+    assert.doesNotMatch($('catalog-count').textContent, /loaded page/);
+    if (clear) {
+      $('search').value = '';
+      $('search').events.input();
+      assert.equal(h.requests[5].signal.aborted, true);
+      assert.equal($('article-page-range').textContent, '1–100 of 205');
+    }
+    refresh.resolve(indexResponse('completed', { complete: true, items: clear ? [hit] : [] }));
+    await new Promise(setImmediate);
+    assert.equal(context.articleIndexLink(hit.id)?.href, undefined);
+    assert.equal(h.requests.length, 6);
+    if (!clear) assert.match($('no-results').textContent, /No articles match/);
+  }
+});
+
 test('the first owned index reports changes in real progress without repeating the same announcement', async () => {
   const snapshot = (status, processed = 0) => ({
     ...indexResponse(status, { hydrating: true }),
@@ -7072,9 +7156,16 @@ test('the index does not announce links for filtered or unreadable results', asy
   await openDemo.load();
   assert.equal(openDemo.statuses.some(status => status.text.includes('open the articles below')), false);
 
-  const filtered = articleIndexHarness([partial, noMatches, final, noMatches]);
+  const finish = deferredAuthOperation();
+  const filtered = articleIndexHarness([partial, noMatches, final, noMatches], { wait: () => finish.promise });
   filtered.$('search').value = 'cylinder';
-  await filtered.load();
+  const opening = filtered.load();
+  await new Promise(setImmediate);
+  assert.equal(filtered.$('catalog-count').textContent, 'No matches yet.');
+  assert.equal(filtered.$('no-results').hidden, true);
+  assert.equal(filtered.$('loading-progress').hidden, true);
+  finish.resolve();
+  await opening;
   assert.equal(filtered.statuses.some(status => status.text.includes('open the articles below')), false);
   assert.equal(filtered.$('articles').firstElementChild.children.length, 0);
 });
