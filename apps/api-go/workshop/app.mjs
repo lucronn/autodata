@@ -1316,16 +1316,16 @@ async function loadArticles(g, articleID = "", {
   const selected = { id: vehicle.id, region: vehicle.region };
   const demoDetail = openDemo ? initialDemoIndex?.detail : null;
   if (demoDetail) g.signal.addEventListener("abort", initialDemoIndex.abort, { once: true });
-  let offerPaging = !openDemo && !articleID && (!focusArticle || indexAnchor) &&
-    !trimArticleSearch($("search").value);
+  // A protected search reads all matches separately. Its background index only needs one page.
+  const initialQuery = trimArticleSearch($("search").value);
+  let offerPaging = !openDemo && !articleID && (!focusArticle || indexAnchor);
   // A saved-link fallback needs the requested descriptor even when its body is unavailable.
   const compactDemo = openDemo && !articleID;
   // Demo and search responses already contain all matches. A paid page
   // needs the category applied to the whole index before taking its slice.
-  const requestedCategory = !openDemo && !articleID && !trimArticleSearch($("search").value) ? articleCategory : "";
+  const requestedCategory = !openDemo && !articleID && !initialQuery ? articleCategory : "";
   // An older session endpoint may return an unfiltered page for a category request.
   if ((firstIndex?.value?.category ?? "") !== requestedCategory) firstIndex = null;
-  let showedAvailable = false;
   let waitingMessage = "";
   const pageQuery = indexAnchor ? { anchor: indexAnchor } : offset !== null ? { offset } : undefined;
   const previousFocus = focusArticle ? document.activeElement : null;
@@ -1407,7 +1407,7 @@ async function loadArticles(g, articleID = "", {
     {
       signal: g.signal,
       desired: articleID,
-      backoffWithChoices: Boolean(offerPaging),
+      backoffWithChoices: Boolean(offerPaging) && !initialQuery,
       nextEmptyRead: () => indexCanWait ? waitForIndexRows : undefined,
       // Give the first owned page one more chance to appear during the initial poll interval.
       emptyProbeDelays: offerPaging ? [350, 900] : undefined,
@@ -1455,8 +1455,8 @@ async function loadArticles(g, articleID = "", {
         show("catalog");
         if (pendingIndexPage === g) pendingIndexPage = null;
         const query = trimArticleSearch($("search").value);
-        if (waitingForOwnedRows && !showedAvailable && !articles.length && indexHydrating &&
-            !query && !requestedCategory && result.progress?.phase === "indexing") {
+        if (waitingForOwnedRows && !articles.length && indexHydrating && !requestedCategory &&
+            document.body.dataset.busy === "true" && result.progress?.phase === "indexing") {
           const progress = result.progress;
           let message = "Finding articles for this vehicle…";
           if (progress.status === "pending") message = "Waiting for your vehicle’s article list…";
@@ -1468,20 +1468,17 @@ async function loadArticles(g, articleID = "", {
             status(message, { busy: true, cancelable: true });
           }
         }
-        if (!showedAvailable && !openDemo && !query && articles.length && indexHydrating) {
-          showedAvailable = true;
-          status("You can browse the list while more articles load.", { cancelable: true });
-        }
         if (query && (searchQuery !== query ||
           (!searchPending && searchItems === null && !searchError) ||
           // The first compact snapshot confirms availability without repeating a settled search.
           (indexChanged && !confirmingPreview) ||
           completenessChanged)) {
           if (searchQuery === query && (wasPaged || page || indexCategory)) {
-            // A partial page cannot revalidate results elsewhere in the index.
+            // Recheck the full query without dropping authorized hits beyond this page.
             searchNavigation.clear();
             searchPending = false;
-            searchItems = null;
+            const retained = page && searchItems && searchHitsOnCurrentIndex(searchItems);
+            searchItems = retained?.length ? retained : null;
           } else if (indexChanged && searchQuery === query && searchItems)
             searchItems = searchHitsOnCurrentIndex(searchItems);
           const origin = focusArticle;
@@ -1551,7 +1548,8 @@ function sameArticleDescriptor(item, current) {
 
 function searchHitsOnCurrentIndex(items) {
   const descriptors = new Map(articles.map((item) => [item.id, item]));
-  return items.filter((item) => sameArticleDescriptor(item, descriptors.get(item.id)));
+  return items.filter((item) => (indexPage && !descriptors.has(item.id)) ||
+    sameArticleDescriptor(item, descriptors.get(item.id)));
 }
 
 let composingSearch = false;
@@ -1752,6 +1750,12 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   const changingCategory = !query && needsCategoryIndex();
   const page = query || changingCategory ? null : indexPage;
   const items = indexCatalogEmpty || changingCategory ? [] : articleIndexItems(query);
+  // Either the page or the protected search can deliver the first titles.
+  if (!openDemo && indexLoaded && indexHydrating && (articles.length || items.length) &&
+      !$("catalog").hidden && document.body.dataset.busy === "true") {
+    status(query ? "Checking for more articles…" : "You can browse the list while more articles load.",
+      { cancelable: true });
+  }
   if (items.length && !localSearch && access === "owned" && paidOrder?.id === currentOrder &&
       vehicle?.id === paidOrder.configuration_id && vehicle?.region === paidOrder.region) {
     clearPaidOrderAction(currentOrder);
@@ -1799,7 +1803,8 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
           : openDemo ? `${total} available ${articleNoun}` : articleCount;
   const localSearchSource = indexPage ? "loaded page" : "loaded index";
   if (items.length && searching && searchPending)
-    countText = `${articleCount} from the ${localSearchSource}. Searching…`;
+    countText = localSearch ? `${articleCount} from the ${localSearchSource}. Searching…`
+      : `${articleCount} so far. Updating results…`;
   else if (items.length && searching && searchError)
     countText = `${articleCount} from the ${localSearchSource}. Search could not refresh.`;
   else if (items.length && (indexFailed || (!resultsComplete && !indexHydrating)))
@@ -1815,6 +1820,11 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
     const noun = indexedCount === 1 ? "article" : "articles";
     countText = indexedCount ? `${indexedCount.toLocaleString("en-US")} ${noun} indexed for this vehicle.` : "";
   }
+  // The activity bar already announces the first load and offers Cancel.
+  const waitingForFirstRows = indexHydrating && !indexFailed && !items.length &&
+    (query ? !openDemo && !searchError : !articleCategory);
+  if (waitingForFirstRows && !articles.length) countText = "";
+  else if (waitingForFirstRows && searching && !searchPending) countText = "No matches yet.";
   // Avoid mutating the polite live region with the same pending text on every keystroke.
   if ($("catalog-count").textContent !== countText) $("catalog-count").textContent = countText;
   $("no-results").textContent = indexCatalogEmpty
@@ -1840,8 +1850,6 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
     $("no-results").textContent = query
       ? "No matches in this category. Try All articles or change your search."
       : "No articles in this category. Try All articles.";
-  // The activity bar already announces the first load and offers Cancel.
-  const waitingForFirstRows = indexHydrating && !indexFailed && !query && !articleCategory;
   $("no-results").hidden = items.length > 0 || changingCategory || waitingForFirstRows;
   $("article-list-heading").hidden = items.length === 0;
 }
