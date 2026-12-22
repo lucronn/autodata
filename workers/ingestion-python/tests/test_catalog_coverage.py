@@ -338,6 +338,71 @@ def test_banktwo_catalog_recovers_only_an_exact_retained_configuration(
         assert not any(path.endswith("/articles") for path in server.calls)
 
 
+@pytest.mark.parametrize("case", ["absent", "present", "wrong_year", "wrong_make", "interrupted", "throttled"])
+def test_trim_resolution_requires_complete_matching_model_roster(fresh_database, capture_fixture, monkeypatch, case):
+    import json
+    from urllib.parse import parse_qs, urlsplit
+
+    from autodata_ingestion.catalog_coverage import ensure_article_catalog_jobs, run_catalog_index_job
+    from lifecycle_support import seed_configuration
+
+    repo = fresh_database()
+    vehicle = seed_vehicle(repo)
+    configuration = seed_configuration(repo, vehicle, engine_displacement_l=1.4)
+    with repo.connect() as conn:
+        conn.execute("UPDATE vehicle_configurations SET trim='POP' WHERE vehicle_configuration_id=%s", (configuration,))
+        conn.execute("UPDATE vehicles SET model='500 Ff' WHERE vehicle_id=%s", (vehicle,))
+
+    server = capture_fixture.servers["banktwo"]
+
+    def respond(path, request_payload=None):
+        parsed = urlsplit(path)
+        server.calls.append(parsed.path)
+        if parsed.path == "/v1/vehicle-resolutions":
+            return (429 if case == "throttled" else 503), {}
+        if parsed.path == "/v1/catalog/makes":
+            make = {"opaque_ref": "make", "label": "Example", "make": "Example", "year": 2024}
+            return 200, server.envelope(scope="makes", complete=True, items=[make])
+        if parsed.path == "/v1/catalog/models":
+            second = "cursor" in parse_qs(parsed.query)
+            if second and case == "interrupted":
+                return 503, {}
+            model = "500 (FF)" if case == "present" else "Other"
+            item = {"opaque_ref": "model", "label": model, "model": model if second else "500",
+                    "make": "Different" if second and case == "wrong_make" else "Example",
+                    "year": 2023 if second and case == "wrong_year" else 2024}
+            return 200, server.envelope(scope="models", complete=second, next_cursor=None if second else "page-2",
+                                        items=[item])
+        return 404, {}
+
+    monkeypatch.setattr(server, "response", respond)
+    ensure_article_catalog_jobs(repo, vehicle_id=vehicle, vehicle_configuration_id=configuration)
+    with repo.connect() as conn:
+        job = conn.execute("SELECT source_fetch_job_id FROM source_fetch_jobs WHERE provider_slug='banktwo'").fetchone()
+    lease = claim_source_job(repo, worker_id=uuid.uuid4(), job_id=job["source_fetch_job_id"])
+    run_catalog_index_job(repo, lease, registry=capture_fixture.registry, object_store=capture_fixture.objects)
+    with repo.connect() as conn:
+        scope = conn.execute("""SELECT s.status, s.error_code, s.row_count, s.source_vehicle_ref, evidence.object_key
+            FROM catalog_article_provider_scopes s LEFT JOIN source_snapshots evidence
+              ON evidence.source_snapshot_id=s.resolution_source_snapshot_id
+            WHERE s.provider_slug='banktwo'""").fetchone()
+        assert scope["row_count"] == 0 and not scope["source_vehicle_ref"]
+        assert not any(path.endswith("/articles") for path in server.calls)
+        if case == "absent":
+            assert (scope["status"], scope["error_code"]) == ("complete", "NO_MATCHING_SOURCE_VEHICLE")
+            proof = json.loads(capture_fixture.objects.data[scope["object_key"]][0])
+            assert proof["missing_value"] == "500 Ff" and proof["missing_field"] == "model"
+            assert proof["parent_selector"] == {"year": 2024, "make": "Example"}
+            assert len(proof["pages"]) == 2
+            for entry in proof["pages"]:
+                assert conn.execute("SELECT 1 FROM source_snapshots WHERE object_key=%s", (entry["object_key"],)).fetchone()
+        else:
+            assert scope["status"] == "failed" and scope["object_key"] is None
+            assert scope["error_code"] == ("RATE_LIMITED" if case == "throttled" else "UPSTREAM_UNAVAILABLE")
+            if case == "throttled":
+                assert server.calls == ["/v1/vehicle-resolutions"]
+
+
 def test_scoped_refresh_keeps_the_other_suppliers_completed_index(fresh_database, capture_fixture):
     from autodata_ingestion.catalog_coverage import read_catalog_coverage, refresh_catalog_jobs
 
