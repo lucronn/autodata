@@ -2426,9 +2426,8 @@ function proseFigureReferences(text) {
   return references;
 }
 
-// Earlier PDF captures can leave dash captions in separate paragraphs.
-// Follow the PDF reader's action exclusions and require a short word-only title.
-const dashCaptionAction = new RegExp(
+// A short heading above a drawing can identify it. An instruction cannot.
+const captionAction = new RegExp(
   "^(?:note|caution|warning|danger|important|notice|do|never|always|avoid|keep|ensure|make|remove|replace|take|" +
   "lift|inspect|check|connect|reconnect|disconnect|attach|detach|install|reinstall|fit|refit|seat|tighten|loosen|" +
   "open|close|turn|switch|start|stop|use|apply|verify|refer|see|press|push|pull|rotate|hold|slide|release|insert|" +
@@ -2437,10 +2436,14 @@ const dashCaptionAction = new RegExp(
   "before|after|read|follow|locate|find|record|observe|select|move)\\b", "i",
 );
 
+function descriptiveFigureTitle(title) {
+  return title && title.length <= 150 && !captionAction.test(title) &&
+    !/\b(?:must|should|shall|is|are|was|were|will|can|may|part number)\b/i.test(title);
+}
+
 function descriptiveDashCaption(line) {
   const title = /^fig(?:ure)?\.?\s+\d{1,5}[a-z]?\s+[-–—]\s+([a-z]+(?: [a-z]+){0,7})$/i.exec(line)?.[1];
-  return title && title.length <= 150 && !dashCaptionAction.test(title) &&
-    !/\b(?:must|should|shall|is|are|was|were|will|can|may|part number)\b/i.test(title);
+  return descriptiveFigureTitle(title);
 }
 
 function figureLabel(text = "", standalone = false) {
@@ -2454,13 +2457,30 @@ function figureLabel(text = "", standalone = false) {
 // A linked index entry describes its destination, even during a detached
 // preview scan where the reader omits the interactive anchor.
 const linkedParagraphs = new WeakSet();
-function pdfFigureCaption(figure, alt) {
+function adjacentFigureCaption(figure, alt) {
   const paragraph = figure.previousElementSibling;
-  if (!/^Figure from page \d+$/i.test(alt) || !paragraph?.matches("p")) return null;
-  const text = paragraph.textContent;
-  const dashed = /^\s*fig(?:ure)?(?:\.\s*|\s+)(?:#\s*)?\d+(?:\.\d+)?[a-z]?\s*[-–—]/i.test(text);
-  const number = dashed && linkedParagraphs.has(paragraph) ? "" : figureLabel(text, true);
-  return { paragraph, number, dashed };
+  if (!paragraph?.matches("p")) return null;
+  const text = paragraph.textContent.trim();
+  if (/^Figure from page \d+$/i.test(alt)) {
+    const dashed = /^fig(?:ure)?(?:\.\s*|\s+)(?:#\s*)?\d+(?:\.\d+)?[a-z]?\s*[-–—]/i.test(text);
+    const number = dashed && linkedParagraphs.has(paragraph) ? "" : figureLabel(text, true);
+    return number || dashed ? { paragraph, number, dashed } : null;
+  }
+
+  // Some service manuals put the printed identifier in its own paragraph
+  // and supply only "image" as the placement and asset descriptions.
+  if (!/^fig(?:ure)?s?(?:\.\s*|\s+)(?:#\s*)?\d/i.test(text)) return null;
+  const { reference, image } = figurePlacements.get(figure);
+  if (reference?.caption || image?.caption || illustrationLabel(reference?.alt) || illustrationLabel(image?.alt))
+    return null;
+  const [mention] = text.matchAll(figureMention);
+  let number = "";
+  if (mention?.index === 0 && !linkedParagraphs.has(paragraph)) {
+    const rest = text.slice(mention[0].length);
+    const title = /^\s+([A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*){0,7})$/.exec(rest)?.[1];
+    if (!rest || rest === "." || descriptiveFigureTitle(title)) number = mention[1].toUpperCase();
+  }
+  return { paragraph, number };
 }
 
 function figureTargets(content) {
@@ -2470,10 +2490,10 @@ function figureTargets(content) {
     const img = figure.querySelector("img");
     let caption = figure.querySelector("figcaption");
     const labels = new Set([figureLabel(caption?.textContent), figureLabel(img?.alt)].filter(Boolean));
-    const pdfCaption = pdfFigureCaption(figure, img?.alt);
-    if (pdfCaption?.number && (!labels.size || pdfCaption.dashed)) {
-      if (!labels.size) caption = pdfCaption.paragraph;
-      labels.add(pdfCaption.number);
+    const adjacent = adjacentFigureCaption(figure, img?.alt);
+    if (adjacent?.number && (!labels.size || adjacent.dashed)) {
+      if (!labels.size) caption = adjacent.paragraph;
+      labels.add(adjacent.number);
     }
     for (const label of labels) {
       if (!img || labels.size > 1 || targets.has(label)) {
@@ -2586,6 +2606,7 @@ function linkFigureReferences(content, g, articleID) {
     const { figure, caption, img, index, links } = target;
     figure.id = "workshop-figure-" + (index + 1);
     figure.tabIndex = -1;
+    if (caption?.matches("p") && img.alt === "Article illustration") img.alt = caption.textContent.trim();
     if (!numbered) {
       target.shortLabel = "Fig. " + (++number);
       if (caption?.tagName === "FIGCAPTION" && figureLabel(caption.textContent))
@@ -3014,11 +3035,11 @@ function placementLabels(figure) {
   const { reference, image } = figurePlacements.get(figure);
   const labels = [reference?.caption, reference?.alt, image?.caption, image?.alt]
     .filter(value => typeof value === "string").map(value => figureLabel(value)).filter(Boolean);
-  const pdfCaption = pdfFigureCaption(figure, reference?.alt || image?.alt);
-  if (pdfCaption?.number) labels.push(pdfCaption.number);
+  const adjacent = adjacentFigureCaption(figure, reference?.alt || image?.alt);
+  if (adjacent?.number) labels.push(adjacent.number);
   // A rejected range or mixed caption must not trigger the unlabeled
   // single-image fallback for an arbitrary requested number.
-  else if (!labels.length && pdfCaption?.dashed) return null;
+  else if (!labels.length && adjacent) return null;
   return labels;
 }
 
@@ -3054,7 +3075,7 @@ function linkedDiagram(article, number) {
     return null;
   const presentation = articlePresentation(article);
   if (!presentation.documentBlocks.length) return null;
-  // Reuse table deduplication and PDF captions. A null reader generation
+  // Reuse table deduplication and adjacent captions. A null reader generation
   // builds placement markers without interactive controls or media requests.
   const content = document.createDocumentFragment();
   renderContent(content, article, null, [], presentation);
