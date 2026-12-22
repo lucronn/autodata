@@ -5669,9 +5669,10 @@ function showReturnedArticleIndex(indexLink = null, focusArticle = "", indexAnch
   }, refreshIndex);
   if (needsIndex) return refreshIndex();
   show("catalog");
-  // A newly readable search result can move onto a different page while the reader has focus.
+  // A late search can move the row to another page and replace its link while the reader is open.
   renderArticles({ focusLink: indexLink });
-  const link = indexLink && $("articles").contains(indexLink) ? indexLink : null;
+  const link = indexLink && $("articles").contains(indexLink) ? indexLink
+    : searchItems && articleIndexLink(indexLink?.parentElement?.dataset.articleId);
   const target = link || $("catalog-title");
   target.focus({ preventScroll: true });
   target.scrollIntoView({ behavior: "instant", block: link ? "center" : "nearest" });

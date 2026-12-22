@@ -5978,6 +5978,45 @@ test('Back follows a newly readable search hit across pages with and without a c
   }
 });
 
+test('Back restores a local match moved to another page by a late search response', async () => {
+  const descriptors = pageFixtureArticles.slice(0, 101).map((item, index) => ({
+    ...item, availability: index === 0 ? 'pending' : 'available',
+  }));
+  const [pending, ...ready] = descriptors;
+  for (const removed of [false, true]) {
+    const search = deferredAuthOperation();
+    const h = nestedIndexHarness([pagedIndexResponse(0, { descriptors }), () => search.promise]);
+    const { context, $ } = h;
+    context.updateURL();
+    await h.load();
+    $('search').value = 'service';
+    $('search').events.input({ inputType: 'insertFromPaste' });
+    const original = context.articleIndexLink(pending.id);
+    const indexURL = context.location;
+    context.history.back = () => {
+      context.location = indexURL;
+      context.restoreHistoryEntry();
+    };
+    original.events.click({ button: 0, preventDefault() {} });
+    $('article-title').focus();
+    search.resolve(indexResponse('completed', { complete: true, items: removed ? ready : descriptors }));
+    await new Promise(setImmediate);
+    assert.equal(context.articleIndexLink(pending.id)?.href, undefined);
+
+    $('back').events.click();
+    assert.equal(h.requests.length, 2);
+    if (removed) {
+      assert.ok(context.document.activeElement === $('catalog-title'));
+    } else {
+      const restored = context.articleIndexLink(pending.id);
+      assert.equal($('article-page-range').textContent, '101–101 of 101');
+      assert.ok(restored && restored !== original);
+      assert.equal(context.document.activeElement.parentElement?.dataset.articleId, pending.id);
+      assert.equal(restored.scrollOptions.block, 'center');
+    }
+  }
+});
+
 test('an incomplete list and a failed search keep title-only articles distinct from readable results', async () => {
   const item = { id: 'first', title: 'Oil pump', availability: 'unavailable', content_status: 'list_only' };
   const delayed = deferredAuthOperation();
