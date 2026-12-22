@@ -59,12 +59,12 @@ def held_component_edit(runtime, monkeypatch):
     with monkeypatch.context() as legacy:
         legacy.setattr(auto, "_apply_component_actions",
                        lambda plan, *, draft=None, **kw: apply_actions(plan, draft=draft, pump_actions=False))
-        # The v72 request predates the per-passage phrase list. Build the
-        # original bytes here so replay has to verify the actual legacy hash.
+        # Build the v72 request with its original options so newer drafting
+        # guidance cannot change the prompt hash used for replay.
         workshop_prompt = auto._workshop_prompt
 
-        def original_prompt(prompt, *, phrase_guidance=False, **options):
-            return workshop_prompt(prompt, phrase_guidance=False, **options)
+        def original_prompt(prompt, **options):
+            return workshop_prompt(prompt, component_actions=True, pump_actions=False)
 
         legacy.setattr(auto, "_workshop_prompt", original_prompt)
         args = _seed_publication(runtime, legacy, extra={_PUMP: _PREVIOUS, _INSPECTION: _ACCEPTED})
