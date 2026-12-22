@@ -8768,10 +8768,24 @@ test('3D offers use the specific part illustration, including mixed galleries an
   }, { media_type }, single);
   const location = { title: 'Electric Fuel Pump', part_diagram: true };
   assert.equal(kind(location, 'Image'), 'pump');
+  // An electric pump article and a fuel injector article share a rail illustration.
+  const rail = { content_sha256: 'a34d27b7ad287d16741c15b704a0c9df0a1a64ada61b657258261a80afce4b6c' };
+  const diagram = { reference: { alt: 'Article illustration' }, image: rail };
+  assert.equal(context.partRenderKind(location, diagram, {}, true), 'rail');
+  assert.equal(context.partRenderKind(location, diagram, { media_type: 'schematic' }, true), null);
+  const exploded = { media_type: 'exploded_view', callouts: [
+    { label: '1', description: 'Direct rail' }, { label: '5', description: 'Solenoid valve injectors' },
+  ] };
+  assert.equal(context.partRenderKind(location, { ...diagram, image: {} }, exploded, true), 'rail');
+  assert.equal(context.partRenderKind(location, { ...diagram, image: {} }, {
+    ...exploded, callouts: [{ label: 'Fuel pump' }, { label: 'Fuel level sensor' }],
+  }, false), 'pump');
+  assert.equal(kind({}, 'Oil pump assembly'), 'oil');
+  assert.equal(kind({}, 'Fuel filler flap'), 'door');
   assert.equal(kind({ ...location, title: 'Fuel Injector' }, 'Article illustration'), 'rail');
-  assert.equal(kind({ ...location, title: 'Fuel Door' }, 'Image'), 'relief');
+  assert.equal(kind({ ...location, title: 'Fuel Door' }, 'Image'), 'door');
   assert.equal(kind({}, 'Exploded view of the assembly'), 'relief');
-  assert.equal(kind({}, 'Wheel hub assembly'), 'relief');
+  assert.equal(kind({}, 'Wheel hub assembly'), 'hub');
   assert.equal(kind({}, 'Electric fuel pump'), 'pump');
   assert.equal(kind({}, 'Wheel bearing exploded parts view'), 'relief');
   assert.equal(kind({}, 'Remove the fuel pump assembly'), null);
@@ -8780,11 +8794,50 @@ test('3D offers use the specific part illustration, including mixed galleries an
   assert.equal(kind({}, 'Figure 1', 'exploded_view'), 'relief');
   assert.equal(kind({}, 'Image'), null);
   assert.equal(kind({ title: 'Fuel Pump Replacement' }, 'Seal', undefined, false), null);
-  assert.equal(kind({ title: 'Fuel Pump Replacement' }, 'Wheel hub', undefined, false), 'relief');
+  assert.equal(kind({ title: 'Fuel Pump Replacement' }, 'Wheel hub', undefined, false), 'hub');
   for (const label of ['Wiring diagram', 'Connector pinout', 'Circuit legend', 'Table 1', 'Photo', 'Page 1 of 2'])
     assert.equal(kind(location, label), null);
   for (const type of ['schematic', 'location_photo', 'scope_capture', 'table'])
     assert.equal(kind(location, 'Fuel pump assembly', type), null);
+});
+
+test('the lazy preview loads and every illustrated group is visible, pickable and rotatable', async () => {
+  const { showPartRender } = await import('./workshop/part-render.mjs');
+  const { createPartModel } = await import('./workshop/part-models.mjs');
+  assert.equal(typeof showPartRender, 'function');
+  const canvas = { width: 400, height: 320 };
+  let frame;
+  const context = {
+    canvas, getTransform: () => ({ a: 1 }),
+    createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+    putImageData(image) { frame = image.data; },
+  };
+  for (const [kind, count] of Object.entries({ pump: 5, rail: 7, door: 5, hub: 1, oil: 4 })) {
+    const model = createPartModel(kind);
+    assert.equal(model.parts.length, count);
+    if (kind === 'rail') assert.equal(model.parts[4].anchors.length, 4);
+    if (kind === 'pump') {
+      assert.match(model.parts[1].name, /5-pin/);
+      assert.match(model.parts[3].name, /8-pin/);
+    }
+    const draw = options => {
+      model.draw(context, { ...canvas, labels: false, ...options });
+      return Buffer.from(frame);
+    };
+    const front = draw({});
+    const visible = new Set();
+    for (let y = 0; y < canvas.height; y++) {
+      for (let x = 0; x < canvas.width; x++) {
+        const part = model.hit(x, y);
+        if (part !== -1) visible.add(part);
+      }
+    }
+    assert.deepEqual(visible, new Set(model.parts.keys()), kind);
+    assert.ok(!front.equals(draw({ mode: 'blueprint' })), kind + ' blueprint');
+    assert.ok(!front.equals(draw({ mode: 'shaded' })), kind + ' shaded');
+    assert.ok(!front.equals(draw({ yaw: 1 })), kind + ' rotate');
+    assert.ok(front.equals(draw({})), kind + ' reset');
+  }
 });
 
 test('part render buttons follow bound media, image availability and the current viewer figure', () => {

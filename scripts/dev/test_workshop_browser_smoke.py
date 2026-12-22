@@ -1524,7 +1524,7 @@ class API21FakeLocator:
     async def evaluate(self, expression, text):
         assert self.selector == '#article-content figure:has(img[alt="Alignment marks"])'
         assert 'previousElementSibling' in expression
-        assert text in ('Inspect the alignment marks', 'Check the pump alignment marks')
+        assert text in ('Inspect the alignment marks', 'Before removal, check the pump alignment marks.')
         return True
     def __getattr__(self,name):
         async def expectation(*args,**kwargs):pass

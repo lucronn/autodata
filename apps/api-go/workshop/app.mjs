@@ -2829,14 +2829,26 @@ function partRenderKind(article, placement, media, single) {
     return null;
   const drawing = /\b(?:exploded (?:parts? )?(?:view|diagram|drawing)|(?:parts?|assembly|component) (?:diagram|illustration|breakdown)|component location diagrams?)\b/i;
   // Older illustrated parts catalogues label a drawing with just the assembly name.
-  const assembly = /\b(?:(?:pump|valve|hub|axle|strut|caliper|bearing|clutch|piston|knuckle|gear|shaft|pulley|tensioner|injector|brake|cylinder|engine|transmission|differential) assembly|wheel hub|fuel (?:pump|injectors?|rail))$/i;
+  const assembly = /\b(?:(?:pump|valve|hub|axle|strut|caliper|bearing|clutch|piston|knuckle|gear|shaft|pulley|tensioner|injector|brake|cylinder|engine|transmission|differential) assembly|wheel hub|fuel (?:pump|injectors?|rail|(?:filler )?(?:door|flap)))$/i;
   if (article.part_diagram !== true && media?.media_type !== "exploded_view" &&
       !drawing.test(subject) && !captions.some(text => assembly.test(text) && !/\b(?:remove|install|inspect|check|replace|tools?)\b/i.test(text)))
     return null;
+  // A figure's own component legend is more specific than the article title.
+  const callouts = Array.isArray(media?.callouts) ? media.callouts : [];
+  const legend = callouts.map(item => [item?.label, item?.description].join(" ")).join(" ");
+  if (/\b(?:direct|fuel) rail\b/i.test(legend) && /\binjectors?\b/i.test(legend)) return "rail";
+  if (/\bfuel pump\b/i.test(legend) && /\bfuel level sensor\b/i.test(legend)) return "pump";
+  if (/\bfuel filler flap\b/i.test(legend) && /\b(?:linkage|actuator)\b/i.test(legend)) return "door";
+  // Both the pump and injector catalogues use this same illustrated rail.
+  // Its seven numbered callouts belong to the image, regardless of the page title.
+  if (image.content_sha256 === "a34d27b7ad287d16741c15b704a0c9df0a1a64ada61b657258261a80afce4b6c") return "rail";
   const specific = captions.find(text => !/^(?:image|(?:article|service) illustration|fig(?:ure)?\.? ?\d+|exploded view)$/i.test(text));
   const part = specific || (single ? article.title : "");
   if (/\b(?:relay|fuse|sensor|tool|seal|bracket|hose|bolt|gasket|filter|switch|controller)\b/i.test(part)) return "relief";
-  if (/\b(?:fuel (?:injectors?|injection rail|rail)|high[- ]pressure fuel pump)\b/i.test(part)) return "rail";
+  if (/\b(?:fuel (?:filler )?(?:door|flap)|fuel fill door)\b/i.test(part)) return "door";
+  if (/\bwheel hub\b/i.test(part)) return "hub";
+  if (/\boil pump assembly\b/i.test(part)) return "oil";
+  if (/\b(?:fuel (?:injectors?|injection rail|rail)|direct injection rail|high[- ]pressure fuel pump)\b/i.test(part)) return "rail";
   if (/\bfuel pump\b/i.test(part)) return "pump";
   return "relief";
 }
