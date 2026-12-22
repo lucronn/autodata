@@ -25,6 +25,7 @@ function drawTriangle(frame, a, b, c) {
   const area = (b.x - a.x) * dy - (c.x - a.x) * mid;
   if (Math.abs(area) < .0001) return;
   const dz = ((b.z - a.z) * dy - (c.z - a.z) * mid) / area;
+  const dk = ((b.key - a.key) * dy - (c.key - a.key) * mid) / area;
   const dr = ((b.r - a.r) * dy - (c.r - a.r) * mid) / area;
   const dg = ((b.g - a.g) * dy - (c.g - a.g) * mid) / area;
   const db = ((b.b - a.b) * dy - (c.b - a.b) * mid) / area;
@@ -38,6 +39,14 @@ function drawTriangle(frame, a, b, c) {
     if (x0 >= x1) continue;
     const row = y * width;
     let z = a.z + t * (c.z - a.z) + dz * (x0 - near);
+    if (!color) {
+      for (let x = x0; x < x1; x++, z += dz) {
+        const pixel = row + x;
+        if (z > depth[pixel]) depth[pixel] = z;
+      }
+      continue;
+    }
+    const key = a.key + t * (c.key - a.key);
     const red = a.r + t * (c.r - a.r);
     const green = a.g + t * (c.g - a.g);
     const blue = a.b + t * (c.b - a.b);
@@ -45,6 +54,7 @@ function drawTriangle(frame, a, b, c) {
       const pixel = row + x;
       if (z <= depth[pixel]) continue;
       depth[pixel] = z;
+      frame.lit[pixel] = key + dk * (x - near) > .24;
       parts[pixel] = a.part;
       surfaces[pixel] = a.surface;
       const offset = pixel * 3;
@@ -55,22 +65,64 @@ function drawTriangle(frame, a, b, c) {
   }
 }
 
+// The assembly is rigid, so a single orthographic depth map from the key
+// light can be reused at all orbit angles and zoom levels.
+function shadowMap(mesh, model) {
+  const size = 512;
+  const light = camera({ yaw: .61, pitch: .75, distance: Infinity, target: model.target }, 0, 0);
+  let extent = 0;
+  for (const vertex of mesh.vertices) {
+    light.project(vertex);
+    extent = Math.max(extent, Math.abs(vertex.x), Math.abs(vertex.y));
+  }
+  const factor = (size / 2 - 2) / extent;
+  for (const v of mesh.vertices) {
+    v.x = size / 2 + v.x * factor;
+    v.y = size / 2 + v.y * factor;
+  }
+  const depth = new Float32Array(size * size).fill(-Infinity);
+  rasterize(mesh, { width: size, height: size, depth });
+
+  // Convert one screen pixel back to model space using its camera depth.
+  // The linear portion is computed just once per view.
+  return (view, bounds, scale, frame) => {
+    const [u, v, w] = view.basis.map(axis => light.rotate(...axis));
+    return (x, y, z) => {
+      const d = 1 / (1 + z / model.distance);
+      z *= d;
+      const a = (bounds.x + (x - frame.width / 2) / scale) * d;
+      const b = (bounds.y + (y - frame.height / 2) / scale) * d;
+      const col = Math.round(size / 2 + (a * u[0] + b * v[0] + z * w[0]) * factor);
+      const row = Math.round(size / 2 + (a * u[1] + b * v[1] + z * w[1]) * factor);
+      const distance = a * u[2] + b * v[2] + z * w[2];
+      return depth[row * size + col] > distance + .04;
+    };
+  };
+}
+
+function rasterize(mesh, frame) {
+  const { faces, vertices } = mesh;
+  for (let i = 0; i < faces.length; i += 3) {
+    drawTriangle(frame, vertices[faces[i]], vertices[faces[i + 1]], vertices[faces[i + 2]]);
+  }
+}
+
 function newFrame(ctx, width, height, samples) {
   const size = width * height * samples * samples;
   return {
     image: ctx.createImageData(width, height), width: width * samples, height: height * samples, samples,
-    depth: new Float32Array(size), surfaces: new Uint16Array(size),
+    depth: new Float32Array(size), surfaces: new Uint16Array(size), lit: new Uint8Array(size),
     parts: new Int8Array(size), color: new Uint8ClampedArray(size * 3),
   };
 }
 
 // At each sample, draw only exposed silhouettes, depth discontinuities and
 // machined edges. Smooth sides of curved parts share a surface identifier.
-function resolve(frame, scale, ratio, mode) {
+function resolve(frame, scale, ratio, mode, shadow) {
   const { image, width, depth, color, samples, surfaces } = frame;
   const data = image.data;
   const blueprint = mode === "blueprint";
-  const opacity = blueprint ? .94 : mode === "vector" ? .74 : .12;
+  const opacity = blueprint ? .94 : mode === "vector" ? .55 : .12;
   const stroke = Math.max(1, Math.round(.62 * ratio));
   const vertical = stroke * width;
   const threshold = Math.max(.04, 3 * stroke / scale);
@@ -88,10 +140,11 @@ function resolve(frame, scale, ratio, mode) {
           const boundary = Math.min(depth[p - stroke], depth[p + stroke],
             depth[p - vertical], depth[p + vertical]) < z - threshold;
           const ink = boundary || crease ? opacity : 0;
+          const shade = (1 - ink) * (frame.lit[p] && shadow(x + dx, y + dy, z) ? .82 : 1);
           const i = p * 3;
-          r += color[i] * (1 - ink) + (blueprint ? 91 : 62) * ink;
-          g += color[i + 1] * (1 - ink) + (blueprint ? 208 : 80) * ink;
-          b += color[i + 2] * (1 - ink) + (blueprint ? 250 : 104) * ink;
+          r += color[i] * shade + (blueprint ? 91 : 62) * ink;
+          g += color[i + 1] * shade + (blueprint ? 208 : 80) * ink;
+          b += color[i + 2] * shade + (blueprint ? 250 : 104) * ink;
           covered++;
         }
       }
@@ -110,19 +163,23 @@ function resolve(frame, scale, ratio, mode) {
 
 function light(vertex, nx, ny, nz, mode, selected) {
   const { material, part } = vertex;
-  const key = Math.max(0, .42 * nx + .68 * ny + .6 * nz);
-  const fill = Math.max(0, -.76 * nx + .38 * ny - .53 * nz);
+  // Keep the light above and to the right of the assembly. Reflections
+  // move with the eye, while rotating to the back reveals the fill light.
+  const [x, y, z] = vertex.n;
+  const key = Math.max(0, .42 * x + .68 * y + .6 * z);
+  const fill = Math.max(0, -.72 * x + .36 * y - .6 * z);
+  vertex.key = key;
   const gloss = material[3];
   if (mode === "blueprint") {
-    const tone = .52 + key * .44 + .12 * ny + .1 * fill;
+    const tone = .63 + key * .41 + .11 * y + .17 * fill;
     vertex.r = 89 * tone;
     vertex.g = 138 * tone;
     vertex.b = 181 * tone;
   } else if (mode === "vector") {
     // Lift the midtones for a pale technical drawing without losing the
     // distinction between bright machined faces and dark connectors.
-    const tone = 255 * (.64 + key * .78 + fill * .29 + .08 * ny);
-    const shine = gloss * (9 + 25 * key ** 6);
+    const tone = 255 * (.79 + key * .81 + fill * .34 + .105 * y);
+    const shine = gloss * (4 + 18 * key ** 6);
     vertex.r = Math.sqrt(material[0] * tone) + shine;
     vertex.g = Math.sqrt(material[1] * tone) + shine + 3;
     vertex.b = Math.sqrt(material[2] * tone) + shine + 7;
@@ -154,7 +211,9 @@ function camera(model, yaw, pitch) {
     const x = point.p[0] - tx, y = point.p[1] - ty, z = point.p[2] - tz;
     const d = sy * x + cy * z;
     point.z = cp * d + sp * y;
-    const perspective = model.distance / (model.distance - point.z);
+    const perspective = 1 / (1 - point.z / model.distance);
+    // Reciprocal distance interpolates linearly in screen space.
+    point.z *= perspective;
     point.x = (cy * x - sy * z) * perspective;
     point.y = (sp * d - cp * y) * perspective;
   }
@@ -163,7 +222,11 @@ function camera(model, yaw, pitch) {
     const d = sy * x + cy * z;
     light(vertex, cy * x - sy * z, cp * y - sp * d, sp * y + cp * d, mode, selected);
   }
-  return { project, illuminate };
+  const basis = [[cy, 0, -sy], [sy * sp, -cp, cy * sp], [sy * cp, sp, cy * cp]];
+  function rotate(x, y, z) {
+    return basis.map(axis => x * axis[0] + y * axis[1] + z * axis[2]);
+  }
+  return { project, illuminate, basis, rotate };
 }
 
 function projectMesh(mesh, view, mode, selected) {
@@ -288,6 +351,7 @@ export function createPartModel(kind) {
   const model = models[kind];
   const mesh = geometry();
   const parts = model.build(mesh);
+  const shadow = shadowMap(mesh, model);
   let frame;
   function hit(x, y) {
     if (!frame) return -1;
@@ -322,10 +386,9 @@ export function createPartModel(kind) {
     }
     frame.depth.fill(-Infinity);
     frame.surfaces.fill(0);
-    for (let i = 0; i < mesh.faces.length; i += 3) {
-      drawTriangle(frame, mesh.vertices[mesh.faces[i]], mesh.vertices[mesh.faces[i + 1]], mesh.vertices[mesh.faces[i + 2]]);
-    }
-    resolve(frame, scale * ratio, ratio, mode);
+    rasterize(mesh, frame);
+    const testShadow = shadow(view, bounds, scale * ratio, frame);
+    resolve(frame, scale * ratio, ratio, mode, testShadow);
     ctx.putImageData(frame.image, 0, 0);
     if (!labels) return [];
     const pins = placePins(parts, view, bounds, width, height, scale, radius, frame, ratio);

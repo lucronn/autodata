@@ -22,8 +22,11 @@ const cross = ([x, y, z], [u, v, w]) => [y * w - z * v, z * u - x * w, x * v - y
 function axes([a, b, c]) {
   const x = Math.cos(a), y = Math.cos(b), z = Math.cos(c);
   const u = Math.sin(a), v = Math.sin(b), w = Math.sin(c);
-  return [[y*z, x*w + u*v*z, u*w - x*v*z],
-    [-y*w, x*z - u*v*w, u*z + x*v*w], [v, -u*y, x*y]];
+  return [
+    [y * z, x * w + u * v * z, u * w - x * v * z],
+    [-y * w, x * z - u * v * w, u * z + x * v * w],
+    [v, -u * y, x * y],
+  ];
 }
 
 export function geometry() {
@@ -38,11 +41,11 @@ export function geometry() {
       return coordinates(point(center), axes(angles).map(vector));
     }
     function vertex(p, n, part, material) {
-      vertices.push({ p: point(p), n: vector(n), part, material, surface });
+      vertices.push({ p: point(p), n: vector(n), part, material, surface, x: 0, y: 0, z: 0, r: 0, g: 0, b: 0, key: 0 });
       return vertices.length - 1;
     }
-    function close(points, normal, part, material) {
-      surface++;
+    function close(points, normal, part, material, crease = true) {
+      if (crease) surface++;
       const indices = points.map(p => vertex(p, normal, part, material));
       for (let i = 2; i < indices.length; i++) faces.push(indices[0], indices[i - 1], indices[i]);
     }
@@ -67,10 +70,17 @@ export function geometry() {
       for (let i = 0; i < profile.length; i++) {
         const [distance, radius] = profile[i];
         const center = add(origin, mul(axis, distance));
-        const ring = radial.map(n => add(center, mul(n, radius)));
+        const ring = radial.map((n, j) => {
+          const r = typeof radius === "function" ? radius(j * TAU / count) : radius;
+          return add(center, mul(n, r));
+        });
         if (previous) {
-          const [prevDistance, prevRadius] = profile[i - 1];
-          const normals = radial.map(n => unit(add(mul(n, distance - prevDistance), mul(axis, prevRadius - radius))));
+          const [prevDistance] = profile[i - 1];
+          const normals = radial.map((n, j) => {
+            const slope = sub(ring[j], previous[j]);
+            const dr = slope[0] * n[0] + slope[1] * n[1] + slope[2] * n[2];
+            return unit(add(mul(n, distance - prevDistance), mul(axis, -dr)));
+          });
           if (count <= 8) {
             for (let j = 0; j < count; j++) {
               const k = (j + 1) % count;
@@ -94,18 +104,22 @@ export function geometry() {
       lathe(part, material, [x, 0, z], [0, 1, 0], profile, count);
     }
     function prism(part, material, outline, back, front) {
-      const a = outline.map(([x,y]) => [x, y, back]);
-      const b = outline.map(([x,y]) => [x, y, front]);
+      const a = outline.map(([x, y]) => [x, y, back]);
+      const b = outline.map(([x, y]) => [x, y, front]);
       close(a, [0, 0, -1], part, material);
       close(b, [0, 0, 1], part, material);
       const center = mul(a.reduce(add), 1 / a.length);
+      let previous;
       for (let j = 0; j < a.length; j++) {
         const k = (j + 1) % a.length;
-        const [x,y] = sub(a[k], a[j]);
+        const [x, y] = sub(a[k], a[j]);
         const n = unit([y, -x, 0]);
         const d = sub(a[j], center);
         const outward = n[0] * d[0] + n[1] * d[1] > 0;
-        close([a[j], b[j], b[k], a[k]], outward ? n : mul(n, -1), part, material);
+        const normal = outward ? n : mul(n, -1);
+        const crease = !previous || previous[0] * normal[0] + previous[1] * normal[1] < .94;
+        close([a[j], b[j], b[k], a[k]], normal, part, material, crease);
+        previous = normal;
       }
     }
     function box(part, material, center, [width, height, depth], rotation = 0) {

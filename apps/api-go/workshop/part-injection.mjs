@@ -3,9 +3,9 @@ import { alloy, amber, bronze, chrome, polymer, rubber, slate, steel } from "./p
 const injectorPositions = [-2.45, -1.05, .35, 1.75];
 const railHeight = .85;
 const socketDepth = .22;
-const cast = [174, 184, 196, .35];
-const bronzeShadow = [137, 121, 102, .32];
-const bronzeRim = [203, 184, 165, .43];
+const cast = [175, 185, 197, .35];
+const bronzeShadow = [125, 107, 88, .32];
+const bronzeRim = [189, 169, 147, .43];
 
 function manifold(mesh) {
   const rail = mesh.group([0, railHeight, 0]);
@@ -47,7 +47,8 @@ function injector(mesh, x) {
   body.upright(4, bronze, 0, 0, [[-.86, .22], [-.14, .21]]);
   body.upright(4, bronzeRim, 0, 0, [[-1.6, .20], [-.84, .24]]);
   body.torus(4, bronzeShadow, [0, -.88, 0], .225, .025);
-  body.upright(4, bronzeShadow, 0, 0, [[-2.30, .072], [-1.80, .088], [-1.80, .10], [-1.60, .19]]);
+  body.upright(4, bronzeShadow, 0, 0, [[-1.80, .1], [-1.60, .19]]);
+  body.upright(4, [143, 126, 107, .35], 0, 0, [[-2.30, .072], [-1.80, .088]]);
   const tip = [0, -2.18, 0];
   body.torus(4, chrome, tip, .082, .016);
 
@@ -72,8 +73,8 @@ function pressureSensor(mesh) {
 
 function pressurePump(mesh) {
   const pump = mesh.group([2.12, 1.48, -2.55], [.14, -.22, -.26]);
-  pump.upright(3, cast, 0, 0, [[-.16, .58], [.72, .56]]);
-  pump.upright(3, alloy, 0, 0, [[.71, .56], [.93, .48]]);
+  pump.upright(3, alloy, 0, 0, [[-.16, .58], [.72, .56]]);
+  pump.upright(3, alloy, 0, 0, [[.72, .56], [.93, .48]]);
   pump.lathe(3, chrome, [0, .20, .08], [1, 0, 0], [[.47, .16], [.89, .14]]);
 
   const flange = pump.group([0, -.14, 0], [Math.PI / 2, 0, 0]);

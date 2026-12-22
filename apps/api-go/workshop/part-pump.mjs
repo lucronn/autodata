@@ -24,15 +24,11 @@ function socket(plate, part, center, angle, columns, rows) {
 
 function flange(mesh) {
   const plate = mesh.group([.95, 1.72, -.05], [.68, -.18, -.52]);
-  plate.upright(0, chrome, 0, 0, [[-.08, 1.24], [-.08, 1.6], [-.06, 1.62], [.08, 1.62],
-    [.1, 1.6], [.1, 1.24], [-.08, 1.24]], 64);
+  const lug = angle => Math.cos(10 * angle) > .55 ? 1.7 : 1.62;
+  plate.upright(0, chrome, 0, 0, [[-.08, 1.24], [-.08, lug], [.1, lug], [.1, 1.24], [-.08, 1.24]], 64);
   plate.upright(0, ivory, 0, 0, [[-.13, 1.22], [.03, 1.25]], 48);
   plate.torus(0, alloy, [0, .035, 0], 1.12, .045);
   plate.upright(0, steel, .05, .15, [[-.53, .58], [-.11, .68]]);
-  for (let i = 0; i < 10; i++) {
-    const a = i * TAU / 10;
-    plate.box(0, alloy, [1.6 * Math.cos(a), .005, 1.6 * Math.sin(a)], [.15, .16, .3], -a);
-  }
   for (let i = 0; i < 8; i++) {
     const a = i * TAU / 8 + .2;
     plate.box(0, [126, 141, 163, .4], [1.44 * Math.cos(a), .105, 1.44 * Math.sin(a)], [.28, .025, .09], -a);
