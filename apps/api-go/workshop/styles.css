@@ -2596,6 +2596,11 @@ footer a {
   .procedure-step:has(.step-number) > :not(.step-number) {
     grid-column: 2;
   }
+  /* A grid item's margin can spill onto a blank sheet after the final instruction. */
+  .article-content > .procedure-step:last-child,
+  .article-content > .procedure-step:last-child > :last-child {
+    margin-block-end: 0;
+  }
   .article-content :is(p, li) {
     orphans: 3;
     widows: 3;
