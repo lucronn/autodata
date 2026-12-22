@@ -47,13 +47,16 @@ def _verify_wording_hold(cur, prior, candidate):
     _, scores = reader_projection(
         checkpoint, candidate["normalized_source_document"], candidate["canonical_document"], revision_id,
     )
+    # Reconstruct the original scoring plan when reopening an older hold.
+    saved = checkpoint.get("workshop_quality")
     quality = assess_workshop_revision(
         candidate["normalized_source_document"], candidate["canonical_document"], revision_id, field_scores=scores,
+        check_passages=isinstance(saved, dict) and "passages_below_minimum" in saved,
     )
     if (not validation.passed or candidate["validation_report"] != validation.report
             or candidate["validation_hash"] != digest_json(validation.report)
             or checkpoint.get("validation_hash") != candidate["validation_hash"]
-            or checkpoint.get("workshop_quality") != quality
+            or saved != quality
             or not wording_below_minimum(quality)):
         raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
 

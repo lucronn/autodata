@@ -178,7 +178,7 @@ def _held_options(source, response, *, prompt_version=None):
 
 
 def _select(source, plan, introduction, options, *, localize=False, publication_scope=False, pooled=False,
-            failures_by_path=None, joint=False):
+            failures_by_path=None, joint=False, check_passages=False):
     slots = plan["slots"]
     labels = plan.get("authored_link_labels_by_path", {})
     best = {}
@@ -212,7 +212,9 @@ def _select(source, plan, introduction, options, *, localize=False, publication_
                 if failures_by_path is not None and path in failures_by_path:
                     failures_by_path[path].add(str(error))
                 continue
-            if pooled and _editable(slot):
+            # A whole-article optimization must never replace a passing
+            # passage with a locally failing alternative.
+            if pooled and _editable(slot) and (not check_passages or score >= 0):
                 approved.setdefault(path, {})[row["text"]] = row
             if path not in best or score > best[path][0]:
                 best[path] = score, row

@@ -848,7 +848,7 @@ def _schedule_source_bound_job(
                 from .article_lifecycle_store import _require_source_bound_rewrite_rights
                 from .procedure_rewrite_sentence_correction import (
                     FIELD_TERRA_SENTENCE_CORRECTION_METHOD, MISSING_PROSE_CORRECTION_METHOD,
-                    OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
+                    OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, PASSAGE_TERRA_SENTENCE_CORRECTION_METHOD,
                     POOLED_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
                     first_draft_sentence_correction_method, terra_draft_method,
                 )
@@ -871,6 +871,9 @@ def _schedule_source_bound_job(
                 )
                 if sentence_correction:
                     wording_hold = first_draft and prior["error_code"] == WORDING_LOW
+                    passage_hold = wording_hold and bool(
+                        prior["checkpoint"]["workshop_quality"].get("passages_below_minimum")
+                    )
                     if (first_draft and prior["error_code"] in ("REWRITE_SLOT_MISMATCH", WORDING_LOW)
                             and article["target_rewrite_profile_version"] == prior_profile):
                         from .procedure_rewrite_auto import _keeps_authored_note_labels
@@ -882,13 +885,15 @@ def _schedule_source_bound_job(
                             prior["checkpoint"]["normalized_document"], attempt["response"],
                             preserve_notes=_keeps_authored_note_labels(attempt["guard_version"]),
                             require_blank=prior["error_code"] == "REWRITE_SLOT_MISMATCH",
-                            universal_extraction=extraction if wording_hold else None,
+                            universal_extraction=extraction if wording_hold else None, check_passages=passage_hold,
                         )
                     legacy_method = first_draft_sentence_correction_method(
                         prior["checkpoint"]["normalized_document"], attempt["guard_version"],
                     ) if first_draft else SENTENCE_CORRECTION_METHOD
                     if attempt["model"] == OPENAI_MODEL and attempt["provider"] == "openai":
-                        if wording_hold:
+                        if passage_hold:
+                            binding["correction_method"] = PASSAGE_TERRA_SENTENCE_CORRECTION_METHOD
+                        elif wording_hold:
                             binding["correction_method"] = (
                                 FIELD_TERRA_SENTENCE_CORRECTION_METHOD if extraction is not None
                                 else OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD
@@ -925,7 +930,9 @@ def _schedule_source_bound_job(
             if by_sentence and archived_recovery is None:
                 # An existing correction keeps its original dispatch and replay method.
                 previous_methods = {SENTENCE_CORRECTION_METHOD, legacy_method}
-                if wording_hold:
+                if passage_hold:
+                    previous_methods = set()
+                elif wording_hold:
                     previous_methods = {TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
                                         OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD}
                 elif binding["correction_method"] == MISSING_PROSE_CORRECTION_METHOD:

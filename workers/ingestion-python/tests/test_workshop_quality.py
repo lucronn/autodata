@@ -43,6 +43,48 @@ def test_thresholds_are_independent_and_inclusive():
         assert "housing" not in json.dumps(caught.value.report)
 
 
+def test_ordered_passage_hold_does_not_change_historical_scores_or_expose_text():
+    source, draft = pair(shared=1, unformatted=0)
+    revision = uuid4()
+    original = quality.assess_workshop_revision(source, draft, revision)
+    assert "passages_below_minimum" not in original and not original["below_minimum"]
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW) as caught:
+        quality.require_workshop_revision(source, draft, revision, check_passages=True)
+    report = caught.value.report
+    assert report["new_phrases"] == 9 and report["phrases"] == 10 and report["below_minimum"]
+    assert report["passages_below_minimum"] == ["/blocks/0/text"]
+    assert "housing" not in json.dumps(report)
+    draft["blocks"][0]["text"] = "Check the housing."
+    passed = quality.require_workshop_revision(source, draft, revision, check_passages=True)
+    assert passed["passages_below_minimum"] == [] and not passed["below_minimum"]
+
+
+def test_ordered_passages_keep_table_locations_and_ignore_specs():
+    source = document("Inspect the seal for cracks.", "Bolt torque: 24 N·m.")
+    instruction = source["blocks"][0]
+    source["blocks"][0] = {
+        "block_id": "table", "type": "table", "source_order": 1, "evidence_ids": ["fixture"],
+        "rows": [{"cells": [{"text": "", "blocks": [instruction]}]}],
+    }
+    draft = deepcopy(source)
+    path = "/blocks/0/rows/0/cells/0/blocks/0/text"
+    quality.full._set(draft, path, "Check the seal for cracks.")
+    report = quality.assess_workshop_revision(source, draft, uuid4(), check_passages=True)
+    assert report["passages_below_minimum"] == [path]
+    quality.full._set(draft, path, "Check for cracks in the seal.")
+    passed = quality.require_workshop_revision(source, draft, uuid4(), check_passages=True)
+    assert passed["passages_below_minimum"] == []
+
+
+def test_individual_passage_checks_keep_the_pooled_check_for_moved_phrases():
+    source = document("Inspect the housing.", "Remove the cover.")
+    draft = document("Remove the cover.", "Inspect the housing.")
+    with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW) as caught:
+        quality.require_workshop_revision(source, draft, uuid4(), check_passages=True)
+    assert caught.value.report["passages_below_minimum"] == []
+    assert caught.value.report["new_phrases"] == 0
+
+
 def test_reopening_failed_passages_only_adds_wording_targets_when_even_perfect_edits_fall_short():
     # The two fixed rows have no local matches, but swap each other's wording.
     fixed = ("Inspect the housing.", "Remove the cover.")
@@ -142,7 +184,10 @@ def test_required_replacement_title_is_scored_separately_from_the_action(action,
     assert reviewed_labels(source, {"paths": label_paths["paths"]}) == {}
     with pytest.raises(quality.QualityHold, match=quality.WORDING_LOW):
         quality.require_workshop_revision(source, document(rewritten), uuid4())
-    report = quality.require_workshop_revision(source, document(rewritten), uuid4(), retained_labels=labels)
+    report = quality.require_workshop_revision(
+        source, document(rewritten), uuid4(), retained_labels=labels, check_passages=True,
+    )
+    assert report["passages_below_minimum"] == []
     assert report["phrases"] == report["new_phrases"] > 0
     assert quality.wording_overlaps(source, response(rewritten)["replacements"], retained_labels=labels) == (
         report["new_phrases"], report["phrases"], {},

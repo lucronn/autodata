@@ -118,7 +118,7 @@ def _passage_counts(original, draft, labels):
     return _phrase_counts(left, right)
 
 
-def _wording(source, restored, retained_labels, *, matches=None, reopening=()):
+def _wording(source, restored, retained_labels, *, matches=None, reopening=(), failed_passages=None):
     originals, drafts = Counter(), Counter()
     phrases_by_path = {}
     total = 0
@@ -130,6 +130,8 @@ def _wording(source, restored, retained_labels, *, matches=None, reopening=()):
             total += _phrase_capacity(slot["text"])
             continue
         before, after, count = _passage_counts(slot["text"], full._get(restored, path), labels)
+        if failed_passages is not None and (count - (before & after).total()) * 100 < MIN_PERCENT * count:
+            failed_passages.append(path)
         originals.update(before)
         drafts.update(after)
         if matches is not None:
@@ -145,22 +147,26 @@ def _wording(source, restored, retained_labels, *, matches=None, reopening=()):
     return max(0, total - copied), total
 
 
-def wording_overlaps(source, replacements, *, retained_labels=None, reopening=()):
+def wording_overlaps(source, replacements, *, retained_labels=None, reopening=(), failed_passages=None):
     """Score the draft, assuming perfect wording for any passages being reopened."""
     restored = deepcopy(source)
     for row in replacements:
         full._set(restored, row["path"], row["text"])
     matches = {}
-    changed, total = _wording(source, restored, retained_labels, matches=matches, reopening=reopening)
+    changed, total = _wording(
+        source, restored, retained_labels, matches=matches, reopening=reopening, failed_passages=failed_passages,
+    )
     return changed, total, matches
 
 
-def wording_correction_paths(source, replacements, *, retained_labels=None, reopening=()):
-    """Find passages with shared wording if the draft would still miss the target."""
+def wording_correction_paths(source, replacements, *, retained_labels=None, reopening=(), check_passages=False):
+    """Correct local misses even if other steps lift the whole article above the threshold."""
+    failed = []
     changed, total, matches = wording_overlaps(
         source, replacements, retained_labels=retained_labels, reopening=reopening,
+        failed_passages=failed if check_passages else None,
     )
-    return set(matches) if changed * 100 < MIN_PERCENT * total else set()
+    return set(matches) if changed * 100 < MIN_PERCENT * total else set(failed)
 
 
 def _pooled_margin(originals, drafts, counts):
@@ -269,7 +275,8 @@ def _layout(block):
     }.get(kind, "")
 
 
-def assess_workshop_revision(source, candidate, revision_id, *, retained_labels=None, field_scores=None):
+def assess_workshop_revision(source, candidate, revision_id, *, retained_labels=None, field_scores=None,
+                             check_passages=False):
     blocks = candidate["blocks"]
     original = source["blocks"]
     # Full-prose profiles prepend a server-owned summary. Legacy technical
@@ -283,7 +290,12 @@ def assess_workshop_revision(source, candidate, revision_id, *, retained_labels=
         raise ValueError("REWRITE_PROTECTED_MUTATION")
     field_report = {}
     if field_scores is None:
-        changed, phrases = _wording(source, {"blocks": body}, retained_labels)
+        # Ordered documents keep rich links, nested lists and tables. Score
+        # their editable leaves independently as well as across the article.
+        failed = [] if check_passages else None
+        changed, phrases = _wording(source, {"blocks": body}, retained_labels, failed_passages=failed)
+        if failed is not None:
+            field_report["passages_below_minimum"] = failed
     else:
         changed = sum(n for n, _ in field_scores.values())
         phrases = sum(count for _, count in field_scores.values())
@@ -292,24 +304,27 @@ def assess_workshop_revision(source, candidate, revision_id, *, retained_labels=
         ]
     roles = [_layout(block) for block in body]
     formatted = sum(bool(role) for role in roles)
-    return {
+    report = {
         "version": 1, "revision_id": str(revision_id), "minimum": MIN_PERCENT,
         "new_phrases": changed, "phrases": phrases,
         "formatted": formatted, "blocks": len(body),
         **field_report,
-        "below_minimum": (bool(field_report.get("fields_below_minimum"))
-                          or changed * 100 < MIN_PERCENT * phrases or formatted * 100 < MIN_PERCENT * len(body)),
         "layout": (["summary"] if intro else []) + roles,
     }
+    report["below_minimum"] = wording_below_minimum(report) or formatted * 100 < MIN_PERCENT * len(body)
+    return report
 
 
 def wording_below_minimum(report):
-    return bool(report.get("fields_below_minimum")) or report["new_phrases"] * 100 < MIN_PERCENT * report["phrases"]
+    return (bool(report.get("fields_below_minimum") or report.get("passages_below_minimum"))
+            or report["new_phrases"] * 100 < MIN_PERCENT * report["phrases"])
 
 
-def require_workshop_revision(source, candidate, revision_id, *, retained_labels=None, field_scores=None):
+def require_workshop_revision(source, candidate, revision_id, *, retained_labels=None, field_scores=None,
+                              check_passages=False):
     report = assess_workshop_revision(
         source, candidate, revision_id, retained_labels=retained_labels, field_scores=field_scores,
+        check_passages=check_passages,
     )
     # Apply the current reference policy to new publications, including
     # recovered drafts. Historical score backfills stay read-only assessments.
