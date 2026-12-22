@@ -10236,6 +10236,61 @@ test('dash figure titles keep the complete authorized link, printed text and pre
   assert.deepEqual(previews, [[target, '4A', false], [target, '5', false], [target, '6', false], [target, '4A', true]]);
 });
 
+test('generic service images use the preceding printed figure label for local and linked previews', () => {
+  const h = articleMediaHarness({ NodeFilter: { SHOW_TEXT: 4 } });
+  const images = ['other', 'sheet'].map(id => ({ id, alt: 'image', url: mediaURL(id) }));
+  const sheet = { type: 'image', asset_id: 'sheet', alt: 'image' };
+  for (const label of ['Fig.104', 'Fig.104 Pump Cover', 'Figure 104A Oil Seal Location']) {
+    const number = label.endsWith('Location') ? '104A' : '104';
+    const article = mediaArticle([
+      { type: 'paragraph', text: label }, sheet, { type: 'paragraph', text: 'See Fig. ' + number + '.' },
+    ], images, { availability: 'available' });
+    const before = structuredClone(article);
+    const content = h.content(article);
+    const links = [];
+    const nodes = mediaDescendants(content, 'p').map(p => ({
+      data: p.textContent, parentElement: { closest: () => null },
+      replaceWith(...parts) { links.push(...parts.filter(part => typeof part !== 'string')); },
+    }));
+    h.context.document.createTreeWalker = () => ({
+      nextNode() { this.currentNode = nodes.shift(); return this.currentNode; },
+    });
+    h.context.linkFigureReferences(content, h.g);
+    const [figure] = content.querySelectorAll('figure');
+    assert.equal(figure.querySelector('img').alt, label);
+    assert.deepEqual(links.map(link => link.href), ['#workshop-figure-1', '#workshop-figure-1']);
+    links[1].dispatch('click', { pointerType: 'mouse', preventDefault() {} });
+    assert.equal(figure.focusCalls, 1);
+    assert.equal(h.context.figureFromFragment(content, '#workshop-reference-' + number), figure);
+    assert.equal(h.context.linkedDiagram(article, number).url, h.context.location.origin + mediaURL('sheet'));
+    assert.equal(h.context.linkedDiagram(article, '1'), null);
+    assert.deepEqual(article, before);
+  }
+});
+
+test('service captions reject ambiguous numbers, authored links, instructions and competing labels', () => {
+  const h = articleMediaHarness({ openDemo: true, scope: () => ({ configuration_id: routeConfiguration, region: 'US' }) });
+  const images = ['first', 'second'].map(id => ({ id, alt: 'image', url: mediaURL(id) }));
+  const sheet = { type: 'image', asset_id: 'first', alt: 'image' };
+  const label = { type: 'paragraph', text: 'Fig.4' };
+  const other = { type: 'image', asset_id: 'second' };
+  const check = blocks => {
+    const article = mediaArticle(blocks, images, { availability: 'available' });
+    assert.ok(!h.context.figureTargets(h.content(article)).get('4'));
+    assert.equal(h.context.linkedDiagram(article, '4'), null);
+  };
+  for (const text of [
+    'Fig.4–5', 'Fig.4.1', 'Figures 4 and 5', 'Fig.4 20 mm', 'Fig.4 Remove Cover', 'Fig.4 – Warning',
+    'Fig.4 Column Is Hot', 'Fig.4 shows the pump', 'Fig.4 Cover and Fig.6', 'Fig.4: Rotate the handle',
+  ]) check([{ ...label, text }, sheet]);
+  check([{ ...label, type: 'link', target_article_id: routeArticle }, sheet]);
+  check([{ ...label, article_links: [{ label: 'Fig.4', target_article_id: routeArticle }] }, sheet]);
+  check([label, sheet, label, other]);
+  check([label, { ...sheet, caption: 'Figure 8' }]);
+  check([label, { ...sheet, alt: 'Other component' }, other]);
+  check([label, { type: 'paragraph', text: 'Intervening text' }, sheet, other]);
+});
+
 test('a standalone PDF dash caption identifies the same sheet in previews, jumps and local links', () => {
   const h = articleMediaHarness({ openDemo: true, NodeFilter: { SHOW_TEXT: 4 },
     scope: () => ({ configuration_id: routeConfiguration, region: 'US' }) });
