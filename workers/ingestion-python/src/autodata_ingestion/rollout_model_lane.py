@@ -157,7 +157,7 @@ def _parked_rollout_candidates(cur, args, *, job_id=None):
               WHERE r.canonical_article_id=j.canonical_article_id)
         ORDER BY admission.created_at,admission.source_fetch_job_id
         FOR UPDATE OF j,a SKIP LOCKED
-        """, {**args, "job_id": job_id}).fetchall()
+        """, {**args, "job_id": job_id})
 
 
 def _parked_rollout_source_allowed(cur, row):
@@ -223,17 +223,21 @@ def claim_rollout_model_job(repo, snapshot, *, worker_id, on_budget_wait=None):
             on_budget_wait(budget["remaining"].total_seconds())
         if used >= MAX_MODEL_DISPATCHES_PER_WINDOW:
             return _claim_automatic_correction(repo, args, worker_id=worker_id, model_budget_available=False)
-        for row in _parked_rollout_candidates(cur, args):
-            if not _parked_rollout_source_allowed(cur, row):
-                continue
-            lease = cur.execute("""UPDATE source_fetch_jobs SET status='processing',
-                lease_token=lease_token+1,lease_owner=%s,lease_expires_at=clock_timestamp()+interval '90 seconds',
-                heartbeat_at=clock_timestamp(),error_code=NULL,retryable=false,updated_at=clock_timestamp(),
-                checkpoint=(checkpoint-'awaiting_model_configuration')||%s
-                WHERE source_fetch_job_id=%s RETURNING *""",
-                (worker_id, Jsonb({"rollout_model_observation_id": str(row["source_observation_id"])}),
-                 row["source_fetch_job_id"])).fetchone()
-            return _lease_from_row(lease, worker_id)
+        # A client-side cursor would lock and transfer the entire backlog before
+        # the first source check. Fetch only as far as the first usable article.
+        with conn.cursor(name="parked_rewrites", row_factory=dict_row, scrollable=False) as candidates:
+            candidates.itersize = 1
+            for row in _parked_rollout_candidates(candidates, args):
+                if not _parked_rollout_source_allowed(cur, row):
+                    continue
+                lease = cur.execute("""UPDATE source_fetch_jobs SET status='processing',
+                    lease_token=lease_token+1,lease_owner=%s,lease_expires_at=clock_timestamp()+interval '90 seconds',
+                    heartbeat_at=clock_timestamp(),error_code=NULL,retryable=false,updated_at=clock_timestamp(),
+                    checkpoint=(checkpoint-'awaiting_model_configuration')||%s
+                    WHERE source_fetch_job_id=%s RETURNING *""",
+                    (worker_id, Jsonb({"rollout_model_observation_id": str(row["source_observation_id"])}),
+                     row["source_fetch_job_id"])).fetchone()
+                return _lease_from_row(lease, worker_id)
     return _claim_automatic_correction(
         repo, args, worker_id=worker_id,
         model_budget_available=correction_budget_available,

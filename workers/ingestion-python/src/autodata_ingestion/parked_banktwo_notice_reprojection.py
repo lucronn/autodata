@@ -80,9 +80,9 @@ def reproject_parked_banktwo_notices(
                 or digest_json(captured.source_document) != expected_document_sha256):
             raise ValueError(_STALE)
         normalized = _normalize(captured, binding.canonical_article_id)
-        rows = _parked_rollout_candidates(cur, args, job_id=job_id)
-        if (not rows or rows[0]["source_observation_id"] != observation_id
-                or not _parked_rollout_source_allowed(cur, rows[0])
+        row = _parked_rollout_candidates(cur, args, job_id=job_id).fetchone()
+        if (not row or row["source_observation_id"] != observation_id
+                or not _parked_rollout_source_allowed(cur, row)
                 or load_banktwo_notice_binding(cur, source_id, lock=True) != binding):
             raise ValueError(_STALE)
         revision_exists = cur.execute("""SELECT 1 FROM canonical_article_source_revisions
@@ -127,7 +127,7 @@ def reproject_parked_banktwo_notices(
         cur.execute("""UPDATE canonical_articles SET current_job_id=%s,current_source_revision_id=%s,
                            request_generation=1,updated_at=clock_timestamp() WHERE canonical_article_id=%s""",
                     (successor_id, revision, binding.canonical_article_id))
-        successor = _parked_rollout_candidates(cur, args, job_id=successor_id)
-        if not successor or not _parked_rollout_source_allowed(cur, successor[0]):
+        successor = _parked_rollout_candidates(cur, args, job_id=successor_id).fetchone()
+        if not successor or not _parked_rollout_source_allowed(cur, successor):
             raise ValueError(_STALE)
         return {"status": "applied", "job_id": str(successor_id), "source_revision_id": str(revision)}

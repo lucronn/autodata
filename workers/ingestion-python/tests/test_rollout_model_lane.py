@@ -117,6 +117,29 @@ def test_rollout_model_lane_claims_only_eligible_retained_source(fresh_database)
     assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
 
 
+def test_model_claim_leaves_later_jobs_and_articles_unlocked(fresh_database, monkeypatch):
+    repo = fresh_database()
+    snapshot = rollout()
+    first, _ = parked_job(repo, snapshot)
+    later, _ = parked_job(repo, snapshot, provider="banktwo")
+    allowed = rollout_model_lane._parked_rollout_source_allowed
+
+    def check_lock_scope(cur, row):
+        assert row["source_fetch_job_id"] == first
+        with repo.connect() as other:
+            unlocked = other.execute("""
+                SELECT j.source_fetch_job_id FROM source_fetch_jobs j
+                JOIN canonical_articles a USING (canonical_article_id)
+                WHERE j.source_fetch_job_id IN (%s,%s)
+                FOR UPDATE OF j,a SKIP LOCKED
+                """, (first, later)).fetchall()
+            assert unlocked == [{"source_fetch_job_id": later}]
+        return allowed(cur, row)
+
+    monkeypatch.setattr(rollout_model_lane, "_parked_rollout_source_allowed", check_lock_scope)
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()).job_id == first
+
+
 def test_actual_dispatch_fence_counts_rebound_jobs_and_ignores_expired_or_prepared_attempts(fresh_database):
     repo = fresh_database()
     snapshot = rollout()
