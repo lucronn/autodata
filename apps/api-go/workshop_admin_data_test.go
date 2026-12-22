@@ -77,8 +77,9 @@ func TestWorkshopAdminArticleFilters(t *testing.T) {
 	const query = `
         WITH labels(id,label) AS (VALUES (NULL::uuid,'Vehicle')),
         vehicles(vehicle_id,model_year,make,model) AS (VALUES (1,2013,'Mazda','3')),
-        scores(job,revision,phrases,fields) AS (VALUES
-            (1,1,10,NULL::jsonb), (2,2,10,'[]'), (3,3,0,NULL), (4,99,10,NULL), (5,5,10,'["summary"]')
+        scores(job,revision,phrases,fields,passages) AS (VALUES
+            (1,1,10,NULL::jsonb,NULL::jsonb), (2,2,10,'[]',NULL), (3,3,0,NULL,NULL), (4,99,10,NULL,NULL),
+            (5,5,10,'["summary"]',NULL), (6,6,10,NULL,'[]'), (7,7,10,NULL,'["/blocks/0/text"]')
         ), canonical_articles AS (
             SELECT ('00000000-0000-4000-8000-00000000000'||job)::uuid AS canonical_article_id, 1 AS vehicle_id, NULL::uuid AS vehicle_configuration_id,
                 'bankone' AS provider_slug, 'active' AS membership_status, 'active' AS takedown_status, 'Oil pump' AS title,
@@ -87,7 +88,8 @@ func TestWorkshopAdminArticleFilters(t *testing.T) {
         ), source_fetch_jobs AS (
             SELECT job AS source_fetch_job_id, ('00000000-0000-4000-8000-00000000000'||job)::uuid AS canonical_article_id, job AS source_revision_id,
                 jsonb_build_object('workshop_quality',jsonb_strip_nulls(jsonb_build_object(
-                    'revision_id',revision,'phrases',phrases,'fields_below_minimum',fields,'below_minimum',job=5))) AS checkpoint
+                    'revision_id',revision,'phrases',phrases,'fields_below_minimum',fields,
+                    'passages_below_minimum',passages,'below_minimum',job IN (5,7)))) AS checkpoint
             FROM scores
         ), ` + adminArticleMatchesSQL + `
         SELECT count(*) FROM (SELECT * FROM matches OFFSET $5) page`
@@ -96,10 +98,10 @@ func TestWorkshopAdminArticleFilters(t *testing.T) {
 		search, provider, status string
 		want                     int
 	}{
-		{"Mazda pump", "", "", 5},
+		{"Mazda pump", "", "", 7},
 		{"", "", "overall_only", 1},
 		{"", "", "unscored", 1},
-		{"", "", "below_target", 1},
+		{"", "", "below_target", 2},
 		{" " + first + " ", "bankone", "overall_only", 1},
 		{first, "banktwo", "", 0},
 		{first, "", "unscored", 0},

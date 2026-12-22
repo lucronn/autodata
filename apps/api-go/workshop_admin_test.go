@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -174,6 +175,34 @@ func TestWorkshopAdminComparisonEscapesArticleContent(t *testing.T) {
 	for _, bad := range []string{"private", "<script", "<img src=x", ` id="`} {
 		if strings.Contains(rendered, bad) {
 			t.Errorf("unexpected content %q", bad)
+		}
+	}
+}
+
+func TestWorkshopAdminPassageScores(t *testing.T) {
+	const base = `{"version":1,"minimum":90,"new_phrases":9,"phrases":10,"formatted":5,"blocks":5`
+	for _, extra := range []string{"", `,"passages_below_minimum":[]`} {
+		score := readWorkshopQuality([]byte(base+extra+"}"), nil)
+		raw, err := json.Marshal(score)
+		if score == nil || err != nil || bytes.Contains(raw, []byte(`"passages_below_minimum":[]`)) != (extra != "") {
+			t.Fatalf("lost passage check status: %s, %v", raw, err)
+		}
+	}
+	const ordered = base + `,"passages_below_minimum":`
+	const locations = `["/blocks/3/text","/blocks/4/items/0","/blocks/1/items/0/text",
+		"/blocks/0/rows/0/cells/1/blocks/2/text","/blocks/4/items/1/blocks/0/rows/3/2/blocks/1/items/4"]`
+	held := readWorkshopQuality([]byte(ordered+locations+"}"), nil)
+	if held == nil || len(held.PassagesBelowMinimum) != 5 || held.FieldsBelowMinimum != nil {
+		t.Fatal("overall wording concealed a held passage")
+	}
+	for _, invalid := range []string{
+		`[],"fields_below_minimum":[]`, `["private article text"]`, `["/blocks/0"]`,
+		`["/blocks/5/text"]`, `["/blocks/01/text"]`, `["/blocks/1/items/-1"]`,
+		`["/blocks/2/rows/0/cells/1/text"]`, `["/blocks/3/items/0/label"]`,
+		`["/blocks/3/items/1/blocks/0/text/extra"]`, `["/blocks/0/items/9999999999999999999"]`,
+	} {
+		if readWorkshopQuality([]byte(ordered+invalid+"}"), nil) != nil {
+			t.Fatalf("invalid passage report accepted: %s", invalid)
 		}
 	}
 }

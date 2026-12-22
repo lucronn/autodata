@@ -261,31 +261,47 @@ function proseFieldLabel(path) {
   }
 }
 
+function passageLabel(path) {
+  // Table rows can be arrays or objects with a cells property.
+  const normalized = path.replace(/\/rows\/(\d+)\/(\d+)/g, "/rows/$1/cells/$2");
+  const names = { blocks: "block", items: "item", rows: "row", cells: "column" };
+  const parts = Array.from(normalized.matchAll(/\/(\w+)\/(\d+)/g),
+    ([, kind, index]) => names[kind] + " " + (Number(index) + 1));
+  return human(parts.join(", "));
+}
+
 function qualitySummary(score) {
-  const { minimum, new_phrases, phrases, formatted, blocks, fields_below_minimum: failed } = score;
-  const independent = Array.isArray(failed);
+  const { minimum, new_phrases, phrases, formatted, blocks } = score;
+  const byPassage = Array.isArray(score.passages_below_minimum);
+  const byField = Array.isArray(score.fields_below_minimum);
+  const failed = byPassage ? score.passages_below_minimum : score.fields_below_minimum;
+  const unit = byPassage ? "passage" : "field";
   function measure(label, changed, total) {
     // Never round a failing grade up to the minimum.
     const percent = total ? Math.floor(changed * 1000 / total) / 10 : null;
     const value = percent === null ? "N/A" : percent + "%";
-    const below = percent === null ? !independent : percent < minimum;
+    const below = percent === null ? !byField : percent < minimum;
     return el("strong", below ? "issue" : "", label + " " + value);
   }
   const issues = failed?.length
-    ? el("strong", "issue", number(failed.length) + (failed.length === 1 ? " field" : " fields") + " below " + minimum + "%")
+    ? el("strong", "issue", `${number(failed.length)} ${unit}${failed.length === 1 ? "" : "s"} below ${minimum}%`)
     : null;
   const header = el("summary", "", issues, measure("Overall wording", new_phrases, phrases),
     measure("Layout coverage", formatted, blocks),
-    el("span", "", !independent && phrases ? "No field scores" : minimum + "% minimum"));
+    el("span", "", !byField && !byPassage && phrases ? "No field scores" : minimum + "% minimum"));
   const wording = phrases
     ? number(new_phrases) + " of " + number(phrases) + " editable phrases differ. We compare three words at a time and use shorter phrases for short instructions."
     : "This article has no editable phrases to score.";
   const format = number(formatted) + " of " + number(blocks) + " source blocks have a Workshop layout assigned. The reader groups related steps and hides repeated headings.";
-  const scope = independent
-    ? "Each prose field, including the summary, must pass separately. Technical values, specifications, identifiers and tools are excluded."
-    : "This report has no individual field scores. The overall check excludes protected wording, technical values and the added introduction.";
-  const fields = issues ? el("ul", "", ...failed.map(path => el("li", "", proseFieldLabel(path)))) : null;
-  return el("details", "quality", header, fields, el("p", "", [wording, scope, format].join(" ")));
+  let scope = "This report has no individual field scores. The overall check excludes protected wording, technical values and the added introduction.";
+  if (byPassage) {
+    scope = "Each editable passage and the article as a whole must pass. Protected wording, required labels, technical values and the added introduction are excluded.";
+  } else if (byField) {
+    scope = "Each prose field, including the summary, must pass separately. Technical values, specifications, identifiers and tools are excluded.";
+  }
+  const label = byPassage ? passageLabel : proseFieldLabel;
+  const locations = issues ? el("ul", "", ...failed.map(path => el("li", "", label(path)))) : null;
+  return el("details", "quality", header, locations, el("p", "", [wording, scope, format].join(" ")));
 }
 
 function renderComparison(data) {
