@@ -18,7 +18,7 @@ from .bundle_persistence import (
 )
 from .source_adapters import SourceArtifact, SourceResource, adapt_source_resource
 from .source_bundle import SourceBundle
-from .vehicle_identity import canonicalize_vehicle_observation
+from .vehicle_identity import canonicalize_vehicle_observation, persisted_vehicle_key, vehicle_configuration_key
 from .vehicle_identity_persistence import persist_vehicle_identity_resolution
 
 
@@ -130,6 +130,8 @@ def persist_vehicle_selection_list(
                 bundle.status,
                 now,
             )
+            if trusted_source_markets:
+                _restore_verified_engine_trims(cursor, observations)
             results = []
             snapshot_id = snapshot_ids[resource.content_sha256]
             for raw_value, observation, evidence in observations:
@@ -171,6 +173,63 @@ def persist_vehicle_selection_list(
         "observations": results,
         "observation_count": len(results),
     }
+
+
+def _restore_verified_engine_trims(cursor, observations):
+    """Replay an exact engine-family split without modifying the source evidence."""
+    candidates = {
+        index: vehicle_configuration_key(persisted_vehicle_key(obs), None, obs.engine_displacement_l)
+        for index, (_, obs, _) in enumerate(observations)
+        if obs.engine_displacement_l is not None and not obs.trim and not obs.engine_variant
+    }
+    if not candidates:
+        return
+    # A provider reference alone can be shared across markets or generations.
+    # Require the retired displacement-only key and its exact, reviewed successor.
+    cursor.execute(
+        """
+        SELECT old.configuration_key, m.provider_id, m.provider_label, c.trim
+        FROM vehicle_configurations old
+        JOIN vehicle_configurations c USING (vehicle_id, vehicle_identity_base_id, engine_displacement_l)
+        JOIN vehicle_identity_bases b USING (vehicle_id, vehicle_identity_base_id)
+        JOIN vehicle_provider_mappings m ON m.vehicle_id=c.vehicle_id
+            AND m.vehicle_configuration_id=c.vehicle_configuration_id
+        JOIN source_snapshots s ON s.source_snapshot_id=m.source_snapshot_id
+        JOIN extraction_evidence e ON e.extraction_evidence_id=m.extraction_evidence_id
+            AND e.source_snapshot_id=m.source_snapshot_id
+        WHERE old.configuration_key=ANY(%s) AND old.trim IS NULL AND old.engine_variant IS NULL
+            AND old.reviewer_state='rejected' AND c.reviewer_state<>'rejected' AND b.reviewer_state<>'rejected'
+            AND m.provider='banktwo' AND m.entity_type='car' AND m.mapping_status='verified'
+            AND m.raw_mapping->>'disambiguated_from'=old.vehicle_configuration_id::text
+            AND m.raw_mapping->>'engine_family'=c.trim AND c.engine_variant IS NULL
+            AND s.takedown_status='active' AND e.reviewer_state<>'rejected'
+        """,
+        (list(set(candidates.values())),),
+    )
+    matches = {}
+    for key, ref, label, trim in cursor.fetchall():
+        matches.setdefault(key, {}).setdefault((ref, label), set()).add(trim)
+    for index, key in candidates.items():
+        if key not in matches:
+            continue
+        # Falling back to the plain key would reactivate a rejected configuration.
+        raw, observation, evidence = observations[index]
+        sources = raw.get("provider_mappings") if isinstance(raw, Mapping) else None
+        if not isinstance(sources, list) or len(sources) != 1 or not isinstance(sources[0], Mapping):
+            raise ValueError("verified engine split requires one exact source match")
+        source = sources[0]
+        ref, label = source.get("provider_id"), source.get("provider_label")
+        if (source.get("provider") != "autoapitwo" or source.get("entity_type") != "car"
+                or not isinstance(ref, str) or not ref or not isinstance(label, str) or not label
+                or raw.get("engine") != label or raw.get("engine_label") != label
+                or source.get("source_provider", "banktwo") != "banktwo"
+                or source.get("source_region", observation.region) != observation.region
+                or raw.get("source_region", observation.region) != observation.region):
+            raise ValueError("verified engine split requires one exact source match")
+        trims = matches[key].get((ref, label), set())
+        if len(trims) != 1:
+            raise ValueError("verified engine split requires one exact source match")
+        observations[index] = (raw, replace(observation, trim=next(iter(trims))), evidence)
 
 
 def _connector_declared_market(value: Mapping[str, Any] | str, region: str) -> bool:

@@ -126,6 +126,75 @@ class VehicleSelectionPersistenceTests(unittest.TestCase):
             2,
         )
 
+    def _refresh_engines(self, rows, matches, *, trusted=True):
+        cursor = RecordingCursor()
+        cursor.fetchall = lambda: matches
+        connection = RecordingConnection(cursor)
+        modules = {
+            "psycopg": types.SimpleNamespace(connect=lambda **kwargs: connection),
+            "psycopg.types.json": types.SimpleNamespace(Jsonb=lambda value: value),
+        }
+        with patch.dict(sys.modules, modules), patch(
+            "autodata_ingestion.vehicle_selection_persistence.store_source_artifacts"
+        ):
+            result = persist_vehicle_selection_list(
+                rows, address="fixture:5432", trusted_source_markets=trusted
+            )
+        return [row["configuration_key"] for row in result["observations"]], cursor.calls
+
+    def test_trusted_refresh_replays_a_verified_engine_split_with_unmodified_raw_rows(self):
+        plain = "mazda-3-2013-us-engine-2-0l"
+        labels = ["L4-2.0L (MZR)", "L4-2.0L (SKYACTIV-G)"]
+        rows = [
+            {
+                "year": 2013, "make": "Mazda", "model": "3", "region": "US",
+                "engine": label, "engine_label": label,
+                "provider_mappings": [{"provider": "autoapitwo", "entity_type": "car",
+                                       "provider_id": str(index), "provider_label": label}],
+            }
+            for index, label in enumerate(labels)
+        ]
+        matches = [(plain, "1", labels[1], "SKYACTIVG"), (plain, "0", labels[0], "MZR")]
+        keys, calls = self._refresh_engines(rows, matches)
+        self.assertEqual(keys, ["mazda-3-2013-us-trim-mzr-engine-2-0l", "mazda-3-2013-us-trim-skyactivg-engine-2-0l"])
+        lookups = [params for query, params in calls if "JOIN vehicle_provider_mappings" in query]
+        self.assertEqual(lookups, [([plain],)])
+        saved = [params for query, params in calls if "INSERT INTO vehicle_identity_observations" in query]
+        self.assertEqual([params[11] for params in saved], rows)
+        self.assertEqual([params[12]["trim"] for params in saved], ["MZR", "SKYACTIVG"])
+        self.assertTrue(all("trim" not in raw for raw in rows))
+
+        keys, calls = self._refresh_engines(rows, matches, trusted=False)
+        self.assertEqual(keys, [plain, plain])
+        self.assertFalse(any("JOIN vehicle_provider_mappings" in query for query, _ in calls))
+
+    def test_verified_split_fails_closed_on_unknown_or_ambiguous_source_identity(self):
+        plain = "example-car-2024-us-engine-2-0l"
+        label = "L4-2.0L (Type A)"
+        row = {
+            "year": 2024, "make": "Example", "model": "Car", "region": "US",
+            "engine": label, "engine_label": label,
+            "provider_mappings": [{"provider": "autoapitwo", "entity_type": "car",
+                                   "provider_id": "source-a", "provider_label": label}],
+        }
+        for matches in [
+            [(plain, "source-b", label, "A")],
+            [(plain, "source-a", "L4-2.0L (Type B)", "B")],
+            [(plain, "source-a", label, "A"), (plain, "source-a", label, "B")],
+        ]:
+            with self.subTest(matches=matches), self.assertRaisesRegex(ValueError, "exact source match"):
+                self._refresh_engines([row], matches)
+
+        matches = [(plain, "source-a", label, "A")]
+        for changes in [
+            {"provider_mappings": []}, {"provider_mappings": row["provider_mappings"] * 2},
+            {"source_region": "CA"}, {"engine_label": "2.0L"},
+        ]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "exact source match"):
+                self._refresh_engines([dict(row, **changes)], matches)
+        keys, _ = self._refresh_engines([dict(row, region="CA"), dict(row, trim="Sport")], matches)
+        self.assertEqual(keys, ["example-car-2024-ca-engine-2-0l", "example-car-2024-us-trim-sport-engine-2-0l"])
+
     def test_string_rows_use_the_import_default_region(self):
         cursor = RecordingCursor()
         connection = RecordingConnection(cursor)
