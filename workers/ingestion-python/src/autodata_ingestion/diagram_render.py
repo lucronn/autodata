@@ -344,6 +344,7 @@ def _render(raster, original):
                 or source.getexif().get(274, 1) != 1 or source.info.get("icc_profile")):
             return None
         source_format = source.format
+        direct_jpeg = not original and source_format == "JPEG" and source.mode == "RGB"
         image = source.convert("RGBA")
     embedded_raster = verify_placement = None
     if original:
@@ -357,7 +358,7 @@ def _render(raster, original):
                 embedded_raster = next(iter(embedded.values()))
                 verify_placement = partial(_matches_placement, image, payload, embedded)
     svg = trace_diagram(image, source_format=source_format, embedded_png=embedded_raster,
-                        verify_placement=verify_placement)
+                        verify_placement=verify_placement, direct_jpeg=direct_jpeg)
     if svg and _trace_matches(image, svg):
         return Diagram("trace", width, height, svg)
     return None

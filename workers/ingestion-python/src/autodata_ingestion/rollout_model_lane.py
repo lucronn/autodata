@@ -7,7 +7,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, SOURCE_BOUND_CORRECTION_PROFILE,
+    AUTOMATIC_CORRECTION_ACTOR, AUTOMATIC_REWRITE_PROFILE, NORMALIZATION_VERSION, SOURCE_BOUND_CORRECTION_PROFILE,
     digest_json, transformation_key,
 )
 from .new_article_worker import WINDOW, _PAID_SOURCE_SCOPE, _timestamp
@@ -21,7 +21,6 @@ from .source_job_persistence import (
 
 MAX_MODEL_DISPATCHES_PER_WINDOW = 10
 PAYMENT_REFUSAL_COOLDOWN = timedelta(hours=1)
-_CORRECTION_ACTOR = "workshop-automatic-sentence-correction"
 _CORRECTION_ERRORS = [
     "REWRITE_UNCHANGED", "REWRITE_PROSE_TOO_SIMILAR", "REWRITE_TECHNICAL_MUTATION",
     "REWRITE_ACTION_MUTATION", "REWRITE_QUALIFIER_MUTATION", "REWRITE_INTRODUCTION_INSTRUCTION",
@@ -86,7 +85,7 @@ def _claim_automatic_correction(repo, args, *, worker_id, model_budget_available
                 scheduled = schedule_source_bound_correction(
                     repo, row["canonical_article_id"], expected_job_id=job_id,
                     expected_source_revision_id=row["source_revision_id"],
-                    actor=_CORRECTION_ACTOR, reason="Correct a rejected Workshop first draft.",
+                    actor=AUTOMATIC_CORRECTION_ACTOR, reason="Correct a rejected Workshop first draft.",
                     model_call_budget=MAX_SENTENCE_CORRECTION_CALLS, by_sentence=True, first_draft=True,
                 )
             except ValueError:
@@ -109,7 +108,7 @@ def _rollout_model_args(snapshot):
         "providers": snapshot["providers"], "marker": Jsonb(marker),
         "reserved": [UUID(item["job_id"]) for item in snapshot["reservations"]],
         "profile": AUTOMATIC_REWRITE_PROFILE, "normalization": NORMALIZATION_VERSION,
-        "correction_actor": _CORRECTION_ACTOR, "correction_profile": SOURCE_BOUND_CORRECTION_PROFILE,
+        "correction_actor": AUTOMATIC_CORRECTION_ACTOR, "correction_profile": SOURCE_BOUND_CORRECTION_PROFILE,
         "correction_errors": _CORRECTION_ERRORS, "wording_low": WORDING_LOW,
     }
 

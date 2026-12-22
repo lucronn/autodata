@@ -303,11 +303,15 @@ def test_concurrent_source_bound_admission_reuses_one_exact_job(fresh_database, 
     )
     assert job["transformation_key"] != prior["transformation_key"]
     assert job["max_attempts"] == 1 and job["retry_count"] == 0
-    assert job["checkpoint"] == {"source_bound_rewrite": {
-        "version": 1, "prior_job_id": str(prior_id), "source_revision_id": str(source_id),
-        "prior_generation": prior["request_generation"], "actor": "fixture",
-        "reason": "Re-author the retained pump procedure",
-    }}
+    assert prior["checkpoint"]["universal_extraction"]["extraction_hash"]
+    assert job["checkpoint"] == {
+        "universal_extraction": prior["checkpoint"]["universal_extraction"],
+        "source_bound_rewrite": {
+            "version": 1, "prior_job_id": str(prior_id), "source_revision_id": str(source_id),
+            "prior_generation": prior["request_generation"], "actor": "fixture",
+            "reason": "Re-author the retained pump procedure",
+        },
+    }
     assert job["request_generation"] == prior["request_generation"] + 1
     assert _job(repo, prior_id) == prior
     assert not ensure_article_job(

@@ -346,26 +346,37 @@ def _svg(size, paths, ordered, translucent, background=None):
     return svg if len(svg) <= _MAX_BYTES else None
 
 
-def _trace_jpeg_sheet(image, embedded, verify_placement):
-    """Rebuild high-color linework without quantizing the captured pixels."""
+def _jpeg_linework(image, *, direct):
     from PIL import ImageChops
 
     area = image.width * image.height
     if area > _MAX_RUNS:
-        return None
-    with Image.open(BytesIO(embedded), formats=["PNG", "JPEG"]) as source:
-        if source.format != "JPEG" or source.size != image.size:
-            return None
+        return False
     red, green, blue, alpha = image.split()
     opacity = alpha.histogram()
     if opacity[0] + opacity[255] != area:
-        return None
+        return False
     # Compression adds many near-white shades around ink. Require a solid
     # white base, ample visible paper and distinct lines in both directions.
     paper = ImageChops.darker(ImageChops.darker(red, green), ImageChops.darker(blue, alpha)).histogram()
     if paper[255] * 4 < area or sum(paper[240:]) * 3 < area * 2:
+        return False
+    if direct:
+        # Without a verified SVG placement, even a double photo frame can
+        # supply four bands. Require a fifth long, dark stroke on both axes.
+        return opacity[255] == area and _ruled_bands(image, limit=5) >= 5
+    return _ruled_bands(image, transparent=True, cutoff=144, divisor=6) >= 3
+
+
+def _trace_jpeg_sheet(image, embedded, verify_placement):
+    """Rebuild high-color linework without quantizing the captured pixels."""
+    if embedded is not None:
+        with Image.open(BytesIO(embedded), formats=["PNG", "JPEG"]) as source:
+            if source.format != "JPEG" or source.size != image.size:
+                return None
+    if not _jpeg_linework(image, direct=embedded is None):
         return None
-    if _ruled_bands(image, transparent=True, cutoff=144, divisor=6) < 3 or not verify_placement():
+    if embedded is not None and not verify_placement():
         return None
 
     # Each plane has at most 16 ** 3 colors. Source-over at 15/255
@@ -384,7 +395,7 @@ def _trace_jpeg_sheet(image, embedded, verify_placement):
 
 def trace_diagram(
     image: Image.Image, *, source_format: str | None = None, embedded_png: bytes | None = None,
-    verify_placement=None,
+    verify_placement=None, direct_jpeg=False,
 ) -> bytes | None:
     """Emit a deterministic, unscaled SVG or leave the original raster in use."""
     width, height = image.size
@@ -399,7 +410,7 @@ def trace_diagram(
     rgba = image if image.mode == "RGBA" else image.convert("RGBA")
     colors = _palette(rgba)
     format_name = source_format or image.format
-    if colors is None and format_name == "PNG" and embedded_png and verify_placement:
+    if colors is None and (direct_jpeg or (format_name == "PNG" and embedded_png and verify_placement)):
         return _trace_jpeg_sheet(rgba, embedded_png, verify_placement)
     if not colors or len(colors) < 2:
         return None
@@ -451,6 +462,9 @@ def trace_diagram(
     elif white_sheet and background is None:
         sheet_pixels += sum(n for n, color in colors if color[3] == 0)
     ruled_sheet = (clear_sheet or white_sheet) and sheet_pixels * 5 >= area * 3
+    # Compression can split the white background across many near-white inks.
+    if direct_jpeg and not ruled_sheet and area > max_spans and _jpeg_linework(rgba, direct=True):
+        max_spans = _MAX_RULED_SPANS
     # Colored panels on dense indexed sheets can leave only 32% white paper.
     # Require eight separate rails in each direction for this larger allowance.
     indexed_sheet = (format_name == "GIF" and white_sheet and background is not None

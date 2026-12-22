@@ -150,6 +150,18 @@ _PASSAGE_BASES = {
     )
 }
 _COOLANT_BASES.update({f"{guard}{_COOLANT_SUFFIX}": guard for guard in _PASSAGE_BASES})
+_FITTING_SUFFIX = "-fitting-v1"
+_FITTING_BASES = {
+    f"{base}{_FITTING_SUFFIX}": base for base in (*_COOLANT_BASES, *_COOLANT_BASES.values())
+}
+# Limit the noun reading to identified parts. "After fitting the hose" and
+# "the fitting of the hose" still describe the installation operation.
+_FITTING_NOUN = re.compile(
+    r"\b(?:the|a|an|this|that|these|those|its|each|both)\s+"
+    r"(?:(?:new|old|replacement|upper|lower|left|right|front|rear|inlet|outlet|valve|hose|line|pipe|"
+    r"tube|brake|fuel|coolant|grease|air|oil|hydraulic|compression)\s+){0,3}"
+    r"(?P<part>fittings?)\b(?!\s+of\b)", re.I,
+)
 _COMPONENT_SECTION = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9,/-]* ){1,8}and Components:?", re.I)
 _SERVICE_LABEL = re.compile(
     r"(?:[A-Z][A-Za-z0-9/-]*|and|of|the)"
@@ -473,14 +485,16 @@ def _spec_scope(text, *, torque_aliases=False, duration_values=False, electrical
 # Ordered groups of familiar directives and a few common paraphrases.
 # Keep opposite actions in separate groups. The matcher does not infer
 # the component governed by a verb or interpret arbitrary language.
-_ACTIONS = re.compile(
+_INSTALL_ACTION = (
+    r"install(?:s|ed|ing|ation)?|(?:fit|seat)(?=\s+(?:the|a|an)\b)|fitt(?:ed|ing)|seat(?:ed|ing)"
+)
+_ACTION_PATTERN = (
     r"\b(?:"
     r"(?P<disconnect>disconnect(?:s|ed|ing)?|detach(?:es|ed|ing)?|isolat(?:e[sd]?|ing))|"
     r"(?P<connect>(?:re)?connect(?:s|ed|ing)?|(?:re)?attach(?:es|ed|ing)?)|"
     r"(?P<remove>remov(?:e[sd]?|ing|al)|(?:tak(?:e[sn]?|ing)|took|lift(?:s|ed|ing)?)"
     r"\s+(?:[^,.;!?]{1,72}?\s+)?off)|"
-    r"(?P<install>install(?:s|ed|ing|ation)?|(?:fit|seat)(?=\s+(?:the|a|an)\b)|"
-    r"fitt(?:ed|ing)|seat(?:ed|ing))|"
+    r"(?P<install>%s)|"
     r"(?P<tighten>tighten(?:s|ed|ing)?|torque(?=\s+(?:the|each)\b)|"
     r"set\s+[^,.;!?]{1,72}?\s+torque|bring\s+[^,.;!?]{1,72}?\s+up\s+to\s+"
     r"[-+−]?\d+(?:[.,]\d+)?\s*(?:N[·. ]?m|lb[·-](?:ft|in)))|"
@@ -489,9 +503,13 @@ _ACTIONS = re.compile(
     r"(?P<start>start(?:s|ed|ing)?|switch\s+on|turn\s+on)|"
     r"(?P<stop>stop(?:s|ped|ping)?|shut\s+(?:down|off)|switch\s+off|turn\s+off)|"
     r"(?P<inspect>inspect(?:s|ed|ing|ion)?|check(?:s|ed|ing)?)"
-    r")\b",
-    re.IGNORECASE,
+    r")\b"
 )
+_ACTIONS = re.compile(_ACTION_PATTERN % _INSTALL_ACTION, re.I)
+# A removed fitting can be referred to as "it" in a second operation.
+_FITTING_ACTIONS = re.compile(_ACTION_PATTERN % (
+    _INSTALL_ACTION + r"|re-?(?:install(?:s|ed|ing|ation)?|fit(?:s|ted|ting)?)|(?:fit|seat)(?=\s+(?:it|them)\b)"
+), re.I)
 
 _LEGACY_DIRECTION_SPELLING = ContextVar("legacy_direction_spelling", default=False)
 _COMPACT_SIDE = re.compile(r"\b(left|right)hand\b", re.IGNORECASE)
@@ -2199,7 +2217,7 @@ def _keeps_authored_note_labels(prompt_version):
     return prompt_version in (
         _NOTE_LABEL_PROMPT_VERSION, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
-        *_PASSAGE_BASES, *_COOLANT_BASES,
+        *_PASSAGE_BASES, *_COOLANT_BASES, *_FITTING_BASES,
     )
 
 
@@ -2500,6 +2518,33 @@ _ACTION_GUIDANCE = (
 )
 
 
+_WORDING_GUIDANCE = (
+    "At least 90% of consecutive three-word phrases in editable prose must differ across the article. "
+    "Shorter commands use their whole phrase. Rewrite the sentence structure without copying long phrases. "
+    "Changing only a verb, punctuation or casing, or adding filler or an introduction, is insufficient."
+)
+
+
+_SERVICE_RULES = {
+    _WORDING_GUIDANCE: (
+        "Change at least 90% of ordinary phrases. Rewrite the sentence structure without copying long phrases. "
+        "For a command of up to three ordinary words, an equivalent verb can suffice. Never pad a command or "
+        "change only case or punctuation."
+    ),
+    _ACTION_GUIDANCE: (
+        "Keep each listed action with its part in execution order. Use the original verb or a matching equivalent "
+        "such as inspect/check, disconnect/detach, remove/take off or install/fit the part. "
+        "Keep new and used parts distinct."
+    ),
+    _TERRA_DRAFT_CHECK: (
+        "Start the introduction with the part or task as the subject of a descriptive sentence. Avoid commands. "
+        "Preserve each condition with its action, including whether it means if, while, before or after. "
+        "Never turn a state into an instruction. Keep tool names, limits and units exact. "
+        "Recast shared runs of three ordinary words without changing facts or required text."
+    ),
+}
+
+
 _PHRASE_GUIDANCE = (
     "Check each rewrite against avoid_phrases_by_path and other runs of three source words. "
     "The list skips protected values, control names and linked titles. Change how the words fit together. "
@@ -2535,7 +2580,7 @@ def _bind_coolant_conditions(plan, *, preserve_ordinals=False, retain_plain_fill
 def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True,
                      component_actions=False, pump_actions=True, phrase_guidance=False, diagnostic_source=None,
                      coolant_conditions=False, complete_passages=False, retain_plain_fill=False,
-                     field_guidance=False):
+                     field_guidance=False, legacy_guidance=False):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     if component_actions:
@@ -2545,6 +2590,8 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
     slots = payload["slots"]
     if not slots:
         return prompt
+    current_guidance = field_guidance and not legacy_guidance
+    fitting_nouns = current_guidance and any(_FITTING_NOUN.search(slot["text"]) for slot in slots)
     if diagnostic_source is not None:
         labels = diagnostic_answer_labels(diagnostic_source)
         for slot in slots:
@@ -2564,9 +2611,7 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
         "For each editable passage, identify the action, part, purpose and conditions. Write each sentence "
         "afresh using direct verbs and short sentences. Keep descriptions descriptive and labels short. "
         "Leave headings, numbering, lists, tables, images, links and styling to Workshop. Use plain text.",
-        "At least 90% of consecutive three-word phrases in editable prose must differ across the article. "
-        "Shorter commands use their whole phrase. Rewrite the sentence structure without copying long phrases. "
-        "Changing only a verb, punctuation or casing, or adding filler or an introduction, is insufficient.",
+        _WORDING_GUIDANCE,
         "Examples of structure only: 'Inspect the seal for cracks.' becomes 'Check for cracks in the seal.' "
         "'Remove the cover from the pump.' becomes 'Take the cover off the pump.' "
         "Keep precise part names. Never substitute an unfamiliar synonym for a technical term.",
@@ -2585,6 +2630,8 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
             "Keep the cold prerequisite with the same component and operation. "
             "Use 'when the system is cold' for 'with a cold system' only when the subject is clear."
         )
+    if fitting_nouns:
+        payload["prompt_version"] += _FITTING_SUFFIX
     if payload.get("authored_link_labels_by_path"):
         rules.append(
             "Use each authored_link_labels_by_path title verbatim exactly once at that path as separate words. "
@@ -2613,7 +2660,9 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
         actions = {
             slot["path"]: order for slot in slots
             if slot["required_action"] == "rewrite" and "required_text" not in slot
-            and (order := _execution_order(slot["text"]))
+            and (order := _execution_order(
+                slot["text"], fitting_nouns=fitting_nouns and bool(_FITTING_NOUN.search(slot["text"])),
+            ))
         }
         if actions:
             payload["actions_by_path"] = actions
@@ -2627,6 +2676,13 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
             "the summary, alerts, theory, bulletin concerns and causes, and each step action. "
             "Never trade a hazard, limit or required retention for different wording."
         )
+        if current_guidance:
+            field_rule += (
+                " Copy every technical span exactly. If a bare number precedes a new word, use punctuation "
+                "between them, e.g. 'At terminal 3, check ...'. Never split a value from its unit."
+            )
+        if fitting_nouns:
+            field_rule += " A fitting is a part. Only an explicit installation instruction calls for fitting a part."
         rules.insert(3, field_rule)
     payload["rules"] = rules
     # The introduction should never cite IDs from document metadata.
@@ -2636,7 +2692,11 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
         payload["technical_tokens_by_path"] = tokens
 
     def encode():
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        # Keep archived and size-limited prompts byte-identical when field guidance is absent.
+        data = payload
+        if current_guidance and (fitting_nouns or field_rule in rules):
+            data = {**payload, "rules": [_SERVICE_RULES.get(rule, rule) for rule in rules]}
+        return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     if phrase_guidance:
         from .held_draft import _editable, _phrases_to_avoid
@@ -3110,11 +3170,14 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     passage_changes = _passage_changes(plan["slots"])
     guided = profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE)
     if guided or passage_changes:
-        # Older attempts used the same structure but scored phrases across the article.
-        for field_guidance in ((True, False) if guided and passage_changes else (guided,)):
+        # Replay both generations of per-field guidance and the earlier pooled wording prompt.
+        styles = [{"field_guidance": True}, {"field_guidance": True, "legacy_guidance": True}] if guided else []
+        if passage_changes:
+            styles.append({})
+        for style in styles:
             current = _workshop_prompt(
                 base, component_actions=True, phrase_guidance=guided, diagnostic_source=document if guided else None,
-                coolant_conditions=True, complete_passages=True, field_guidance=field_guidance,
+                coolant_conditions=True, complete_passages=True, **style,
             )
             if sha256(current.encode()).hexdigest() == prompt_hash:
                 return json.loads(current)["prompt_version"]
@@ -3575,11 +3638,15 @@ def _check_qualitative_rotation(original, replacement, source_rotations, *, allo
         raise ValueError("REWRITE_PROSE_TOO_SIMILAR")
 
 
-def _action_matches(text):
+def _action_matches(text, *, fitting_nouns=False):
+    noun_positions = {m.start("part") for m in _FITTING_NOUN.finditer(text)} if fitting_nouns else ()
     actions = []
     previous_end = 0
     inspecting_state = False
-    for match in _ACTIONS.finditer(text):
+    pattern = _FITTING_ACTIONS if fitting_nouns else _ACTIONS
+    for match in pattern.finditer(text):
+        if match.start() in noun_positions:
+            continue
         between = text[previous_end:match.start()]
         previous_end = match.end()
         boundaries = _ACTION_BOUNDARY.split(between)
@@ -3610,11 +3677,19 @@ def _chronological_clauses(text, *, include_leading_marker=True):
             yield from (first, second) if earlier_first else (second, first)
 
 
-def _execution_order(text):
+def _execution_order(text, *, fitting_nouns=False):
     """Normalize simple before/after clauses to chronological action order."""
-    actions = (match.lastgroup for clause in _chronological_clauses(text) for match in _action_matches(clause))
-    # One instruction can say "inspect ... to check".
-    return tuple(action for action, _ in groupby(actions))
+    actions = (match.lastgroup for clause in _chronological_clauses(text)
+               for match in _action_matches(clause, fitting_nouns=fitting_nouns))
+    # One instruction can say "inspect ... to check". Count real installation
+    # verbs separately once component nouns have been removed from the action list.
+    order = []
+    for action, occurrences in groupby(actions):
+        if fitting_nouns and action == "install":
+            order.extend(occurrences)
+        else:
+            order.append(action)
+    return tuple(order)
 
 
 def _negative_scope(text):
@@ -3832,13 +3907,13 @@ def _direction_labels(text):
     return tuple(sorted(labels))
 
 
-def _direction_scope(text):
+def _direction_scope(text, *, fitting_nouns=False):
     labels = _direction_labels(text)
     if not labels:
         return (), ()
     oriented_actions = []
     for clause in _chronological_clauses(text):
-        actions = _action_matches(clause)
+        actions = _action_matches(clause, fitting_nouns=fitting_nouns)
         if not actions:
             continue
         # Labels inside phrasal verbs (e.g. "take the left cover off")
@@ -4963,6 +5038,7 @@ def _combined_replacement_preparation_targets(text, *, recognize_then_comma=Fals
 
 def _uses_prose_guards(prompt_version, slot_count):
     return bool(slot_count) and prompt_version in (
+        *_FITTING_BASES,
         None, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, _NOTE_LABEL_PROMPT_VERSION, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
         *_PASSAGE_BASES, *_COOLANT_BASES, *_V55_RETENTION_GUARDS,
@@ -4979,6 +5055,7 @@ def _uses_prose_guards(prompt_version, slot_count):
 
 def _include_cell_blocks(prompt_version):
     return prompt_version in (
+        *_FITTING_BASES,
         None, *_PROCEDURE_FIDELITY_PROMPT_VERSIONS, _NOTE_LABEL_PROMPT_VERSION, SINGLE_USE_PARTS_PROMPT_VERSION,
         _FILTER_PREPARATION_PROMPT_VERSION, *_SERVICE_LABEL_PROMPT_VERSIONS, *_COMPONENT_ACTION_GUARDS,
         *_PASSAGE_BASES, *_COOLANT_BASES, *_V55_RETENTION_GUARDS,
@@ -5010,7 +5087,10 @@ def _require_changes(
     enforce_spaced_rotation=False, preserve_single_use_parts=False, preserve_filter_preparation=False,
     preserve_service_labels=False, preserve_note_labels=False, historical_brake_errors=False,
     component_version=None, coolant_conditions=False, retention_guard=None, complete_passages=None,
+    fitting_nouns=False,
 ):
+    fitting_nouns = fitting_nouns or prompt_version is None or prompt_version in _FITTING_BASES
+    prompt_version = _FITTING_BASES.get(prompt_version, prompt_version)
     if prompt_version in _V55_RETENTION_GUARDS:
         retention_guard = prompt_version
         prompt_version = _PROSE_PROMPT_VERSION
@@ -5393,14 +5473,16 @@ def _require_changes(
         if guard_spatial_scope and guard_direction and not bound_alternatives:
             source_directions, draft_directions = _normalize_boundary_aliases(original, replacement)
             source_directions, draft_directions = _normalize_proximity(source_directions, draft_directions)
+        fitting = fitting_nouns and bool(_FITTING_NOUN.search(original) or _FITTING_NOUN.search(replacement))
         if guard_direction and not bound_alternatives:
             source_scope, draft_scope = _direction_pair(source_directions, draft_directions)
-            if _direction_scope(source_scope) != _direction_scope(draft_scope):
+            if (_direction_scope(source_scope, fitting_nouns=fitting)
+                    != _direction_scope(draft_scope, fitting_nouns=fitting)):
                 raise ValueError("REWRITE_DIRECTION_MUTATION")
         if guard_actions and not technical_only and not bound_alternatives:
-            original_actions = _execution_order(source_directions)
-            if original_actions or (guard_spatial_scope and _CLOSE_TO.search(draft_directions)):
-                if original_actions != _execution_order(draft_directions):
+            original_actions = _execution_order(source_directions, fitting_nouns=fitting)
+            if original_actions or fitting or (guard_spatial_scope and _CLOSE_TO.search(draft_directions)):
+                if original_actions != _execution_order(draft_directions, fitting_nouns=fitting):
                     raise ValueError("REWRITE_ACTION_MUTATION")
         if guard_clauses and _clause_assignment_changed(
             original, replacement, preserve_order=guard_bound_order, preserve_steps=guard_bound_steps,
@@ -5523,10 +5605,11 @@ def _require_changes(
 
 def require_current_publication_checks(source, candidate, *, saved_prompt_version, bankone_structure=None):
     """Apply current prose rules to the saved prompt's editable slots."""
+    saved_prompt_version = _FITTING_BASES.get(saved_prompt_version, saved_prompt_version)
     retention_guard = saved_prompt_version if saved_prompt_version in _V55_RETENTION_GUARDS else None
     if retention_guard:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True)
+                         coolant_conditions=True, fitting_nouns=True)
         saved_prompt_version = _PROSE_PROMPT_VERSION
     saved_prompt_version = _COOLANT_BASES.get(saved_prompt_version, saved_prompt_version)
     saved_prompt_version, complete_passages = _passage_guard(source, saved_prompt_version)
@@ -5536,23 +5619,23 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
     preserve_service_labels = saved_prompt_version in _SERVICE_LABEL_PROMPT_VERSIONS
     if preserve_service_labels:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version)
+                         coolant_conditions=True, fitting_nouns=True, complete_passages=complete_passages, component_version=component_version)
         saved_prompt_version = _service_label_base_version(source, saved_prompt_version)
     preserve_single_use_parts = saved_prompt_version == SINGLE_USE_PARTS_PROMPT_VERSION
     preserve_filter_preparation = saved_prompt_version == _FILTER_PREPARATION_PROMPT_VERSION
     if preserve_filter_preparation:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
+                         coolant_conditions=True, fitting_nouns=True, complete_passages=complete_passages, component_version=component_version,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v67(source, context={})["prompt_version"]
     if preserve_single_use_parts:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
+                         coolant_conditions=True, fitting_nouns=True, complete_passages=complete_passages, component_version=component_version,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v67(source, context={})["prompt_version"]
     if saved_prompt_version == _SHORT_ACTION_PROMPT_VERSION:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
+                         coolant_conditions=True, fitting_nouns=True, complete_passages=complete_passages, component_version=component_version,
                          preserve_single_use_parts=preserve_single_use_parts,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v66(source, context={})["prompt_version"]
@@ -5564,6 +5647,11 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
         replacement = full._get(restored, slot["path"])
         if isinstance(replacement, str):
             require_coolant_condition(original, replacement)
+            # Recheck saved drafts even if their original grammar already
+            # satisfies every other publication requirement.
+            if _FITTING_NOUN.search(original) or _FITTING_NOUN.search(replacement):
+                if _execution_order(original, fitting_nouns=True) != _execution_order(replacement, fitting_nouns=True):
+                    raise ValueError("REWRITE_ACTION_MUTATION")
             source_label = authored_note_prefix(original) or ""
             replacement_label = authored_note_prefix(replacement) or ""
             if applicability_condition_changed(original[len(source_label):], replacement[len(replacement_label):]):
@@ -5584,7 +5672,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
     )
     if saved_prompt_version in _PROCEDURE_FIDELITY_PROMPT_VERSIONS:
         _require_changes(source, candidate, prompt_version=saved_prompt_version, bankone_structure=bankone_structure,
-                         coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
+                         coolant_conditions=True, fitting_nouns=True, complete_passages=complete_passages, component_version=component_version,
                          preserve_single_use_parts=preserve_single_use_parts,
                          preserve_service_labels=preserve_service_labels)
         saved_prompt_version = _auto_prompt_payload_v61(source, context={})["prompt_version"]
@@ -5626,7 +5714,7 @@ def require_current_publication_checks(source, candidate, *, saved_prompt_versio
         include_cell_blocks=_include_cell_blocks(saved_prompt_version),
         bankone_structure=bankone_structure, allow_rotation_removal=allow_rotation_removal,
         allow_optional_observation=allow_optional_observation,
-        coolant_conditions=True, complete_passages=complete_passages, component_version=component_version,
+        coolant_conditions=True, fitting_nouns=True, complete_passages=complete_passages, component_version=component_version,
         enforce_spaced_rotation=enforce_spaced_rotation,
         preserve_single_use_parts=preserve_single_use_parts,
         preserve_filter_preparation=preserve_filter_preparation, preserve_service_labels=preserve_service_labels,
@@ -5751,7 +5839,8 @@ def validate_auto(source, candidate, *, response=None, prompt_version=None, prof
     guard_prose = _uses_prose_guards(prompt_version, report["prose_slots"])
     validator_version = "full-prose-auto-validator-v1"
     if guard_prose:
-        base = _COOLANT_BASES.get(prompt_version, prompt_version)
+        guard = _FITTING_BASES.get(prompt_version, prompt_version)
+        base = _COOLANT_BASES.get(guard, guard)
         validator_version = {
             MODEL_LEGEND_GUARD: "full-prose-model-legend-replay-validator-v1",
             BULLETIN_INDEX_GUARD: "full-prose-bulletin-index-replay-validator-v1",
@@ -5829,8 +5918,10 @@ def validate_auto(source, candidate, *, response=None, prompt_version=None, prof
         }.get(_PASSAGE_BASES.get(base, base), "full-prose-auto-validator-v53")
         if base in _PASSAGE_BASES:
             validator_version += _PASSAGE_SUFFIX
-        if prompt_version in _COOLANT_BASES:
+        if guard in _COOLANT_BASES:
             validator_version += _COOLANT_SUFFIX
+        if prompt_version in _FITTING_BASES:
+            validator_version += _FITTING_SUFFIX
     if verified_color_notes:
         validator_version = "full-prose-color-note-replay-validator-v1"
     report.update(validator_version=validator_version, profile_version=profile_version,

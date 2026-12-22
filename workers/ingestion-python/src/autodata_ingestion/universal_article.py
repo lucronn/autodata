@@ -644,7 +644,7 @@ def _split_intro(document):
 
 
 def extract_article(document, *, title="", kind="", component="", category="", context=None,
-                    source_document=None, conservative=False, origins=None):
+                    source_document=None, conservative=False, origins=None, single_use_lists=True):
     """Return a schema 1.0 record for a source or its validated ordered rewrite.
 
     A retry can retain supplementary labels that contained additional values.
@@ -664,8 +664,24 @@ def extract_article(document, *, title="", kind="", component="", category="", c
     article = _new_article(title, doc_type, category, component)
     article["summary"] = summary
     reader = _Extractor(article, conservative, origins)
+    labels = set()
+    if single_use_lists:
+        from .procedure_rewrite_auto import single_use_part_slots
+
+        _, labels = single_use_part_slots({"blocks": originals})
     for i in indexes:
-        reader.visit(originals[i], body[i], f"/blocks/{i}")
+        path = f"/blocks/{i}"
+        # Only the list of verified names is material. The preceding instruction
+        # and every subsequent service line still receive their own prose checks.
+        if labels and f"{path}/items/0" in labels and not originals[i].get("label"):
+            if body[i].get("items") != originals[i]["items"]:
+                raise ValueError("ARTICLE_EXTRACTION_PROSE_MISMATCH")
+            role = reader.role
+            reader.role = "one_time_use_parts"
+            reader.visit(originals[i], body[i], path)
+            reader.role = role
+        else:
+            reader.visit(originals[i], body[i], path)
     reader.finish_section()
     content = ("system_theory", "service_procedures", "diagnostic_workflows", "safety_and_alerts", "media",
                "prerequisites", "post_service_verification", "pinouts_and_circuits")

@@ -486,6 +486,60 @@ def test_ruled_jpeg_still_requires_pixel_exact_ink_and_separated_lines():
     assert not diagram_trace._ruled_bands(block)
 
 
+def _color_wire_jpeg(*, varied):
+    image = Image.new("RGB", (420, 320), "white")
+    draw = ImageDraw.Draw(image)
+    inks = ("red", "navy", "green", "purple", "orange")
+    for x in range(12, 420, 96):
+        draw.line((x, 18, x, 302), fill="black", width=2)
+    for y in range(10, 320, 32):
+        draw.line((5, y, 415, y), fill="black", width=2)
+        for x in range(17, 345, 96):
+            color = inks[(x // 96 + y // 32) % len(inks)]
+            if varied:
+                color = ((5 * x + 3 * y) % 248, (2 * x + 7 * y) % 230, (x + 9 * y) % 250)
+            draw.text((x, y + 5), "X4-A  05", fill=color, font_size=14)
+            draw.line((x, y + 23, x + 70, y + 23), fill=color, width=2)
+    data = BytesIO()
+    image.save(data, "JPEG", quality=90)
+    return data.getvalue()
+
+
+@pytest.mark.parametrize("varied", [False, True])
+def test_direct_color_jpeg_preserves_every_wire_and_compression_shade(varied):
+    data = _color_wire_jpeg(varied=varied)
+    image = Image.open(BytesIO(data)).convert("RGBA")
+    assert (image.getcolors(diagram_trace._MAX_COLORS) is None) == varied
+    diagram = render_diagram(data)
+    assert diagram and diagram.kind == "trace"
+    assert diagram.svg.count(b"<path") <= diagram_trace._MAX_COLORS
+    assert b"<image" not in diagram.svg and b"base64" not in diagram.svg
+    if varied:
+        assert b'fill-opacity="0.05882353"' in diagram.svg
+    else:
+        assert diagram_trace._MAX_SPANS < _command_count(diagram.svg, "h") <= diagram_trace._MAX_RULED_SPANS
+    assert _trace_matches(image, diagram.svg)
+    red, green, blue, alpha = image.getpixel((12, 117))
+    image.putpixel((12, 117), (red ^ 1, green, blue, alpha))
+    assert not _trace_matches(image, diagram.svg)
+    # A parented capture must still prove its placement.
+    parent = b'<svg xmlns="http://www.w3.org/2000/svg" width="420" height="320"/>'
+    assert render_diagram(data, parent) is None
+
+
+def test_direct_jpeg_rejects_a_framed_photo_even_with_a_second_border():
+    image = Image.new("RGB", (420, 320), "white")
+    image.paste(Image.frombytes("RGB", (140, 120), Random(51).randbytes(140 * 120 * 3)), (120, 90))
+    for inset in (12, 40):
+        ImageDraw.Draw(image).rectangle((inset, inset, 420 - inset, 320 - inset), outline="black", width=2)
+    data = BytesIO()
+    image.save(data, "JPEG", quality=90)
+    decoded = Image.open(BytesIO(data.getvalue()))
+    assert decoded.getcolors(diagram_trace._MAX_COLORS) is None
+    assert diagram_trace._ruled_bands(decoded, limit=5) == 4
+    assert render_diagram(data.getvalue()) is None
+
+
 def test_column_scan_keeps_transparent_contours_and_the_same_run_budget(monkeypatch):
     image = Image.new("RGBA", (129, 173))
     draw = ImageDraw.Draw(image)

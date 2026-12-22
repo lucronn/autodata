@@ -43,7 +43,7 @@ from test_source_revision_reprojection import all_rows
 
 
 COVER = "Remove the upper cover."
-TORQUE = "Tighten the bolts to 18 N·m."
+TORQUE = "Bolt torque: 18 N·m."
 
 
 class EchoedDraft:
@@ -70,7 +70,7 @@ class EchoedDraft:
         if self.variant == "near-copy":
             rows[0]["text"] = "First, remove the upper cover."
         if self.variant == "changed-torque":
-            rows[1]["text"] = "Tighten the bolts to 8 N·m."
+            rows[1]["text"] = "Bolt torque: 8 N·m."
         result = {"introduction": "This article describes service information.", "replacements": rows}
         self.responses.append(result)
         return result

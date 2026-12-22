@@ -347,6 +347,56 @@ def rejected_terra_draft(repo, snapshot, source_text, payload):
             WHERE j.source_fetch_job_id=%s""", (job,)).fetchone()
 
 
+@pytest.mark.parametrize("legacy_extraction", [False, True])
+def test_automatic_correction_holds_immutable_prose_before_dispatch(fresh_database, monkeypatch, legacy_extraction):
+    from autodata_ingestion.article_lifecycle_store import load_article_state
+    from autodata_ingestion.openai_terra import OPENAI_MODEL
+    from test_procedure_rewrite_full import Draft, response
+
+    repo = fresh_database()
+    snapshot = rollout()
+    paragraphs = ("Remove the cover.", "Tighten the bolts to 18 N·m.", "Nut torque: 24 N·m.", "Screw torque: 10 N·m.")
+    payload = response("Install the cover.", *paragraphs[1:])
+    for row in payload["replacements"][1:]:
+        row.update(action="retain", reason="Preserve the torque.")
+    # Reproduce a rejected first draft recorded before immutable prose preflight.
+    with monkeypatch.context() as legacy:
+        legacy.setattr("autodata_ingestion.universal_validation.immutable_prose_fields", lambda *a, **kw: [])
+        if legacy_extraction:
+            legacy.setattr("autodata_ingestion.universal_validation.prepare_extraction", lambda *a: None)
+        prior = rejected_terra_draft(repo, snapshot, paragraphs, payload)
+    assert prior["error_code"] == "REWRITE_ACTION_MUTATION"
+    grant_scope(repo, prior["vehicle_configuration_id"], monkeypatch)
+    lease = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    assert lease.rewrite_profile_version == SOURCE_BOUND_CORRECTION_PROFILE
+    assert ("universal_extraction" in lease.checkpoint) != legacy_extraction
+
+    model = Draft({})
+    model._model = OPENAI_MODEL
+    events = []
+    run_article_job(repo, lease, registry={}, object_store=None, model_client=model, hooks=events.append)
+    assert model.calls == 0
+    assert not {"after_model_dispatch", "after_model_result_commit"} & set(events)
+    with repo.connect() as conn:
+        held = conn.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s", (lease.job_id,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s",
+                                (lease.job_id,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM canonical_article_revisions WHERE transformation_key=%s",
+                                (held["transformation_key"],)).fetchone()
+    assert (held["status"], held["phase"], held["error_code"]) == (
+        "needs_review", "rewriting", "REWRITE_IMMUTABLE_PROSE",
+    )
+    assert not held["retryable"]
+    assert all(held[key] is None for key in ("lease_owner", "lease_expires_at", "heartbeat_at", "next_attempt_at"))
+    assert held["checkpoint"]["immutable_prose_fields"] == ["system_theory/0/points/1"]
+    assert held["checkpoint"]["universal_extraction"]["extraction_hash"]
+    assert held["checkpoint"]["source_bound_rewrite"] == lease.checkpoint["source_bound_rewrite"]
+    state = load_article_state(repo, prior["canonical_article_id"])
+    assert state["content_origin"] == "source" and state["availability"] == "available"
+    assert state["document"] == document(*paragraphs)
+    assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+
+
 @pytest.mark.parametrize("draft_text, error", [
     ("Install the cover on the pump.", "REWRITE_ACTION_MUTATION"),
     ("", "REWRITE_SLOT_MISMATCH"),
