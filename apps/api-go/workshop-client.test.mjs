@@ -16171,6 +16171,45 @@ test('a retained index read respects revocation, response identity, and navigati
   }
 });
 
+test('terminal article failures stop preparation and leave a way back to the list', async () => {
+  for (const [code, pending] of [['CATALOG_PROCESSING_FAILED', true], ['CATALOG_REVIEW_REQUIRED', false]]) {
+    const h = retainedReaderHarness(() => {
+      if (pending && h.calls.length === 1) return {
+        status: 202, data: { configuration: h.configuration, article: {
+          id: 'a', title: 'Oil pump', processing: { state: 'queued', job_id: 'private' },
+        } },
+      };
+      throw new CatalogRequestError('Internal failure', { status: 409, code });
+    });
+    assert.equal(await h.context.loadArticle('a', h.g, { savedLink: !pending }), true);
+    assert.equal(h.statuses.at(-1).message, 'This article is unavailable. Choose another title from the list.');
+    assert.equal(h.statuses.at(-1).options.retry, undefined);
+    assert.equal(h.nodes.get('article-title').textContent, pending ? 'Oil pump' : 'Article unavailable');
+    assert.equal(h.nodes.get('print').disabled, true);
+    assert.deepEqual(h.calls.map(call => call.method || 'GET'), pending ? ['POST', 'GET'] : ['POST']);
+  }
+});
+
+test('a terminal update keeps an already readable procedure and its print action', async () => {
+  const h = retainedReaderHarness(() => {
+    throw new CatalogRequestError('Internal failure', { status: 409, code: 'CATALOG_REVIEW_REQUIRED' });
+  });
+  const article = mediaArticle([{ type: 'paragraph', text: 'Stored procedure.' }]);
+  h.context.renderArticle(article, h.g);
+  assert.equal(await h.context.loadArticle('a', h.g, { refreshOnly: true }), true);
+  assert.equal(h.nodes.get('article-content').textContent, 'Stored procedure.');
+  assert.equal(h.nodes.get('print').disabled, false);
+  assert.equal(h.statuses.at(-1).options.retry, undefined);
+});
+
+test('a retryable conflict still reaches the normal article retry handler', async () => {
+  const conflict = new CatalogRequestError('Transient failure', {
+    status: 409, code: 'CATALOG_PROCESSING_FAILED', retryable: true,
+  });
+  const h = retainedReaderHarness(() => { throw conflict; });
+  await assert.rejects(h.context.loadArticle('a', h.g), error => error === conflict);
+});
+
 test('an unreadable article offers a retry without exposing job or review details', () => {
   for (const [timedOut, message] of [
     [true, 'This article is taking longer to load. Try again.'],
