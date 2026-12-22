@@ -535,13 +535,16 @@ def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False, 
         try:
             terra = attempt["model"] == OPENAI_MODEL and attempt["provider"] == "openai"
             preserve_notes = _keeps_authored_note_labels(guard_version)
-            _initial_draft(
+            _, slots, _ = _initial_draft(
                 source, response, preserve_notes=preserve_notes, retain_standalone_notes=terra and preserve_notes,
                 allow_blank_rewrites=terra,
             )
         except ValueError:
             raise ValueError(rejected) from None
-        return {**attempt, "guard_version": guard_version, "observation_id": observed["source_observation_id"]}
+        # Reuse the verified slots, including standalone labels, for the
+        # automatic Terra preflight. Only the field paths are persisted.
+        return {**attempt, "guard_version": guard_version, "observation_id": observed["source_observation_id"],
+                "correction_slots": slots}
     return {**attempt, "guard_version": guard_version}
 
 
@@ -1248,17 +1251,22 @@ def hold_immutable_prose(repo, lease, normalized, fields):
                 or checkpoint.get("universal_extraction") != normalized["universal_extraction"]):
             raise LeaseLost("first draft input changed")
         _require_source_bound_rewrite_rights(cur, job, article)
-        held = cur.execute("""UPDATE source_fetch_jobs j
-            SET status='needs_review',error_code='REWRITE_IMMUTABLE_PROSE',retryable=false,
-                checkpoint=(checkpoint-'awaiting_model_configuration')||%s,next_attempt_at=NULL,
-                lease_owner=NULL,lease_expires_at=NULL,heartbeat_at=NULL,updated_at=clock_timestamp()
-            WHERE j.source_fetch_job_id=%s
-              AND NOT EXISTS (SELECT 1 FROM canonical_article_rewrite_attempts t
-                              WHERE t.source_fetch_job_id=j.source_fetch_job_id)
-              AND NOT EXISTS (SELECT 1 FROM canonical_article_revisions r
-                              WHERE r.transformation_key=j.transformation_key)
-            RETURNING j.source_fetch_job_id""", (Jsonb({"immutable_prose_fields": fields}), lease.job_id)).fetchone()
-        return held is not None
+        return hold_locked_immutable_prose(cur, lease, fields)
+
+
+def hold_locked_immutable_prose(cur, lease, fields):
+    """Release an undispatched job under its existing source and lease locks."""
+    held = cur.execute("""UPDATE source_fetch_jobs j
+        SET status='needs_review',error_code='REWRITE_IMMUTABLE_PROSE',retryable=false,
+            checkpoint=(checkpoint-'awaiting_model_configuration')||%s,next_attempt_at=NULL,
+            lease_owner=NULL,lease_expires_at=NULL,heartbeat_at=NULL,updated_at=clock_timestamp()
+        WHERE j.source_fetch_job_id=%s AND j.phase='rewriting' AND NOT (j.checkpoint ? 'candidate_revision_id')
+          AND NOT EXISTS (SELECT 1 FROM canonical_article_rewrite_attempts t
+                          WHERE t.source_fetch_job_id=j.source_fetch_job_id)
+          AND NOT EXISTS (SELECT 1 FROM canonical_article_revisions r
+                          WHERE r.transformation_key=j.transformation_key)
+        RETURNING j.source_fetch_job_id""", (Jsonb({"immutable_prose_fields": fields}), lease.job_id)).fetchone()
+    return held is not None
 
 
 def park_automatic_for_model(repo, lease):

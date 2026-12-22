@@ -38,7 +38,7 @@ class FixtureDraft:
         self.calls.append(prompt["profile_version"])
         slots = prompt["slots"]
         assert [slot["text"] for slot in slots] == [
-            self.original, "Tighten the bolts to 18 N·m.", "Install the pump.",
+            self.original, "Bolt torque: 18 N·m.", "Install the pump.",
         ]
         assert slots[1]["required_action"] == "retain"
         replacements = [
@@ -54,7 +54,7 @@ class FixtureDraft:
                 ("rewrite", "retain", "rewrite"),
                 (
                     self.original if self.copy_source else self.rewritten,
-                    "Tighten the bolts to 18 N·m.",
+                    "Bolt torque: 18 N·m.",
                     "Fit the pump.",
                 ),
                 strict=True,
@@ -115,9 +115,11 @@ def _failed_first_draft(runtime, *, passage="ordinary"):
             WHERE vehicle_configuration_id=%s AND provider_slug='bankone'
             """, (configuration,)).fetchone()["canonical_article_id"]
     copied = FixtureDraft(copy_source=True, passage=passage)
+    # Preserve a specification alongside two independently rewritten steps.
+    # A verbatim torque instruction would fail the per-step wording gate.
     runtime.servers["bankone"].body(
-        (f"<ol start='3'><li>{copied.original}</li><li>Tighten the bolts to 18 N·m.</li>"
-         "<li>Install the pump.</li></ol>").encode()
+        (f"<ol start='3'><li>{copied.original}</li></ol><p>Bolt torque: 18 N·m.</p>"
+         "<ol start='4'><li>Install the pump.</li></ol>").encode()
     )
     runtime.reset_counters()
     first = ensure_article_job(
@@ -187,7 +189,7 @@ def test_retained_rewrite_replays_and_publishes_new_profile_without_recapture(ru
     assert current["source_revision_id"] == source_id
     assert current["content_origin"] == "canonical"
     assert draft.rewritten in current["body"]
-    assert "Tighten the bolts to 18 N·m." in current["body"]
+    assert "Bolt torque: 18 N·m." in current["body"]
     assert "Fit the pump." in current["body"]
     assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 0}
     with runtime.repo.connect() as conn:

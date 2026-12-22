@@ -16,6 +16,116 @@ def run(source, payload):
     return rewrite.rewrite_ordered_document(source, client=Draft(payload), context={}, profile_version=PROFILE)
 
 
+@pytest.mark.parametrize("profile,old_prompt,old_document,old_report", [
+    (PROFILE,
+     "4b146ee84df3f6622fef90a9e844b6906eef8115f10053766bb7b79e9694bec9",
+     "9e417e2020fd60cd387a748b8d0924bf0328741e9928457d19120beb3a0dc880",
+     "eb2cfa38c7058c515a033468812ebcde0b907f9f92a89856797d20d49f75a27a"),
+    (SOURCE_BOUND_REWRITE_PROFILE,
+     "98a26721052dae8736b4600f03e9bb051fdbcca8565508018be33edb5552f6d0",
+     "8344eed51574f89450a772f97668c0f64c21d8ce85204cbaa1f93e81c79c938e",
+     "3a9c2e9093866dfa171c24a4aefc177e048e3f3d95e583ea1a69d6d5af6fdf4b"),
+])
+def test_fitting_noun_replays_saved_bytes_and_blocks_added_installation_at_publication(
+    profile, old_prompt, old_document, old_report,
+):
+    from autodata_ingestion import procedure_rewrite_auto as auto
+
+    source = document("Remove the fitting.")
+    options = {"profile_version": profile, "context": {}}
+    prior = auto._auto_prompt_version(source, prompt_hash=old_prompt, **options)
+    assert prior == "full-prose-auto-prompt-v55"
+    raw = response("Take the fitting off and install it.", introduction="Fitting removal.")
+    archived = auto.render_auto(source, raw, prompt_version=prior, profile_version=profile)
+    replay = auto.validate_auto(source, archived, response=raw, prompt_version=prior, profile_version=profile)
+    assert replay.passed and digest_json(archived) == old_document and digest_json(replay.report) == old_report
+    with pytest.raises(ValueError, match="REWRITE_ACTION_MUTATION"):
+        auto.require_current_publication_checks(source, archived, saved_prompt_version=prior)
+
+    result = rewrite.rewrite_ordered_document(source, client=Draft(raw), **options)
+    assert result.error_code == "REWRITE_ACTION_MUTATION"
+    assert result.document == source and result.raw_response == raw
+    current = auto._auto_prompt_version(source, prompt_hash=result.prompt_hash, **options)
+    assert current == prior + "-fitting-v1"
+    assert auto.failed_rewrite_passages(source, raw, prompt_version=current) == [
+        {"path": "/blocks/0/text", "code": "REWRITE_ACTION_MUTATION"},
+    ]
+
+
+@pytest.mark.parametrize("original,wording,actions", [
+    ("Remove the fitting.", "Take the fitting off.", ["remove"]),
+    ("Remove the left fitting.", "Take the fitting on the left off.", ["remove"]),
+    ("Note: Remove the fitting.", "Note: Take the fitting off.", ["remove"]),
+    ("Disconnect the fittings.", "Detach the fittings.", ["disconnect"]),
+    ("Clean the fitting.", "Wipe the fitting clean.", []),
+    ("Fit the fitting.", "Install the fitting.", ["install"]),
+    ("Remove the fitting and reinstall it.", "Take the fitting off and refit it.", ["remove", "install"]),
+    ("After fitting the clip, inspect the seal.", "Check the seal after installing the clip.", ["install", "inspect"]),
+    ("After fitting the fitting, inspect the hose.", "Check the hose after installing the fitting.", ["install", "inspect"]),
+])
+def test_fitting_action_hints_match_the_published_instruction(original, wording, actions):
+    from autodata_ingestion import procedure_rewrite_auto as auto, universal_validation as gate, workshop_quality
+    from test_universal_validation import captured
+
+    source = document(original)
+    client = Draft(response(wording, introduction="Component service and inspection."))
+    result = rewrite.rewrite_ordered_document(source, client=client, context={}, profile_version=PROFILE)
+    assert result.error_code is None and client.calls == 1
+    assert client.prompt.get("actions_by_path", {}).get("/blocks/0/text", []) == actions
+    version = auto._auto_prompt_version(source, context={}, prompt_hash=result.prompt_hash)
+    assert version == client.prompt["prompt_version"]
+    auto.require_current_publication_checks(source, result.document, saved_prompt_version=version)
+    binding = gate.prepare_extraction(captured(source), source)
+    _, scores = gate.reader_projection({"universal_extraction": binding}, source, result.document, "fixture")
+    workshop_quality.require_workshop_revision(source, result.document, "fixture", field_scores=scores)
+
+
+@pytest.mark.parametrize("original,mutation", [
+    ("Remove the fitting.", "Take off the fitting and install it."),
+    ("Remove the fitting.", "Take the fitting off and fit it."),
+    ("Disconnect the fittings.", "Detach the fittings and reinstall them."),
+    ("Clean the fitting.", "Wipe the fitting clean and install it."),
+    ("Fit the fitting.", "Clean the fitting."),
+    ("Remove and install the fitting.", "Take off the fitting."),
+    ("Install the fitting and install the clamp.", "Fit the fitting."),
+    ("Fit the fitting.", "Install the fitting and fit the clamp."),
+    ("Remove the fitting and reinstall it.", "Take the fitting off."),
+])
+def test_fitting_noun_cannot_hide_added_or_missing_installation(original, mutation):
+    from autodata_ingestion import procedure_rewrite_auto as auto, procedure_rewrite_full as full
+
+    source, raw = document(original), response(mutation, introduction="Component service.")
+    result = run(source, raw)
+    assert result.error_code == "REWRITE_ACTION_MUTATION"
+    candidate = full.render_full(source, raw, profile_version=PROFILE)
+    with pytest.raises(ValueError, match="REWRITE_ACTION_MUTATION"):
+        auto.require_current_publication_checks(source, candidate, saved_prompt_version="full-prose-auto-prompt-v55")
+
+
+def test_fitting_noun_keeps_the_original_direction():
+    result = run(document("Remove the left fitting."), response("Take the fitting on the right off."))
+    assert result.error_code == "REWRITE_DIRECTION_MUTATION"
+
+
+def test_first_pass_guidance_keeps_conditions_and_numeric_boundaries_explicit():
+    from autodata_ingestion import procedure_rewrite_auto as auto
+
+    source = document("Inspect the wires at terminal 3.")
+    previous = "9af0c502ed2dedd176ef5a03af5a2f92c7781ea9a64a5a1e28af8b0aefa8130d"
+    assert auto._auto_prompt_version(source, context={}, prompt_hash=previous) == auto._PROSE_PROMPT_VERSION
+    client = Draft(response("At terminal 3, check the wires.", introduction="Wiring inspection."))
+    result = rewrite.rewrite_ordered_document(source, client=client, context={}, profile_version=PROFILE)
+    assert result.error_code is None and result.prompt_hash != previous
+    rules = " ".join(client.prompt["rules"])
+    assert "At terminal 3, check" in rules and "if, while, before or after" in rules
+    assert "equivalent verb" in rules and "original action verbs" not in rules
+    assert "Changing only a verb" not in rules and "Preserve an opening condition" not in rules
+    assert client.prompt["technical_tokens_by_path"] == {"/blocks/0/text": ["3"]}
+    assert run(source, response("At terminal 3 check the wires.")).error_code == "REWRITE_TECHNICAL_MUTATION"
+    assert run(document("Install the seal."), response("Fit the seal.")).error_code is None
+    assert run(document("Install a new seal."), response("Fit the seal.")).error_code == "REWRITE_QUALIFIER_MUTATION"
+
+
 @pytest.mark.parametrize("profile", [PROFILE, SOURCE_BOUND_REWRITE_PROFILE])
 def test_oil_filter_preparation_recasts_two_sentences_and_preserves_the_retained_procedure(profile):
     from autodata_ingestion import procedure_rewrite_auto as auto

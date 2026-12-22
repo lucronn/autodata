@@ -108,6 +108,52 @@ def test_first_draft_skips_mixed_fields_summaries_and_unscored_values():
     assert first_draft_fields(source) == []  # The editable heading is folded into this alert.
 
 
+def test_single_use_parts_are_exact_and_only_their_instruction_is_scored():
+    labels = ["Fixture Mount Bolt[3x]", "Return Line Filter"]
+    source = document("Single Use Fasteners and Components", {"type": "unordered_list", "items": labels},
+                      "Check the filter.")
+    draft = deepcopy(source)
+    draft["blocks"][0]["text"] = auto.SINGLE_USE_PARTS_TEXT
+    draft["blocks"][2]["text"] = "Inspect the filter."
+    record = captured(source)
+    binding = gate.prepare_extraction(record, source)
+    checkpoint = {"universal_extraction": binding}
+    payload, scores = gate.reader_projection(checkpoint, source, draft, "rev")
+    article = payload["universal_article"]["article"]
+    assert article["tools_and_materials"]["one_time_use_parts"] == labels
+    assert article["system_theory"][0]["points"] == [auto.SINGLE_USE_PARTS_TEXT]
+    assert scores == {"system_theory/0/points/0": (3, 3), "service_procedures/0/steps/0/action": (1, 1)}
+    assert gate.prepare_extraction(record, source, binding) == binding
+
+    # A retained job must reopen with its historical extraction hash and field paths.
+    legacy = deepcopy(binding)
+    del legacy["metadata"]["single_use_lists"]
+    legacy["extraction_hash"] = "300bc9fc6dba196244849b9cd3cf08bfaab4481320aa794271b3719e27a6e474"
+    prior = {"universal_extraction": legacy}
+    observed = {"source_document": source,
+                "captured_context": {"descriptor": record.context.descriptor, "vehicle": record.vehicle}}
+    assert gate.prepare_extraction(record, source, legacy) == legacy
+    assert gate.verified_extraction(prior, observed, source) == legacy
+    assert gate.verified_extraction(checkpoint, observed, source) == binding
+    _, old_scores = gate.reader_projection(prior, source, draft, "rev")
+    assert old_scores["system_theory/0/points/1"] == old_scores["system_theory/0/points/2"] == (0, 1)
+
+    for changed in ("Fixture Mount Bolt[4x]", "Another Bolt[3x]"):
+        draft["blocks"][1]["items"][0] = changed
+        with pytest.raises(ValueError, match="ARTICLE_EXTRACTION_PROSE_MISMATCH"):
+            gate.reader_projection(checkpoint, source, draft, "rev")
+
+
+def test_single_use_heading_does_not_exempt_an_instruction_in_the_list():
+    source = document("Single Use Fasteners and Components", {
+        "type": "unordered_list", "items": ["Fixture Mount Bolt[3x]", "Replace the filter."],
+    })
+    binding = gate.prepare_extraction(captured(source), source)
+    payload, scores = gate.reader_projection({"universal_extraction": binding}, source, source, "rev")
+    assert not payload["universal_article"]["article"]["tools_and_materials"]["one_time_use_parts"]
+    assert any(new == 0 for path, (new, _) in scores.items() if path.endswith("/action"))
+
+
 def test_first_draft_requires_positive_retention_and_a_bound_extraction():
     from test_procedure_rewrite_full import document as ordered
 

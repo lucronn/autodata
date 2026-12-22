@@ -100,6 +100,9 @@ def checked_extraction(source, *, candidate=None, metadata=None, captured=None, 
     # introduction. Neither can make up for a missing value in the body.
     options = dict(metadata or {})
     context = options.pop("context", None)
+    # Saved extraction metadata predating the parts-list classifier must
+    # reconstruct both the original hash and the same reader field paths.
+    options.setdefault("single_use_lists", False)
     document, introduction = source, None
     if candidate is not None:
         introduction, body = _split_intro(candidate)
@@ -200,9 +203,9 @@ def field_wording(source, rewritten):
     return scores
 
 
-def prepare_extraction(source, document):
+def prepare_extraction(source, document, previous=None):
     """Only the captured article and vehicle may supply the applicability metadata."""
-    return _prepare_extraction(source.context.descriptor, source.vehicle, source.source_document, document)
+    return _prepare_extraction(source.context.descriptor, source.vehicle, source.source_document, document, previous)
 
 
 def verified_extraction(checkpoint, captured, document):
@@ -211,14 +214,23 @@ def verified_extraction(checkpoint, captured, document):
     if extraction is None:
         return None
     context = captured["captured_context"]
-    rebuilt = _prepare_extraction(context["descriptor"], context["vehicle"], captured["source_document"], document)
+    rebuilt = _prepare_extraction(
+        context["descriptor"], context["vehicle"], captured["source_document"], document, extraction,
+    )
     if extraction != rebuilt:
         raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
     return extraction
 
 
-def _prepare_extraction(descriptor, vehicle, captured, document):
+def _prepare_extraction(descriptor, vehicle, captured, document, previous):
+    from .procedure_rewrite_auto import single_use_part_slots
+
     metadata = {key: descriptor.get(key) for key in ("title", "kind", "component", "category")}
+    if previous is not None and (not isinstance(previous, dict) or not isinstance(previous.get("metadata"), dict)):
+        raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
+    use_parts = previous is None or previous["metadata"].get("single_use_lists") is True
+    if use_parts and single_use_part_slots(document)[1]:
+        metadata["single_use_lists"] = True
     scope = ("year", "model_year", "make", "model", "engine", "engine_displacement_l",
              "engine_variant", "drivetrain", "transmission")
     metadata["context"] = {k: v for k, v in vehicle.items() if k in scope}
@@ -231,7 +243,7 @@ def _prepare_extraction(descriptor, vehicle, captured, document):
 
 
 def immutable_prose_fields(source, *, universal_extraction, prompt_slots):
-    """Find independently scored fields that a first draft must copy verbatim."""
+    """Find independently scored fields that the given draft must copy verbatim."""
     if not universal_extraction or not prompt_slots or _split_intro(source)[0] is not None:
         return []
     fixed = {slot["path"] for slot in prompt_slots

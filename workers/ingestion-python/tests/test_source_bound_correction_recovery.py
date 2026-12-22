@@ -29,7 +29,11 @@ class UnchangedCorrection:
 
 @pytest.fixture
 def terminal_correction(runtime, request):
-    passage = getattr(request, "param", "Remove the upper cover.")
+    passage, torque_as_spec = getattr(request, "param", ("Remove the upper cover.", False))
+    if torque_as_spec:
+        procedure = f"<ol start='3'><li>{passage}</li></ol><p>Bolt torque: 18 N·m.</p>"
+    else:
+        procedure = f"<ol start='3'><li>{passage}</li><li>Tighten the bolts to 18 N·m.</li></ol>"
     configuration_id = seed_configuration(runtime.repo, runtime.vehicle)
     with runtime.repo.connect() as conn:
         conn.execute("UPDATE vehicle_configurations SET trim='Touring' WHERE vehicle_configuration_id=%s",
@@ -43,8 +47,7 @@ def terminal_correction(runtime, request):
             WHERE vehicle_configuration_id=%s AND provider_slug='bankone'""",
             (configuration_id,)).fetchone()["canonical_article_id"]
     runtime.servers["bankone"].body(
-        f"<h2>Upper Cover Service</h2><ol start='3'><li>{passage}</li>"
-        "<li>Tighten the bolts to 18 N·m.</li></ol>".encode(),
+        f"<h2>Upper Cover Service</h2>{procedure}".encode(),
     )
     captured = ensure_article_job(
         runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
@@ -80,7 +83,7 @@ def job_and_candidates(runtime, job_id):
     return job, candidates
 
 
-@pytest.mark.parametrize("terminal_correction", ["Remove the cover."], indirect=True)
+@pytest.mark.parametrize("terminal_correction", [("Remove the cover.", True)], indirect=True)
 def test_terminal_correction_replays_and_publishes_exactly_once(runtime, terminal_correction):
     job_id, source_id, prior_id = terminal_correction
     archived = attempt_rows(runtime, job_id)
@@ -100,7 +103,7 @@ def test_terminal_correction_replays_and_publishes_exactly_once(runtime, termina
     assert candidate["status"] == "validated"
     assert candidate["validation_report"]["passed"]
     assert "The cover must be removed." in candidate["canonical_body"]
-    assert "Tighten the bolts to 18 N·m." in candidate["canonical_body"]
+    assert "Bolt torque: 18 N·m." in candidate["canonical_body"]
     assert [
         block["start"] for block in candidate["canonical_document"]["blocks"] if block["type"] == "ordered_list"
     ] == [3]
@@ -147,7 +150,13 @@ def test_terminal_correction_holds_repeated_phrases_after_recovery(runtime, term
     assert "The upper cover must be removed." in candidate["canonical_body"]
     assert (job["status"], job["error_code"]) == ("needs_review", "REWRITE_WORDING_BELOW_90")
     score = job["checkpoint"]["workshop_quality"]
-    assert (score["new_phrases"], score["phrases"]) == (1, 2)
+    # The summary adds three original phrases. Both unchanged prose runs
+    # in the protected tightening step still count against publication.
+    assert (score["new_phrases"], score["phrases"]) == (4, 7)
+    assert score["fields_below_minimum"] == [
+        "service_procedures/0/steps/0/action", "service_procedures/0/steps/1/action",
+    ]
+    assert "Tighten the bolts to 18 N·m." in candidate["canonical_body"]
     current = runtime.read_current()
     assert current["content_origin"] == "source" and current["source_revision_id"] == source_id
     assert current["canonical_revision_id"] is None

@@ -165,7 +165,7 @@ def test_sentence_correction_replays_saved_rounds_without_refetch(runtime, reque
     assert current["content_origin"] == "canonical" and current["source_revision_id"] == source_id
     if fixture_name != "retained_media":
         assert "The pump must be removed." in current["body"] and "Fit the pump." in current["body"]
-        assert "Tighten the bolts to 18 N·m." in current["body"]
+        assert "Bolt torque: 18 N·m." in current["body"]
     else:
         assert "The cover must be removed." in current["body"] and "Do not force the cover." in current["body"]
         assert current["images"] == [
@@ -247,7 +247,7 @@ def test_terra_correction_binds_prior_attempt_and_resumes_publication(runtime, r
     assert run_job(runtime, job.job_id, None)
     current = runtime.read_current()
     assert current["content_origin"] == "canonical" and current["source_revision_id"] == source_id
-    assert "Tighten the bolts to 18 N·m." in current["body"]
+    assert "Bolt torque: 18 N·m." in current["body"]
     assert attempt_rows(runtime, prior_id) == [original]
     assert attempt_rows(runtime, job.job_id) == archived
 
@@ -284,7 +284,7 @@ def test_terra_recovers_missing_prose_from_a_bound_failed_draft(runtime, retaine
     assert run_job(runtime, job.job_id, None)
     current = runtime.read_current()
     assert current["content_origin"] == "canonical" and current["source_revision_id"] == source_id
-    assert "Tighten the bolts to 18 N·m." in current["body"]
+    assert "Bolt torque: 18 N·m." in current["body"]
     assert attempt_rows(runtime, prior_id) == [original]
 
 

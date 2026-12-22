@@ -441,14 +441,20 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
                 if automatic and (not operator_only or correction):
                     from .universal_validation import prepare_extraction
 
-                    normalized["universal_extraction"] = prepare_extraction(source, document)
+                    normalized["universal_extraction"] = prepare_extraction(
+                        source, document, lease.checkpoint.get("universal_extraction"),
+                    )
                 store.save_normalized_input(repo,lease,normalized)
                 from .procedure_rewrite_full import prose_slots
                 if correction:
                     if model_client is None:
                         park_automatic_for_model(repo,lease)
                         return
-                    store.run_source_bound_correction(repo,lease,document,model_client=model_client,hooks=hooks)
+                    revision = store.run_source_bound_correction(
+                        repo, lease, document, model_client=model_client, hooks=hooks,
+                    )
+                    if revision is None:
+                        return
                     _hook(hooks,"after_model_result_commit")
                 elif automatic and not prose_slots(document, include_cell_blocks=True):
                     store.store_source_preserving_candidate(repo,lease)

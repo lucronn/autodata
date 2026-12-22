@@ -10,14 +10,15 @@ from .workshop_tool_evidence import index_tool_evidence
 from .procedure_rewrite import resolve_rewrite_response, rewrite_provider
 from .openai_terra import OPENAI_MODEL
 from .article_lifecycle_types import (
-    AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES, MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
+    AUTOMATIC_CORRECTION_ACTOR, AUTOMATIC_REWRITE_PROFILE, AUTOMATIC_REWRITE_PROFILES,
+    MAX_CORRECTION_CALLS, MAX_LINKED_PDFS,
     HELD_EDIT_PROFILE, HELD_FEEDBACK_PROFILE, HELD_PATCH_PROFILE, HELD_REWRITE_PROFILES, PUBLISHED_REWRITE_PROFILES,
     SOURCE_BOUND_CORRECTION_PROFILE,
     SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
     digest_json, transformation_key,
 )
 from .source_job_persistence import (
-    REQUIRE_POSITIONED_SVG_REFRESH, STAGED_MEDIA_REFRESH, LeaseLost, lock_live_lease,
+    REQUIRE_POSITIONED_SVG_REFRESH, STAGED_MEDIA_REFRESH, LeaseLost, hold_locked_immutable_prose, lock_live_lease,
     staged_media_refresh_binding, transform_owner_matches, transform_source_matches,
 )
 
@@ -1272,7 +1273,7 @@ def recover_source_bound_correction(repo, article_id, *, expected_job_id, expect
 
 
 def run_source_bound_correction(repo, lease, document, *, model_client, hooks=None):
-    """Durably dispatch and validate a corrective chain inside one lease."""
+    """Return the staged revision ID or None for a committed pre-dispatch review hold."""
     from .procedure_rewrite_correction import _CORRECTION_METHOD, correction_for_method
     from .procedure_rewrite_sentence_correction import TERRA_SENTENCE_CORRECTION_METHODS
 
@@ -1286,8 +1287,23 @@ def run_source_bound_correction(repo, lease, document, *, model_client, hooks=No
         binding, prior_attempt = _bound_correction_draft(cur, job, document)
         if binding["model_call_budget"] == 0:
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
-        if binding.get("correction_method") in TERRA_SENTENCE_CORRECTION_METHODS and model != OPENAI_MODEL:
+        terra = binding.get("correction_method") in TERRA_SENTENCE_CORRECTION_METHODS
+        if terra and model != OPENAI_MODEL:
             raise ValueError("MODEL_CONFIGURATION_INVALID")
+        # A legacy first draft can acquire extraction evidence only when
+        # normalized for this correction. Check the current bound input.
+        extraction = job["checkpoint"].get("universal_extraction")
+        if (terra and extraction and binding.get("actor") == AUTOMATIC_CORRECTION_ACTOR
+                and "first_draft_observation_id" in binding):
+            from .universal_validation import immutable_prose_fields
+
+            fields = immutable_prose_fields(
+                document, universal_extraction=extraction, prompt_slots=prior_attempt["correction_slots"],
+            )
+            if fields:
+                if not hold_locked_immutable_prose(cur, lease, fields):
+                    raise LeaseLost("correction dispatch state changed")
+                return None
         previous = prior_attempt["response"]
     attempts = []
 
@@ -1362,7 +1378,7 @@ def run_source_bound_correction(repo, lease, document, *, model_client, hooks=No
 
     correct = correction_for_method(
         binding.get("correction_method", _CORRECTION_METHOD),
-        universal_extraction=job["checkpoint"].get("universal_extraction"),
+        universal_extraction=extraction,
     )
     result = correct(
         document, previous, complete_json=complete_json, model_call_budget=binding["model_call_budget"],
