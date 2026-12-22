@@ -21,7 +21,7 @@ def captured(doc):
 
 @pytest.mark.parametrize("token", [
     "U0100", "P0123-42", "J-35616", "GR8", "12345678AB", "12.2 in", "310 mm", "25 lb ft", "34 N m",
-    "1 ms", "5V", "~12 V", "90°", "-40°C", "2.5 kΩ", "0.04 MPa", "± 0.1 mm", "8 ft-lb", "0.5 L",
+    "12 Ah", "20 kWh", "35 thou", "1 ms", "5V", "~12 V", "90°", "-40°C", "2.5 kΩ", "0.04 MPa", "± 0.1 mm", "8 ft-lb", "0.5 L",
 ])
 def test_literal_measurements_remain_whole(token):
     assert gate.technical_values([f"Inspect {token}."]) == {token: 1}
@@ -123,6 +123,28 @@ def test_real_specification_table_needs_no_artificial_rewrite():
     assert report["phrases"] == 0 and not report["below_minimum"]
 
 
+def test_followup_cannot_downgrade_structured_wording_to_a_pooled_score(monkeypatch):
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from autodata_ingestion import held_rewrite as held
+
+    doc = document("Disconnect the controller.")
+    binding = gate.prepare_extraction(captured(doc), doc)
+    marker = {"prior_job_id": str(uuid4()), "prior_generation": 1, "source_hash": "source"}
+    prior = {"checkpoint": {"universal_extraction": binding}}
+    checkpoint = {"source_bound_rewrite": marker, "normalized_hash": "source", **prior["checkpoint"]}
+    job = {"checkpoint": checkpoint, "rewrite_profile_version": held.HELD_REWRITE_PROFILE,
+           "transformation_key": "v1", "request_generation": 2, "max_attempts": 1}
+    cur = Mock()
+    cur.execute.return_value.fetchone.return_value = prior
+    monkeypatch.setattr(held, "_binding", lambda *args: (marker, "v1"))
+    assert held._verify_held_binding(cur, job, {}) == prior
+    del checkpoint["universal_extraction"]
+    with pytest.raises(ValueError, match="^HELD_REWRITE_STALE$"):
+        held._verify_held_binding(cur, job, {})
+
+
 def test_admin_dates_ignored_but_a_service_limit_cannot_be_invented_or_dropped():
     source = document("Follow normal SI diagnostics.", heading("Revision history"),
                       {"type": "table", "columns": ["Revision", "Date"], "rows": [["12", "2025-09-30"]]},
@@ -146,3 +168,69 @@ def test_new_and_archived_prompt_signatures_are_replayable():
         assert auto._auto_prompt_version(source, context={}, prompt_hash=sha256(prompt.encode()).hexdigest()) == (
             json.loads(prompt)["prompt_version"]
         )
+
+
+@pytest.mark.parametrize(("label", "remaining"), [
+    ("Battery capacity 12 Ah.", "Battery capacity 12."),
+    ("Terminal clearance 35 thou.", "Terminal clearance 35."),
+    ("Used on 2018 vehicles.", "Used on vehicles."),
+    ("Use terminal X12.", "Use terminal."),
+    ("Verify DTC U0100.", "Verify DTC."),
+])
+def test_metadata_cannot_replace_missing_service_values(label, remaining):
+    source = captured(document(label))
+    source.context.descriptor.update(title="U0100 diagnostic for X12", component="Terminal X12")
+    with pytest.raises(ValueError, match="^ARTICLE_EXTRACTION_VALUE_MISMATCH$"):
+        gate.prepare_extraction(source, document(remaining))
+
+
+def test_identical_image_label_aliases_count_once_per_figure():
+    image = {"type": "image", "caption": "Figure 2", "alt": "Figure 2", "status": "available"}
+    doc = document("Inspect the switch.", image, image)
+    result = gate.checked_extraction(doc, metadata={"title": "Switch inspection"})
+    assert [item["caption"] for item in result["media"]] == ["Figure 2", "Figure 2"]
+    shortened = deepcopy(doc)
+    shortened["blocks"].pop()
+    with pytest.raises(ValueError, match="^ARTICLE_EXTRACTION_VALUE_MISMATCH$"):
+        gate.prepare_extraction(captured(doc), shortened)
+
+
+def test_generated_summary_and_vehicle_do_not_cover_a_missing_body_year(monkeypatch):
+    source = document({"type": "step", "text": "Use the 2018 connector."})
+    draft = deepcopy(source)
+    draft["blocks"].insert(0, {"type": "paragraph", "block_id": "full-prose:introduction:test",
+                               "text": "This service applies to 2018 vehicles."})
+    extract = gate.extract_article
+
+    def incomplete(doc, **kwargs):
+        result = extract(doc, **kwargs)
+        result["service_procedures"][0]["steps"][0]["action"] = "Use the connector."
+        return result
+
+    monkeypatch.setattr(gate, "extract_article", incomplete)
+    with pytest.raises(ValueError, match="^ARTICLE_EXTRACTION_VALUE_MISMATCH$"):
+        gate.checked_extraction(source, candidate=draft, metadata={"title": "2018 connector", "context": {"year": 2018}})
+
+
+def test_authored_applicability_and_heading_numbers_are_service_evidence():
+    doc = document(heading("Connector X12"), "Years: 2018", {"type": "step", "text": "Clean the terminals."})
+    result = gate.checked_extraction(doc, metadata={"title": "Connector X12", "context": {"year": 2022}})
+    assert result["applicability"]["years"] == "2018"
+
+
+def test_server_copied_heading_is_neither_a_generated_summary_nor_wording_credit():
+    from autodata_ingestion.article_document import build_ordered_document
+
+    source = build_ordered_document({"article_id": "fixture", "evidence_ids": ["synthetic"]}, [
+        {"kind": "heading", "text": "Cover bolt tightening torques"},
+        {"kind": "table", "columns": ["Fastener", "Torque"], "rows": [["Cover bolt", "75 N m"]]},
+    ])
+    checkpoint = {"universal_extraction": gate.prepare_extraction(captured(source), source)}
+    candidate, _ = auto.build_source_preserving_candidate(source)
+    original = deepcopy(candidate)
+    record, scores = gate.reader_projection(checkpoint, source, candidate, "rev")
+    assert record["universal_article"]["article"]["summary"] is None
+    assert scores == {} and candidate == original
+    candidate["blocks"][0]["text"] = "Fabricated summary."
+    with pytest.raises(ValueError, match="^ARTICLE_EXTRACTION_PROSE_MISMATCH$"):
+        gate.reader_projection(checkpoint, source, candidate, "rev")

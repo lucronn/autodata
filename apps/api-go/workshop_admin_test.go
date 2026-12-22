@@ -190,11 +190,23 @@ func TestWorkshopRevisionLayoutAndPrivateScores(t *testing.T) {
 	}
 	raw := []byte(`{"version":1,"minimum":90,"revision_id":"private","new_phrases":9,"phrases":10,"formatted":1,"blocks":1,"layout":["summary","sequence"]}`)
 	score := readWorkshopQuality(raw, doc)
-	if score == nil || score.NewPhrases != 9 || len(doc.WorkshopLayout) != 2 || doc.WorkshopLayout[1] != "sequence" {
+	if score == nil || score.FieldsBelowMinimum != nil || score.NewPhrases != 9 || len(doc.WorkshopLayout) != 2 || doc.WorkshopLayout[1] != "sequence" {
 		t.Fatal("missing published report")
 	}
 	if held := readWorkshopQuality(raw, nil); held == nil || held.Layout != nil {
 		t.Fatal("a held draft must expose only measurements")
+	}
+	structured := func(fields string) *workshopQuality {
+		return readWorkshopQuality([]byte(`{"version":1,"minimum":90,"new_phrases":11,"phrases":12,"formatted":12,"blocks":12,"fields_below_minimum":`+fields+`}`), nil)
+	}
+	if held := structured(`["service_procedures/0/steps/2/action"]`); held == nil || len(held.FieldsBelowMinimum) != 1 {
+		t.Fatal("an overall passing percentage concealed a failed instruction")
+	}
+	if passed := structured("[]"); passed == nil || passed.FieldsBelowMinimum == nil {
+		t.Fatal("missing evidence of independent wording checks")
+	}
+	if structured(`["private article text"]`) != nil {
+		t.Fatal("only schema paths may appear in the admin report")
 	}
 	supplied := []byte(`{"workshop_layout":["reading"],"blocks":[{"type":"paragraph","text":"Example."}]}`)
 	if source := projectCatalogDocument(supplied, catalogArticleLinkProjection{}); source == nil || source.WorkshopLayout != nil {

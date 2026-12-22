@@ -94,7 +94,12 @@ type workshopQuality struct {
 	Formatted  int      `json:"formatted"`
 	Blocks     int      `json:"blocks"`
 	Layout     []string `json:"layout,omitempty"`
+	// A nil slice denotes the historical whole-article score. An empty
+	// array means the independent checks ran and every field passed.
+	FieldsBelowMinimum []string `json:"fields_below_minimum"`
 }
+
+var workshopProseField = regexp.MustCompile(`^(summary|safety_and_alerts/[0-9]+/text|system_theory/[0-9]+/points/[0-9]+|(service_procedures|diagnostic_workflows)/[0-9]+/steps/[0-9]+/action|tsb_context/(customer_concern|root_cause|affected_parts/[0-9]+/description))$`)
 
 func readWorkshopQuality(raw []byte, doc *CatalogDocument) *workshopQuality {
 	var score workshopQuality
@@ -102,6 +107,11 @@ func readWorkshopQuality(raw []byte, doc *CatalogDocument) *workshopQuality {
 		score.NewPhrases < 0 || score.NewPhrases > score.Phrases ||
 		score.Blocks < 1 || score.Formatted < 0 || score.Formatted > score.Blocks {
 		return nil
+	}
+	for _, field := range score.FieldsBelowMinimum {
+		if !workshopProseField.MatchString(field) {
+			return nil
+		}
 	}
 	if doc == nil {
 		// An unpublished draft on hold has metrics, but no public layout.

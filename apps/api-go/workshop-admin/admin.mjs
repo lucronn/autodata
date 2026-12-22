@@ -247,22 +247,44 @@ function articlePane(title, timestamp, html, side) {
   return { panel, body };
 }
 
+function proseFieldLabel(path) {
+  const [section, group, field, index] = path.split("/");
+  switch (section) {
+    case "summary": return "Summary";
+    case "safety_and_alerts": return "Alert " + (Number(group) + 1);
+    case "system_theory": return `Theory section ${Number(group) + 1}, point ${Number(index) + 1}`;
+    case "tsb_context": return group === "affected_parts" ? "Affected part " + (Number(field) + 1) : human(group);
+    default: {
+      const label = section === "service_procedures" ? "Procedure" : "Diagnostic workflow";
+      return `${label} ${Number(group) + 1}, step ${Number(index) + 1}`;
+    }
+  }
+}
+
 function qualitySummary(score) {
-  const { minimum, new_phrases, phrases, formatted, blocks } = score;
+  const { minimum, new_phrases, phrases, formatted, blocks, fields_below_minimum: failed } = score;
+  const independent = Array.isArray(failed);
   function measure(label, changed, total) {
     // Never round a failing grade up to the minimum.
     const percent = total ? Math.floor(changed * 1000 / total) / 10 : null;
     const value = percent === null ? "N/A" : percent + "%";
-    const tone = percent === null || percent < minimum ? "issue" : "";
-    return el("strong", tone, label + " " + value);
+    const below = percent === null ? !independent : percent < minimum;
+    return el("strong", below ? "issue" : "", label + " " + value);
   }
-  const header = el("summary", "", measure("Wording", new_phrases, phrases),
+  const issues = failed?.length
+    ? el("strong", "issue", number(failed.length) + (failed.length === 1 ? " field" : " fields") + " below " + minimum + "%")
+    : null;
+  const header = el("summary", "", issues, measure(independent ? "Overall wording" : "Wording", new_phrases, phrases),
     measure("Layout coverage", formatted, blocks), el("span", "", minimum + "% minimum"));
   const wording = phrases
     ? number(new_phrases) + " of " + number(phrases) + " editable phrases differ. We compare three words at a time and use shorter phrases for short instructions."
     : "This article has no editable phrases to score.";
   const format = number(formatted) + " of " + number(blocks) + " source blocks have a Workshop layout assigned. The reader groups related steps and hides repeated headings.";
-  return el("details", "quality", header, el("p", "", wording + " Protected wording, technical values and the added introduction are excluded. " + format));
+  const scope = independent
+    ? "Each prose field, including the summary, must pass separately. Technical values, specifications, identifiers and tools are excluded."
+    : "This score excludes protected wording, technical values and the added introduction.";
+  const fields = issues ? el("ul", "", ...failed.map(path => el("li", "", proseFieldLabel(path)))) : null;
+  return el("details", "quality", header, fields, el("p", "", [wording, scope, format].join(" ")));
 }
 
 function renderComparison(data) {
@@ -405,7 +427,10 @@ const jobReasons = {
   REWRITE_FIGURE_REFERENCE_MUTATION: "The draft changed a figure reference.",
   MODEL_CONFIGURATION_INVALID: "Check the rewrite request and model settings.",
   REWRITE_UNCHANGED: "The draft repeated the source wording.",
-  REWRITE_WORDING_BELOW_90: "Fewer than 90% of editable phrases changed.",
+  REWRITE_WORDING_BELOW_90: "The draft missed the 90% wording requirement.",
+  ARTICLE_EXTRACTION_VALUE_MISMATCH: "The extracted article failed a technical value check.",
+  ARTICLE_EXTRACTION_BINDING_MISMATCH: "The saved extraction no longer matches the source.",
+  ARTICLE_EXTRACTION_PROSE_MISMATCH: "The rewritten prose could not be matched to the source fields.",
   REWRITE_WORDING_UNSCORABLE: "No editable wording to score. Review the source.",
   REWRITE_LAYOUT_BELOW_90: "Fewer than 90% of source blocks have a Workshop layout assigned.",
   REWRITE_PROSE_TOO_SIMILAR: "The draft copied too much source text.",

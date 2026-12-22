@@ -466,6 +466,7 @@ def _verify_held_binding(cur, job, article, *, lock_prior=False):
     with legacy_direction_spelling() if legacy else nullcontext():
         expected, key = _binding(cur, article, prior, job["rewrite_profile_version"])
     if (not _matches_binding(job, expected) or job["transformation_key"] != key
+            or checkpoint.get("universal_extraction") != prior.get("checkpoint", {}).get("universal_extraction")
             or checkpoint.get("normalized_hash") != expected["source_hash"]):
         raise ValueError("HELD_REWRITE_STALE")
     return prior
@@ -537,6 +538,10 @@ def schedule_held_rewrite(
         if profile == HELD_PATCH_PROFILE:
             marker["draft_format"] = HELD_PASSAGE_FORMAT
         checkpoint = {"source_bound_rewrite": marker, "refresh_actor": actor, "refresh_reason": reason}
+        # A correction of a structured draft must pass the same field checks
+        # as its predecessor, even if the pooled score was already above 90%.
+        if "universal_extraction" in prior["checkpoint"]:
+            checkpoint["universal_extraction"] = prior["checkpoint"]["universal_extraction"]
         job = _insert_source_bound_job(cur, article, source_id, key, generation, profile, checkpoint)
         cur.execute("""
             UPDATE canonical_articles SET current_job_id=%s, request_generation=%s,

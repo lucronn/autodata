@@ -248,8 +248,28 @@ def _table(article, block, heading, conservative):
     keys = [_KEYS.get(h.casefold().rstrip(".")) for h in headers]
     if not keys or None in keys or len(set(keys)) != len(keys):
         raise ValueError(_UNSUPPORTED)
-    context = block.get("label") or heading
+    # An authored table name may sit below a vehicle or equipment qualifier.
+    # A symptom or cause heading already belongs to the bulletin prose.
+    prior = _section(heading or "")
+    if prior in ("customer_concern", "root_cause") and article["tsb_context"][prior]:
+        heading = None
+    labels = [text for text in (heading, _text(block.get("label")), _text(block.get("caption"))) if text]
+    if not conservative:
+        labels = list(dict.fromkeys(labels))
+    context = "\n".join(labels) or None
+    qualifier = "\n".join(text for text in labels if conservative or _section(text) != "specification")
     columns = set(keys)
+    # v1 has no per-row qualifier for tools or affected parts. Never flatten
+    # a variant-specific list into a recommendation for every vehicle.
+    for text in labels:
+        if text == article["title"]:
+            continue
+        if "tool_id" in columns and _section(text) not in ("special_tools", "standard_tools"):
+            raise ValueError(_UNSUPPORTED)
+        if columns & {"old_part_number", "new_part_number"} and not re.fullmatch(
+            r"(?:(?:affected|replacement) )?parts(?: information| required)?|part numbers", text.rstrip(":"), re.I,
+        ):
+            raise ValueError(_UNSUPPORTED)
     pins = []
     projected = False
     for row in rows:
@@ -279,7 +299,6 @@ def _table(article, block, heading, conservative):
             torque = "fastener" in data or "torque" in headers[keys.index("value")].casefold()
             if not torque and data.get("sequence_or_angle"):
                 raise ValueError(_UNSUPPORTED)
-            qualifier = context if context and (_section(context) != "specification" or conservative) else None
             conditions = "\n".join(filter(None, (qualifier, data.get("conditions")))) or None
             _spec(article, parameter, data["value"], source_value=data["value"], conditions=conditions,
                   angle=data.get("sequence_or_angle"), notes=data.get("notes"), torque=torque)
@@ -406,7 +425,14 @@ class _Extractor:
             self.phase = next(iter(phases)) if len(phases) == 1 else None
         self.role = role or ("procedure" if self.phase else None)
 
+    def require_before(self, *later_sections):
+        # The reader groups procedural content by module. Once a later module
+        # has started, adding an earlier one would reverse the instructions.
+        if any(self.article[key] for key in later_sections):
+            raise ValueError(_UNSUPPORTED)
+
     def workflow(self):
+        self.require_before("service_procedures", "post_service_verification")
         self.pending = False
         if not self.group or "decision_notes" not in self.group:
             self.group = {"heading": self.heading, "setup": None, "steps": [], "decision_notes": []}
@@ -414,6 +440,7 @@ class _Extractor:
         return self.group
 
     def service(self):
+        self.require_before("post_service_verification")
         self.pending = False
         if not self.group or "phase" not in self.group:
             self.group = {"heading": self.heading, "phase": self.phase, "steps": []}
@@ -421,6 +448,7 @@ class _Extractor:
         return self.group
 
     def theory(self, text):
+        self.require_before("diagnostic_workflows", "service_procedures", "post_service_verification")
         self.pending = False
         if not self.group or "points" not in self.group:
             self.group = {"topic": self.heading, "points": []}
@@ -438,7 +466,11 @@ class _Extractor:
         self.article["safety_and_alerts"].append(alert)
 
     def step(self, text, number, diagnostic):
-        steps = (self.workflow() if diagnostic else self.service())["steps"]
+        group = self.workflow() if diagnostic else self.service()
+        # Decision notes appear after the final step in their test.
+        if group.get("decision_notes"):
+            raise ValueError(_UNSUPPORTED)
+        steps = group["steps"]
         if number is None:
             number = steps[-1]["step"] + 1 if steps else 1
         if type(number) is not int or not 1 <= number < 2**31:
@@ -478,6 +510,8 @@ class _Extractor:
             self.pending = False
         tools = article["tools_and_materials"]
         if role in ("prerequisites", "post_service_verification", "summary"):
+            if role == "prerequisites":
+                self.require_before("diagnostic_workflows", "service_procedures", "post_service_verification")
             _append(article, role, text)
         elif role == "special_tools":
             _tool(tools, text)
@@ -493,7 +527,10 @@ class _Extractor:
                 raise ValueError(_UNSUPPORTED)
             _append(steps[-1], role, text)
         elif role in ("setup", "decision_notes"):
-            _append(self.workflow(), role, text)
+            group = self.workflow()
+            if role == "setup" and (group["steps"] or group["decision_notes"]):
+                raise ValueError(_UNSUPPORTED)
+            _append(group, role, text)
         elif role == "theory":
             self.theory(text)
         elif role == "diagnostic" or (role != "procedure" and article["doc_type"] == "diagnostic" and instruction):

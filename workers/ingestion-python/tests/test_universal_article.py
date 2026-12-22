@@ -88,6 +88,41 @@ def test_diagnostic_retains_test_conditions_branches_and_pinouts():
     }]
 
 
+@pytest.mark.parametrize("blocks", [
+    [heading("Removal"), {"type": "step", "text": "Disconnect the controller."},
+     heading("Circuit testing"), {"type": "step", "text": "Probe the disconnected connector."},
+     heading("Installation"), {"type": "step", "text": "Reconnect the controller."}],
+    [{"type": "step", "text": "Remove the lock."}, "If the housing is cracked, stop here.",
+     {"type": "step", "text": "Remove the valve."}],
+    [heading("Circuit testing"), "Probe the connector.", "Setup: Disconnect the battery."],
+    [heading("Circuit testing"), "Probe the connector.", "Decision notes: If the lamp lights, stop.",
+     {"type": "step", "text": "Check the fuse."}],
+    [heading("Circuit testing"), "Test the circuit.", "Prerequisites: Disconnect the battery."],
+    [heading("Final checks"), "Verify the latch.", heading("Removal"), "Disconnect the cable."],
+    [heading("Final checks"), "Check the torque.", heading("Testing"), "Test the switch."],
+])
+def test_mixed_sections_that_would_move_instructions_use_ordered_reader(blocks):
+    source = document(*blocks)
+    for conservative in (False, True):
+        with pytest.raises(ValueError, match="ARTICLE_SCHEMA_UNSUPPORTED"):
+            extract_article(source, title="Control module service", conservative=conservative)
+
+
+def test_diagnosis_then_repair_and_verification_keep_their_original_sequence():
+    source = document(
+        heading("System overview"), "The controller powers the lamp.",
+        heading("Testing"), "Setup: Switch on the ignition.", "Check the lamp.",
+        "Decision notes: Replace the lamp if dark.",
+        heading("Removal"), "Disconnect the lamp.", heading("Installation"), "Connect the new lamp.",
+        heading("Final checks"), "Verify operation.", heading("Specifications"), "Supply: 12 V",
+    )
+    result = extract_article(source, title="Lamp replacement")
+    assert result["diagnostic_workflows"][0]["steps"][0]["action"] == "Check the lamp."
+    assert [p["phase"] for p in result["service_procedures"]] == ["removal", "installation"]
+    assert result["post_service_verification"] == ["Verify operation."]
+    assert result["specifications"]["electrical_and_testing"][0]["expected_value"] == "12 V"
+
+
 def test_bulletin_preserves_explicit_applicability_and_uses_approved_prose():
     source = document(
         "Years: 2015 to 2019", "Models: Example Sedan", "VIN range: A001 to A200", "Exclusions: Sport",
@@ -132,6 +167,42 @@ def test_specification_keeps_units_stages_and_conditions_without_inventing_steps
         "mechanical_and_fluids": [{"parameter": "Coolant", "value": "6.1 L", "conditions": "Dry engine"}],
     }
     assert not result["service_procedures"] and not result["diagnostic_workflows"]
+
+
+def test_table_labels_do_not_replace_vehicle_qualifiers_or_local_conditions():
+    source = document(
+        heading("Steel wheels only"),
+        {"type": "table", "label": "Wheel fasteners", "columns": ["Fastener", "Torque", "Notes"],
+         "rows": [["Lug nut", "110 N·m", "Use dry threads."]]},
+        heading("Aluminum wheels only"),
+        {"type": "table", "label": "Wheel fasteners", "columns": ["Fastener", "Torque"],
+         "rows": [["Lug nut", "100 N·m"]]},
+        heading("With towing package"),
+        {"type": "table", "caption": "Trailer connector", "columns": ["Pin", "Circuit"],
+         "rows": [["A", "Ground"]]},
+        heading("Without towing package"),
+        {"type": "table", "label": "Coolant", "columns": ["Parameter", "Value", "Conditions"],
+         "rows": [["Capacity", "6 L", "Dry engine"]]},
+    )
+    result = extract_article(source, title="Vehicle specifications")
+    assert [row["notes"].splitlines() for row in result["specifications"]["torque"]] == [
+        ["Steel wheels only", "Wheel fasteners", "Use dry threads."],
+        ["Aluminum wheels only", "Wheel fasteners"],
+    ]
+    assert result["pinouts_and_circuits"][0]["connector_name"] == "With towing package\nTrailer connector"
+    fluid = result["specifications"]["mechanical_and_fluids"][0]
+    assert fluid["conditions"] == "Without towing package\nCoolant\nDry engine"
+
+
+@pytest.mark.parametrize(("label", "columns", "row"), [
+    ("Special tools", ["Tool ID", "Name"], ["J-2", "Socket"]),
+    ("Affected parts", ["Old part number", "New part number"], ["XF", "XY"]),
+])
+def test_tables_without_a_condition_field_retain_the_ordered_variant_heading(label, columns, row):
+    table = {"type": "table", "label": label, "columns": columns, "rows": [row]}
+    assert extract_article(document(table), title="TSB 123")["doc_type"] == "tsb"
+    with pytest.raises(ValueError, match="ARTICLE_SCHEMA_UNSUPPORTED"):
+        extract_article(document(heading("Steel wheels only"), table), title="TSB 123")
 
 
 def test_maintenance_supplies_and_alerts_do_not_become_steps():

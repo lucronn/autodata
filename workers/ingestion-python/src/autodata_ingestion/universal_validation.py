@@ -6,7 +6,7 @@ import unicodedata
 from . import procedure_rewrite_full as full
 from . import workshop_quality as quality
 from .article_lifecycle_types import digest_json
-from .universal_article import extract_article, service_blocks
+from .universal_article import _split_intro, _vehicle_scope, extract_article, service_blocks
 
 
 # Match identifiers before quantities. A suffix is part of the ID in J-35616,
@@ -14,10 +14,11 @@ from .universal_article import extract_article, service_blocks
 _UNIT = "|".join((
     r"(?:lb[f]?|oz)[ ·.-]?(?:ft|in)", r"(?:ft|in)[ ·.-]?lb[f]?",
     r"(?:da|c|m)?N[ ·.-]?m", r"kgf?[ ·.-]?(?:cm|m)", r"°\s*[FC]", r"degrees?",
+    r"[mµμkM]?[AW][ ·⋅-]?h", r"thou(?:sandths?)?",
     r"[mµμkM]?(?:Hz|V|A|W|Ω|ohms?|F|H|Pa|N|K|J|s)", r"m(?:m|s|in)",
     r"(?:US |Imp )?(?:fl[ .]+oz|qt|gal|quarts?|gallons?)", r"inches|inch",
     r"lbs?", r"psi[g]?", r"miles?", r"hrs?", r"minutes?", r"seconds?",
-    r"amps?|volts?", r"mA[h]?", r"rpm", r"°|%|[\"″′]", *full._UNITS,
+    r"amps?|volts?", r"rpm", r"°|%|[\"″′]", *full._UNITS,
 ))
 _VALUE = re.compile(
     r"(?<!\w)(?:[PCBU][0-3][0-9A-F]{3}(?:[:-][0-9A-F]{2})?(?!\w)"
@@ -27,7 +28,7 @@ _VALUE = re.compile(
 )
 _TEXT_KEYS = frozenset((
     "text", "label", "caption", "alt", "heading", "title", "items", "rows", "columns", "cells",
-    "blocks", "images", "instructions", "action",
+    "blocks", "images", "instructions", "action", "figure_layout", "labels", "lines",
 ))
 
 
@@ -39,6 +40,11 @@ def _source_text(node):
             yield from _source_text(child)
     elif isinstance(node, dict):
         for key, child in node.items():
+            # The same authored caption can also be the alt text of this image.
+            # Do not collapse a second use elsewhere, even on another figure.
+            if (key == "alt" and node.get("type") == "image" and isinstance(child, str)
+                    and isinstance(node.get("caption"), str) and child.strip() == node["caption"].strip()):
+                continue
             if key in _TEXT_KEYS:
                 yield from _source_text(child)
 
@@ -64,6 +70,17 @@ def technical_values(strings):
     )
 
 
+def _body_values(article, source_blocks):
+    # Indexed identifiers can repeat tokens already present in the instructions.
+    # A catalog title is evidence only when it is also an authored heading.
+    fields = {k: v for k, v in article.items() if k not in ("identifiers", "title")}
+    text = list(_article_text(fields))
+    title = article["title"]
+    if title not in text and any(b["type"] == "heading" and b.get("text") == title for b in source_blocks):
+        text.append(title)
+    return technical_values(text)
+
+
 def checked_extraction(source, *, candidate=None, metadata=None, captured=None, expected_hash=None):
     """Retry with complete labels before rejecting a lossy extraction.
 
@@ -71,19 +88,34 @@ def checked_extraction(source, *, candidate=None, metadata=None, captured=None, 
     Keep the existing reader for rich structures that v1 cannot represent.
     """
     try:
-        required = technical_values(_source_text(service_blocks(source)))
+        source_blocks = service_blocks(source)
+        required = technical_values(_source_text(source_blocks))
         if captured is not None and captured != source:
             required |= technical_values(_source_text(service_blocks(captured)))
     except ValueError as error:
         if str(error) == "ARTICLE_SCHEMA_UNSUPPORTED":
             return None
         raise
+    # Admit body evidence before adding any selected-vehicle facts or generated
+    # introduction. Neither can make up for a missing value in the body.
+    options = dict(metadata or {})
+    context = options.pop("context", None)
+    document, introduction = source, None
+    if candidate is not None:
+        introduction, body = _split_intro(candidate)
+        document = {**candidate, "blocks": body}
+        if introduction is not None and not full.prose_slots(source, include_cell_blocks=True):
+            # The zero-slot path prepends an exact source heading for historical
+            # consumers. It is neither a summary nor newly written prose.
+            if not any(b["type"] == "heading" and b["text"] == introduction for b in source["blocks"]):
+                raise ValueError("ARTICLE_EXTRACTION_PROSE_MISMATCH")
+            introduction = None
     missing = False
     for conservative in (False, True):
         try:
             article = extract_article(
-                candidate if candidate is not None else source, source_document=source if candidate is not None else None,
-                conservative=conservative, **(metadata or {}),
+                document, source_document=source if candidate is not None else None,
+                conservative=conservative, **options,
             )
         except ValueError as error:
             if str(error) != "ARTICLE_SCHEMA_UNSUPPORTED":
@@ -91,9 +123,12 @@ def checked_extraction(source, *, candidate=None, metadata=None, captured=None, 
             continue
         if not article["title"]:
             return None
-        if required - technical_values(_article_text(article)):
+        if required - _body_values(article, source_blocks):
             missing = True
             continue
+        _vehicle_scope(article["applicability"], context)
+        if introduction:
+            article["summary"] = "\n".join(filter(None, (introduction, article["summary"])))
         if expected_hash and digest_json(article) != expected_hash:
             continue
         return article
@@ -160,6 +195,7 @@ def field_wording(source, rewritten):
             before, draft, total = quality._phrase_counts(left, after)
         scores[path] = (total - (before & draft).total(), total)
     return scores
+
 
 def prepare_extraction(source, document):
     """Only the captured article and vehicle may supply the applicability metadata."""
