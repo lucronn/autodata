@@ -1099,6 +1099,22 @@ function purchaseConfigured() {
     origin: globalThis.location?.origin,
   });
 }
+async function reopenVehiclePicker(g) {
+  // Direct links skip the public year list. Once the exact scope is gone,
+  // clear its route and load the same choices as a fresh visit to Workshop.
+  vehicle = null;
+  quote = null;
+  clearProtected();
+  articleCategory = "";
+  $("search").value = "";
+  updateURL({ replace: true });
+  renderPurchase();
+  show("welcome");
+  await loadOptions("year", g);
+  if (g.current() && !$("year").disabled)
+    status("This saved vehicle choice is unavailable in the selected region.");
+}
+
 async function loadPurchaseQuote(g, selected, needsPublicLabel = false, retry = true) {
   if (openDemo) return;
   const current = () => g.current() && sameScope(selected, scope()) &&
@@ -1133,12 +1149,8 @@ async function loadPurchaseQuote(g, selected, needsPublicLabel = false, retry = 
   } catch (error) {
     if (!current()) return;
     failedQuoteScope = retryablePurchaseRead(error) ? selected : null;
-    if (needsPublicLabel && error.code === "CONFIGURATION_NOT_FOUND") {
-      vehicle = null;
-      renderPurchase();
-      status("This saved vehicle choice is unavailable in the selected region.");
-      return;
-    }
+    if (needsPublicLabel && error.code === "CONFIGURATION_NOT_FOUND")
+      return reopenVehiclePicker(g);
     // The quote is optional for owned articles. Its absence keeps Buy disabled.
     renderPurchase();
   }
@@ -1194,6 +1206,8 @@ async function selectVehicle(g, articleID = "", {
       focusOnShow, focusArticle, indexAnchor, includePurchaseQuote: Boolean(retainedQuote), firstIndex, initialDemoIndex,
     });
   } catch (error) {
+    if (g.current() && savedLink && !articleID && error.status === 404 && error.code === "CATALOG_NOT_FOUND")
+      return reopenVehiclePicker(g);
     // When a purchase is required, present the price or its unavailable state
     // with the access result so the UI does not announce a false checkout failure.
     if (g.current() && error.code === "ENTITLEMENT_REQUIRED" && quoteMode !== "skip") {

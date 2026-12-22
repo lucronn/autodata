@@ -15111,7 +15111,7 @@ function selectionQuoteHarness(merchant, { authenticated = true, openDemo = fals
   };
   runInNewContext(appSection('function vehicleIdentityLabel(', 'function purchaseConfigured('), context);
   runInNewContext(appSection('function retryablePurchaseRead(', 'function loadPurchaseConfiguration(') +
-    appSection('async function loadPurchaseQuote(', 'async function loadArticles('), context);
+    appSection('async function reopenVehiclePicker(', 'async function loadArticles('), context);
   return { context, navigation, generation, calls, opened, shown };
 }
 
@@ -15134,6 +15134,39 @@ test('an unnamed guest saved scope shows its public label while purchase configu
   await loading;
   assert.equal(h.calls.length, 1);
   assert.equal(h.opened.length, 0);
+});
+
+test('a retired configuration-only link reopens Year for guests and owners without picking a replacement', async () => {
+  for (const authenticated of [false, true]) {
+    const h = selectionQuoteHarness({ enabled: false }, { authenticated, request: async () => {
+      throw new CatalogRequestError('Gone', { status: 404, code: 'CONFIGURATION_NOT_FOUND' });
+    } });
+    const labels = [], choices = [];
+    Object.assign(h.context, {
+      loadArticles: async () => { throw new CatalogRequestError('Gone', { status: 404, code: 'CATALOG_NOT_FOUND' }); },
+      updateURL({ replace }) {
+        assert.equal(replace, true);
+        assert.equal(h.context.vehicle, null);
+        assert.equal(h.context.$('search').value, '');
+        assert.equal(h.context.articleCategory, '');
+      },
+      articleCategory: 'engine',
+      status: text => labels.push(text),
+      loadOptions: async (name, g) => {
+        assert.equal(g.current(), true);
+        choices.push(name);
+        h.context.$(name).disabled = false;
+      },
+    });
+    h.context.$('search').value = 'oil pump';
+    h.context.$('year').disabled = true;
+    await h.context.selectVehicle(h.generation, '', { savedLink: true });
+    assert.deepEqual(choices, ['year']);
+    assert.equal(h.context.$('year').disabled, false);
+    assert.equal(h.shown.at(-1), 'welcome');
+    assert.match(labels.at(-1), /saved vehicle choice is unavailable/);
+    assert.equal(h.context.vehicle, null);
+  }
 });
 
 test('the saved guest quote rejects a wrong or superseded scope and leaves known labels alone', async () => {
