@@ -72,6 +72,28 @@ func TestWorkshopAdminHistoryFilter(t *testing.T) {
 	}
 }
 
+func TestWorkshopAdminJobStatusFilters(t *testing.T) {
+	pool := openSelectorTestPool(t)
+	var mismatches int
+	err := pool.QueryRow(context.Background(), `
+        SELECT count(*) FROM (VALUES
+            ('history','failed','history'),
+            ('history','completed','history'),
+            ('retry_scheduled','failed','active'),
+            ('waiting_model','failed','waiting_model'),
+            ('current','pending','active'),
+            ('current','processing','active'),
+            ('current','failed','failed'),
+            ('current','dead_letter','dead_letter'),
+            ('current','needs_review','needs_review'),
+            ('current','completed','completed')
+        ) jobs(disposition,status,expected)
+        WHERE (`+adminJobFilterSQL+`) IS DISTINCT FROM expected`).Scan(&mismatches)
+	if err != nil || mismatches != 0 {
+		t.Fatalf("job status filter mismatches = %d, %v", mismatches, err)
+	}
+}
+
 // The same owner can be selected again after a later article request. A
 // catalog job, in contrast, must still own its original scope generation.
 func TestWorkshopAdminJobDispositions(t *testing.T) {
