@@ -324,7 +324,8 @@ matches AS (
                 AND (($4='below_target' AND j.checkpoint #>> '{workshop_quality,below_minimum}'='true')
                   OR ($4='unscored' AND j.checkpoint #>> '{workshop_quality,phrases}'='0')
                   OR ($4='overall_only' AND j.checkpoint #>> '{workshop_quality,phrases}' ~ '^[1-9][0-9]*$'
-                      AND j.checkpoint #>> '{workshop_quality,fields_below_minimum}' IS NULL)))))
+                      AND j.checkpoint #>> '{workshop_quality,fields_below_minimum}' IS NULL
+                      AND j.checkpoint #>> '{workshop_quality,passages_below_minimum}' IS NULL)))))
       AND ($6<>'' OR cardinality($1::text[])=0 OR
            concat_ws(' ', coalesce(l.label,concat_ws(' ',v.model_year,v.make,v.model)),a.title) ILIKE ALL ($1))
 )`
