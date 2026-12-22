@@ -335,17 +335,21 @@ matches AS (
 SELECT json_build_object('total',(SELECT count(*) FROM matches),
     'items',coalesce(json_agg(items ORDER BY updated_at DESC, id),'[]')) FROM items`
 
+// Filter by the same state shown on the job, even when the underlying
+// attempt failed before a scheduled retry or a wait for its first rewrite.
+const adminJobFilterSQL = `
+    CASE WHEN disposition='retry_scheduled' THEN 'active'
+         WHEN disposition<>'current' THEN disposition
+         WHEN status IN ('pending','queued','processing') THEN 'active'
+         ELSE status END`
+
 const adminJobsSQL = `
 WITH labels AS (` + adminLabelsSQL + `), jobs AS (` + adminJobRowsSQL + `),
 matches AS (
     SELECT * FROM jobs
     WHERE concat_ws(' ',vehicle,title,error,detail,kind,phase,rewrite_model) ILIKE ALL ($1::text[])
       AND ($2='' OR provider=$2) AND ($3='' OR vehicle_id=$3)
-      AND ($4='' OR (status=$4 AND disposition<>'waiting_model') OR ($4='attention' AND ` + adminAttentionSQL + `)
-          OR ($4='history' AND disposition='history')
-          OR ($4='waiting_model' AND disposition='waiting_model')
-          OR ($4='active' AND (disposition IN ('waiting_model','retry_scheduled')
-              OR (disposition='current' AND status IN ('pending','queued','processing')))))
+      AND ($4='' OR $4=(` + adminJobFilterSQL + `) OR ($4='attention' AND ` + adminAttentionSQL + `))
 ), page AS (
     SELECT * FROM matches ORDER BY updated_at DESC, id LIMIT 25 OFFSET $5
 )

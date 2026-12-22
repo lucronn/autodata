@@ -11,7 +11,7 @@ const filters = {
   vehicles: { indexed: "With articles", empty: "Without articles", captured: "With source copies", failed: "Source issues" },
   articles: { indexed: "Title only", captured: "Source only", published: "Published",
     below_target: "Below 90%", unscored: "No editable wording" },
-  jobs: { attention: "Needs attention", active: "In progress", waiting_model: "Waiting for rewrite", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped", history: "History" },
+  jobs: { attention: "Needs attention", active: "Queued or running", waiting_model: "Awaiting rewrite", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped", history: "History" },
 };
 const statuses = {
   ...filters.articles, ...filters.jobs, complete: "Complete", processing: "Processing",
@@ -426,6 +426,9 @@ const jobReasons = {
   MODEL_NOT_CONFIGURED: "The rewrite service was unavailable.",
   REWRITE_FIGURE_REFERENCE_MUTATION: "The draft changed a figure reference.",
   MODEL_CONFIGURATION_INVALID: "Check the rewrite request and model settings.",
+  REWRITE_IMMUTABLE_PROSE: "Protected wording prevents a 90% rewrite. Review the original article.",
+  REWRITE_ACTION_MUTATION: "The draft changed a required action.",
+  REWRITE_QUALIFIER_MUTATION: "The draft changed a condition or exception.",
   REWRITE_UNCHANGED: "The draft repeated the source wording.",
   REWRITE_WORDING_BELOW_90: "The draft missed the 90% wording requirement.",
   ARTICLE_EXTRACTION_VALUE_MISMATCH: "The extracted article failed a technical value check.",
@@ -446,7 +449,10 @@ const jobReasons = {
 };
 
 function jobStatus(job) {
-  if (job.disposition === "waiting_model") return el("div", "job-status", tag("waiting_model"), sub("Queued for OpenAI GPT-6.1 Terra"));
+  if (job.disposition === "waiting_model") {
+    return el("div", "job-status", tag("waiting_model"),
+      sub("Source saved. Eligible articles are rewritten when capacity opens."));
+  }
   const archived = job.disposition === "history";
   const status = archived || job.disposition === "retry_scheduled" ? job.disposition : job.status;
   const detail = job.detail || "";
@@ -501,7 +507,7 @@ function overview(data) {
     ...(data.rewrite_alert ? [rewriteAlert(data.rewrite_alert)] : []),
     card("Source coverage", link("Manage sources →", "sources"), sourceTable(data, false)),
     card("Recent jobs", el("div", "stack",
-      data.waiting_model > 0 ? link(number(data.waiting_model) + " waiting for Terra", "jobs", { status: "waiting_model" }) : null,
+      data.waiting_model > 0 ? link(number(data.waiting_model) + " awaiting rewrite", "jobs", { status: "waiting_model" }) : null,
       link("All jobs →", "jobs")), jobsTable(data.recent, true)),
   ];
 }
