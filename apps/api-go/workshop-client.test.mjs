@@ -5430,6 +5430,7 @@ function articleIndexHarness(responses, { wait = async () => {}, now = () => per
         this.append(...children);
       },
       focus(options) { this.focusOptions = options; document.activeElement = this; },
+      getBoundingClientRect() { return { top: 0, bottom: 0 }; },
       scrollIntoView(options) { this.scrollOptions = options; },
       addEventListener(name, callback) { this.events[name] = callback; },
       setAttribute(name, value) { this.attributes[name] = String(value); },
@@ -5443,7 +5444,7 @@ function articleIndexHarness(responses, { wait = async () => {}, now = () => per
   };
   const statuses = [], updates = [], opened = [], requests = [], results = [], shown = [], clearedOrders = [];
   const context = {
-    $, element, URL, uuid, readableArticle, openDemo,
+    $, element, URL, uuid, readableArticle, openDemo, window: { innerHeight: 800 },
     articleIndexHistorySession: null,
     demoPath: path => openDemo ? `${path}${path.includes('?') ? '&' : '?'}demo=1` : path,
     location: { href: `https://cars.example/workshop?vehicle=B${openDemo ? '&demo=1' : ''}` },
@@ -5975,6 +5976,73 @@ test('Back follows a newly readable search hit across pages with and without a c
     assert.equal(h.context.articleCategory, category);
     assert.equal(h.requests.length, 1);
     assert.deepEqual(h.restores, []);
+  }
+});
+
+test('Back restores a local match moved to another page by a late search response', async () => {
+  const descriptors = pageFixtureArticles.slice(0, 101).map((item, index) => ({
+    ...item, availability: index === 0 ? 'pending' : 'available',
+  }));
+  const [pending, ...ready] = descriptors;
+  for (const removed of [false, true]) {
+    const search = deferredAuthOperation();
+    const h = nestedIndexHarness([pagedIndexResponse(0, { descriptors }), () => search.promise]);
+    const { context, $ } = h;
+    context.updateURL();
+    await h.load();
+    $('search').value = 'service';
+    $('search').events.input({ inputType: 'insertFromPaste' });
+    const original = context.articleIndexLink(pending.id);
+    const indexURL = context.location;
+    context.history.back = () => {
+      context.location = indexURL;
+      context.restoreHistoryEntry();
+    };
+    original.events.click({ button: 0, preventDefault() {} });
+    $('article-title').focus();
+    search.resolve(indexResponse('completed', { complete: true, items: removed ? ready : descriptors }));
+    await new Promise(setImmediate);
+    assert.equal(context.articleIndexLink(pending.id)?.href, undefined);
+
+    $('back').events.click();
+    assert.equal(h.requests.length, 2);
+    if (removed) {
+      assert.ok(context.document.activeElement === $('catalog-title'));
+    } else {
+      const restored = context.articleIndexLink(pending.id);
+      assert.equal($('article-page-range').textContent, '101–101 of 101');
+      assert.ok(restored && restored !== original);
+      assert.equal(context.document.activeElement.parentElement?.dataset.articleId, pending.id);
+      assert.equal(restored.scrollOptions.block, 'center');
+    }
+  }
+});
+
+test('a late search keeps a visible focused result onscreen without pulling readers back', async () => {
+  for (const top of [220, -180, 940]) {
+    const search = deferredAuthOperation();
+    const descriptors = pageFixtureArticles.slice(0, 200).map((item, index) => ({
+      ...item, availability: index === 0 ? 'pending' : 'available',
+    }));
+    const initial = descriptors.map(item => ({ ...item, availability: 'pending' }));
+    const h = nestedIndexHarness([pagedIndexResponse(0, { descriptors: initial }), () => search.promise]);
+    h.context.updateURL();
+    await h.load();
+    h.$('search').value = 'service';
+    h.$('search').events.input({ inputType: 'insertFromPaste' });
+    const link = h.context.articleIndexLink(descriptors[0].id);
+    assert.ok(link.parentElement === h.$('articles').firstElementChild.firstElementChild);
+    link.focus();
+    link.getBoundingClientRect = () => {
+      const moved = link.parentElement === h.$('articles').firstElementChild.children[99];
+      const y = moved ? 7500 : top;
+      return { top: y, bottom: y + 60 };
+    };
+    search.resolve(indexResponse('completed', { complete: true, items: descriptors }));
+    await new Promise(setImmediate);
+    assert.equal(h.context.document.activeElement, link);
+    assert.equal(h.$('article-page-range').textContent, '101–200 of 200');
+    assert.equal(link.scrollOptions?.block, top === 220 ? 'center' : undefined);
   }
 });
 

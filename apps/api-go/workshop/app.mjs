@@ -1662,6 +1662,13 @@ function articleIsTitleOnly(item) {
     !item.source_revision_id && !item.canonical_revision_id;
 }
 
+function articleLinkInView(link) {
+  const bounds = link.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const top = viewport?.offsetTop ?? 0;
+  return bounds.bottom > top && bounds.top < top + (viewport?.height ?? window.innerHeight);
+}
+
 function renderArticleLinks(items, allTitlesOnly = false) {
   const container = $("articles");
   const existingList = container.firstElementChild;
@@ -1669,6 +1676,7 @@ function renderArticleLinks(items, allTitlesOnly = false) {
   if (!existingList) list.setAttribute("role", "list");
   const active = document.activeElement;
   const focused = list.contains(active) ? active : null;
+  const wasVisible = focused && articleLinkInView(focused);
   const previous = new Map(Array.from(list.children, (row) => [row.dataset.articleId, row]));
   const url = new URL(location.href);
   const rows = items.map((item) => {
@@ -1725,6 +1733,10 @@ function renderArticleLinks(items, allTitlesOnly = false) {
     const target = list.contains(focused) ? focused : $("catalog-title");
     target.focus({ preventScroll: true });
   }
+  // A late search can insert a full page of results above the focused row.
+  // Follow it only if the reader hadn't already scrolled away.
+  if (wasVisible && list.contains(focused) && !articleLinkInView(focused))
+    focused.scrollIntoView({ behavior: "instant", block: "center" });
 }
 
 function renderArticles({ keepFocus = true, focusLink = document.activeElement } = {}) {
@@ -5669,9 +5681,10 @@ function showReturnedArticleIndex(indexLink = null, focusArticle = "", indexAnch
   }, refreshIndex);
   if (needsIndex) return refreshIndex();
   show("catalog");
-  // A newly readable search result can move onto a different page while the reader has focus.
+  // A late search can move the row to another page and replace its link while the reader is open.
   renderArticles({ focusLink: indexLink });
-  const link = indexLink && $("articles").contains(indexLink) ? indexLink : null;
+  const link = indexLink && $("articles").contains(indexLink) ? indexLink
+    : searchItems && articleIndexLink(indexLink?.parentElement?.dataset.articleId);
   const target = link || $("catalog-title");
   target.focus({ preventScroll: true });
   target.scrollIntoView({ behavior: "instant", block: link ? "center" : "nearest" });
