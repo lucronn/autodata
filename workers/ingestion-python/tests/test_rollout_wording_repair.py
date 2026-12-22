@@ -22,7 +22,7 @@ from autodata_ingestion.workshop_quality import QualityHold, WORDING_LOW
 from lifecycle_support import fresh_database, runtime
 from test_first_draft_recovery_worker import scope_fixture_article
 from test_held_rewrite import (
-    Draft, _ACCEPTED, _EXTRA_SOURCE, _PUBLISHED, _REAR, _REPLACEMENT, _SOURCE, _TORQUE, _WRONG_SIDE,
+    Draft, _ACCEPTED, _EXTRA_SOURCE, _PUBLISHED, _REAR, _REPLACEMENT, _SOURCE, _TORQUE, _TORQUE_ACTION, _WRONG_SIDE,
 )
 from test_held_scope_repair import _OMITTED, _PRIOR, _REFERRAL
 from test_held_wording_repair import _COVER, _check_repair_publication, _edit
@@ -37,16 +37,13 @@ from test_source_revision_reprojection import all_rows
 _REJECTIONS = [(_SOURCE[:-1], "REWRITE_UNCHANGED"), ("Take the rear pump cover off.", "REWRITE_DIRECTION_MUTATION")]
 
 
-_SPEC = "Bolt torque: 18 N·m."
-
-
 class _SpecDraft(Draft):
     def complete_json(self, prompt):
         slots = json.loads(prompt)["slots"]
         return {
             "introduction": "This procedure describes pump cover removal.",
             "replacements": [
-                held_draft._row(slot, _SPEC if slot["text"] == _SPEC else self.texts[slot["text"]])
+                held_draft._row(slot, slot["text"] if slot["required_action"] == "retain" else self.texts[slot["text"]])
                 for slot in slots
             ],
         }
@@ -123,7 +120,7 @@ def test_failed_rollout_requires_the_original_verdict_and_every_rejected_passage
 
 def _failed_archive(monkeypatch, first, code, *, extra=None, spec=_TORQUE):
     extra = extra or {}
-    client = _SpecDraft if spec == _SPEC else Draft
+    client = _SpecDraft if spec == _TORQUE_ACTION else Draft
     source = document(_SOURCE, spec, _EXTRA_SOURCE, *extra)
     vehicle = {"region": "US", "make": "Fixture", "model": "Concept", "trim": "Touring", "year": 2022}
     draft = rewrite.rewrite_ordered_document(
@@ -217,7 +214,7 @@ def test_retained_editor_only_reopens_the_failing_field_when_the_whole_draft_pas
         repair._apply_wording_edits(source, draft, {**_edits(), "/blocks/1/text": extra}, **options)
 
 
-@pytest.mark.parametrize("spec", [_SPEC, _TORQUE])
+@pytest.mark.parametrize("spec", [_TORQUE, _TORQUE_ACTION])
 def test_structured_repair_binds_the_same_observation_and_checks_each_field(monkeypatch, spec):
     first, code = _REJECTIONS[0]
     archive = _failed_archive(monkeypatch, first, code, spec=spec)
@@ -238,7 +235,7 @@ def test_structured_repair_binds_the_same_observation_and_checks_each_field(monk
     # The same archived evidence without an extraction uses the historical pooled score.
     assert rebuild().universal_extraction is None
     checkpoint["universal_extraction"] = extraction
-    if spec == _TORQUE:
+    if spec == _TORQUE_ACTION:
         # An immutable instruction still fails as prose even after the cover step is repaired.
         for lock in (False, True):
             with pytest.raises(QualityHold, match=WORDING_LOW) as error:
@@ -429,7 +426,7 @@ def test_rollout_receipt_requires_the_original_claim_and_dispatch(change):
 def rollout_hold(runtime, request):
     text, code = getattr(request, "param", (_PUBLISHED, WORDING_LOW))
     scope_fixture_article(runtime)
-    runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_SPEC}</p><p>{_EXTRA_SOURCE}</p>".encode())
+    runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_TORQUE}</p><p>{_EXTRA_SOURCE}</p>".encode())
     job = ensure_article_job(runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
                              rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE).job_id
     snapshot = rollout()
@@ -454,7 +451,7 @@ def rollout_hold(runtime, request):
 
 @pytest.mark.parametrize("rollout_hold", [(_PUBLISHED, WORDING_LOW), *_REJECTIONS], indirect=True)
 def test_rollout_wording_preview_publish_and_receipt_replay(runtime, rollout_hold):
-    _check_repair_publication(runtime, rollout_hold, [_REPLACEMENT, _SPEC, _ACCEPTED])
+    _check_repair_publication(runtime, rollout_hold, [_REPLACEMENT, _TORQUE, _ACCEPTED])
     revision, attempt, reply = _saved_publication(runtime, rollout_hold["expected_source_revision_id"])
     expected = deepcopy(attempt["response"])
     expected["replacements"][0]["text"] = _REPLACEMENT

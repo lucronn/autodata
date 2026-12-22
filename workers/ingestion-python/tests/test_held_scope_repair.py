@@ -77,7 +77,9 @@ def _held_patch(runtime, *, legacy=True):
         if legacy and profile == HELD_PATCH_PROFILE:
             # Replay the original V6 ranking that preferred fewer shared phrases over a complete referral.
             with runtime.repo.connect() as conn:
-                conn.execute("""UPDATE source_fetch_jobs SET checkpoint=checkpoint #- '{source_bound_rewrite,draft_format}'
+                conn.execute("""UPDATE source_fetch_jobs SET checkpoint=checkpoint
+                                    #- '{source_bound_rewrite,draft_format}'
+                                    #- '{source_bound_rewrite,patch,selection}'
                                 WHERE source_fetch_job_id=%s""", (job.job_id,))
         assert run_job(runtime, job.job_id, ReferralDraft())
         arguments["expected_job_id"] = job.job_id

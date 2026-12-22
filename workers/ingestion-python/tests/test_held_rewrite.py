@@ -32,6 +32,9 @@ from test_source_bound_sentence_worker import WorkerStopped, schedule, source_jo
 from test_source_revision_reprojection import all_rows
 
 
+# Historic prompt hashes include this instruction, which is distinct from
+# the standalone torque label used by newly prepared articles.
+_TORQUE_ACTION = "Tighten the bolts to 18 N·m."
 _EXTRA_SOURCE = "Inspect the seal for cracks."
 _ACCEPTED = "Check for cracks in the seal."
 _REAR = {
@@ -614,7 +617,7 @@ def failed_mixed_edit():
     from autodata_ingestion import held_draft
     from test_procedure_rewrite_full import document
 
-    source = document(_SOURCE, _EXTRA_SOURCE, "Remove the cap.", "Install the filter on the pump.", _TORQUE)
+    source = document(_SOURCE, _EXTRA_SOURCE, "Remove the cap.", "Install the filter on the pump.", _TORQUE_ACTION)
     previous = _proposals(_PUBLISHED, "Install the seal.", "First, remove the cap.", "Remove the filter from the pump.")
     patch = held_draft.patch_plan(source, {"introduction": "Pump and filter service.", **previous})
     codes = {path: set() for path in patch["targets"]}
@@ -689,7 +692,7 @@ def test_mixed_feedback_keeps_successful_edits_and_only_guides_rejected_slots_fr
     selected = rewrite.resolve_rewrite_response(source, reply, HELD_FEEDBACK_PROFILE, context)
     rendered = auto.render_auto(source, selected, profile_version=HELD_FEEDBACK_PROFILE, prompt_version=version)
     assert [block["text"] for block in rendered["blocks"][1:]] == [
-        _REPLACEMENT, _ACCEPTED, "Take the cap off.", "Fit the pump filter.", _TORQUE,
+        _REPLACEMENT, _ACCEPTED, "Take the cap off.", "Fit the pump filter.", _TORQUE_ACTION,
     ]
     require_workshop_revision(source, rendered, uuid4())
     assert (prior, candidate, attempt) == before
