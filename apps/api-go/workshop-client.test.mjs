@@ -6359,7 +6359,7 @@ test('partial saved search displays matches while waiting for the full index', a
   const opening = h.context.loadSavedSearch(h.navigation.next(), 'pump');
   await new Promise(setImmediate);
   assert.equal(h.$('articles').children[0].children.length, 1);
-  assert.match(h.$('catalog-count').textContent, /1 articles so far/);
+  assert.match(h.$('catalog-count').textContent, /^1 article so far\.$/);
   assert.equal(h.context.indexLoaded, false);
   full.resolve(response);
   assert.equal(await opening, true);
@@ -6556,6 +6556,47 @@ test('an empty public preview hands off the exact vehicle without polling or car
     assert.equal(link.href, '/workshop?' + selection);
     assert.match(link.textContent, /Open this vehicle in Workshop/);
   }
+});
+
+test('a settled partial index with articles and no previews keeps the exact Workshop link', async () => {
+  const configuration = { id: 'B', region: 'US' };
+  const failed = { ...indexResponse('failed'), configuration, progress: { status: 'failed', processed: 1, retryable: false } };
+  const snapshot = { ...failed, indexed_count: 4568 };
+  for (const saved of [false, true]) {
+    const h = articleIndexHarness(saved ? [failed, snapshot] : [snapshot], { openDemo: true });
+    if (saved) {
+      h.$('search').value = 'oil';
+      assert.equal(await h.context.loadSavedSearch(h.navigation.next(), 'oil'), true);
+    } else await h.load();
+    assert.equal(h.requests.length, saved ? 2 : 1);
+    assert.equal(h.context.indexComplete, false);
+    assert.equal(h.$('activity').hidden, true);
+    assert.equal(h.$('article-search').hidden, true);
+    assert.equal(h.$('catalog-count').textContent, '4,568 articles indexed for this vehicle.');
+    assert.match(h.$('no-results').textContent, /No public previews/);
+    assert.equal(h.$('no-results').children.find(child => child.tag === 'a').href, '/workshop?configuration=B&region=US');
+  }
+  const empty = articleIndexHarness([{ ...failed, indexed_count: 0 }], { openDemo: true });
+  await empty.load();
+  assert.match(empty.$('activity-text').textContent, /could not be prepared/);
+  const wrong = articleIndexHarness([{ ...snapshot, configuration: { id: 'A', region: 'US' } }], { openDemo: true });
+  await assert.rejects(wrong.load(), /wrong vehicle/);
+});
+
+test('a settled partial preview miss with readable articles can be cleared without another request', async () => {
+  const configuration = { id: 'B', region: 'US' };
+  const failed = { ...indexResponse('failed'), configuration, progress: { status: 'failed', processed: 1, retryable: false } };
+  const items = [{ id: 'a', title: 'Brake pads', availability: 'available' }];
+  const h = articleIndexHarness([failed, { ...failed, indexed_count: 3699, items }], { openDemo: true });
+  h.$('search').value = 'oil';
+  assert.equal(await h.context.loadSavedSearch(h.navigation.next(), 'oil'), true);
+  assert.equal(h.$('article-search').hidden, false);
+  assert.equal(h.$('no-results').textContent, 'No available articles match this search.');
+  assert.equal(h.$('catalog-count').textContent, '');
+  h.$('search').value = '';
+  h.$('search').events.input();
+  assert.equal(h.$('articles').firstElementChild.firstElementChild.dataset.articleId, 'a');
+  assert.equal(h.requests.length, 2);
 });
 
 test('a saved search with no readable matches checks for public previews before suggesting another query', async () => {
@@ -6796,6 +6837,37 @@ test('actual article index flow keeps terminal, timed out, and nonhydrating outc
     assert.equal(h.results[0].timedOut === true, response.hydrating === true);
     assert.equal(typeof h.context.retryAction, response.progress?.status === 'failed' ? 'object' : 'function');
   }
+});
+
+test('an empty first index read announces loading once and keeps search and cancel available', async () => {
+  const waiting = deferredAuthOperation();
+  const h = articleIndexHarness([
+    indexResponse('running', { hydrating: true }),
+    indexResponse('completed', { complete: true, items: [{ id: 'first', title: 'Oil pump' }] }),
+  ], { wait: () => waiting.promise });
+  const opening = h.load();
+  await new Promise(setImmediate);
+  assert.equal(h.$('activity-text').textContent, 'Opening your article index…');
+  assert.equal(h.$('cancel').hidden, false);
+  assert.equal(h.$('article-search').hidden, false);
+  assert.equal(h.$('catalog-count').textContent, '');
+  assert.equal(h.$('no-results').hidden, true);
+  waiting.resolve();
+  await opening;
+  assert.equal(h.$('catalog-count').textContent, '1 article');
+  assert.equal(h.$('cancel').hidden, true);
+});
+
+test('ordinary page reads respect the time remaining after a slow poll', async () => {
+  let clock = 0;
+  const items = [{ id: 'first', title: 'Oil pump' }];
+  const h = articleIndexHarness([
+    indexResponse('running', { hydrating: true, items }),
+    indexResponse('completed', { complete: true, items }),
+  ], { now: () => clock, wait: async () => { clock = 59_500; } });
+  await h.load();
+  assert.deepEqual(h.requests.map(request => request.timeout), [10000, 500]);
+  assert.equal(h.$('catalog-count').textContent, '1 article');
 });
 
 test('the first rows of an empty owned index appear on a short authenticated check', async () => {

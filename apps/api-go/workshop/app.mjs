@@ -1238,7 +1238,7 @@ async function loadSavedSearch(g, query, focusArticle = "") {
   indexFailed = hasSettledPartialSearch(result);
   indexHydrating = !searchComplete && !indexFailed;
   // A filtered miss cannot tell an empty public preview from an unrelated query.
-  if (openDemo && searchComplete && !indexCatalogEmpty &&
+  if (openDemo && (searchComplete || indexFailed) && !indexCatalogEmpty &&
       !searchItems.some((item) => item.availability === "available")) {
     await loadArticles(g, "", { focusArticle });
     return true;
@@ -1376,14 +1376,14 @@ async function loadArticles(g, articleID = "", {
   };
   const waitForIndexRows = timeout => probeIndex(Math.min(4000, timeout), true);
   const indexRead = await readCollection(
-    () => {
+    (remaining = 10000) => {
       if (firstIndex) {
         const result = firstIndex;
         firstIndex = null;
         if (Object.hasOwn(result, "error")) throw result.error;
         return result.value;
       }
-      return requestIndex();
+      return requestIndex(Math.min(10000, remaining));
     },
     {
       signal: g.signal,
@@ -1395,8 +1395,10 @@ async function loadArticles(g, articleID = "", {
       emptyProbe: waitingForOwnedRows ? probeIndex : undefined,
       onUpdate(result) {
         if (!g.current()) return;
-        const confirmingPreview = compactDemo && !indexLoaded && searchComplete;
-        if ((pageQuery || requestedCategory || confirmingPreview) &&
+        const confirmingPreview = compactDemo && !indexLoaded && (searchComplete || indexFailed);
+        const partialPreview = compactDemo && hasSettledPartialSearch(result) &&
+          Number.isSafeInteger(result.indexed_count) && result.indexed_count > 0;
+        if ((pageQuery || requestedCategory || confirmingPreview || partialPreview) &&
             (result.configuration?.id !== selected.id || result.configuration.region !== selected.region))
           throw new Error("The catalog returned the wrong vehicle. Try again.");
         const page = indexResponsePage(result, offerPaging, selected, offset, indexAnchor);
@@ -1421,9 +1423,10 @@ async function loadArticles(g, articleID = "", {
           result.indexed_count >= articles.length ? result.indexed_count : null;
         indexLoaded = true;
         indexComplete = result.complete === true;
-        indexCatalogEmpty = indexComplete && (openDemo
-          ? !articles.some((item) => item.availability === "available")
-          : !articleCategories.length && !articles.length);
+        // One completed source can supply an index even when another fails.
+        indexCatalogEmpty = openDemo
+          ? (indexComplete || partialPreview) && !articles.some((item) => item.availability === "available")
+          : indexComplete && !articleCategories.length && !articles.length;
         indexHydrating = !indexComplete && result.hydrating === true;
         indexFailed =
           result.progress?.status === "failed" &&
@@ -1439,7 +1442,7 @@ async function loadArticles(g, articleID = "", {
         }
         if (query && (searchQuery !== query ||
           (!searchPending && searchItems === null && !searchError) ||
-          // The first compact snapshot confirms availability without repeating the completed search.
+          // The first compact snapshot confirms availability without repeating a settled search.
           (indexChanged && !confirmingPreview) ||
           completenessChanged)) {
           if (searchQuery === query && (wasPaged || page || indexCategory)) {
@@ -1482,10 +1485,10 @@ async function loadArticles(g, articleID = "", {
 }
 
 function showArticleIndexStatus(articleID = "", refreshFailed = false) {
-  if (indexComplete) {
+  if (indexComplete || (openDemo && indexCatalogEmpty)) {
     const ready = indexCatalogEmpty ? emptyCatalogMessage() :
       !indexLoaded && searchItems ? "Article search ready." : "Article index ready.";
-    status(ready, { complete: true, announceOnly: true });
+    status(ready, { complete: indexComplete, announceOnly: true });
   } else if (indexFailed) {
     let message = "Your article index could not be prepared.";
     if ((searchItems ?? articles).length)
@@ -1725,6 +1728,7 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   const indexedCount = demoIndexedCount ?? articles.length;
   const indexUnavailable = indexFailed && !articles.length && !articleCategories.length && (indexLoaded || !searchItems);
   const noPartialMatches = searching && indexFailed && !indexUnavailable && !items.length;
+  const partialCount = total ? `${articleCount} so far.` : searching ? "Article index is still being prepared." : "";
   let countText = searching && searchPending
     ? "Searching articles…"
     : searching && searchError
@@ -1732,7 +1736,7 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
       : indexUnavailable
         ? "Article index could not be prepared."
         : !resultsComplete
-          ? `${total} articles so far. Article index is still being prepared.`
+          ? partialCount
           : openDemo ? `${total} available ${articleNoun}` : articleCount;
   const localSearchSource = indexPage ? "loaded page" : "loaded index";
   if (items.length && searching && searchPending)
@@ -1742,7 +1746,7 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   else if (items.length && (indexFailed || (!resultsComplete && !indexHydrating)))
     countText = `${articleCount} available so far.`;
   else if (noPartialMatches && !searchPending && !searchError)
-    countText = "0 articles available so far.";
+    countText = openDemo ? "" : "0 articles available so far.";
   if (changingCategory) countText = "Loading articles…";
   if (openDemo && indexCatalogEmpty) {
     const noun = indexedCount === 1 ? "article" : "articles";
@@ -1773,7 +1777,9 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
     $("no-results").textContent = query
       ? "No matches in this category. Try All articles or change your search."
       : "No articles in this category. Try All articles.";
-  $("no-results").hidden = items.length > 0 || changingCategory;
+  // The activity bar already announces the first load and offers Cancel.
+  const waitingForFirstRows = indexHydrating && !indexFailed && !query && !articleCategory;
+  $("no-results").hidden = items.length > 0 || changingCategory || waitingForFirstRows;
   $("article-list-heading").hidden = items.length === 0;
 }
 
