@@ -361,6 +361,44 @@ func TestOwnedEmptyCatalogIndexReadsRowsAgainAfterLateProgress(t *testing.T) {
 	}
 }
 
+func TestOwnedCategoryRetriesSlowProgressBeforeReportingNoMatches(t *testing.T) {
+	server, store, grants := paidHTTPServer()
+	grants.err = nil
+	fillPaidIndexPageFixture(store, 1)
+	principal := server.auth.(*fakeAuthenticator).principal
+	engine := catalogIndexPageRequest{category: "engine"}
+	server.catalog = paidIndexProgressTimeoutStore{store}
+	if _, ok := server.workshopArticleIndex(context.Background(), principal, paidTestConfiguration, "CA", engine); ok {
+		t.Fatal("session included an empty category while progress was unknown")
+	}
+	brakes := catalogIndexPageRequest{category: "brakes"}
+	if page, ok := server.workshopArticleIndex(context.Background(), principal, paidTestConfiguration, "CA", brakes); !ok || len(page.Items) != 1 {
+		t.Fatal("the timeout hid an existing category match")
+	}
+	server.catalog = store
+	store.progress = &CatalogArticleProgress{Status: "completed", Complete: true}
+	if page, ok := server.workshopArticleIndex(context.Background(), principal, paidTestConfiguration, "CA", engine); !ok || !page.Complete || len(page.Items) != 0 {
+		t.Fatal("a completed category with no matches should keep its alternatives")
+	}
+
+	delayed := &delayedOwnedIndexStore{paidHTTPStore: store}
+	delayed.onRetry = func() *CatalogArticleProgress {
+		id := "6aaaaaaa-0000-4000-8000-000000000002"
+		store.PutArticle(CatalogArticle{
+			ID: id, CanonicalArticleID: &id, VehicleID: paidTestConfiguration, Title: "Oil pump",
+		})
+		return store.progress
+	}
+	server.catalog = delayed
+	response := callCatalogIndexPage(server.Handler(), "&category=engine&offset=100", catalogIndexLivePagesPreference, "")
+	var body CatalogArticlesResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil ||
+		!body.Complete || len(body.Categories) != 2 || len(body.Items) != 1 || body.Items[0].Category != "engine" ||
+		!slices.Equal(delayed.reads, []string{"progress", "rows", "progress", "rows"}) {
+		t.Fatalf("category did not pick up the new match: status=%d reads=%v", response.Code, delayed.reads)
+	}
+}
+
 func TestLegacyPaidCatalogPagingHasTimeToDetermineSettledStatus(t *testing.T) {
 	server, store, grants := paidHTTPServer()
 	grants.err = nil

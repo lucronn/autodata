@@ -420,16 +420,26 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 	var progress *CatalogArticleProgress
 	var items []CatalogArticle
 	var statusErr, err error
+	var categories []CatalogArticleCategory
+	demo := scoped && paid && scope.openDemo
+	readRows := func() {
+		items, err = s.catalogIndexRows(ctx, principal, vehicleID, query, title)
+		// Retry a stalled progress read when the selected category has no
+		// matches, even if other categories already have titles.
+		if err == nil && !demo {
+			items, categories = categorizeCatalogArticles(items, category, false)
+		}
+	}
 	readIndex := func() {
 		// A completion committed after the row snapshot must not make that
 		// older snapshot look complete.
 		progress, statusErr = readProgress(statusBudget)
-		items, err = s.catalogIndexRows(ctx, principal, vehicleID, query, title)
+		readRows()
 		if err == nil && len(items) == 0 && statusBudget < catalogStatusReadTimeout &&
 			errors.Is(statusErr, context.DeadlineExceeded) && ctx.Err() == nil {
 			progress, statusErr = readProgress(catalogStatusReadTimeout - statusBudget)
 			if statusErr == nil {
-				items, err = s.catalogIndexRows(ctx, principal, vehicleID, query, title)
+				readRows()
 			}
 		}
 	}
@@ -502,7 +512,7 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 	if scoped {
 		configuration = &scope.configuration
 	}
-	if scoped && paid && scope.openDemo {
+	if demo {
 		search := query != "" || title != ""
 		compact := !search && catalogReadPreferenceRequested(request, catalogDemoReadableIndexPreference)
 		if compact {
@@ -517,8 +527,8 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 			complete = true
 			progress = nil
 		}
+		items, categories = categorizeCatalogArticles(items, category, true)
 	}
-	items, categories := categorizeCatalogArticles(items, category, scoped && scope.openDemo)
 	if scoped && paid && !scope.openDemo && pagePreference != "" && !filters.Has("q") && !filters.Has("title") {
 		settled := progress != nil && (progress.Complete || (progress.Status == "failed" && !progress.Retryable))
 		if pagePreference == catalogIndexLivePagesPreference {

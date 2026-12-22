@@ -153,6 +153,11 @@ func (s *Server) workshopArticleIndex(ctx context.Context, p Principal, configur
 		return CatalogArticlesResponse{}, false
 	}
 	items, categories := categorizeCatalogArticles(items, requested.category, false)
+	// Other categories may already have titles while this one is still loading.
+	// Leave an uncertain empty page to the index endpoint's progress retry.
+	if len(items) == 0 && progress == nil {
+		return CatalogArticlesResponse{}, false
+	}
 	readableArticlesFirst(items)
 	var page *CatalogArticleIndexPage
 	if len(items) > catalogIndexPageSize {
