@@ -6558,6 +6558,77 @@ test('an empty public preview hands off the exact vehicle without polling or car
   }
 });
 
+test('a saved search with no readable matches checks for public previews before suggesting another query', async () => {
+  const configuration = { id: 'B', region: 'US' };
+  const selection = 'year=2013&make=mazda&model=3&configuration=B&region=US';
+  const index = { ...indexResponse('completed', { complete: true }), configuration, indexed_count: 3525 };
+  const missing = { id: 'missing', title: 'Oil pump', availability: 'unavailable' };
+  for (const items of [[], [missing]]) {
+    const preview = deferredAuthOperation();
+    const h = articleIndexHarness([
+      { ...indexResponse('completed', { complete: true, items }), configuration },
+      () => preview.promise,
+    ], { openDemo: true });
+    h.context.location = new URL(`https://cars.example/workshop?demo=1&${selection}&q=oil&category=engine`);
+    h.$('search').value = 'oil';
+    const generation = h.navigation.next();
+    const opening = h.context.loadSavedSearch(generation, 'oil', missing.id);
+    await new Promise(setImmediate);
+    assert.deepEqual(h.shown, []);
+    assert.equal(h.requests[1].signal, generation.signal);
+    assert.equal(h.requests[1].prefer, 'workshop-demo-readable-index');
+    preview.resolve(index);
+    assert.equal(await opening, true);
+    assert.deepEqual(h.requests.map(({ path }) => path), [
+      '/v1/catalog/vehicles/B/articles?q=oil&region=US&demo=1',
+      '/v1/catalog/vehicles/B/articles?region=US&demo=1',
+    ]);
+    assert.equal(h.$('article-search').hidden, true);
+    assert.equal(h.$('catalog-count').textContent, '3,525 articles indexed for this vehicle.');
+    assert.match(h.$('no-results').textContent, /No public previews/);
+    assert.equal(h.$('no-results').children.find(child => child.tag === 'a').href, '/workshop?' + selection);
+    assert.equal(h.context.document.activeElement, h.$('catalog-title'));
+  }
+});
+
+test('a real saved preview miss keeps search available and reuses the index when cleared', async () => {
+  const configuration = { id: 'B', region: 'US' };
+  const available = { id: 'a', title: 'Brake pads', availability: 'available' };
+  const miss = { ...indexResponse('completed', { complete: true }), configuration };
+  const h = articleIndexHarness([miss, { ...miss, indexed_count: 3525, items: [available] }], { openDemo: true });
+  h.$('search').value = 'oil';
+  await h.context.loadSavedSearch(h.navigation.next(), 'oil');
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.context.indexLoaded, true);
+  assert.equal(h.$('article-search').hidden, false);
+  assert.match(h.$('no-results').textContent, /No articles match this search/);
+  assert.equal(h.$('no-results').children.length, 0);
+  h.$('search').value = '';
+  h.$('search').events.input();
+  await new Promise(setImmediate);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.$('catalog-count').textContent, '1 available article');
+  assert.ok(h.context.articleIndexLink(available.id));
+});
+
+test('a saved preview miss ignores a cancelled lookup and rejects an index for another vehicle or region', async () => {
+  const miss = { ...indexResponse('completed', { complete: true }), configuration: { id: 'B', region: 'US' } };
+  for (const configuration of [miss.configuration, { id: 'C', region: 'US' }, { id: 'B', region: 'CA' }]) {
+    const preview = deferredAuthOperation();
+    const h = articleIndexHarness([miss, () => preview.promise], { openDemo: true });
+    h.$('search').value = 'oil';
+    const opening = h.context.loadSavedSearch(h.navigation.next(), 'oil');
+    await new Promise(setImmediate);
+    const cancelled = configuration === miss.configuration;
+    if (cancelled) h.navigation.clear();
+    preview.resolve({ ...miss, configuration, indexed_count: 3525 });
+    await assert.rejects(opening, cancelled ? { name: 'AbortError' } : /wrong vehicle/);
+    assert.deepEqual(h.shown, []);
+    assert.equal(h.context.demoIndexedCount, null);
+    assert.equal(h.context.indexLoaded, false);
+  }
+});
+
 test('a saved preview search with no active index opens the unfiltered empty preview once', async () => {
   const h = articleIndexHarness([
     { ...indexResponse('pending', { hydrating: true }), configuration: { id: 'B', region: 'US' } },

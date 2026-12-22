@@ -1237,6 +1237,12 @@ async function loadSavedSearch(g, query, focusArticle = "") {
   indexCatalogEmpty = searchComplete && result.items.length === 0 && result.progress?.catalog_empty === true;
   indexFailed = hasSettledPartialSearch(result);
   indexHydrating = !searchComplete && !indexFailed;
+  // A filtered miss cannot tell an empty public preview from an unrelated query.
+  if (openDemo && searchComplete && !indexCatalogEmpty &&
+      !searchItems.some((item) => item.availability === "available")) {
+    await loadArticles(g, "", { focusArticle });
+    return true;
+  }
   access = "owned";
   renderPurchase();
   show("catalog");
@@ -1389,7 +1395,8 @@ async function loadArticles(g, articleID = "", {
       emptyProbe: waitingForOwnedRows ? probeIndex : undefined,
       onUpdate(result) {
         if (!g.current()) return;
-        if ((pageQuery || requestedCategory) &&
+        const confirmingPreview = compactDemo && !indexLoaded && searchComplete;
+        if ((pageQuery || requestedCategory || confirmingPreview) &&
             (result.configuration?.id !== selected.id || result.configuration.region !== selected.region))
           throw new Error("The catalog returned the wrong vehicle. Try again.");
         const page = indexResponsePage(result, offerPaging, selected, offset, indexAnchor);
@@ -1432,7 +1439,8 @@ async function loadArticles(g, articleID = "", {
         }
         if (query && (searchQuery !== query ||
           (!searchPending && searchItems === null && !searchError) ||
-          indexChanged ||
+          // The first compact snapshot confirms availability without repeating the completed search.
+          (indexChanged && !confirmingPreview) ||
           completenessChanged)) {
           if (searchQuery === query && (wasPaged || page || indexCategory)) {
             // A partial page cannot revalidate results elsewhere in the index.
