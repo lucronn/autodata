@@ -3791,6 +3791,22 @@ async function loadArticle(id, g, options) {
   order.loading = g;
   try {
     return await loadArticleView(id, g, order, options);
+  } catch (error) {
+    const terminal = error.status === 409 && error.retryable === false &&
+      ["CATALOG_PROCESSING_FAILED", "CATALOG_REVIEW_REQUIRED"].includes(error.code);
+    if (!terminal) throw error;
+    if (!g.current()) return;
+    // Preparing the same terminal job again cannot restart it.
+    if (readableArticle(currentArticle)) {
+      status("An updated version is unavailable. You can keep reading this article.", { complete: true });
+    } else {
+      if (!currentArticle && !options?.indexedArticle?.title?.trim() && !options?.referenceTitle?.trim()) {
+        clearUnavailableArticle();
+        showReaderVehicle();
+      }
+      status("This article is unavailable. Choose another title from the list.", { error: true });
+    }
+    return true;
   } finally {
     if (order.loading === g) order.loading = false;
   }
