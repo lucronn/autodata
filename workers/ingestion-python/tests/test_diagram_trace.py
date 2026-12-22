@@ -345,6 +345,42 @@ def test_gray_rails_on_indexed_paper_keep_the_ordinary_run_and_indexed_span_limi
     assert trace_diagram(image, source_format="GIF") is None
 
 
+def test_pale_harness_requires_six_strokes_per_axis_and_mostly_white_paper(monkeypatch):
+    monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 12)
+    sheet = Image.new("RGB", (400, 300), "white")
+    draw = ImageDraw.Draw(sheet)
+    for i in range(6):
+        draw.line((10, 10 + 40 * i, 390, 10 + 40 * i), fill="#aaaaaa")
+        draw.line((10 + 50 * i, 10, 10 + 50 * i, 290), fill="#aaaaaa")
+    # A single pixel joins two colors. It must survive layered painting.
+    draw.line((11, 11, 59, 11), fill="red")
+    draw.point((60, 11), fill="blue")
+    svg = trace_diagram(sheet, source_format="GIF")
+    assert svg and _trace_matches(sheet, svg)
+    missing = sheet.copy()
+    missing.putpixel((60, 11), (255, 255, 255))
+    assert not _trace_matches(missing, svg)
+    assert trace_diagram(sheet, source_format="PNG") is None
+
+    frame = sheet.copy()
+    ImageDraw.Draw(frame).line((10, 210, 390, 210), fill="white")
+    panel = sheet.copy()
+    panel.paste("#e8e8e8", (265, 0, 400, 300))
+    for rejected in (frame, frame.transpose(Image.Transpose.TRANSPOSE), panel):
+        assert trace_diagram(rejected, source_format="GIF") is None
+    with monkeypatch.context() as limits:
+        limits.setattr(diagram_trace, "_MAX_RUNS", 10)
+        assert trace_diagram(sheet, source_format="GIF") is None
+        draw.line((310, 10, 310, 290), fill="#aaaaaa")
+        draw.line((360, 10, 360, 290), fill="#aaaaaa")
+        draw.line((10, 245, 390, 245), fill="#aaaaaa")
+        draw.line((10, 285, 390, 285), fill="#aaaaaa")
+        svg = trace_diagram(sheet, source_format="GIF")
+        assert svg and _trace_matches(sheet, svg)
+        limits.setattr(diagram_trace, "_MAX_DENSE_GIF_RUNS", 10)
+        assert trace_diagram(sheet, source_format="GIF") is None
+
+
 def test_dense_indexed_gif_accepts_eight_bands_per_axis_at_32_percent_paper(monkeypatch):
     monkeypatch.setattr(diagram_trace, "_MAX_PNG_GIF_SPANS", 6)
     image = _dense_indexed_sheet()
