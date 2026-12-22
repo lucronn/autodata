@@ -1112,7 +1112,7 @@ async function reopenVehiclePicker(g) {
   show("welcome");
   await loadOptions("year", g);
   if (g.current() && !$("year").disabled)
-    status("This saved vehicle choice is unavailable in the selected region.");
+    status("This saved vehicle choice is unavailable in the selected region. Choose a year to start again.", { error: true });
 }
 
 async function loadPurchaseQuote(g, selected, needsPublicLabel = false, retry = true) {

@@ -15154,7 +15154,7 @@ test('a retired vehicle or article link reopens Year without picking a replaceme
         assert.equal(h.context.articleCategory, '');
       },
       articleCategory: 'engine',
-      status: text => labels.push(text),
+      status: (text, options) => labels.push({ text, ...options }),
       loadOptions: async (name, g) => {
         assert.equal(g.current(), true);
         choices.push(name);
@@ -15167,7 +15167,8 @@ test('a retired vehicle or article link reopens Year without picking a replaceme
     assert.deepEqual(choices, ['year']);
     assert.equal(h.context.$('year').disabled, false);
     assert.equal(h.shown.at(-1), 'welcome');
-    assert.match(labels.at(-1), /saved vehicle choice is unavailable/);
+    assert.match(labels.at(-1).text, /saved vehicle choice is unavailable/);
+    assert.equal(labels.at(-1).error, true);
     assert.equal(h.context.vehicle, null);
   }
 });
