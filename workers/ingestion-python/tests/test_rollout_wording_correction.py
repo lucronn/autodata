@@ -197,6 +197,7 @@ def test_archived_first_draft_uses_the_original_reader_gate_without_another_call
         row.update(action="retain", reason="Keep the tightening specification.")
     with monkeypatch.context() as legacy:
         legacy.setattr(recovery, "recover_first_draft", lambda *_args, **_kwargs: None)
+        legacy.setattr("autodata_ingestion.universal_validation.immutable_prose_fields", lambda *a, **kw: [])
         first = rejected_terra_draft(repo, snapshot, paragraphs, payload)
     assert first["error_code"] == "REWRITE_UNCHANGED"
     grant_scope(repo, first["vehicle_configuration_id"], monkeypatch)

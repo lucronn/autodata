@@ -1228,6 +1228,39 @@ def _claim_automatic_resume(cur, worker_id, job_id=None):
     return _lease_from_row(row,worker_id)
 
 
+def hold_immutable_prose(repo, lease, normalized, fields):
+    """Hold only a bound, undispatched first draft, leaving the source readable."""
+    from .article_lifecycle_store import _lock_transform, _require_source_bound_rewrite_rights
+
+    with repo.connect() as conn, _cursor(conn) as cur:
+        job, article = _lock_transform(cur, lease)
+        checkpoint = job["checkpoint"]
+        if (job["rewrite_profile_version"] != AUTOMATIC_REWRITE_PROFILE or job["phase"] != "rewriting"
+                or "bankone_exact_recovery" in checkpoint or "candidate_revision_id" in checkpoint
+                or not fields or not normalized.get("universal_extraction")):
+            return False
+        document = normalized["normalized_document"]
+        observation = lease.checkpoint.get("rollout_model_observation_id")
+        if (not observation or checkpoint.get("rollout_model_observation_id") != observation
+                or not lease.source_revision_id or job["source_revision_id"] != lease.source_revision_id
+                or checkpoint.get("normalized_document") != document
+                or checkpoint.get("normalized_hash") != digest_json(document)
+                or checkpoint.get("universal_extraction") != normalized["universal_extraction"]):
+            raise LeaseLost("first draft input changed")
+        _require_source_bound_rewrite_rights(cur, job, article)
+        held = cur.execute("""UPDATE source_fetch_jobs j
+            SET status='needs_review',error_code='REWRITE_IMMUTABLE_PROSE',retryable=false,
+                checkpoint=(checkpoint-'awaiting_model_configuration')||%s,next_attempt_at=NULL,
+                lease_owner=NULL,lease_expires_at=NULL,heartbeat_at=NULL,updated_at=clock_timestamp()
+            WHERE j.source_fetch_job_id=%s
+              AND NOT EXISTS (SELECT 1 FROM canonical_article_rewrite_attempts t
+                              WHERE t.source_fetch_job_id=j.source_fetch_job_id)
+              AND NOT EXISTS (SELECT 1 FROM canonical_article_revisions r
+                              WHERE r.transformation_key=j.transformation_key)
+            RETURNING j.source_fetch_job_id""", (Jsonb({"immutable_prose_fields": fields}), lease.job_id)).fetchone()
+        return held is not None
+
+
 def park_automatic_for_model(repo, lease):
     """Release only an undispatched auto job after source/normalization commit."""
     from .article_lifecycle_store import _lock_transform

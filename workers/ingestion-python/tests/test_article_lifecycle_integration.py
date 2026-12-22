@@ -1540,40 +1540,45 @@ def _held_candidate_body(runtime, job, state):
 
 
 @pytest.mark.parametrize("provider", ["bankone", "banktwo"])
-@pytest.mark.parametrize("original,draft,error_code", [
+@pytest.mark.parametrize("original,draft,error_code,include_warning", [
     pytest.param(
         "Apply silicone grease to the caliper pins.",
-        "Lubricate caliper pins with silicone grease.", None, id="distinct",
+        "Lubricate caliper pins with silicone grease.", None, False, id="without-warning",
+    ),
+    pytest.param(
+        "Apply silicone grease to the caliper pins.",
+        "Lubricate caliper pins with silicone grease.", None, True, id="distinct",
     ),
     pytest.param(
         "Apply silicone grease to the caliper slide pins.",
-        "Lubricate the caliper slide pins with silicone grease.", None, id="faithful",
+        "Lubricate the caliper slide pins with silicone grease.", None, True, id="faithful",
     ),
     pytest.param(
         "Apply silicone grease to the caliper slide pins.",
-        "Lubricate the caliper slide pins with copper grease.", "REWRITE_LUBRICATION_MUTATION", id="material",
+        "Lubricate the caliper slide pins with copper grease.", "REWRITE_LUBRICATION_MUTATION", True, id="material",
     ),
     pytest.param(
         "Apply silicone grease to the caliper slide pins.",
-        "Lubricate the brake pad friction surfaces with silicone grease.", "REWRITE_LUBRICATION_MUTATION", id="recipient",
+        "Lubricate the brake pad friction surfaces with silicone grease.", "REWRITE_LUBRICATION_MUTATION", True, id="recipient",
     ),
 ])
-def test_automatic_lubrication_assignment(runtime, provider, original, draft, error_code):
+def test_automatic_lubrication_assignment(runtime, provider, original, draft, error_code, include_warning):
     import json
 
     warning = "Never put lubricant on the brake pad friction surfaces."
+    lines = (original, warning) if include_warning else (original,)
     introduction = "This procedure describes caliper servicing."
     ensure = automatic_runtime(runtime, provider, introduction=introduction)
     if provider == "bankone":
-        payload = {"blocks": [{"type": "paragraph", "text": text} for text in (original, warning)]}
+        payload = {"blocks": [{"type": "paragraph", "text": text} for text in lines]}
         media_type = "application/json"
     else:
-        payload = {"_embedded": {"data": {"article": {"content": f"<p>{original}</p><p>{warning}</p>"}}}}
+        payload = {"_embedded": {"data": {"article": {"content": "".join(f"<p>{text}</p>" for text in lines)}}}}
         media_type = "application/hal+json"
     runtime.servers[provider].body(json.dumps(payload).encode(), media_type)
     runtime.model.mode = "explicit_rewrite"
     runtime.model.explicit_rewrite = original, draft
-    runtime.model.retained_texts = (warning,)
+    runtime.model.retained_texts = lines[1:]
     job = ensure().job_id
     runtime.start_workers(1)
     runtime.wait_for(lambda: runtime.read_current()["processing_state"] in ("completed", "failed", "needs_review"))
@@ -1585,14 +1590,16 @@ def test_automatic_lubrication_assignment(runtime, provider, original, draft, er
             "SELECT status, error_code FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s", (job,),
         ).fetchone()
         events = conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"]
-    if error_code is None and _fixture_wording_overlaps(original, draft):
+    if error_code is None and include_warning:
+        # The warning is scored independently even when every phrase of the
+        # instruction changed. A candidate must pass both fields to publish.
         assert _held_candidate_body(runtime, job, state).splitlines() == [introduction, draft, warning]
         assert state["body"].splitlines() == [original, warning]
         assert attempt == {"status": "succeeded", "error_code": None}
         assert events == 0
     elif error_code is None:
         assert state["content_origin"] == "canonical"
-        assert state["body"].splitlines() == [introduction, draft, warning]
+        assert state["body"].splitlines() == [introduction, draft]
         assert attempt == {"status": "succeeded", "error_code": None}
         assert events == 1
     else:

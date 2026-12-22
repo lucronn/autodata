@@ -595,7 +595,7 @@ class _Extractor:
             if label:
                 text = f"{label}: {text}"
             self.identify(text)
-            self.alert(severity, text)
+            self.record(self.alert(severity, text), path + "/text")
         elif kind == "image":
             media = _media(block, self.conservative)
             self.identify(media["caption"] or "")

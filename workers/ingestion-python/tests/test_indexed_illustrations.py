@@ -107,7 +107,11 @@ def test_verified_shading_omits_hidden_contours_and_preserves_every_visible_pixe
     assert diagram.svg.count(b"Z") == 109 - 2 * 10
 
 
-def test_ordinary_opaque_artwork_keeps_its_original_contours_with_or_without_a_parent():
+def test_ordinary_opaque_artwork_keeps_its_original_contours_with_or_without_a_parent(monkeypatch):
+    def unexpected_repaint(*args):
+        pytest.fail("ordinary contours do not require a second SVG rasterization")
+
+    monkeypatch.setattr("autodata_ingestion.diagram_render._matches_placement", unexpected_repaint)
     # With more than 25% paper this passes the ordinary flat-color gate.
     image = _nested_shades(extra_paper=16)
     raster = _png(image)
@@ -196,3 +200,96 @@ def test_indexed_artwork_remains_inside_the_shaded_drawing_budget(monkeypatch, b
     source = drawing()
     monkeypatch.setattr(diagram_trace, budget, 10)
     assert _render(_png(source), _parent(source)) is None
+
+
+def _scaled_panel(lines=True):
+    source = Image.new("P", (384, 288))
+    source.putpalette([value for i in range(64) for value in [i * 255 // 63] * 3] + [216, 11, 67])
+    pen = ImageDraw.Draw(source)
+    for row in range(8):
+        for column in range(8):
+            x, y = column * 48, row * 36
+            pen.rectangle((x, y, x + 47, y + 35), fill=((column + row * 8) * 13) % 64)
+    pen.rectangle((0, 0, 383, 26), fill=63)
+    if lines:
+        for offset in (32, 107, 191, 254):
+            pen.line((offset, 0, offset, 287), fill=63, width=10)
+            pen.line((0, offset, 383, offset), fill=63, width=10)
+        for offset in (32, 107, 191, 254):
+            pen.line((offset, 0, offset, 287), fill=0, width=3)
+            pen.line((0, offset, 383, offset), fill=0, width=3)
+        pen.line((12, 24, 360, 268), fill=64, width=4)
+    return source
+
+
+def _jpeg_sheet():
+    from random import Random
+
+    image = Image.new("RGB", (320, 240), "white")
+    pen = ImageDraw.Draw(image)
+    for offset in (16, 36, 198, 218):
+        pen.line((offset, 1, offset, 238), fill="black", width=2)
+        pen.line((1, offset, 318, offset), fill="black", width=2)
+    image.paste(Image.frombytes("RGB", (120, 100), Random(51).randbytes(36000)), (64, 64))
+    return image
+
+
+def _embedded(image, *, jpeg=False, clip=0):
+    data = BytesIO()
+    image.save(data, format="JPEG" if jpeg else "PNG")
+    width, height = image.size if jpeg else (258, 181)
+    mime = "jpeg" if jpeg else "png"
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
+        f'<image width="{width}" height="{height}" y="{-clip}" '
+        f'href="data:image/{mime};base64,{base64.b64encode(data.getvalue()).decode()}"/>'
+        '</svg>'
+    ).encode("ascii")
+    return rasterize_svg(svg), svg
+
+
+@pytest.mark.parametrize("jpeg", [False, True])
+def test_svg_resampling_preserves_every_channel_and_requires_the_exact_parent(jpeg):
+    source = _jpeg_sheet() if jpeg else _scaled_panel()
+    raster, parent = _embedded(source, jpeg=jpeg, clip=int(jpeg))
+    captured = Image.open(BytesIO(raster)).convert("RGBA")
+    assert captured.getchannel("A").histogram()[0] > 0
+    assert _render(raster, b"") is None
+    result = render_diagram(raster, parent)
+    assert result is not None and result.kind == "trace"
+    assert result.svg.count(b"<path") <= diagram_trace._MAX_COLORS
+    assert b"<image" not in result.svg and b"base64" not in result.svg
+    if jpeg:
+        assert captured.getcolors(diagram_trace._MAX_COLORS) is None
+        assert b'fill-opacity="0.05882353"' in result.svg
+    assert _trace_matches(captured, result.svg)
+    red, green, blue, alpha = captured.getpixel((100, 100))
+    captured.putpixel((100, 100), (red ^ 1, green, blue, alpha))
+    assert not _trace_matches(captured, result.svg)
+    assert _render(_png(captured), parent) is None
+
+
+def test_resampled_shading_needs_linework_and_an_indexed_source():
+    for source in (_scaled_panel(lines=False), _scaled_panel().convert("RGB")):
+        raster, parent = _embedded(source)
+        assert _render(raster, parent) is None
+
+
+def test_high_color_trace_rejects_partial_alpha_and_unruled_photos():
+    from random import Random
+
+    photo = Image.frombytes("RGB", (320, 240), Random(42).randbytes(320 * 240 * 3))
+    unruled = Image.new("RGB", photo.size, "white")
+    unruled.paste(photo.crop((0, 0, 128, 112)), (64, 64))
+    for image, clip in ((_jpeg_sheet(), 0.5), (photo, 0), (unruled, 0)):
+        raster, parent = _embedded(image, jpeg=True, clip=clip)
+        assert Image.open(BytesIO(raster)).getcolors(diagram_trace._MAX_COLORS) is None
+        assert _render(raster, parent) is None
+
+
+def test_two_color_planes_share_the_run_span_path_and_byte_limits(monkeypatch):
+    raster, parent = _embedded(_jpeg_sheet(), jpeg=True, clip=1)
+    for budget in ("_MAX_RUNS", "_MAX_SHADED_SPANS", "_MAX_COLORS", "_MAX_BYTES"):
+        with monkeypatch.context() as patch:
+            patch.setattr(diagram_trace, budget, 200)
+            assert _render(raster, parent) is None

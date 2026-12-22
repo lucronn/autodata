@@ -70,6 +70,63 @@ def test_conservative_pass_can_recover_caption_numbers_and_reopen_the_same_bindi
         gate.reader_projection({"universal_extraction": binding}, source, draft, "rev")
 
 
+def first_draft_fields(source, *, kind=None):
+    record = captured(source)
+    record.context.descriptor["kind"] = kind
+    binding = gate.prepare_extraction(record, source)
+    assert binding
+    prompt = json.loads(auto.build_auto_prompt(source, context={}, include_unique_tokens=True))
+    assert prompt["slots"]
+    return gate.immutable_prose_fields(source, universal_extraction=binding, prompt_slots=prompt["slots"])
+
+
+def test_first_draft_checks_retained_prose_and_protected_callouts_per_reader_field():
+    from test_procedure_rewrite_full import document as ordered
+
+    source = ordered("The pump runs at 12 V.", "The regulator opens at 20 psi.",
+                     "Wait for the pump to cool.", "Remove the cover.")
+    source["blocks"][2].update(type="callout", label="WARNING")
+    before = deepcopy(source)
+    assert first_draft_fields(source, kind="theory") == [
+        "safety_and_alerts/0/text", "system_theory/0/points/0", "system_theory/0/points/1",
+    ]
+    assert source == before
+
+
+def test_first_draft_skips_mixed_fields_summaries_and_unscored_values():
+    from test_procedure_rewrite_full import document as ordered
+
+    bulletin = ordered("Customer concern", "The pump runs at 12 V.", "The vehicle hesitates.")
+    assert first_draft_fields(bulletin, kind="tsb") == []
+    assert first_draft_fields(ordered("Summary", "The pump runs at 12 V.")) == []
+    assert first_draft_fields(ordered("Nut torque: 24 N·m.", "Screw torque: 10 N·m.")) == []
+    source = ordered("Remove the cover.", "12 V")
+    source["blocks"][1].update(type="callout", label="CAUTION")
+    assert first_draft_fields(source) == []
+    source["blocks"][0]["text"] = "Removal"
+    source["blocks"][1]["text"] = "Wait for the pump to cool."
+    assert first_draft_fields(source) == []  # The editable heading is folded into this alert.
+
+
+def test_first_draft_requires_positive_retention_and_a_bound_extraction():
+    from test_procedure_rewrite_full import document as ordered
+
+    source = ordered("Inspect the seal for cracks.")
+    binding = gate.prepare_extraction(captured(source), source)
+    slot = {"path": "/blocks/0/text", "required_action": "retain"}
+    assert gate.immutable_prose_fields(source, universal_extraction=None, prompt_slots=[slot]) == []
+    for change in ({"required_action": "rewrite_or_retain"}, {"required_action": "rewrite"},
+                   {"required_action": "rewrite", "required_text": "Check for cracks in the seal."}):
+        assert gate.immutable_prose_fields(source, universal_extraction=binding, prompt_slots=[{**slot, **change}]) == []
+    binding["extraction_hash"] = "0" * 64
+    with pytest.raises(ValueError, match="ARTICLE_EXTRACTION_BINDING_MISMATCH"):
+        gate.immutable_prose_fields(source, universal_extraction=binding, prompt_slots=[slot])
+    source["blocks"][0].update(type="callout", label="WARNING")
+    binding = gate.prepare_extraction(captured(source), source)
+    rewrite = {**slot, "required_action": "rewrite"}
+    assert gate.immutable_prose_fields(source, universal_extraction=binding, prompt_slots=[rewrite]) == []
+
+
 def test_field_gate_rejects_one_copied_step_despite_a_passing_average():
     source = document(*[{"type": "step", "text": "Remove the cover."} for _ in range(12)])
     draft = deepcopy(source)
