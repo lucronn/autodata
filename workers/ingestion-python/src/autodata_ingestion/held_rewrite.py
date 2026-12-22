@@ -417,6 +417,8 @@ def _binding_evidence(cur, article, prior, profile, *, lock=False):
     else:
         _verify_wording_hold(cur, prior, candidate)
     marker = _binding_marker(prior, source, rounds, candidate)
+    if "universal_extraction" in prior["checkpoint"]:
+        marker["extraction_digest"] = digest_json(prior["checkpoint"]["universal_extraction"])
     marker.update(patch)
     if "patch" in marker:
         marker["patch"] = bind_selection(marker["patch"])
@@ -465,8 +467,10 @@ def _verify_held_binding(cur, job, article, *, lock_prior=False):
     legacy = job["rewrite_profile_version"] == HELD_PATCH_PROFILE and marker.get("draft_format") == "held-passages-v2"
     with legacy_direction_spelling() if legacy else nullcontext():
         expected, key = _binding(cur, article, prior, job["rewrite_profile_version"])
+    extraction = checkpoint.get("universal_extraction")
+    extraction_digest = digest_json(extraction) if extraction is not None else None
     if (not _matches_binding(job, expected) or job["transformation_key"] != key
-            or checkpoint.get("universal_extraction") != prior.get("checkpoint", {}).get("universal_extraction")
+            or extraction_digest != expected.get("extraction_digest")
             or checkpoint.get("normalized_hash") != expected["source_hash"]):
         raise ValueError("HELD_REWRITE_STALE")
     return prior

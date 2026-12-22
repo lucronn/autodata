@@ -131,7 +131,8 @@ def test_followup_cannot_downgrade_structured_wording_to_a_pooled_score(monkeypa
 
     doc = document("Disconnect the controller.")
     binding = gate.prepare_extraction(captured(doc), doc)
-    marker = {"prior_job_id": str(uuid4()), "prior_generation": 1, "source_hash": "source"}
+    marker = {"prior_job_id": str(uuid4()), "prior_generation": 1, "source_hash": "source",
+              "extraction_digest": held.digest_json(binding)}
     prior = {"checkpoint": {"universal_extraction": binding}}
     checkpoint = {"source_bound_rewrite": marker, "normalized_hash": "source", **prior["checkpoint"]}
     job = {"checkpoint": checkpoint, "rewrite_profile_version": held.HELD_REWRITE_PROFILE,
