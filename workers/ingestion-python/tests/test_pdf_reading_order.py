@@ -18,7 +18,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_AXIS_WIRING_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_COMPACT_FIGURE_LAYOUT,
     PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT,
     PDF_CONNECTOR_PATH_LAYOUT, PDF_PIN_LABEL_LAYOUT, PDF_ROWWISE_CAPTION_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
-    PDF_PAIRED_HOUSING_LAYOUT,
+    PDF_INLINE_FIGURE_LAYOUT, PDF_PAIRED_HOUSING_LAYOUT,
     PDF_PAIRED_DASH_CAPTION_LAYOUT, PDF_PRINT_MARGIN_LAYOUT, PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
 )
@@ -27,7 +27,7 @@ from autodata_ingestion.pdf_ocr import reader_ocr_lines
 from autodata_ingestion.procedure_normalize import normalize_procedure_article
 from autodata_ingestion.source_adapters import SourceResource, adapt_bound_pdf_embed
 from autodata_ingestion.source_article_capture import WORKSHOP_CAPTURE_OPTIONS, capture_source_article
-from test_pdf_figure_order import _image
+from test_pdf_figure_order import _compact_figure, _image
 from test_source_article_capture import capture_fixture
 
 
@@ -66,6 +66,13 @@ def _picture(pdf, image, x=182, y=505):
 def _captioned(pdf, caption="Figure 4: Seal position"):
     pdf.drawString(72, 710, "Inspect the seal.")
     _picture(pdf, _image(7))
+    pdf.drawCentredString(282, 486, caption)
+    pdf.drawString(72, 424, "Install the replacement.")
+
+
+def _inline_captioned(pdf, caption):
+    pdf.drawString(72, 710, "Inspect the seal.")
+    pdf.drawInlineImage(_compact_figure(160), 182, 505, width=200, height=150)
     pdf.drawCentredString(282, 486, caption)
     pdf.drawString(72, 424, "Install the replacement.")
 
@@ -115,7 +122,7 @@ def _provide_pdf(capture_fixture, container, data):
 
 @requires_layout
 @pytest.mark.parametrize("container", ["direct", "linked", "wrapped"])
-@pytest.mark.parametrize("artwork", [_captioned, pytest.param(_native_captioned, marks=requires_rendering)])
+@pytest.mark.parametrize("artwork", [_captioned, _inline_captioned, pytest.param(_native_captioned, marks=requires_rendering)])
 @pytest.mark.parametrize("caption", ["Figure 4: Seal position", "Fig. 4a – Seal position"])
 def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capture_fixture, container, artwork, caption):
     from autodata_ingestion.procedure_rewrite_auto import render_auto, validate_auto
@@ -138,6 +145,14 @@ def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capt
     assert [b["type"] for b in blocks] == ["paragraph", "image", "paragraph"]
     assert blocks[1]["caption"] == caption
     assert "_pdf_consumed" not in repr(original)
+    if artwork is _inline_captioned:
+        assert parent["pdf_inline_figure_layout"] == PDF_INLINE_FIGURE_LAYOUT
+        assert parent["pdf_compact_figure_layout"] == PDF_COMPACT_FIGURE_LAYOUT
+        png, mime = capture_fixture.objects.data[blocks[1]["storage_key"]]
+        assert mime == "image/png"
+        with Image.open(BytesIO(png)) as image:
+            assert image.convert("RGB").tobytes() == _compact_figure(160).tobytes()
+        assert capture_source_article(context, **options).source_fingerprint == captured.source_fingerprint
     normalized = normalize_procedure_article({
         "title": "Seal inspection", "normalized_document": original, "steps": captured.source_steps,
         "body": captured.source_body,
@@ -164,11 +179,53 @@ def test_pdf_caption_and_position_survive_capture_normalization_and_rewrite(capt
     )
     assert guarded.source_document == prior.source_document
     assert guarded.source_fingerprint == prior.source_fingerprint
+    if artwork is _inline_captioned:
+        pinned = replace(context, legacy_published_pdf_inline_figure_roots=frozenset({digest}))
+        assert not prior.source_images
+        assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
     if artwork is _native_captioned:
         # A previously published mixed PDF may already use the reading layout
         # without having captured any paths. Keep that exact projection pinned.
         pinned = replace(context, legacy_published_pdf_drawing_roots=frozenset({digest}))
         assert capture_source_article(pinned, **options).source_document == prior.source_document
+
+
+@pytest.mark.parametrize("case", ["clipped", "overlap", "rotated", "small"])
+def test_unproven_inline_diagram_preserves_the_text(case):
+    def draw(pdf):
+        pdf.drawString(72, 710, "Inspect the seal.")
+        pdf.saveState()
+        if case == "clipped":
+            path = pdf.beginPath()
+            path.rect(72, 505, 105, 150)
+            pdf.clipPath(path, stroke=0, fill=0)
+        if case == "rotated":
+            pdf.translate(250, 500)
+            pdf.rotate(90)
+        pdf.drawInlineImage(_compact_figure(160), 72, 580 if case == "overlap" else 505,
+                            width=32 if case == "small" else 200, height=150)
+        pdf.restoreState()
+        pdf.drawString(72, 424, "Install the replacement.")
+
+    data = _create_pdf(draw)
+    result = _read(data)
+    assert result == _read(data, keep_inline_pdf_figures=False)
+    assert [b["text"] for b in result["blocks"]] == ["Inspect the seal.", "Install the replacement."]
+
+
+def test_aligned_inline_figure_falls_back_to_native_text_bounds_without_poppler(monkeypatch):
+    from autodata_ingestion import pdf_figure_order
+
+    monkeypatch.setattr(pdf_figure_order, "native_pdf_layout", lambda *args: {})
+
+    def draw(pdf):
+        pdf.drawString(72, 710, "Inspect the seal.")
+        pdf.drawInlineImage(_compact_figure(160), 72, 505, width=200, height=150)
+        pdf.drawString(72, 424, "Install the replacement.")
+
+    result = _read(_create_pdf(draw))
+    assert result["pdf_inline_figures"]
+    assert [b["kind"] for b in result["blocks"]] == ["text", "image", "text"]
 
 
 @requires_layout
@@ -1145,8 +1202,13 @@ def _caption_pair(pdf, case="below", *, labels=("Figure 4: First plug", "Fig. 5b
     if case == "reversed-prose":
         pdf.drawString(72, 400, "Inspect the pins.")
     # The PDF paints both the pictures and their captions right to left.
-    _picture(pdf, _image(9), x=320, y=505.25)
-    _picture(pdf, _image(8), x=72)
+    for seed, x, y in ((9, 320, 505.25), (8, 72, 505)):
+        image = _image(seed)
+        if case == "inline" or (case == "mixed" and seed == 9):
+            pixels = Image.frombytes("RGB", image.getSize(), image.getRGBData())
+            pdf.drawInlineImage(pixels, x, y, width=200, height=150)
+        else:
+            _picture(pdf, image, x=x, y=y)
     baseline = 671 if case == "above" else 486
     if case != "missing":
         right = "Fig. 4: Second plug" if case == "duplicate" else labels[1]
@@ -1163,7 +1225,7 @@ def _caption_pair(pdf, case="below", *, labels=("Figure 4: First plug", "Fig. 5b
 
 @requires_layout
 @pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
-@pytest.mark.parametrize("case", ["above", "below"])
+@pytest.mark.parametrize("case", ["above", "below", "inline", "mixed"])
 def test_independent_captions_stay_with_their_own_side_by_side_pictures(capture_fixture, container, case):
     data = _create_pdf(lambda pdf: _caption_pair(pdf, case))
     context, root, options = _provide_pdf(capture_fixture, container, data)
@@ -1171,6 +1233,7 @@ def test_independent_captions_stay_with_their_own_side_by_side_pictures(capture_
     current = capture_source_article(context, **options)
     parent, = [r for r in current.resource_manifest if r.get("sha256") == digest]
     assert parent["pdf_caption_pair_layout"] == PDF_CAPTION_PAIR_LAYOUT
+    assert parent.get("pdf_inline_figure_layout") == (PDF_INLINE_FIGURE_LAYOUT if case in {"inline", "mixed"} else None)
     assert parent["pdf_reading_layout"] == PDF_READING_LAYOUT
     assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
     before, left, right, after = current.source_document["blocks"]

@@ -85,6 +85,47 @@ def test_field_gate_rejects_one_copied_step_despite_a_passing_average():
     assert "cover" not in json.dumps(score)
 
 
+def test_extraction_tracks_exact_reader_fields_across_filtered_blocks_and_identical_list_text():
+    doc = document(
+        "Follow normal SI diagnostics.", heading("Special tools"), "J-35616 Test probe",
+        heading("Removal"), "Caution: Wait until the pump cools.",
+        {"type": "ordered_list", "start": 3, "items": ["Inspect the seal for cracks.",
+                                                      {"number": 7, "text": "Inspect the seal for cracks."}]},
+    )
+    draft = deepcopy(doc)
+    draft["blocks"][5]["items"][0] = "Check for cracks in the seal."
+    origins = {}
+    checkpoint = {"universal_extraction": gate.prepare_extraction(captured(doc), doc)}
+    _, scores = gate.reader_projection(checkpoint, doc, draft, "fixture", origins=origins)
+    assert origins == {
+        "safety_and_alerts/0/text": {"/blocks/4/text"},
+        "service_procedures/0/steps/0/action": {"/blocks/5/items/0"},
+        "service_procedures/0/steps/1/action": {"/blocks/5/items/1/text"},
+    }
+    assert scores["service_procedures/0/steps/0/action"] == (3, 3)
+    assert scores["service_procedures/0/steps/1/action"] == (0, 3)
+
+
+def test_bulletin_origins_keep_joined_fields_and_nested_part_description_cells():
+    doc = document(
+        heading("Customer concern"), "A rattle occurs.", "The driver hears noise during turns.",
+        heading("Cause"), "The bracket is loose.",
+        {"type": "table", "rows": [["Old part number", "Description"], {"cells": [
+            "ABC123", {"blocks": [{"type": "paragraph", "text": "Original bracket for the housing."}]},
+        ]}]},
+    )
+    record = captured(doc)
+    record.context.descriptor["kind"] = "tsb"
+    origins = {}
+    checkpoint = {"universal_extraction": gate.prepare_extraction(record, doc)}
+    gate.reader_projection(checkpoint, doc, doc, "fixture", origins=origins)
+    assert origins == {
+        "tsb_context/customer_concern": {"/blocks/1/text", "/blocks/2/text"},
+        "tsb_context/root_cause": {"/blocks/4/text"},
+        "tsb_context/affected_parts/0/description": {"/blocks/5/rows/1/cells/1/blocks/0/text"},
+    }
+
+
 def test_alert_summary_theory_diagnosis_and_bulletin_have_separate_scores():
     source = {
         "summary": "Verify current network operation.",

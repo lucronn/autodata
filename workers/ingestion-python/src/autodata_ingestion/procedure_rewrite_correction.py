@@ -255,19 +255,20 @@ def _validated_document(source, slots, draft, version):
     return candidate, None
 
 
-def correction_for_method(method):
+def correction_for_method(method, *, universal_extraction=None):
     if method == _CORRECTION_METHOD:
         return correct_retained_draft
     from .procedure_rewrite_sentence_correction import SENTENCE_CORRECTION_METHODS, correct_sentence_draft
     if method in SENTENCE_CORRECTION_METHODS:
-        return partial(correct_sentence_draft, correction_method=method)
+        return partial(correct_sentence_draft, correction_method=method, universal_extraction=universal_extraction)
     raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
 
 
 def correction_recovery_for_method(method, *, archived_method=None):
     from .procedure_rewrite_recovery import RECOVERY_METHOD, recover_retained_correction
     from .procedure_rewrite_sentence_correction import (
-        SENTENCE_CORRECTION_METHODS, SENTENCE_INSTRUCTION_RECOVERY_METHOD, SENTENCE_RECOVERY_METHOD,
+        FIELD_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHODS, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
+        SENTENCE_RECOVERY_METHOD,
         SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
         recover_numbered_sentence_instructions, recover_sentence_correction, recover_service_procedure_sentences,
         recover_tool_installation_sentence,
@@ -275,6 +276,10 @@ def correction_recovery_for_method(method, *, archived_method=None):
 
     if method == _CORRECTION_METHOD and archived_method in (None, RECOVERY_METHOD):
         return recover_retained_correction
+    # The wording-only method accepts valid mechanical drafts. The archived
+    # instruction recovery methods apply only to mechanical failures.
+    if method == FIELD_TERRA_SENTENCE_CORRECTION_METHOD:
+        raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
     if method in SENTENCE_CORRECTION_METHODS and (archived_method is None or isinstance(archived_method, str)):
         recover = {
             SENTENCE_RECOVERY_METHOD: recover_sentence_correction,
@@ -290,11 +295,11 @@ def correction_recovery_for_method(method, *, archived_method=None):
 
 
 def replay_retained_correction(source, previous, *, model_call_budget, evidence, attempts,
-                               method=_CORRECTION_METHOD, preserve_notes=False):
+                               method=_CORRECTION_METHOD, preserve_notes=False, universal_extraction=None):
     """Rebuild the draft from pinned prompt hashes and original provider replies."""
     result = rebuild_retained_correction(
         source, previous, model_call_budget=model_call_budget, attempts=attempts, method=method,
-        preserve_notes=preserve_notes,
+        preserve_notes=preserve_notes, universal_extraction=universal_extraction,
     )
     if result.evidence != evidence:
         raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
@@ -302,11 +307,11 @@ def replay_retained_correction(source, previous, *, model_call_budget, evidence,
 
 
 def rebuild_retained_correction(source, previous, *, model_call_budget, attempts, method=_CORRECTION_METHOD,
-                                preserve_notes=False):
+                                preserve_notes=False, universal_extraction=None):
     """Reproduce the original method, including the prompts in a failed archive."""
     return _replay_transcript(
-        correction_for_method(method), source, previous, model_call_budget=model_call_budget, attempts=attempts,
-        preserve_notes=preserve_notes,
+        correction_for_method(method, universal_extraction=universal_extraction), source, previous,
+        model_call_budget=model_call_budget, attempts=attempts, preserve_notes=preserve_notes,
     )
 
 

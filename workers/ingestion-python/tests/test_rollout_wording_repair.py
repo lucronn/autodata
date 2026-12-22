@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -10,7 +11,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from autodata_ingestion import held_draft, held_rewrite, procedure_rewrite as rewrite, procedure_rewrite_auto as auto
-from autodata_ingestion import retained_held_patch as repair
+from autodata_ingestion import retained_held_patch as repair, universal_validation
 from autodata_ingestion.article_lifecycle import run_article_job
 from autodata_ingestion.article_lifecycle_types import (
     AUTOMATIC_REWRITE_PROFILE, HELD_REWRITE_PROFILE, NORMALIZATION_VERSION, digest_json,
@@ -25,7 +26,7 @@ from test_held_rewrite import (
 )
 from test_held_scope_repair import _OMITTED, _PRIOR, _REFERRAL
 from test_held_wording_repair import _COVER, _check_repair_publication, _edit
-from test_procedure_rewrite_full import document
+from test_procedure_rewrite_full import document, response
 from test_published_rewrite import _saved_publication
 from test_rollout_model_lane import rollout
 from test_source_bound_rewrite_worker import run_job
@@ -34,6 +35,21 @@ from test_source_revision_reprojection import all_rows
 
 
 _REJECTIONS = [(_SOURCE[:-1], "REWRITE_UNCHANGED"), ("Take the rear pump cover off.", "REWRITE_DIRECTION_MUTATION")]
+
+
+_SPEC = "Bolt torque: 18 N·m."
+
+
+class _SpecDraft(Draft):
+    def complete_json(self, prompt):
+        slots = json.loads(prompt)["slots"]
+        return {
+            "introduction": "This procedure describes pump cover removal.",
+            "replacements": [
+                held_draft._row(slot, _SPEC if slot["text"] == _SPEC else self.texts[slot["text"]])
+                for slot in slots
+            ],
+        }
 
 
 def _edits():
@@ -105,12 +121,13 @@ def test_failed_rollout_requires_the_original_verdict_and_every_rejected_passage
             repair._failed_rollout_paths(source, draft, prompt_version=version, error_code=claimed)
 
 
-def _failed_archive(monkeypatch, first, code, *, extra=None):
+def _failed_archive(monkeypatch, first, code, *, extra=None, spec=_TORQUE):
     extra = extra or {}
-    source = document(_SOURCE, _TORQUE, _EXTRA_SOURCE, *extra)
+    client = _SpecDraft if spec == _SPEC else Draft
+    source = document(_SOURCE, spec, _EXTRA_SOURCE, *extra)
     vehicle = {"region": "US", "make": "Fixture", "model": "Concept", "trim": "Touring", "year": 2022}
     draft = rewrite.rewrite_ordered_document(
-        source, context=vehicle, profile_version=AUTOMATIC_REWRITE_PROFILE, client=Draft(first, rear=extra),
+        source, context=vehicle, profile_version=AUTOMATIC_REWRITE_PROFILE, client=client(first, rear=extra),
     )
     assert draft.error_code == code
     created = datetime.now(timezone.utc)
@@ -182,6 +199,70 @@ def _failed_archive(monkeypatch, first, code, *, extra=None):
     monkeypatch.setattr(repair, "normalize_captured_document", lambda row: source)
     return SimpleNamespace(cur=cur, article=article, prior=prior, rights=rights, captured=captured,
                            rounds=rounds, candidate=candidate)
+
+
+def test_retained_editor_only_reopens_the_failing_field_when_the_whole_draft_passes():
+    source = document(_SOURCE, *([_EXTRA_SOURCE] * 12))
+    draft = response(_PUBLISHED, *([_ACCEPTED] * 12), introduction="This procedure describes pump cover removal.")
+    observation = SimpleNamespace(
+        context=SimpleNamespace(descriptor={"title": "Pump replacement"}), source_document=source, vehicle={},
+    )
+    extraction = universal_validation.prepare_extraction(observation, source)
+    assert not repair.wording_correction_paths(source, draft["replacements"])
+    options = {"invalid": repair._INVALID, "universal_extraction": extraction}
+    reply, paths = repair._apply_wording_edits(source, draft, _edits(), **options)
+    assert paths == [_COVER] and reply["replacements"][0]["text"] == _REPLACEMENT
+    extra = _edit(_EXTRA_SOURCE, _ACCEPTED, "Look for seal damage.")
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        repair._apply_wording_edits(source, draft, {**_edits(), "/blocks/1/text": extra}, **options)
+
+
+@pytest.mark.parametrize("spec", [_SPEC, _TORQUE])
+def test_structured_repair_binds_the_same_observation_and_checks_each_field(monkeypatch, spec):
+    first, code = _REJECTIONS[0]
+    archive = _failed_archive(monkeypatch, first, code, spec=spec)
+    checkpoint = archive.prior["checkpoint"]
+    source = checkpoint["normalized_document"]
+    context = archive.captured["captured_context"]
+    context["descriptor"] = {"title": "Pump replacement"}
+    archive.captured["source_document"] = source
+    observation = SimpleNamespace(
+        context=SimpleNamespace(**context), source_document=source, vehicle=context["vehicle"],
+    )
+    extraction = universal_validation.prepare_extraction(observation, source)
+    edits = {_COVER: _edit(_SOURCE, first, _REPLACEMENT)}
+
+    def rebuild(*, lock=False):
+        return repair._rebuild(archive.cur, archive.article, archive.prior, lock=lock, wording_edits=edits)
+
+    # The same archived evidence without an extraction uses the historical pooled score.
+    assert rebuild().universal_extraction is None
+    checkpoint["universal_extraction"] = extraction
+    if spec == _TORQUE:
+        # An immutable instruction still fails as prose even after the cover step is repaired.
+        for lock in (False, True):
+            with pytest.raises(QualityHold, match=WORDING_LOW) as error:
+                rebuild(lock=lock)
+            assert error.value.report["fields_below_minimum"] == ["service_procedures/0/steps/1/action"]
+        return
+
+    plan = rebuild()
+    assert plan.universal_extraction == extraction == rebuild(lock=True).universal_extraction
+    monkeypatch.setattr(repair, "_archived_held_parent", lambda *args, **kwargs: (archive.prior, plan.evidence))
+    job = {"request_generation": 1, "transformation_key": plan.key, "checkpoint": {"universal_extraction": extraction},
+           "source_revision_id": archive.prior["source_revision_id"],
+           "canonical_article_id": archive.prior["canonical_article_id"]}
+    candidate = {"normalized_source_document": source, "canonical_document": plan.document}
+    args = archive.cur, job, archive.article, candidate
+    assert repair.resolve_held_patch_recovery(*args).reply == plan.reply
+    del job["checkpoint"]["universal_extraction"]
+    with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
+        repair.resolve_held_patch_recovery(*args)
+
+    other_vehicle = SimpleNamespace(context=observation.context, source_document=source, vehicle={"make": "Other"})
+    checkpoint["universal_extraction"] = universal_validation.prepare_extraction(other_vehicle, source)
+    with pytest.raises(ValueError, match="^ARTICLE_EXTRACTION_BINDING_MISMATCH$"):
+        rebuild()
 
 
 @pytest.mark.parametrize("first,code", _REJECTIONS)
@@ -348,7 +429,7 @@ def test_rollout_receipt_requires_the_original_claim_and_dispatch(change):
 def rollout_hold(runtime, request):
     text, code = getattr(request, "param", (_PUBLISHED, WORDING_LOW))
     scope_fixture_article(runtime)
-    runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_TORQUE}</p><p>{_EXTRA_SOURCE}</p>".encode())
+    runtime.servers["bankone"].body(f"<p>{_SOURCE}</p><p>{_SPEC}</p><p>{_EXTRA_SOURCE}</p>".encode())
     job = ensure_article_job(runtime.repo, runtime.article_id, normalization_version=NORMALIZATION_VERSION,
                              rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE).job_id
     snapshot = rollout()
@@ -361,7 +442,7 @@ def rollout_hold(runtime, request):
     assert run_job(runtime, job, None, registry=runtime.registry)
     lease = claim_rollout_model_job(runtime.repo, snapshot, worker_id=uuid4())
     assert lease.job_id == job and lease.token == 2
-    run_article_job(runtime.repo, lease, registry={}, object_store=runtime.objects, model_client=Draft(text))
+    run_article_job(runtime.repo, lease, registry={}, object_store=runtime.objects, model_client=_SpecDraft(text))
     prior = source_job(runtime, job)
     assert prior["error_code"] == code and prior["request_generation"] == 0
     return {
@@ -373,13 +454,19 @@ def rollout_hold(runtime, request):
 
 @pytest.mark.parametrize("rollout_hold", [(_PUBLISHED, WORDING_LOW), *_REJECTIONS], indirect=True)
 def test_rollout_wording_preview_publish_and_receipt_replay(runtime, rollout_hold):
-    _check_repair_publication(runtime, rollout_hold, [_REPLACEMENT, _TORQUE, _ACCEPTED])
+    _check_repair_publication(runtime, rollout_hold, [_REPLACEMENT, _SPEC, _ACCEPTED])
     revision, attempt, reply = _saved_publication(runtime, rollout_hold["expected_source_revision_id"])
     expected = deepcopy(attempt["response"])
     expected["replacements"][0]["text"] = _REPLACEMENT
     assert reply == expected
     job = source_job(runtime, runtime.read_current()["job_id"])
-    audit = job["checkpoint"][repair.CHECKPOINT]
+    checkpoint = job["checkpoint"]
+    prior = source_job(runtime, rollout_hold["expected_job_id"])
+    assert checkpoint["universal_extraction"] == prior["checkpoint"]["universal_extraction"]
+    assert checkpoint["workshop_quality"]["fields_below_minimum"] == []
+    assert checkpoint["universal_article"]["revision_id"] == str(revision["canonical_article_revision_id"])
+    assert checkpoint["universal_article"]["article"]["specifications"]["torque"][0]["value"] == "18 N·m."
+    audit = checkpoint[repair.CHECKPOINT]
     assert audit["evidence"]["rollout"]["lease_token"] == 2
     if attempt["status"] == "failed":
         assert audit["evidence"]["rejected_paths"] == [_COVER]

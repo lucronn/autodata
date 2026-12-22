@@ -240,7 +240,7 @@ _COLUMNS = {
 _KEYS = {header: key for key, headers in _COLUMNS.items() for header in headers}
 
 
-def _table(article, block, heading, conservative):
+def _table(article, block, heading, conservative, *, origins, block_path):
     """Only project recognized tables with a complete one-to-one column map."""
     rows = iter(block.get("rows", []))
     columns = block.get("columns") or _cells(next(rows, []))
@@ -272,7 +272,7 @@ def _table(article, block, heading, conservative):
             raise ValueError(_UNSUPPORTED)
     pins = []
     projected = False
-    for row in rows:
+    for row_index, row in enumerate(rows, start=0 if block.get("columns") else 1):
         values = [_cell_text(c) or None for c in _cells(row)]
         if len(values) != len(keys) or not any(values):
             raise ValueError(_UNSUPPORTED)
@@ -288,7 +288,16 @@ def _table(article, block, heading, conservative):
             article["tools_and_materials"]["special_tools"].append({"name": None, "purpose": None, **data})
         elif (article["doc_type"] == "tsb" and columns & {"old_part_number", "new_part_number"}
               and columns <= {"old_part_number", "new_part_number", "description"}):
-            article["tsb_context"]["affected_parts"].append({
+            parts = article["tsb_context"]["affected_parts"]
+            if origins is not None and data.get("description"):
+                column = keys.index("description")
+                cell = _cells(row)[column]
+                if isinstance(cell, dict):
+                    prefix = f"{block_path}/rows/{row_index}" + ("/cells" if isinstance(row, dict) else "")
+                    origins[f"tsb_context/affected_parts/{len(parts)}/description"] = {
+                        f"{prefix}/{column}/blocks/{i}/text" for i, _ in enumerate(cell.get("blocks", []))
+                    }
+            parts.append({
                 "old_part_number": None, "new_part_number": None, "description": None, **data,
             })
         elif (columns <= {"fastener", "parameter", "value", "conditions", "sequence_or_angle", "notes"}
@@ -373,7 +382,8 @@ def _tool(tools, text):
 
 
 class _Extractor:
-    def __init__(self, article, conservative):
+    def __init__(self, article, conservative, origins):
+        self.origins = origins
         self.article = article
         self.conservative = conservative
         self.heading = None
@@ -386,6 +396,11 @@ class _Extractor:
         self.first_alert = None
         self.codes = {}
         self.identify(article["title"] or "")
+
+    def record(self, field, path):
+        # A summary or bulletin field may combine multiple source passages.
+        if self.origins is not None and field:
+            self.origins.setdefault(field, set()).add(path)
 
     def identify(self, text):
         for code in _DTC.findall(text):
@@ -453,7 +468,9 @@ class _Extractor:
         if not self.group or "points" not in self.group:
             self.group = {"topic": self.heading, "points": []}
             self.article["system_theory"].append(self.group)
-        self.group["points"].append(text)
+        points = self.group["points"]
+        points.append(text)
+        return f"system_theory/{len(self.article['system_theory']) - 1}/points/{len(points) - 1}"
 
     def alert(self, severity, text):
         scope = self.phase if self.phase in ("removal", "installation") else "global"
@@ -463,7 +480,9 @@ class _Extractor:
             raise ValueError(_UNSUPPORTED)
         alert = {"severity": severity, "scope": scope, "text": text}
         self.first_alert = self.first_alert or alert
-        self.article["safety_and_alerts"].append(alert)
+        alerts = self.article["safety_and_alerts"]
+        alerts.append(alert)
+        return f"safety_and_alerts/{len(alerts) - 1}/text"
 
     def step(self, text, number, diagnostic):
         group = self.workflow() if diagnostic else self.service()
@@ -482,6 +501,8 @@ class _Extractor:
             entry.update(inline_specs=_MEASURE.findall(text), tool_refs=[], caution=None)
         steps.append(entry)
         self.adjacent_step = entry
+        key = "diagnostic_workflows" if diagnostic else "service_procedures"
+        return f"{key}/{len(self.article[key]) - 1}/steps/{len(steps) - 1}/action"
 
     def line(self, original, text, *, number=None, instruction=False):
         self.adjacent_step = None
@@ -489,8 +510,7 @@ class _Extractor:
             raise ValueError(_UNSUPPORTED)
         self.identify(text)
         if match := _SEVERITY.match(original):
-            self.alert(match[1].casefold(), _SEVERITY.sub("", text, count=1) or text)
-            return
+            return self.alert(match[1].casefold(), _SEVERITY.sub("", text, count=1) or text)
         article = self.article
         role = self.role
         if instruction and role in ("setup", "decision_notes", "expected_normal", "if_abnormal"):
@@ -513,6 +533,8 @@ class _Extractor:
             if role == "prerequisites":
                 self.require_before("diagnostic_workflows", "service_procedures", "post_service_verification")
             _append(article, role, text)
+            if role == "summary":
+                return role
         elif role == "special_tools":
             _tool(tools, text)
         elif role in tools:
@@ -521,6 +543,7 @@ class _Extractor:
             _append(article["applicability"], role, text)
         elif role in ("customer_concern", "root_cause") and article["doc_type"] == "tsb":
             _append(article["tsb_context"], role, text)
+            return f"tsb_context/{role}"
         elif role in ("expected_normal", "if_abnormal"):
             steps = self.workflow()["steps"]
             if not steps:
@@ -532,11 +555,11 @@ class _Extractor:
                 raise ValueError(_UNSUPPORTED)
             _append(group, role, text)
         elif role == "theory":
-            self.theory(text)
+            return self.theory(text)
         elif role == "diagnostic" or (role != "procedure" and article["doc_type"] == "diagnostic" and instruction):
-            self.step(text, number, True)
+            return self.step(text, number, True)
         elif instruction or role == "procedure":
-            self.step(text, number, False)
+            return self.step(text, number, False)
         elif marker and source_key.strip() and source_tail.strip() and (
             role == "specification" or article["doc_type"] == "specification" or _MEASURE.search(source_tail)
         ):
@@ -547,9 +570,9 @@ class _Extractor:
             self.pending = False
             _spec(article, parameter.strip(), value.strip(), source_value=source_tail, conditions=qualifier)
         else:
-            self.theory(text)
+            return self.theory(text)
 
-    def visit(self, source, block):
+    def visit(self, source, block, path):
         kind = block["type"]
         adjacent_step = self.adjacent_step
         self.adjacent_step = None
@@ -581,7 +604,7 @@ class _Extractor:
                 adjacent_step["media_ref"] = media["ref_id"]
             self.article["media"].append(media)
         elif kind == "table":
-            _table(self.article, block, self.heading, self.conservative)
+            _table(self.article, block, self.heading, self.conservative, origins=self.origins, block_path=path)
             self.identify(label)
             for row in block["rows"]:
                 for cell in _cells(row):
@@ -597,7 +620,8 @@ class _Extractor:
                 before = source["items"][index]
                 if isinstance(item, dict) and item.get("blocks"):
                     raise ValueError(_UNSUPPORTED)
-                self.line(_cell_text(before), _cell_text(item), number=number, instruction=kind == "ordered_list")
+                field = self.line(_cell_text(before), _cell_text(item), number=number, instruction=kind == "ordered_list")
+                self.record(field, f"{path}/items/{index}" + ("/text" if isinstance(item, dict) else ""))
         elif kind in ("paragraph", "step"):
             if kind == "step" and (self.role in self.article["tools_and_materials"]
                                    or self.role in self.article["applicability"]):
@@ -606,7 +630,8 @@ class _Extractor:
                 self.pending = False
             if label:
                 original, text = f"{label}: {original}", f"{label}: {text}"
-            self.line(original, text, number=block.get("number"), instruction=kind == "step")
+            field = self.line(original, text, number=block.get("number"), instruction=kind == "step")
+            self.record(field, path + "/text")
         elif kind != "break":
             raise ValueError(_UNSUPPORTED)
 
@@ -619,7 +644,7 @@ def _split_intro(document):
 
 
 def extract_article(document, *, title="", kind="", component="", category="", context=None,
-                    source_document=None, conservative=False):
+                    source_document=None, conservative=False, origins=None):
     """Return a schema 1.0 record for a source or its validated ordered rewrite.
 
     A retry can retain supplementary labels that contained additional values.
@@ -632,15 +657,15 @@ def extract_article(document, *, title="", kind="", component="", category="", c
     for source, block in zip(originals, body):
         if source.get("block_id") != block.get("block_id") or source["type"] != block["type"]:
             raise ValueError(_UNSUPPORTED)
-    pairs = [(originals[i], body[i]) for i in _service_indexes(originals)]
-    blocks = [source for source, _ in pairs]
+    indexes = _service_indexes(originals)
+    blocks = [originals[i] for i in indexes]
     title = _text(title) or next((_text(b.get("text")) for b in blocks if b["type"] == "heading"), None)
     doc_type = _doc_type(_text(kind), title or "", blocks)
     article = _new_article(title, doc_type, category, component)
     article["summary"] = summary
-    reader = _Extractor(article, conservative)
-    for source, block in pairs:
-        reader.visit(source, block)
+    reader = _Extractor(article, conservative, origins)
+    for i in indexes:
+        reader.visit(originals[i], body[i], f"/blocks/{i}")
     reader.finish_section()
     content = ("system_theory", "service_procedures", "diagnostic_workflows", "safety_and_alerts", "media",
                "prerequisites", "post_service_verification", "pinouts_and_circuits")

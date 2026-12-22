@@ -81,7 +81,7 @@ def _body_values(article, source_blocks):
     return technical_values(text)
 
 
-def checked_extraction(source, *, candidate=None, metadata=None, captured=None, expected_hash=None):
+def checked_extraction(source, *, candidate=None, metadata=None, captured=None, expected_hash=None, origins=None):
     """Retry with complete labels before rejecting a lossy extraction.
 
     The source is the captured, ordered content, not the connector envelope.
@@ -112,10 +112,11 @@ def checked_extraction(source, *, candidate=None, metadata=None, captured=None, 
             introduction = None
     missing = False
     for conservative in (False, True):
+        attempt_origins = {} if origins is not None else None
         try:
             article = extract_article(
                 document, source_document=source if candidate is not None else None,
-                conservative=conservative, **options,
+                conservative=conservative, origins=attempt_origins, **options,
             )
         except ValueError as error:
             if str(error) != "ARTICLE_SCHEMA_UNSUPPORTED":
@@ -131,6 +132,8 @@ def checked_extraction(source, *, candidate=None, metadata=None, captured=None, 
             article["summary"] = "\n".join(filter(None, (introduction, article["summary"])))
         if expected_hash and digest_json(article) != expected_hash:
             continue
+        if origins is not None:
+            origins.update(attempt_origins)
         return article
     if expected_hash:
         raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
@@ -199,12 +202,27 @@ def field_wording(source, rewritten):
 
 def prepare_extraction(source, document):
     """Only the captured article and vehicle may supply the applicability metadata."""
-    descriptor = source.context.descriptor
+    return _prepare_extraction(source.context.descriptor, source.vehicle, source.source_document, document)
+
+
+def verified_extraction(checkpoint, captured, document):
+    """Rebuild the same reader proof from its original vehicle and service observation."""
+    extraction = checkpoint.get("universal_extraction")
+    if extraction is None:
+        return None
+    context = captured["captured_context"]
+    rebuilt = _prepare_extraction(context["descriptor"], context["vehicle"], captured["source_document"], document)
+    if extraction != rebuilt:
+        raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
+    return extraction
+
+
+def _prepare_extraction(descriptor, vehicle, captured, document):
     metadata = {key: descriptor.get(key) for key in ("title", "kind", "component", "category")}
     scope = ("year", "model_year", "make", "model", "engine", "engine_displacement_l",
              "engine_variant", "drivetrain", "transmission")
-    metadata["context"] = {k: v for k, v in source.vehicle.items() if k in scope}
-    result = checked_extraction(document, metadata=metadata, captured=source.source_document)
+    metadata["context"] = {k: v for k, v in vehicle.items() if k in scope}
+    result = checked_extraction(document, metadata=metadata, captured=captured)
     if result is None:
         return None
     # Keep supplier text in its immutable source revision. Reconstruct the
@@ -212,7 +230,32 @@ def prepare_extraction(source, document):
     return {"metadata": metadata, "extraction_hash": digest_json(result)}
 
 
-def reader_projection(checkpoint, source, candidate, revision_id):
+def field_correction_paths(source, replacements, *, universal_extraction, introduction, require_all=False):
+    """Trace failed reader fields to editable leaves in the exact retained draft."""
+    if not universal_extraction:
+        raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
+    candidate = full.render_full(
+        source, {"introduction": introduction, "replacements": replacements}, include_cell_blocks=True,
+    )
+    origins = {}
+    _, scores = reader_projection(
+        {"universal_extraction": universal_extraction}, source, candidate, None, origins=origins,
+    )
+    editable = {row["path"] for row in replacements if row["action"] == "rewrite"}
+    targets = set()
+    for field, (changed, total) in (scores or {}).items():
+        if changed * 100 >= quality.MIN_PERCENT * total:
+            continue
+        paths = editable.intersection(origins.get(field, ()))
+        # A generated introduction, fixed notice or retained instruction cannot
+        # be repaired with edits to a different passage.
+        if require_all and not paths:
+            raise ValueError("SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID")
+        targets.update(paths)
+    return targets
+
+
+def reader_projection(checkpoint, source, candidate, revision_id, *, origins=None):
     """Return the publication fields and their independent wording measurements."""
     binding = checkpoint.get("universal_extraction")
     if binding is None:
@@ -221,7 +264,7 @@ def reader_projection(checkpoint, source, candidate, revision_id):
     original = checked_extraction(source, metadata=metadata, expected_hash=binding["extraction_hash"])
     if original is None or not binding["extraction_hash"]:
         raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
-    rewritten = checked_extraction(source, metadata=metadata, candidate=candidate)
+    rewritten = checked_extraction(source, metadata=metadata, candidate=candidate, origins=origins)
     if not rewritten or original["doc_type"] != rewritten["doc_type"]:
         raise ValueError("ARTICLE_EXTRACTION_PROSE_MISMATCH")
     scores = field_wording(original, rewritten)

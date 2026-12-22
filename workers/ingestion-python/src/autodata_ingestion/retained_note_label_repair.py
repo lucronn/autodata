@@ -121,6 +121,7 @@ class _Plan:
     reply: dict
     retained_links: tuple[dict, ...] = ()
     bankone_structure: dict | None = None
+    universal_extraction: dict | None = None
 
 
 def _restore_reply(source, retained, old_document, old_reply, *, prompt_version):
@@ -1064,6 +1065,9 @@ def _publish_archived_reply_repair(cur, article, plan, *, profile, method, check
     source_id = article["current_source_revision_id"]
     provider = article["provider_slug"]
     audit = {"actor": actor, "reason": reason, "evidence": plan.evidence}
+    recovery_checkpoint = {checkpoint: audit}
+    if plan.universal_extraction is not None:
+        recovery_checkpoint["universal_extraction"] = plan.universal_extraction
     generation = article["request_generation"] + 1
     normalization = article["target_normalization_version"]
     job_id, revision_id, worker_id = uuid4(), uuid4(), uuid4()
@@ -1076,7 +1080,7 @@ def _publish_archived_reply_repair(cur, article, plan, *, profile, method, check
         1,%s,1,clock_timestamp()+interval '90 seconds',clock_timestamp(),%s) RETURNING *""",
         (job_id, provider, article["vehicle_id"], article["source_vehicle_ref"], article["source_article_ref"],
          method, provider, f"article:{article_id}:{generation}", article_id, generation, normalization,
-         profile, source_id, plan.key, worker_id, Jsonb({checkpoint: audit}))).fetchone()
+         profile, source_id, plan.key, worker_id, Jsonb(recovery_checkpoint))).fetchone()
     projection = project_ordered_document(plan.document)
     cur.execute("""INSERT INTO canonical_article_revisions(
         canonical_article_revision_id,canonical_article_id,source_revision_id,transformation_key,

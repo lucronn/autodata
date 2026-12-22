@@ -35,6 +35,7 @@ from .source_article_capture import _walk
 from .source_job_persistence import (
     ACTIVE, RETAINED_NOTICE_REPROJECTION, _cursor, source_bound_correction_prior_attempt, transform_owner_matches,
 )
+from . import universal_validation
 from .workshop_quality import WORDING_LOW, require_workshop_revision, wording_correction_paths
 
 
@@ -248,11 +249,14 @@ def _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
     else:
         draft = resolve_rewrite_response(source, attempt["response"], prior["rewrite_profile_version"], context)
 
-    return _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
+    return _apply_wording_edits(
+        source, draft, wording_edits, rejected=rejected, invalid=_INVALID,
+        universal_extraction=prior["checkpoint"].get("universal_extraction"),
+    )
 
 
 def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=frozenset(), retained_labels=None,
-                         preserve_reasons=False, successor_guard=None):
+                         preserve_reasons=False, successor_guard=None, universal_extraction=None):
     """Apply only source-bound changes on editable overlaps and required placeholders."""
     if not isinstance(wording_edits, dict) or not wording_edits or not rejected <= wording_edits.keys():
         raise ValueError(invalid)
@@ -298,7 +302,13 @@ def _apply_wording_edits(source, draft, wording_edits, *, invalid, rejected=froz
             {**row, "text": selected[row["path"]]} if row["path"] in rejected else row
             for row in draft["replacements"]
         ]
-        if not additional <= wording_correction_paths(source, fixed, retained_labels=retained_labels):
+        if universal_extraction is None:
+            eligible = wording_correction_paths(source, fixed, retained_labels=retained_labels)
+        else:
+            eligible = universal_validation.field_correction_paths(
+                source, fixed, universal_extraction=universal_extraction, introduction=draft["introduction"],
+            )
+        if not additional <= eligible:
             raise ValueError(invalid)
 
     # One exact column goes through the same checks as the archived alternatives.
@@ -651,9 +661,11 @@ def _original_transport_failure(cur, article, prior, captured, *, lock):
             or str(original["source_fetch_job_id"]) != marker["prior_job_id"]
             or original["status"] != "dead_letter" or original["phase"] != "rewriting"
             or original["error_code"] != "MODEL_TRANSPORT_FAILED" or original["retry_count"] != 1
-            or set(original["checkpoint"]) != {
+            or set(original["checkpoint"]) - {"universal_extraction"} != {
                 "normalized_document", "normalized_hash", "new_article_rollout", "rollout_model_observation_id",
             }
+            or ("universal_extraction" in original["checkpoint"]
+                and original["checkpoint"]["universal_extraction"] != checkpoint.get("universal_extraction"))
             or original["checkpoint"]["normalized_document"] != checkpoint["normalized_document"]
             or original["checkpoint"]["normalized_hash"] != checkpoint["normalized_hash"]
             or cur.execute("SELECT 1 FROM canonical_article_revisions WHERE transformation_key=%s",
@@ -701,7 +713,7 @@ def _repair_bound_draft(cur, article, prior, *, lock, wording_edits):
     if (not wording_edits or prior["request_generation"] != 1 or prior["max_attempts"] != 1
             or prior["lease_token"] != 1 or prior["lease_expires_at"] is not None or prior["heartbeat_at"] is not None
             or prior["status"] != "dead_letter" or prior["phase"] != "validating"
-            or prior["error_code"] not in _BOUND_ERRORS or set(checkpoint) != {
+            or prior["error_code"] not in _BOUND_ERRORS or set(checkpoint) - {"universal_extraction"} != {
                 "normalized_document", "normalized_hash", "source_bound_rewrite", "rewrite_error_code",
                 "candidate_revision_id",
             }
@@ -755,6 +767,7 @@ def _repair_bound_draft(cur, article, prior, *, lock, wording_edits):
     reply, paths = _apply_wording_edits(
         source, draft, wording_edits, rejected=rejected.difference(retained) | scope_rejected, invalid=_INVALID,
         preserve_reasons=True, successor_guard=version if retained else None,
+        universal_extraction=checkpoint.get("universal_extraction"),
     )
     details = {
         "source_bound_rewrite": {
@@ -783,7 +796,9 @@ def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
     if (prior["status"] != "dead_letter" or prior["phase"] != "rewriting" or prior["error_code"] not in allowed
             or prior["max_attempts"] != 1 or prior["lease_token"] != 1 or prior["lease_expires_at"] is not None
             or prior["heartbeat_at"] is not None or not wording_edits
-            or set(checkpoint) != {"normalized_document", "normalized_hash", "source_bound_rewrite"}):
+            or set(checkpoint) - {"universal_extraction"} != {
+                "normalized_document", "normalized_hash", "source_bound_rewrite",
+            }):
         raise ValueError(_INVALID)
 
     # This checks the upstream draft, delivery receipts, prompt hashes and terminal error.
@@ -815,14 +830,17 @@ def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
     reply, paths = _apply_wording_edits(
         source, draft, wording_edits, rejected=rejected.difference(metadata_paths), invalid=_INVALID,
         preserve_reasons=True, successor_guard=version if metadata_paths else None,
+        universal_extraction=checkpoint.get("universal_extraction"),
     )
     options = {"prompt_version": version, "profile_version": SOURCE_BOUND_CORRECTION_PROFILE}
     document = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, document, response=reply, **options)
     if not validation.passed:
         raise ValueError(_INVALID)
+    extraction = universal_validation.verified_extraction(checkpoint, captured, source)
     _check_recovered_document(
         source, document, validation, version, article["canonical_article_id"], retained_labels=bulletin_labels,
+        universal_extraction=extraction,
     )
     evidence = {
         "prior_job_id": str(prior["source_fetch_job_id"]), "prior_error_code": prior["error_code"],
@@ -836,7 +854,8 @@ def _repair_sentence_draft(cur, article, prior, *, lock, wording_edits):
     if metadata_paths:
         evidence.update(prior_guard_version=replay.evidence["guard_version"], retained_metadata_paths=metadata_paths)
         evidence["paths"] = paths + metadata_paths
-    return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), rounds[-1], reply)
+    return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), rounds[-1], reply,
+                 universal_extraction=extraction)
 
 
 def _verify_feedback_checkpoint(job):
@@ -857,7 +876,8 @@ def _verify_feedback_checkpoint(job):
         patch_keys.add("feedback")
     if (job["source_version"] != "lifecycle-v1" or job["max_attempts"] != 1 or job["lease_token"] != 1
             or job["lease_expires_at"] is not None or job["heartbeat_at"] is not None
-            or set(checkpoint) != keys or not _valid_audit(checkpoint["refresh_actor"], checkpoint["refresh_reason"])
+            or set(checkpoint) - {"universal_extraction"} != keys
+            or not _valid_audit(checkpoint["refresh_actor"], checkpoint["refresh_reason"])
             or type(marker.get("version")) is not int or marker["version"] != 1
             or type(marker.get("prior_generation")) is not int
             or not isinstance(marker.get("patch"), dict) or set(marker["patch"]) != patch_keys):
@@ -919,7 +939,9 @@ def _repair_expired_feedback(cur, article, prior, *, lock, wording_edits):
     draft = resolve_rewrite_response(source, attempt["response"], HELD_EDIT_PROFILE, context)
     if draft != marker["patch"]["draft"]:
         raise ValueError(_INVALID)
-    reply, paths = _apply_wording_edits(source, draft, wording_edits, invalid=_INVALID)
+    reply, paths = _apply_wording_edits(
+        source, draft, wording_edits, invalid=_INVALID, universal_extraction=checkpoint.get("universal_extraction"),
+    )
     details = {
         "wording_edits": wording_edits, "prior_draft_hash": digest_json(draft),
         "archived_edit": {
@@ -944,7 +966,11 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
             or prior["source_article_ref"] != article["source_article_ref"]
             or prior["normalization_version"] != article["target_normalization_version"]):
         raise ValueError(_INVALID)
-    marker = prior["checkpoint"].get("source_bound_rewrite")
+    checkpoint = prior["checkpoint"]
+    marker = checkpoint.get("source_bound_rewrite")
+    extraction = checkpoint.get("universal_extraction")
+    if "universal_extraction" in checkpoint and not isinstance(extraction, dict):
+        raise ValueError(_INVALID)
     profile = prior["rewrite_profile_version"]
     if profile == SOURCE_BOUND_REWRITE_PROFILE:
         return _repair_bound_draft(cur, article, prior, lock=lock, wording_edits=wording_edits)
@@ -1045,15 +1071,20 @@ def _rebuild(cur, article, prior, *, lock, wording_edits=None):
         scope_rejected = _rollout_scope_paths(source, draft, rejected) if failed_rollout else set()
         reply, paths = _apply_wording_edits(
             source, draft, wording_edits, rejected=rejected | scope_rejected, invalid=_INVALID, preserve_reasons=True,
+            universal_extraction=extraction,
         )
     elif compact:
         draft, rejected = select_compact_draft(source, attempt["response"], prompt_version=version)
-        reply, paths = _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
+        reply, paths = _apply_wording_edits(
+            source, draft, wording_edits, rejected=rejected, invalid=_INVALID, universal_extraction=extraction,
+        )
     elif failed_selection:
         if candidate["model_metadata"] != _archived_metadata(attempt, version):
             raise ValueError(_INVALID)
         draft, rejected = _failed_selection(source, attempt["response"], profile, context, prompt_version=version)
-        reply, paths = _apply_wording_edits(source, draft, wording_edits, rejected=rejected, invalid=_INVALID)
+        reply, paths = _apply_wording_edits(
+            source, draft, wording_edits, rejected=rejected, invalid=_INVALID, universal_extraction=extraction,
+        )
     elif wording_edits is not None:
         reply, paths = _repair_held_wording(cur, prior, candidate, attempt, context, wording_edits)
     else:
@@ -1099,11 +1130,13 @@ def _candidate_repair_plan(article, prior, captured, candidate, attempt, reply, 
         "repaired_document_hash": digest_json(document), "repaired_response_hash": digest_json(reply),
         "paths": paths, "new_model_dispatches": 0,
     }
+    extraction = universal_validation.verified_extraction(prior["checkpoint"], captured, source)
     _check_recovered_document(
         source, document, validation, version, candidate["canonical_article_revision_id"],
-        retained_labels=reviewed_labels(source, evidence),
+        retained_labels=reviewed_labels(source, evidence), universal_extraction=extraction,
     )
-    return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), attempt, reply)
+    return _Plan(source, document, validation, evidence, _key(article, captured, PROFILE), attempt, reply,
+                 universal_extraction=extraction)
 
 
 def reviewed_labels(source, evidence):
@@ -1123,7 +1156,8 @@ def reviewed_labels(source, evidence):
     }
 
 
-def _check_recovered_document(source, document, validation, version, revision_id, *, retained_labels=None):
+def _check_recovered_document(source, document, validation, version, revision_id, *, retained_labels=None,
+                              universal_extraction=None):
     auto.require_current_publication_checks(source, document, saved_prompt_version=version)
     rewritten = validation.report["changed_prose_slots"]
     auto.require_distinct_generated_introduction(source, document, rewritten_paths=rewritten)
@@ -1131,7 +1165,10 @@ def _check_recovered_document(source, document, validation, version, revision_id
     auto.require_required_procedure_actions(source, document, rewritten_paths=rewritten)
     auto.require_component_installation_modality(source, document, rewritten_paths=rewritten)
     require_authored_procedure_scope(source, document, rewritten_paths=rewritten)
-    return require_workshop_revision(source, document, revision_id, retained_labels=retained_labels)
+    _, scores = universal_validation.reader_projection(
+        {"universal_extraction": universal_extraction}, source, document, revision_id,
+    )
+    return require_workshop_revision(source, document, revision_id, retained_labels=retained_labels, field_scores=scores)
 
 
 def _archived_held_parent(cur, job, candidate, *, profile, method, checkpoint, invalid):
@@ -1168,7 +1205,8 @@ def resolve_held_patch_recovery(cur, job, article, candidate, *, publishing=Fals
         cur, job, candidate, profile=PROFILE, method=METHOD, checkpoint=CHECKPOINT, invalid=_INVALID,
     )
     plan = _rebuild(cur, article, prior, lock=publishing, wording_edits=evidence.get("wording_edits"))
-    if (plan.evidence != evidence or job["request_generation"] != prior["request_generation"] + 1
+    if (job.get("checkpoint", {}).get("universal_extraction") != plan.universal_extraction
+            or plan.evidence != evidence or job["request_generation"] != prior["request_generation"] + 1
             or job["transformation_key"] != plan.key or job["source_revision_id"] != prior["source_revision_id"]
             or job["canonical_article_id"] != prior["canonical_article_id"]
             or candidate["normalized_source_document"] != plan.source or candidate["canonical_document"] != plan.document):

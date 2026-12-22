@@ -122,12 +122,15 @@ def test_concurrent_correction_binds_exact_draft_for_an_explicit_claim(fresh_dat
     assert job["source_revision_id"] == source_id
     assert job["rewrite_profile_version"] == SOURCE_BOUND_CORRECTION_PROFILE
     assert job["phase"] == "normalizing" and job["max_attempts"] == 1 and job["retry_count"] == 0
-    assert job["checkpoint"] == {"source_bound_rewrite": {
-        "version": 2, "prior_job_id": str(prior_id), "source_revision_id": str(source_id),
-        "prior_attempt_id": str(attempt["rewrite_attempt_id"]), "prior_response_hash": attempt["response_hash"],
-        "model_call_budget": MAX_CORRECTION_CALLS, "prior_generation": prior["request_generation"],
-        "actor": "fixture", "reason": "Correct the failed retained draft",
-    }}
+    assert job["checkpoint"] == {
+        "universal_extraction": prior["checkpoint"]["universal_extraction"],
+        "source_bound_rewrite": {
+            "version": 2, "prior_job_id": str(prior_id), "source_revision_id": str(source_id),
+            "prior_attempt_id": str(attempt["rewrite_attempt_id"]), "prior_response_hash": attempt["response_hash"],
+            "model_call_budget": MAX_CORRECTION_CALLS, "prior_generation": prior["request_generation"],
+            "actor": "fixture", "reason": "Correct the failed retained draft",
+        },
+    }
     assert not ensure_article_job(
         repo, article, normalization_version=NORMALIZATION_VERSION,
         rewrite_profile_version=SOURCE_BOUND_CORRECTION_PROFILE,

@@ -8,7 +8,8 @@ from autodata_ingestion.article_lifecycle import run_article_job
 from autodata_ingestion.article_lifecycle_types import SOURCE_BOUND_CORRECTION_PROFILE, digest_json
 from autodata_ingestion.openai_terra import OPENAI_MODEL
 from autodata_ingestion.procedure_rewrite_sentence_correction import (
-    OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
+    FIELD_TERRA_SENTENCE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
+    POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
     TERRA_SENTENCE_CORRECTION_METHOD,
 )
 from autodata_ingestion.rollout_model_lane import claim_rollout_model_job
@@ -53,7 +54,9 @@ def test_wording_hold_has_one_bounded_correction_and_requires_full_publication_c
     assert binding["prior_job_id"] == str(prior["source_fetch_job_id"])
     assert binding["prior_response_hash"] == digest_json(payload)
     assert binding["model_call_budget"] == 2
-    assert binding["correction_method"] == OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD
+    assert binding["correction_method"] == FIELD_TERRA_SENTENCE_CORRECTION_METHOD
+    extraction = prior["checkpoint"]["universal_extraction"]
+    assert correction.checkpoint["universal_extraction"] == extraction
 
     options = [SOURCE, HELD, REVISED if improves else "Install the seal."]
     model = Draft({"rewrites": [{"slot": 1, "candidates": options}]})
@@ -67,7 +70,7 @@ def test_wording_hold_has_one_bounded_correction_and_requires_full_publication_c
     else:
         assert model.calls == 2 and "statements" in model.prompt
     with repo.connect() as conn:
-        result = conn.execute("""SELECT j.status,j.error_code,a.current_source_revision_id,r.canonical_document
+        result = conn.execute("""SELECT j.status,j.error_code,j.checkpoint,a.current_source_revision_id,r.canonical_document
             FROM canonical_articles a JOIN source_fetch_jobs j ON j.source_fetch_job_id=a.current_job_id
             LEFT JOIN canonical_article_revisions r ON r.canonical_article_revision_id=a.current_canonical_revision_id
             WHERE a.canonical_article_id=%s AND j.source_fetch_job_id=%s""",
@@ -76,6 +79,9 @@ def test_wording_hold_has_one_bounded_correction_and_requires_full_publication_c
         if improves:
             assert result["status"] == "completed"
             assert result["canonical_document"]["blocks"][1]["text"] == REVISED
+            assert result["checkpoint"]["universal_extraction"] == extraction
+            assert result["checkpoint"]["workshop_quality"]["fields_below_minimum"] == []
+            assert result["checkpoint"]["universal_article"]["article"]["system_theory"][0]["points"] == [REVISED]
         else:
             assert result["canonical_document"] is None
             assert (result["status"], result["error_code"]) == ("needs_review", WORDING_LOW)
@@ -88,6 +94,9 @@ def test_wording_hold_has_one_bounded_correction_and_requires_full_publication_c
 def test_cross_step_wording_hold_uses_pinned_selection_on_rejoin(fresh_database, monkeypatch, method):
     repo = fresh_database()
     snapshot = rollout()
+    # These saved methods predate structured publishing. Reproduce both the
+    # original admission and the replay without a structured reader proof.
+    monkeypatch.setattr("autodata_ingestion.universal_validation.prepare_extraction", lambda *_: None)
     # Four ordered blocks keep their captured IDs through plain-text normalization.
     torque = ("Tighten the bolts to 25 Nm.", "Tighten the nuts to 30 Nm.")
     source = ("Remove the cover from the pump.", "Keep the cover off the pump.", *torque)
@@ -136,6 +145,99 @@ def test_cross_step_wording_hold_uses_pinned_selection_on_rejoin(fresh_database,
             "Take the pump cover off.", "Leave the pump uncovered.", *torque,
         ]
     assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+
+
+@pytest.mark.parametrize("tamper", ["missing", "other_vehicle"])
+def test_structured_correction_verifies_the_original_binding_before_dispatch(fresh_database, monkeypatch, tamper):
+    from autodata_ingestion import article_lifecycle_store as store
+    from psycopg.types.json import Jsonb
+
+    repo = fresh_database()
+    snapshot = rollout()
+    prior, _ = wording_hold(repo, snapshot, monkeypatch)
+    correction = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    with repo.connect() as conn, conn.cursor() as cur:
+        job = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                          (correction.job_id,)).fetchone()
+        document = prior["checkpoint"]["normalized_document"]
+        job["checkpoint"].update(normalized_document=document, normalized_hash=digest_json(document))
+        store._bound_correction_draft(cur, job, document)
+        if tamper == "missing":
+            job["checkpoint"].pop("universal_extraction")
+            expected = "REWRITE_CORRECTION_EVIDENCE_INVALID"
+        else:
+            extraction = job["checkpoint"]["universal_extraction"]
+            extraction["metadata"]["context"]["year"] = 2022
+            cur.execute("""UPDATE source_fetch_jobs SET checkpoint=jsonb_set(
+                checkpoint,'{universal_extraction}',%s) WHERE source_fetch_job_id=%s""",
+                (Jsonb(extraction), prior["source_fetch_job_id"]))
+            expected = "ARTICLE_EXTRACTION_BINDING_MISMATCH"
+        with pytest.raises(ValueError, match=expected):
+            store._bound_correction_draft(cur, job, document)
+        assert not cur.execute("SELECT 1 FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s",
+                               (correction.job_id,)).fetchone()
+
+
+@pytest.mark.parametrize("fixed_instruction", [False, True])
+def test_archived_first_draft_uses_the_original_reader_gate_without_another_call(
+    fresh_database, monkeypatch, fixed_instruction,
+):
+    from autodata_ingestion import procedure_rewrite_recovery as recovery
+    from autodata_ingestion.source_job_persistence import publish_source_bound_first_draft
+    from autodata_ingestion.workshop_quality import QualityHold
+
+    repo = fresh_database()
+    snapshot = rollout()
+    paragraphs = ["Remove the cover."]
+    if fixed_instruction:
+        # Four blocks preserve the source IDs across plain-text normalization.
+        paragraphs.extend(["Tighten the bolts to 18 N·m.", "Nut torque: 24 N·m.", "Screw torque: 10 N·m."])
+    payload = response(*paragraphs)
+    for row in payload["replacements"][1:]:
+        row.update(action="retain", reason="Keep the tightening specification.")
+    with monkeypatch.context() as legacy:
+        legacy.setattr(recovery, "recover_first_draft", lambda *_args, **_kwargs: None)
+        first = rejected_terra_draft(repo, snapshot, paragraphs, payload)
+    assert first["error_code"] == "REWRITE_UNCHANGED"
+    grant_scope(repo, first["vehicle_configuration_id"], monkeypatch)
+    with repo.connect() as conn, conn.cursor() as cur:
+        prior = cur.execute("SELECT * FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                            (first["source_fetch_job_id"],)).fetchone()
+        attempt = source_bound_correction_prior_attempt(cur, prior, first_draft=True)
+    extraction = prior["checkpoint"]["universal_extraction"]
+    method = recovery.FIRST_DRAFT_RECOVERY_METHOD
+    result = recovery.recover_first_draft(
+        prior["checkpoint"]["normalized_document"], attempt["response"],
+        prompt_version=attempt["guard_version"], method=method,
+    )
+
+    def publish():
+        return publish_source_bound_first_draft(
+            repo, first["canonical_article_id"], expected_job_id=first["source_fetch_job_id"],
+            expected_source_revision_id=first["source_revision_id"], recovery_method=method,
+            expected_recovery_hash=result.evidence["output_hash"], actor="fixture-editor",
+            reason="Review the exact retained service procedure.",
+        )
+
+    if fixed_instruction:
+        with pytest.raises(QualityHold, match=WORDING_LOW):
+            publish()
+        with repo.connect() as conn:
+            row = conn.execute("SELECT * FROM canonical_articles WHERE canonical_article_id=%s",
+                               (first["canonical_article_id"],)).fetchone()
+            assert row["current_job_id"] == first["source_fetch_job_id"]
+            assert row["current_canonical_revision_id"] is None
+        return
+    completed = publish()
+    assert completed.state == "completed" and not publish().created
+    with repo.connect() as conn:
+        checkpoint = conn.execute("SELECT checkpoint FROM source_fetch_jobs WHERE source_fetch_job_id=%s",
+                                  (completed.job_id,)).fetchone()["checkpoint"]
+        assert checkpoint["universal_extraction"] == extraction
+        assert checkpoint["universal_article"]["revision_id"] == str(completed.published_revision_id)
+        assert checkpoint["workshop_quality"]["fields_below_minimum"] == []
+        assert not conn.execute("SELECT 1 FROM canonical_article_rewrite_attempts WHERE source_fetch_job_id=%s",
+                                (completed.job_id,)).fetchone()
 
 
 @pytest.mark.parametrize("tamper", [
