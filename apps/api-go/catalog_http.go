@@ -498,6 +498,7 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 	var configuration *CatalogConfiguration
 	var page *CatalogArticleIndexPage
 	var indexedCount *int
+	complete := progress != nil && progress.Complete
 	if scoped {
 		configuration = &scope.configuration
 		if paid && scope.openDemo && query == "" && title == "" &&
@@ -505,6 +506,12 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 			total := len(items)
 			indexedCount = &total
 			items = slices.DeleteFunc(items, func(article CatalogArticle) bool { return article.Availability != "available" })
+			// Pending means there is no active index job. A read-only preview
+			// cannot start one, so its readable snapshot is already complete.
+			if progress != nil && progress.Status == "pending" {
+				complete = true
+				progress = nil
+			}
 			response.Header().Add("Preference-Applied", catalogDemoReadableIndexPreference)
 		}
 	}
@@ -520,7 +527,7 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 		}
 	}
 	writeJSON(response, http.StatusOK, CatalogArticlesResponse{
-		Version: "v1", Items: items, Categories: categories, Complete: progress != nil && progress.Complete,
+		Version: "v1", Items: items, Categories: categories, Complete: complete,
 		Hydrating: catalogIndexHydrating(progress), Progress: progress, Configuration: configuration, Page: page, IndexedCount: indexedCount,
 	})
 }

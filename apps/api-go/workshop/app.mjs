@@ -918,10 +918,11 @@ async function loadOptions(name, g, desired = "", initial = null, {
         : "These choices could not be loaded. Try again.",
     );
   }
-  if (desired && !selected)
-    throw new Error(
-      "This saved vehicle choice is unavailable. Choose another vehicle.",
-    );
+  if (desired && !selected) {
+    if (name === "configuration" && pickerHasChoices(name, result.items))
+      throw new Error("The engine choices for this model have changed. Choose an engine or trim to continue.");
+    throw new Error("This saved vehicle choice is unavailable. Choose another vehicle.");
+  }
   if (name === "configuration") {
     const desiredChoice = desired && result.items.find(choice);
     if (desiredChoice && configurationChoiceDisabled(desiredChoice))
@@ -1309,7 +1310,9 @@ async function loadArticles(g, articleID = "", {
   let retryIndexConnection = compactDemo && !visibleRows && !firstIndex;
   const waitingForOwnedRows = !visibleRows && !articleID && !openDemo && session.state.mode === "firebase";
   let indexCanWait = false;
-  status(visibleRows ? "Updating your article index…" : "Opening your article index…", {
+  const loading = openDemo ? "Checking for public previews…"
+    : visibleRows ? "Updating your article index…" : "Opening your article index…";
+  status(loading, {
     busy: !visibleRows,
     cancelable: true,
   });
@@ -1411,7 +1414,9 @@ async function loadArticles(g, articleID = "", {
           result.indexed_count >= articles.length ? result.indexed_count : null;
         indexLoaded = true;
         indexComplete = result.complete === true;
-        indexCatalogEmpty = indexComplete && !articleCategories.length && (demoIndexedCount ?? articles.length) === 0;
+        indexCatalogEmpty = indexComplete && (openDemo
+          ? !articles.some((item) => item.availability === "available")
+          : !articleCategories.length && !articles.length);
         indexHydrating = !indexComplete && result.hydrating === true;
         indexFailed =
           result.progress?.status === "failed" &&
@@ -1470,7 +1475,7 @@ async function loadArticles(g, articleID = "", {
 
 function showArticleIndexStatus(articleID = "", refreshFailed = false) {
   if (indexComplete) {
-    const ready = indexCatalogEmpty ? "No articles are currently available for this vehicle." :
+    const ready = indexCatalogEmpty ? emptyCatalogMessage() :
       !indexLoaded && searchItems ? "Article search ready." : "Article index ready.";
     status(ready, { complete: true, announceOnly: true });
   } else if (indexFailed) {
@@ -1706,7 +1711,8 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
     focusArticleIndex();
   const range = lastPage > 0 ? `${start + 1}–${end} of ${total}` : "";
   if ($("article-page-range").textContent !== range) $("article-page-range").textContent = range;
-  const articleCount = `${total} ${total === 1 ? "article" : "articles"}`;
+  const articleNoun = total === 1 ? "article" : "articles";
+  const articleCount = `${total} ${articleNoun}`;
   const resultsComplete = indexComplete && (indexCatalogEmpty || !searching || searchComplete);
   const indexedCount = demoIndexedCount ?? articles.length;
   const indexUnavailable = indexFailed && !articles.length && !articleCategories.length && (indexLoaded || !searchItems);
@@ -1719,7 +1725,7 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
         ? "Article index could not be prepared."
         : !resultsComplete
           ? `${total} articles so far. Article index is still being prepared.`
-          : openDemo ? `${items.length} available articles` : articleCount;
+          : openDemo ? `${total} available ${articleNoun}` : articleCount;
   const localSearchSource = indexPage ? "loaded page" : "loaded index";
   if (items.length && searching && searchPending)
     countText = `${articleCount} from the ${localSearchSource}. Searching…`;
@@ -1730,10 +1736,14 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   else if (noPartialMatches && !searchPending && !searchError)
     countText = "0 articles available so far.";
   if (changingCategory) countText = "Loading articles…";
+  if (openDemo && indexCatalogEmpty) {
+    const noun = indexedCount === 1 ? "article" : "articles";
+    countText = indexedCount ? `${indexedCount.toLocaleString("en-US")} ${noun} indexed for this vehicle.` : "";
+  }
   // Avoid mutating the polite live region with the same pending text on every keystroke.
   if ($("catalog-count").textContent !== countText) $("catalog-count").textContent = countText;
   $("no-results").textContent = indexCatalogEmpty
-    ? "No articles are currently available for this vehicle."
+    ? emptyCatalogMessage()
     : searching && searchError
       ? "Article search is unavailable. Try again."
       : searching && searchPending
@@ -1749,12 +1759,32 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
                 : query && (articles.length > 0 || !indexLoaded)
                   ? "No articles match this search. Try a component name or a shorter phrase."
                   : "No articles are currently available for this vehicle.";
-  if (articleCategory && !items.length && !searchPending && !searchError && (resultsComplete || indexFailed) && articleCategories.length)
+  if (openDemo && indexCatalogEmpty)
+    $("no-results").append(element("br"), workshopVehicleLink());
+  else if (articleCategory && !items.length && !searchPending && !searchError && (resultsComplete || indexFailed) && articleCategories.length)
     $("no-results").textContent = query
       ? "No matches in this category. Try All articles or change your search."
       : "No articles in this category. Try All articles.";
   $("no-results").hidden = items.length > 0 || changingCategory;
   $("article-list-heading").hidden = items.length === 0;
+}
+
+function emptyCatalogMessage() {
+  return openDemo ? "No public previews are available for this vehicle."
+    : "No articles are currently available for this vehicle.";
+}
+
+function workshopVehicleLink() {
+  const route = new URL(location.href).searchParams;
+  const selection = new URLSearchParams();
+  if (route.get("configuration") === vehicle.id && route.get("year") && route.get("make") && route.get("model")) {
+    for (const key of ["year", "make", "model"]) selection.set(key, route.get(key));
+  }
+  selection.set("configuration", vehicle.id);
+  selection.set("region", vehicle.region);
+  const link = element("a", "Open this vehicle in Workshop");
+  link.href = `/workshop?${selection}`;
+  return link;
 }
 
 function articleIndexLink(id) {

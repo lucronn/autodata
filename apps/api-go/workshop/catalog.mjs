@@ -3,7 +3,8 @@ export function configurationLabel(item) {
   const displacement = typeof item.engine === 'string' && /^\d+(?:\.\d+)?$/.test(item.engine);
   const variant = item.engine_variant === 'ELECTRIC' ? 'Electric' : item.engine_variant;
   const engine = [displacement ? `${item.engine} L` : item.engine, variant].filter(Boolean).join(' ');
-  return [engine, item.trim, item.body_style, item.drivetrain].filter(Boolean).join(' / ') || 'Base configuration';
+  const trim = item.trim === 'SKYACTIVG' ? 'SKYACTIV-G' : item.trim;
+  return [engine, trim, item.body_style, item.drivetrain].filter(Boolean).join(' / ') || 'Base configuration';
 }
 
 export function selectorLabel(name, item) {

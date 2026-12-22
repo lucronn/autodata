@@ -6519,7 +6519,6 @@ test('open demo requests the real index and shows only readable articles', async
   for (const snapshot of [
     { items: [ready, waiting] },
     { items: [ready], indexed_count: 2 },
-    { items: [], indexed_count: 2 },
   ]) {
     const h = articleIndexHarness([{
       ...indexResponse('completed', { complete: true }), ...snapshot,
@@ -6527,11 +6526,62 @@ test('open demo requests the real index and shows only readable articles', async
     await h.load();
     assert.equal(h.requests[0].path, '/v1/catalog/vehicles/B/articles?region=US&demo=1');
     assert.equal(h.requests[0].prefer, 'workshop-demo-readable-index');
-    const available = snapshot.items.length > 0 ? 1 : 0;
-    assert.equal(h.$('articles').children[0]?.children.length ?? 0, available);
-    assert.equal(h.$('catalog-count').textContent, `${available} available articles`);
-    if (!available) assert.match(h.$('no-results').textContent, /No articles are readable yet/);
+    assert.equal(h.$('articles').firstElementChild.children.length, 1);
+    assert.equal(h.$('catalog-count').textContent, '1 available article');
+    assert.equal(h.$('article-search').hidden, false);
+    assert.equal(h.$('no-results').hidden, true);
   }
+});
+
+test('an empty public preview hands off the exact vehicle without polling or carrying demo state into Workshop', async () => {
+  const complete = indexResponse('completed', { complete: true });
+  for (const [snapshot, count] of [
+    [{ complete: true, hydrating: false, items: [], indexed_count: 0 }, ''],
+    [{ ...complete, indexed_count: 1 }, '1 article indexed for this vehicle.'],
+    [{ ...complete, indexed_count: 1234 }, '1,234 articles indexed for this vehicle.'],
+  ]) {
+    const h = articleIndexHarness([snapshot], { openDemo: true });
+    const selection = 'year=2013&make=mazda&model=3&configuration=B&region=US';
+    h.context.location = new URL(`https://cars.example/workshop?demo=1&${selection}&category=brakes&q=caliper#figure`);
+    h.$('search').value = 'caliper';
+    await h.load();
+    assert.equal(h.requests.length, 1);
+    for (const id of ['article-search', 'article-categories', 'loading-progress', 'activity', 'cancel', 'retry'])
+      assert.equal(h.$(id).hidden, true, id);
+    assert.equal(h.$('catalog-count').textContent, count);
+    assert.equal(h.$('no-results').hidden, false);
+    assert.match(h.$('no-results').textContent, /No public previews/);
+    assert.match(h.$('completion-status').textContent, /No public previews/);
+    const link = h.$('no-results').children.find(child => child.tag === 'a');
+    assert.equal(link.href, '/workshop?' + selection);
+    assert.match(link.textContent, /Open this vehicle in Workshop/);
+  }
+});
+
+test('a saved preview search with no active index opens the unfiltered empty preview once', async () => {
+  const h = articleIndexHarness([
+    { ...indexResponse('pending', { hydrating: true }), configuration: { id: 'B', region: 'US' } },
+    { complete: true, hydrating: false, items: [], indexed_count: 0 },
+  ], { openDemo: true });
+  h.context.location = new URL('https://cars.example/workshop?demo=1&configuration=B&region=US&q=caliper');
+  h.$('search').value = 'caliper';
+  assert.equal(await h.context.loadSavedSearch(h.navigation.next(), 'caliper'), true);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].prefer, 'workshop-demo-readable-index');
+  assert.equal(h.$('article-search').hidden, true);
+  assert.equal(h.$('no-results').children.find(child => child.tag === 'a').href, '/workshop?configuration=B&region=US');
+});
+
+test('an active public preview still updates when readable articles arrive', async () => {
+  const h = articleIndexHarness([
+    indexResponse('running', { hydrating: true }),
+    indexResponse('completed', { complete: true, items: [{ id: 'ready', title: 'Cooling', availability: 'available' }] }),
+  ], { openDemo: true });
+  await h.load();
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.$('articles').firstElementChild.children.length, 1);
+  assert.equal(h.$('article-search').hidden, false);
+  assert.equal(h.$('no-results').hidden, true);
 });
 
 test('generic reference headings identify the same component in the index, search and reader', async () => {
@@ -13852,6 +13902,17 @@ test('a placeholder stays hidden until verified and keeps the selected exact eng
   assert.equal(option.text, 'Base configuration');
   assert.equal(option.disabled, false);
   assert.equal(option.hidden, false);
+});
+
+test('a retired engine link keeps the model and asks for an exact engine without choosing one', async () => {
+  const items = ['MZR', 'SKYACTIVG'].map(trim => ({ id: trim, engine: '2.0', trim, complete: true }));
+  const h = selectorOptionsHarness({ items, complete: true });
+  await h.load('old-2.0');
+  const picker = h.$('configuration');
+  assert.equal(picker.value, '');
+  assert.equal(picker.disabled, false);
+  assert.deepEqual(Array.from(picker.options, option => option.text), ['2.0 L / MZR', '2.0 L / SKYACTIV-G']);
+  assert.match(h.statuses.at(-1).text, /Choose an engine or trim/);
 });
 
 test('an unavailable saved base choice stays unselected and offers an alternative', async () => {

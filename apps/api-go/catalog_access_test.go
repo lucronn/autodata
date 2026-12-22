@@ -319,6 +319,37 @@ func TestOpenDemoReadsExactCatalogWithoutLoginOrGrant(t *testing.T) {
 		t.Fatal("public demo accepted another Host or contacted the grant checker")
 	}
 }
+
+func TestOpenDemoReadableIndexOnlyWaitsForActiveWork(t *testing.T) {
+	for _, tc := range []struct {
+		status    string
+		retryable bool
+		wait      bool
+	}{
+		{"pending", false, false},
+		{"running", false, true},
+		{"failed", true, true},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			s, c, grant := paidHTTPServer()
+			s.workshopOpenDemoHost = workshopOpenDemoHost("1", "test", "http://localhost:3013")
+			c.progress = &CatalogArticleProgress{Status: tc.status, Retryable: tc.retryable, Total: 2}
+			r := httptest.NewRequest(http.MethodGet, "/v1/catalog/vehicles/"+paidTestConfiguration+"/articles?demo=1", nil)
+			r.Host = "localhost:3013"
+			r.Header.Set("Prefer", catalogDemoReadableIndexPreference)
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			var result CatalogArticlesResponse
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+				result.IndexedCount == nil || *result.IndexedCount != 0 || len(result.Items) != 0 ||
+				result.Complete == tc.wait || result.Hydrating != tc.wait ||
+				(result.Progress != nil) != tc.wait || grant.calls != 0 {
+				t.Fatalf("unexpected preview status: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 func TestPaidCatalogPublicSelectorsAndDeniedBeforeWork(t *testing.T) {
 	s, c, g := paidHTTPServer()
 	for _, path := range []string{"/v1/catalog/years", "/v1/catalog/years/2024/makes", "/v1/catalog/years/2024/makes/acme/models", "/v1/catalog/years/2024/makes/acme/models/roadster/configurations"} {
