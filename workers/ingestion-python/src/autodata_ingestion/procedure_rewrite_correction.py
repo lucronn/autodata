@@ -267,7 +267,8 @@ def correction_for_method(method, *, universal_extraction=None):
 def correction_recovery_for_method(method, *, archived_method=None):
     from .procedure_rewrite_recovery import RECOVERY_METHOD, recover_retained_correction
     from .procedure_rewrite_sentence_correction import (
-        FIELD_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHODS, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
+        FIELD_TERRA_SENTENCE_CORRECTION_METHOD, PASSAGE_TERRA_SENTENCE_CORRECTION_METHOD,
+        SENTENCE_CORRECTION_METHODS, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
         SENTENCE_RECOVERY_METHOD,
         SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
         recover_numbered_sentence_instructions, recover_sentence_correction, recover_service_procedure_sentences,
@@ -278,7 +279,7 @@ def correction_recovery_for_method(method, *, archived_method=None):
         return recover_retained_correction
     # The wording-only method accepts valid mechanical drafts. The archived
     # instruction recovery methods apply only to mechanical failures.
-    if method == FIELD_TERRA_SENTENCE_CORRECTION_METHOD:
+    if method in (FIELD_TERRA_SENTENCE_CORRECTION_METHOD, PASSAGE_TERRA_SENTENCE_CORRECTION_METHOD):
         raise ValueError("REWRITE_CORRECTION_EVIDENCE_INVALID")
     if method in SENTENCE_CORRECTION_METHODS and (archived_method is None or isinstance(archived_method, str)):
         recover = {

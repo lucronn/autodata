@@ -878,7 +878,8 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
     from .procedure_rewrite_auto import _keeps_authored_note_labels
     from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
     from .procedure_rewrite_sentence_correction import (
-        FIELD_TERRA_SENTENCE_CORRECTION_METHOD, MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD,
+        FIELD_TERRA_SENTENCE_CORRECTION_METHOD, PASSAGE_TERRA_SENTENCE_CORRECTION_METHOD,
+        MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD,
         SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD, TERRA_DRAFT_METHODS,
         TERRA_SENTENCE_CORRECTION_METHODS, WORDING_CORRECTION_METHODS, first_draft_sentence_correction_method,
     )
@@ -983,6 +984,12 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
         attempt = source_bound_correction_prior_attempt(
             cur, prior, first_draft=first_draft, allow_wording_hold=method in TERRA_SENTENCE_CORRECTION_METHODS,
         )
+        if prior["error_code"] == WORDING_LOW:
+            # The verified report pins ordered passage holds to the matching
+            # correction procedure, including on a resumed dispatch.
+            passage_hold = bool(prior["checkpoint"]["workshop_quality"].get("passages_below_minimum"))
+            if passage_hold != (method == PASSAGE_TERRA_SENTENCE_CORRECTION_METHOD):
+                raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         observation_id = attempt.get("observation_id")
     if (binding.get("prior_attempt_id") != str(attempt["rewrite_attempt_id"])
         or binding.get("prior_response_hash") != attempt["response_hash"]
@@ -2150,6 +2157,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
         row["normalized_source_document"], row["canonical_document"], revision_id,
         retained_labels=prior_publication["link_labels"] if transfer_links else repair_labels,
         field_scores=field_scores,
+        check_passages=profile in (AUTOMATIC_REWRITE_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_BOUND_CORRECTION_PROFILE),
     )
     cur.execute("UPDATE canonical_article_revisions SET status='published',published_at=clock_timestamp() WHERE canonical_article_revision_id=%s",(revision_id,))
     if transfer_links:

@@ -9,7 +9,7 @@ from autodata_ingestion.article_lifecycle_types import SOURCE_BOUND_CORRECTION_P
 from autodata_ingestion.openai_terra import OPENAI_MODEL
 from autodata_ingestion.procedure_rewrite_sentence_correction import (
     FIELD_TERRA_SENTENCE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
-    POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
+    PASSAGE_TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
     TERRA_SENTENCE_CORRECTION_METHOD,
 )
 from autodata_ingestion.rollout_model_lane import claim_rollout_model_job
@@ -86,6 +86,40 @@ def test_wording_hold_has_one_bounded_correction_and_requires_full_publication_c
             assert result["canonical_document"] is None
             assert (result["status"], result["error_code"]) == ("needs_review", WORDING_LOW)
     assert claim_rollout_model_job(repo, snapshot, worker_id=uuid4()) is None
+
+
+def test_ordered_reader_corrects_the_one_passage_hidden_by_the_average(fresh_database, monkeypatch):
+    repo = fresh_database()
+    snapshot = rollout()
+    monkeypatch.setattr("autodata_ingestion.universal_validation.prepare_extraction", lambda *_: None)
+    source = (SOURCE, *(["Remove the cover from the pump."] * 12))
+    payload = response(HELD, *(["Take the pump cover off."] * 12), introduction="This article describes seal inspection.")
+    first = rejected_terra_draft(repo, snapshot, source, payload)
+    assert first["error_code"] == WORDING_LOW
+    with repo.connect() as conn:
+        score = conn.execute("""SELECT checkpoint->'workshop_quality' AS report FROM source_fetch_jobs
+            WHERE source_fetch_job_id=%s""", (first["source_fetch_job_id"],)).fetchone()["report"]
+    assert score["new_phrases"] * 100 >= 90 * score["phrases"]
+    assert score["passages_below_minimum"] == ["/blocks/0/text"]
+    grant_scope(repo, first["vehicle_configuration_id"], monkeypatch)
+    correction = claim_rollout_model_job(repo, snapshot, worker_id=uuid4())
+    binding = correction.checkpoint["source_bound_rewrite"]
+    assert binding["correction_method"] == PASSAGE_TERRA_SENTENCE_CORRECTION_METHOD
+    model = Draft({"rewrites": [{"slot": 1, "candidates": [HELD, "Install the seal.", REVISED]}]})
+    model._model = OPENAI_MODEL
+    run_article_job(repo, correction, registry={}, object_store=None, model_client=model)
+    assert model.calls == 1 and [p["source"] for p in model.prompt["passages"]] == [SOURCE]
+    assert model.prompt["wording_feedback"][0]["draft"] == HELD
+    with repo.connect() as conn:
+        row = conn.execute("""SELECT j.status,j.error_code,j.checkpoint->'workshop_quality' AS report,
+                r.canonical_document FROM source_fetch_jobs j JOIN canonical_articles a ON a.current_job_id=j.source_fetch_job_id
+            LEFT JOIN canonical_article_revisions r ON r.canonical_article_revision_id=a.current_canonical_revision_id
+            WHERE j.source_fetch_job_id=%s""", (correction.job_id,)).fetchone()
+    assert (row["status"], row["error_code"]) == ("completed", None)
+    assert row["report"]["passages_below_minimum"] == []
+    assert [b["text"] for b in row["canonical_document"]["blocks"][1:]] == [
+        REVISED, *(["Take the pump cover off."] * 12),
+    ]
 
 
 @pytest.mark.parametrize("method", [
