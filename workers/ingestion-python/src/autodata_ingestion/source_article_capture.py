@@ -53,7 +53,7 @@ from .article_lifecycle_types import (
     PDF_LEGACY_FIGURE_LAYOUT,
     PDF_NATIVE_DRAWING_LAYOUT,
     PDF_READING_LAYOUT,
-    PDF_SOFT_WRAP_LAYOUT,
+    PDF_INLINE_FIGURE_LAYOUT, PDF_SOFT_WRAP_LAYOUT,
     PDF_PRINT_MARGIN_LAYOUT,
     PDF_BULLETIN_PANEL_LAYOUT,
     PDF_CAPTION_PAIR_LAYOUT,
@@ -850,6 +850,9 @@ def capture_source_article(
                         keep_typed_pdf_layout=ref == typed_pdf_body_ref,
                         keep_pdf_reading_order=retain_pdf_reading_order(payload.content_sha256),
                         keep_pdf_soft_wraps=payload.content_sha256 not in context.legacy_published_pdf_soft_wrap_roots,
+                        keep_inline_pdf_figures=(
+                            payload.content_sha256 not in context.legacy_published_pdf_inline_figure_roots
+                        ),
                         clean_pdf_print_margins=(
                             payload.content_sha256 not in context.legacy_published_pdf_print_margin_roots
                         ),
@@ -1032,6 +1035,7 @@ def capture_source_article(
             keep_compact_pdf_figures=retain_compact_figures(body.body["sha256"]),
             keep_pdf_reading_order=retain_pdf_reading_order(body_digest),
             keep_pdf_soft_wraps=body_digest not in context.legacy_published_pdf_soft_wrap_roots,
+            keep_inline_pdf_figures=body_digest not in context.legacy_published_pdf_inline_figure_roots,
             clean_pdf_print_margins=body_digest not in context.legacy_published_pdf_print_margin_roots,
             keep_native_pdf_drawings=body_digest not in context.legacy_published_pdf_drawing_roots,
             keep_pdf_wiring=body_digest not in context.legacy_published_pdf_wiring_roots,
@@ -1341,6 +1345,8 @@ def capture_source_article(
         resources[0]["pdf_reading_layout"] = manifest[0]["pdf_reading_layout"] = PDF_READING_LAYOUT
     if layout := _print_margin_layout(article):
         resources[0]["pdf_print_margin_layout"] = manifest[0]["pdf_print_margin_layout"] = layout
+    if article.get("pdf_inline_figures") is True:
+        resources[0]["pdf_inline_figure_layout"] = manifest[0]["pdf_inline_figure_layout"] = PDF_INLINE_FIGURE_LAYOUT
     if article.get("pdf_soft_wraps") is True:
         resources[0]["pdf_soft_wrap_layout"] = manifest[0]["pdf_soft_wrap_layout"] = PDF_SOFT_WRAP_LAYOUT
     if layout := _caption_layout(article):
@@ -1491,6 +1497,8 @@ def capture_source_article(
                     resource["pdf_reading_layout"] = PDF_READING_LAYOUT
                 if layout := _print_margin_layout(adapted):
                     resource["pdf_print_margin_layout"] = layout
+                if adapted.get("pdf_inline_figures") is True:
+                    resource["pdf_inline_figure_layout"] = PDF_INLINE_FIGURE_LAYOUT
                 if adapted.get("pdf_soft_wraps") is True:
                     resource["pdf_soft_wrap_layout"] = PDF_SOFT_WRAP_LAYOUT
                 if layout := _caption_layout(adapted):
@@ -1528,6 +1536,7 @@ def capture_source_article(
                 {key: resource[key] for key in (
                     "role", "opaque_ref", "sha256", "media_type", "derived_from_sha256", "derivation_version",
                     "pdf_figure_layout", "pdf_clipped_figure_layout", "pdf_compact_figure_layout",
+                    "pdf_inline_figure_layout",
                     "pdf_blank_page_layout", "pdf_single_line_figure_layout",
                     "pdf_wordless_figure_layout", "pdf_figure_encoding", "pdf_table_layout",
                     "pdf_document_date_layout", "pdf_document_header_layout", "pdf_reading_layout", "pdf_soft_wrap_layout",

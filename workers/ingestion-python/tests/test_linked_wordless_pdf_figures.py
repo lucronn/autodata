@@ -12,7 +12,7 @@ import pytest
 
 from autodata_ingestion import source_adapters
 from autodata_ingestion.article_document import validate_ordered_document
-from autodata_ingestion.article_lifecycle_types import PDF_WORDLESS_FIGURE_LAYOUT
+from autodata_ingestion.article_lifecycle_types import PDF_INLINE_FIGURE_LAYOUT, PDF_WORDLESS_FIGURE_LAYOUT
 from autodata_ingestion.ocr import OCRTextBlock, OCRUnavailable
 from autodata_ingestion.source_article_capture import capture_source_article
 from test_source_article_capture import capture_fixture
@@ -31,7 +31,9 @@ def _linked_pdf(variant):
     if variant == "middle":
         pdf.drawString(72, 710, "Inspect the harness connector.")
         pdf.showPage()
-    if variant != "blank":
+    if variant == "inline":
+        pdf.drawInlineImage(image, 72, 480, 196, 146)
+    elif variant != "blank":
         pdf.drawImage(ImageReader(image), -10 if variant == "clipped" else 72, 480, 196, 146)
     if variant == "ambiguous":
         pdf.line(72, 650, 100, 650)
@@ -44,7 +46,9 @@ def _linked_pdf(variant):
 
 
 @pytest.mark.parametrize("provider", ["bankone", "banktwo"])
-@pytest.mark.parametrize("variant", ["standalone", "middle", "blank", "ambiguous", "clipped", "ocr_text", "ocr_failure"])
+@pytest.mark.parametrize("variant", [
+    "standalone", "inline", "middle", "blank", "ambiguous", "clipped", "ocr_text", "ocr_failure",
+])
 def test_linked_pdf_keeps_proven_compact_diagram(capture_fixture, monkeypatch, provider, variant):
     pdf, figure = _linked_pdf(variant)
     if variant != "blank":
@@ -78,7 +82,7 @@ def test_linked_pdf_keeps_proven_compact_diagram(capture_fixture, monkeypatch, p
     context = capture_fixture.context(provider)
     options = dict(registry=capture_fixture.registry, object_store=capture_fixture.objects,
                    keep_bound_pdf_iframes=True, keep_pdf_figure_order=True, keep_compact_pdf_figures=True,
-                   skip_blank_linked_pdf_pages=True)
+                   skip_blank_linked_pdf_pages=True, keep_pdf_reading_order=variant == "inline")
     legacy = capture_source_article(context, **options)
     captured = capture_source_article(context, keep_wordless_linked_pdf_figures=True, **options)
     assert ocr_calls == ([] if variant == "blank" else [variant, variant])
@@ -93,7 +97,7 @@ def test_linked_pdf_keeps_proven_compact_diagram(capture_fixture, monkeypatch, p
     [new_pdf] = [r for r in captured.resources if r["role"] == "document_asset"]
     assert old_pdf["source_snapshot_id"] == new_pdf["source_snapshot_id"]
 
-    if variant not in {"middle", "standalone"}:
+    if variant not in {"middle", "standalone", "inline"}:
         assert captured.source_document == legacy.source_document
         assert captured.resource_manifest == legacy.resource_manifest
         assert captured.source_fingerprint == legacy.source_fingerprint
@@ -106,6 +110,7 @@ def test_linked_pdf_keeps_proven_compact_diagram(capture_fixture, monkeypatch, p
     assert captured.source_fingerprint != legacy.source_fingerprint
     [manifest_pdf] = [r for r in captured.resource_manifest if r["role"] == "document_asset"]
     assert manifest_pdf["pdf_wordless_figure_layout"] == PDF_WORDLESS_FIGURE_LAYOUT
+    assert manifest_pdf.get("pdf_inline_figure_layout") == (PDF_INLINE_FIGURE_LAYOUT if variant == "inline" else None)
     [image] = captured.source_images
     [retained] = [r for r in captured.resources if r["role"] == "embedded_asset"]
     assert retained["opaque_ref"] == f"embedded:{new_pdf['sha256']}:{image['content_sha256']}"

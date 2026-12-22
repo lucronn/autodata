@@ -882,6 +882,7 @@ def _adapt_pdf_resource(
     keep_pdf_reading_order: bool = False,
     keep_pdf_soft_wraps: bool = True,
     clean_pdf_print_margins: bool = True,
+    keep_inline_pdf_figures: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -975,6 +976,7 @@ def _adapt_pdf_resource(
     compact_figures: list[dict[str, Any]] = []
     compact_positions: dict[str, tuple[int, int, int]] = {}
     wordless_candidates: list[dict[str, Any]] = []
+    inline_pages: set[int] = set()
     paragraph_continuations: dict[int, list[int]] = {}
     soft_wraps: dict[int, list[int]] = {}
     page_tables: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
@@ -1059,13 +1061,16 @@ def _adapt_pdf_resource(
             first_page_dates = native_pdf_document_dates(layout, segments, bulletin=bulletin)
             first_page_header = native_pdf_header_fields(layout, segments, first_page_dates)
         measured_gaps = {}
+        if getattr(page, "inline_images", None):
+            inline_pages.add(index)
+        allow_positions = index not in inline_pages or (keep_pdf_reading_order and keep_inline_pdf_figures)
         drawing_page = keep_native_pdf_drawings and not page_image_keys and not tables
         image_page = len(page_image_keys) == 1 or (keep_multiple_pdf_figures and len(page_image_keys) > 1)
         incomplete = len(extracted_images) != len(page_image_keys)
         check_captions = keep_caption_pairs and (
             len(page_image_keys) == 2 or (keep_caption_rows and len(page_image_keys) > 2)
         )
-        if (keep_pdf_reading_order and layout is not None and figure_gaps is not None and segments
+        if (keep_pdf_reading_order and allow_positions and layout is not None and figure_gaps is not None and segments
                 and (not incomplete or (check_captions and keep_compact_pdf_figures))
                 and (drawing_page or image_page)):
             slots = measured_figure_slots(
@@ -1152,7 +1157,7 @@ def _adapt_pdf_resource(
             reading_layout |= bool(measured_gaps)
         if len(extracted_images) == 1 and extracted_images[0].get("_compact_pdf_figure") is True:
             [figure] = extracted_images
-            if text:
+            if text and allow_positions:
                 gaps = measured_gaps or figure_text_gaps(
                     page, text, segments, page_image_keys, allow_single_line_figure=single_line,
                 )
@@ -1161,7 +1166,7 @@ def _adapt_pdf_resource(
                         figure["_single_line_pdf_figure"] = True
                     compact_figures.append(figure)
                     compact_positions[figure["image_id"]] = (gaps[figure["pdf_key"]], len(segments), 0)
-            elif is_single_wordless_figure(page, figure["pdf_key"]):
+            elif allow_positions and is_single_wordless_figure(page, figure["pdf_key"]):
                 wordless_candidates.append(figure)
             # Compact candidates must not alter legacy image or OCR fallback.
             extracted_images = []
@@ -1169,7 +1174,7 @@ def _adapt_pdf_resource(
             digest = str(extracted["content_sha256"])
             page_image_digests.setdefault(digest, set()).add(index)
             page_image_payloads.setdefault(digest, extracted)
-        if text:
+        if text and allow_positions:
             if (figure_gaps is not None and extracted_images and len(extracted_images) == len(page_image_keys)
                     and (keep_multiple_pdf_figures or len(extracted_images) == 1)):
                 by_key = {image["pdf_key"]: image["image_id"] for image in extracted_images if image["pdf_key"]}
@@ -1322,6 +1327,10 @@ def _adapt_pdf_resource(
             rasterization_status = "unavailable"
             warnings.append(str(error))
             extraction_mode = "mixed_pdf_ocr" if native_text_pages else "unavailable"
+    inline_figures = bool(inline_pages) and (
+        any(image["page"] in inline_pages and image["image_id"] in (figure_gaps or {}) for image in kept_images)
+        or any(image["page"] in inline_pages for image in wordless_figures)
+    )
     figure_records = [
         {
             "url": image["url"],
@@ -1399,7 +1408,8 @@ def _adapt_pdf_resource(
         reading_layout |= bool(page_tables or first_page_dates or first_page_header)
     extraction_metadata: dict[str, Any] = {
         **metadata,
-        **({"pdf_reading_layout": True} if reading_layout else {}),
+        **({"pdf_reading_layout": True} if reading_layout or inline_figures else {}),
+        **({"pdf_inline_figures": True} if inline_figures else {}),
         **({"native_pdf_drawings": True} if native_drawings else {}),
         **({"native_pdf_wiring": True} if native_wiring else {}),
         **({"native_axis_wiring": True} if axis_wiring else {}),
@@ -2283,6 +2293,7 @@ def adapt_bound_article(
     keep_pdf_reading_order: bool = False,
     keep_pdf_soft_wraps: bool = True,
     clean_pdf_print_margins: bool = True,
+    keep_inline_pdf_figures: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -2546,6 +2557,7 @@ def adapt_bound_article(
                         keep_pdf_reading_order=keep_pdf_reading_order,
                         keep_pdf_soft_wraps=keep_pdf_soft_wraps,
                         clean_pdf_print_margins=clean_pdf_print_margins,
+                        keep_inline_pdf_figures=keep_inline_pdf_figures,
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
@@ -2630,6 +2642,7 @@ def adapt_bound_article(
                         keep_pdf_reading_order=keep_pdf_reading_order,
                         keep_pdf_soft_wraps=keep_pdf_soft_wraps,
                         clean_pdf_print_margins=clean_pdf_print_margins,
+                        keep_inline_pdf_figures=keep_inline_pdf_figures,
                         keep_native_pdf_drawings=keep_native_pdf_drawings,
                         keep_pdf_wiring=keep_pdf_wiring,
                         keep_axis_wiring=keep_axis_wiring,
@@ -2738,6 +2751,7 @@ def adapt_bound_article(
             keep_pdf_reading_order=keep_pdf_reading_order,
             keep_pdf_soft_wraps=keep_pdf_soft_wraps,
             clean_pdf_print_margins=clean_pdf_print_margins,
+            keep_inline_pdf_figures=keep_inline_pdf_figures,
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
@@ -2785,6 +2799,7 @@ def adapt_bound_pdf_embed(
     keep_pdf_reading_order: bool = False,
     keep_pdf_soft_wraps: bool = True,
     clean_pdf_print_margins: bool = True,
+    keep_inline_pdf_figures: bool = True,
     keep_native_pdf_drawings: bool = True,
     keep_pdf_wiring: bool = True,
     keep_axis_wiring: bool = True,
@@ -2823,6 +2838,7 @@ def adapt_bound_pdf_embed(
         keep_pdf_reading_order=keep_pdf_reading_order,
         keep_pdf_soft_wraps=keep_pdf_soft_wraps,
         clean_pdf_print_margins=clean_pdf_print_margins,
+        keep_inline_pdf_figures=keep_inline_pdf_figures,
         keep_native_pdf_drawings=keep_native_pdf_drawings,
         keep_pdf_wiring=keep_pdf_wiring,
         keep_axis_wiring=keep_axis_wiring,
@@ -2852,6 +2868,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_single_line_compact_figures=False, keep_wordless_pdf_figures=False,
                      keep_typed_pdf_layout=False, keep_pdf_reading_order=False, keep_pdf_soft_wraps=True,
                      clean_pdf_print_margins=True,
+                     keep_inline_pdf_figures=True,
                      keep_native_pdf_drawings=True,
                      keep_pdf_wiring=True, keep_axis_wiring=True, keep_pin_labels=True, keep_grouped_wires=True,
                      keep_connector_paths=True,
@@ -2887,6 +2904,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
             keep_pdf_reading_order=keep_pdf_reading_order,
             keep_pdf_soft_wraps=keep_pdf_soft_wraps,
             clean_pdf_print_margins=clean_pdf_print_margins,
+            keep_inline_pdf_figures=keep_inline_pdf_figures,
             keep_native_pdf_drawings=keep_native_pdf_drawings,
             keep_pdf_wiring=keep_pdf_wiring,
             keep_axis_wiring=keep_axis_wiring,
@@ -2914,7 +2932,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
     result = _bound_pdf_blocks(
         artifact, figure_gaps or {}, step_parser=step_parser, keep_pdf_reading_order=keep_pdf_reading_order,
     )
-    for flag in ("native_pdf_drawings", "native_pdf_wiring", "native_axis_wiring", "native_pin_labels",
+    for flag in ("pdf_inline_figures", "native_pdf_drawings", "native_pdf_wiring", "native_axis_wiring", "native_pin_labels",
                  "pdf_single_captions", "pdf_dash_captions", "pdf_rowwise_captions", "pdf_paired_dash_captions",
                  "pdf_figure_marks", "pdf_marked_labels", "pdf_caption_pairs", "pdf_caption_rows",
                  "native_grouped_wires", "native_connector_paths", "native_wiring_terminals", "native_paired_housings",

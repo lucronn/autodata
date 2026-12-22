@@ -10,7 +10,8 @@ from autodata_ingestion import procedure_rewrite_auto as auto, procedure_rewrite
 from autodata_ingestion.article_lifecycle_types import digest_json
 from autodata_ingestion.procedure_rewrite_correction import correction_recovery_for_method, replay_retained_correction
 from autodata_ingestion.procedure_rewrite_sentence_correction import (
-    MAX_SENTENCE_CORRECTION_CALLS, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
+    FIELD_TERRA_SENTENCE_CORRECTION_METHOD, MAX_SENTENCE_CORRECTION_CALLS,
+    OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
     SENTENCE_CORRECTION_METHOD, SENTENCE_INSTRUCTION_RECOVERY_METHOD,
     SENTENCE_RECOVERY_METHOD, SENTENCE_SERVICE_PROCEDURE_RECOVERY_METHOD, SENTENCE_TOOL_RECOVERY_METHOD,
     STANDALONE_NOTE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD, first_draft_sentence_correction_method,
@@ -45,6 +46,75 @@ def echo_passages(prompt):
 
 def echo_statements(prompt):
     return [[statement["statement"]] * 3 for statement in prompt["statements"]]
+
+
+@pytest.mark.parametrize("delay", [False, True])
+def test_structured_hold_corrects_one_failing_field_even_when_the_average_passes(delay):
+    from autodata_ingestion import universal_validation as gate, workshop_quality as quality
+    from test_universal_validation import captured
+
+    source = document("Inspect the seal for cracks.", *(["Remove the cover from the pump."] * 12))
+    previous = response("Check the seal for cracks.", *(["Take the pump cover off."] * 12),
+                        introduction="This article describes seal inspection.")
+    saved = deepcopy((source, previous))
+    extraction = gate.prepare_extraction(captured(source), source)
+    assert not quality.wording_correction_paths(source, previous["replacements"])
+    paths = gate.field_correction_paths(source, **previous, universal_extraction=extraction)
+    assert paths == {"/blocks/0/text"}
+    require_terra_first_draft_targets(source, previous, preserve_notes=True, universal_extraction=extraction)
+    method = FIELD_TERRA_SENTENCE_CORRECTION_METHOD
+    attempts = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        assert request["method"] == method
+        assert "pump" not in prompt
+        if not attempts:
+            assert [row["source"] for row in request["passages"]] == [source["blocks"][0]["text"]]
+        else:
+            assert [row["statement"] for row in request["statements"]] == [source["blocks"][0]["text"]]
+        good = "Check for cracks in the seal."
+        choices = ["Remove the seal.", previous["replacements"][0]["text"], good if attempts or not delay else "Fit it."]
+        reply = {"rewrites": [{"slot": 1, "candidates": choices}]}
+        attempts.append({"prompt_hash": sha256(prompt.encode()).hexdigest(),
+                         "response": reply, "response_hash": digest_json(reply)})
+        return reply
+
+    options = {"model_call_budget": 2, "preserve_notes": True, "universal_extraction": extraction}
+    result = correct_sentence_draft(source, previous, complete_json=complete, correction_method=method, **options)
+    assert result.error_code is None and len(attempts) == 1 + delay
+    assert (source, previous) == saved
+    assert result.response["replacements"][1:] == previous["replacements"][1:]
+    assert result.document["blocks"][1]["text"] == "Check for cracks in the seal."
+    _, scores = gate.reader_projection({"universal_extraction": extraction}, source, result.document, "fixture")
+    quality.require_workshop_revision(source, result.document, "fixture", field_scores=scores)
+    assert replay_retained_correction(
+        source, previous, method=method, evidence=result.evidence, attempts=attempts, **options,
+    ) == result
+    extraction["extraction_hash"] = "0" * 64
+    with pytest.raises(ValueError, match="ARTICLE_EXTRACTION_BINDING_MISMATCH"):
+        replay_retained_correction(
+            source, previous, method=method, evidence=result.evidence, attempts=attempts, **options,
+        )
+
+
+def test_structured_hold_with_an_uneditable_instruction_cannot_spend_a_correction():
+    from autodata_ingestion import universal_validation as gate
+    from test_universal_validation import captured
+
+    torque = "Tighten the bolts to 18 N·m."
+    source = document("Inspect the seal for cracks.", torque)
+    draft = response("Check the seal for cracks.", torque, introduction="This article describes seal inspection.")
+    draft["replacements"][1].update(action="retain", reason="Keep the tightening specification.")
+    extraction = gate.prepare_extraction(captured(source), source)
+    assert gate.field_correction_paths(source, **draft, universal_extraction=extraction) == {"/blocks/0/text"}
+    with pytest.raises(ValueError, match="SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID"):
+        require_terra_first_draft_targets(source, draft, preserve_notes=True, universal_extraction=extraction)
+    with pytest.raises(ValueError, match="SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID"):
+        correct_sentence_draft(
+            source, draft, complete_json=lambda _: pytest.fail("unexpected dispatch"), model_call_budget=2,
+            correction_method=FIELD_TERRA_SENTENCE_CORRECTION_METHOD, universal_extraction=extraction,
+        )
 
 
 def test_compact_round_keeps_valid_v2_prose_and_binds_exchanges():

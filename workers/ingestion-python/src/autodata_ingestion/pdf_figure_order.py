@@ -30,6 +30,31 @@ def _upright_matrix(matrix):
     )
 
 
+def _visit_figure_operators(page, visit, **options):
+    # pypdf exposes BI/ID/EI images in paint order in page.inline_images.
+    # Use that order only to bind the decoded pixels to each transform. The
+    # measured positions, not the paint order, determine the reading order.
+    inline = getattr(page, "inline_images", None)
+    if not inline:
+        return page.extract_text(visitor_operand_before=visit, **options)
+    keys = iter(inline)
+
+    def dispatch(operator, operands, matrix, text_matrix):
+        if operator == b"INLINE IMAGE":
+            key = next(keys, None)
+            settings = operands["settings"]
+            if (key is None or not _upright_matrix(matrix) or min(matrix[0], matrix[3]) < 64
+                    or any(k in settings for k in ("/IM", "/ImageMask", "/Mask", "/SMask", "/OC", "/D", "/Decode"))):
+                raise ValueError("ambiguous inline PDF image")
+            operator, operands = b"Do", [key]
+        visit(operator, operands, matrix, text_matrix)
+
+    text = page.extract_text(visitor_operand_before=dispatch, **options)
+    if next(keys, None) is not None:
+        raise ValueError("unmatched inline PDF image")
+    return text
+
+
 def is_single_wordless_figure(page, image_key):
     """Prove one direct image is the only painted content on the page."""
     if not isinstance(image_key, str):
@@ -59,10 +84,11 @@ def is_single_wordless_figure(page, image_key):
     try:
         if page.rotation != 0 or page.get("/Annots") or page.get("/Group"):
             return False
-        image = page["/Resources"]["/XObject"][image_key]
-        if image.get("/Subtype") != "/Image" or any(key in image for key in ("/Mask", "/SMask", "/ImageMask", "/OC")):
-            return False
-        if page.extract_text(visitor_operand_before=visit_operand).strip() or bounds is None or text_open or saved_states:
+        if image_key not in (getattr(page, "inline_images", None) or ()):
+            image = page["/Resources"]["/XObject"][image_key]
+            if image.get("/Subtype") != "/Image" or any(k in image for k in ("/Mask", "/SMask", "/ImageMask", "/OC")):
+                return False
+        if _visit_figure_operators(page, visit_operand).strip() or bounds is None or text_open or saved_states:
             return False
         crop = tuple(map(float, page.cropbox))
         media = tuple(map(float, page.mediabox))
@@ -810,6 +836,8 @@ def _drawn_figures(page, layout, keys, lines, marked):
     if not keys:
         return _native_drawing(page, media, lines)
     for key in keys:
+        if key in (getattr(page, "inline_images", None) or ()):
+            continue
         image = page["/Resources"]["/XObject"][key]
         if image.get("/Subtype") != "/Image" or any(key in image for key in ("/Mask", "/SMask", "/ImageMask", "/OC")):
             return {}
@@ -884,7 +912,7 @@ def _drawn_figures(page, layout, keys, lines, marked):
                 raise ValueError("cropped or obscured figure")
             figures[key] = (left, height - bottom - h, left + w, height - bottom)
 
-    page.extract_text(visitor_operand_before=visit)
+    _visit_figure_operators(page, visit)
     if marked is not None:
         marked.difference_update(ambiguous)
     return figures if len(clips) == 1 and figures.keys() == set(keys) else {}
@@ -1504,11 +1532,13 @@ def figure_text_gaps(
         if page.rotation != 0 or page.get("/Annots"):
             return {}
         for image_key in page_image_keys:
+            if image_key in (getattr(page, "inline_images", None) or ()):
+                continue
             image = page["/Resources"]["/XObject"][image_key]
             if image.get("/Subtype") != "/Image" or any(key in image for key in ("/Mask", "/SMask", "/OC")):
                 return {}
         crop_left, crop_bottom, crop_right, crop_top = map(float, page.cropbox)
-        page.extract_text(visitor_operand_before=visit_operand, visitor_text=visit_text)
+        _visit_figure_operators(page, visit_operand, visitor_text=visit_text)
     except Exception:
         # This optional layout pass must never replace usable text or images.
         return {}

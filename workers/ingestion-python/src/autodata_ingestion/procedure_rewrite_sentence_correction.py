@@ -23,11 +23,13 @@ TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v3"
 POOLED_TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v4"
 OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v5"
 MISSING_PROSE_CORRECTION_METHOD = "source-bound-sentence-correction-v6"
+FIELD_TERRA_SENTENCE_CORRECTION_METHOD = "source-bound-sentence-correction-v7"
 TERRA_DRAFT_METHODS = (TERRA_SENTENCE_CORRECTION_METHOD, MISSING_PROSE_CORRECTION_METHOD)
 POOLED_TERRA_SENTENCE_CORRECTION_METHODS = (
     POOLED_TERRA_SENTENCE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
 )
-TERRA_SENTENCE_CORRECTION_METHODS = (*TERRA_DRAFT_METHODS, *POOLED_TERRA_SENTENCE_CORRECTION_METHODS)
+WORDING_CORRECTION_METHODS = (*POOLED_TERRA_SENTENCE_CORRECTION_METHODS, FIELD_TERRA_SENTENCE_CORRECTION_METHOD)
+TERRA_SENTENCE_CORRECTION_METHODS = (*TERRA_DRAFT_METHODS, *WORDING_CORRECTION_METHODS)
 SENTENCE_CORRECTION_METHODS = (
     SENTENCE_CORRECTION_METHOD, STANDALONE_NOTE_CORRECTION_METHOD, *TERRA_SENTENCE_CORRECTION_METHODS,
 )
@@ -157,7 +159,7 @@ def _preserves_conditional_installation(source, wording):
     return True
 
 
-def require_terra_first_draft_targets(source, response, *, preserve_notes, require_blank=False):
+def require_terra_first_draft_targets(source, response, *, preserve_notes, require_blank=False, universal_extraction=None):
     """Admit a new correction only when it can edit the original first-draft slots."""
     rejected = "SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID"
     _, slots, draft = _initial_draft(
@@ -171,7 +173,8 @@ def require_terra_first_draft_targets(source, response, *, preserve_notes, requi
         if (slot["block_id"] != first["block_id"] or slot["path"] != first["path"]
                 or slot["required_action"] != first["required_action"] or "required_text" in first):
             raise ValueError(rejected)
-    targets = _correction_targets(source, slots, draft, TERRA_SENTENCE_CORRECTION_METHOD)
+    method = FIELD_TERRA_SENTENCE_CORRECTION_METHOD if universal_extraction is not None else TERRA_SENTENCE_CORRECTION_METHOD
+    targets = _correction_targets(source, slots, draft, method, universal_extraction)
     if not targets or (require_blank and not any(
         not response["replacements"][index]["text"].strip() for index in targets
     )):
@@ -200,10 +203,24 @@ def terra_draft_method(response):
     return TERRA_SENTENCE_CORRECTION_METHOD
 
 
-def _correction_targets(source, slots, draft, method):
+def _correction_targets(source, slots, draft, method, universal_extraction=None):
     failures = _remaining_passage_errors(source, slots, draft)
     if method not in TERRA_SENTENCE_CORRECTION_METHODS:
         return failures
+    if method == FIELD_TERRA_SENTENCE_CORRECTION_METHOD:
+        from .universal_validation import field_correction_paths
+
+        # This method starts from a mechanically valid wording hold. Never
+        # expand its scope to a passing field, retained notice or specification.
+        if failures or not universal_extraction:
+            raise ValueError("SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID")
+        restored = auto._restore_authored_note_labels(source, draft)
+        paths = field_correction_paths(
+            source, restored["replacements"], introduction=restored["introduction"],
+            universal_extraction=universal_extraction, require_all=True,
+        )
+        return {i: quality.WORDING_LOW for i, slot in enumerate(slots)
+                if slot["required_action"] == "rewrite" and slot["path"] in paths}
     rows = draft["replacements"]
     scoring_rows = rows
     if method == MISSING_PROSE_CORRECTION_METHOD:
@@ -242,8 +259,8 @@ def _rank_alternatives(slot, options, draft_row, rejection):
     return sorted(eligible, key=lambda text: quality.shared_phrase_count(original, text))
 
 
-def _apply_pooled_wording(source, draft, proposals):
-    """Score approved alternatives against the whole article, including untouched steps."""
+def _apply_wording(source, draft, proposals, method):
+    """Validate alternatives in their article context before choosing wording."""
     from .held_draft import _editable, _plan, _select
 
     plan = _plan(source)
@@ -259,7 +276,8 @@ def _apply_pooled_wording(source, draft, proposals):
     for choices in options.values():
         choices.extend([choices[0]] * (width - len(choices)))
     selected, _ = _select(
-        source, plan, draft["introduction"], options, publication_scope=True, pooled=True,
+        source, plan, draft["introduction"], options, publication_scope=True,
+        pooled=method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS,
     )
     for index in proposals:
         text = selected["replacements"][index]["text"]
@@ -273,10 +291,20 @@ def _bound_wording(source, wording):
             and _preserves_conditional_installation(source, wording))
 
 
-def _wording_feedback(source, draft, groups):
+def _wording_feedback(source, draft, groups, *, per_field=False):
     """One draft can cover several statement slots. Keep the publication scorer's exact phrase boundaries."""
     rows = draft["replacements"]
-    _, _, matches = quality.wording_overlaps(source, rows)
+    if per_field:
+        from .universal_validation import _words
+
+        matches = {}
+        for row in rows:
+            before, after = _words(full._get(source, row["path"])), _words(row["text"])
+            if before and after:
+                left, right, _ = quality._phrase_counts(before, after)
+                matches[row["path"]] = left.keys() & right.keys()
+    else:
+        _, _, matches = quality.wording_overlaps(source, rows)
     feedback = []
     start = 1
     for index, count in groups:
@@ -306,9 +334,14 @@ def _request(payload, complete_json, exchanges, *, correction_method, source, dr
     def encode():
         return json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
-    if correction_method == OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD:
-        request["wording_feedback"] = _wording_feedback(source, draft, groups)
-        request["rules"].append(_OVERLAP_RULE)
+    if correction_method in (FIELD_TERRA_SENTENCE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD):
+        per_field = correction_method == FIELD_TERRA_SENTENCE_CORRECTION_METHOD
+        request["wording_feedback"] = _wording_feedback(source, draft, groups, per_field=per_field)
+        request["rules"].append(
+            "Each field is scored independently. Recast the repeated phrases in wording_feedback using only "
+            "the source facts for those slots. Keep all technical values, units and identifiers verbatim "
+            "with their actions. They do not count as new wording." if per_field else _OVERLAP_RULE
+        )
     prompt = encode()
     # Drop optional context before enforcing the cap on source text and token constraints.
     if "wording_feedback" in request and len(prompt.encode()) > _MAX_PROMPT_BYTES:
@@ -378,9 +411,9 @@ def _correct_passages(source, slots, draft, failures, complete_json, exchanges, 
         if correction_method in TERRA_DRAFT_METHODS:
             options = _rank_alternatives(slots[index], options, draft["replacements"][index], failures[index])
         proposals.append(options)
-    if correction_method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS:
+    if correction_method in WORDING_CORRECTION_METHODS:
         choices = dict(zip(indices, proposals, strict=True))
-        _apply_pooled_wording(source, draft, choices)
+        _apply_wording(source, draft, choices, correction_method)
         return choices
     _apply_variants(source, slots, draft, indices, proposals)
 
@@ -556,7 +589,7 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
             # An earlier alternative can become the best whole-article choice after a neighboring edit.
             # Recheck it with the new candidates under the same scope and technical guards.
             bounded = list(dict.fromkeys(text for text in (*bounded, *passage_choices.get(index, ())) if text))
-        if bounded and correction_method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS:
+        if bounded and correction_method in WORDING_CORRECTION_METHODS:
             pooled[index] = bounded
         elif bounded:
             if correction_method in TERRA_DRAFT_METHODS:
@@ -572,16 +605,16 @@ def _correct_sentences(source, slots, draft, failures, complete_json, exchanges,
                     break
         offset += count
     if pooled:
-        _apply_pooled_wording(source, draft, pooled)
+        _apply_wording(source, draft, pooled, correction_method)
     return recovery
 
 
 def correct_sentence_draft(source, previous, *, complete_json, model_call_budget, preserve_notes=False,
-                           correction_method=SENTENCE_CORRECTION_METHOD):
+                           correction_method=SENTENCE_CORRECTION_METHOD, universal_extraction=None):
     """Keep valid retained prose and correct failed passages with at most two calls."""
     return _correct_sentence_draft(
         source, previous, complete_json=complete_json, model_call_budget=model_call_budget,
-        preserve_notes=preserve_notes, correction_method=correction_method,
+        preserve_notes=preserve_notes, correction_method=correction_method, universal_extraction=universal_extraction,
     )
 
 
@@ -593,7 +626,7 @@ def _validate_sentence_draft(source, slots, draft, version):
 
 
 def _correct_sentence_draft(source, previous, *, complete_json, model_call_budget, recover=False, preserve_notes=False,
-                            correction_method=SENTENCE_CORRECTION_METHOD):
+                            correction_method=SENTENCE_CORRECTION_METHOD, universal_extraction=None):
     if type(model_call_budget) is not int or not 1 <= model_call_budget <= MAX_SENTENCE_CORRECTION_CALLS:
         raise ValueError("REWRITE_CORRECTION_BUDGET_INVALID")
     if correction_method not in SENTENCE_CORRECTION_METHODS or (
@@ -609,7 +642,9 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
     )
     exchanges = []
     recovery = {}
-    failures = _correction_targets(source, slots, draft, correction_method)
+    failures = _correction_targets(source, slots, draft, correction_method, universal_extraction)
+    if correction_method == FIELD_TERRA_SENTENCE_CORRECTION_METHOD and not failures:
+        raise ValueError("SOURCE_BOUND_CORRECTION_PRIOR_DRAFT_INVALID")
     if failures:
         revise_intro = correction_method in TERRA_DRAFT_METHODS and (
             draft["introduction"] != previous["introduction"]
@@ -619,7 +654,7 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
             correction_method=correction_method, revise_introduction=revise_intro,
         )
         if model_call_budget == MAX_SENTENCE_CORRECTION_CALLS:
-            failures = _correction_targets(source, slots, draft, correction_method)
+            failures = _correction_targets(source, slots, draft, correction_method, universal_extraction)
             if failures:
                 recovery = _correct_sentences(
                     source, slots, draft, failures, complete_json, exchanges, recover=recover,
@@ -631,6 +666,8 @@ def _correct_sentence_draft(source, previous, *, complete_json, model_call_budge
         "guard_version": version, "prior_response_hash": digest_json(previous),
         "model_call_budget": model_call_budget, "exchanges": exchanges, "draft_hash": digest_json(draft),
     }
+    if correction_method == FIELD_TERRA_SENTENCE_CORRECTION_METHOD:
+        evidence["extraction_digest"] = digest_json(universal_extraction)
     if recover:
         evidence.update(method=SENTENCE_RECOVERY_METHOD, base_draft_hash=evidence["draft_hash"],
                         original_error_code=error_code)

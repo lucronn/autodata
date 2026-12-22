@@ -482,8 +482,10 @@ def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False, 
             """, (prior_job["source_fetch_job_id"],)).fetchone()["total"] != 1:
             raise ValueError(rejected)
         observed = cur.execute("""
-            SELECT o.source_observation_id,o.captured_context->'vehicle' AS vehicle,o.captured_at
+            SELECT o.source_observation_id,o.captured_context->'vehicle' AS vehicle,o.captured_at,
+                   o.captured_context, s.source_document
             FROM canonical_article_source_observations o
+            JOIN canonical_article_source_revisions s USING(source_revision_id, canonical_article_id)
             WHERE o.source_fetch_job_id=%s AND o.canonical_article_id=%s AND o.source_revision_id=%s
               AND o.request_generation=%s
             """, (prior_job["source_fetch_job_id"], prior_job["canonical_article_id"], prior_job["source_revision_id"],
@@ -503,6 +505,10 @@ def source_bound_correction_prior_attempt(cur, prior_job, *, first_draft=False, 
             or observed["captured_at"] < admission_time):
             raise ValueError(rejected)
         context = observed["vehicle"]
+        if "universal_extraction" in checkpoint:
+            from .universal_validation import verified_extraction
+
+            verified_extraction(checkpoint, observed, source)
     if wording_hold:
         attempt = _wording_hold_attempt(cur, prior_job)
     else:
@@ -833,11 +839,13 @@ def _schedule_source_bound_job(
         ):
             raise ValueError("SOURCE_BOUND_REWRITE_PRIOR_JOB_CHANGED")
         projected_document = None
+        extraction = None if source_only else prior["checkpoint"].get("universal_extraction")
         if model_call_budget is not None:
             if by_sentence:
                 from .article_lifecycle_store import _require_source_bound_rewrite_rights
                 from .procedure_rewrite_sentence_correction import (
-                    MISSING_PROSE_CORRECTION_METHOD, OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
+                    FIELD_TERRA_SENTENCE_CORRECTION_METHOD, MISSING_PROSE_CORRECTION_METHOD,
+                    OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD,
                     POOLED_TERRA_SENTENCE_CORRECTION_METHOD, SENTENCE_CORRECTION_METHOD, TERRA_SENTENCE_CORRECTION_METHOD,
                     first_draft_sentence_correction_method, terra_draft_method,
                 )
@@ -859,6 +867,7 @@ def _schedule_source_bound_job(
                     cur, prior, first_draft=first_draft, allow_wording_hold=sentence_correction,
                 )
                 if sentence_correction:
+                    wording_hold = first_draft and prior["error_code"] == WORDING_LOW
                     if (first_draft and prior["error_code"] in ("REWRITE_SLOT_MISMATCH", WORDING_LOW)
                             and article["target_rewrite_profile_version"] == prior_profile):
                         from .procedure_rewrite_auto import _keeps_authored_note_labels
@@ -870,15 +879,19 @@ def _schedule_source_bound_job(
                             prior["checkpoint"]["normalized_document"], attempt["response"],
                             preserve_notes=_keeps_authored_note_labels(attempt["guard_version"]),
                             require_blank=prior["error_code"] == "REWRITE_SLOT_MISMATCH",
+                            universal_extraction=extraction if wording_hold else None,
                         )
                     legacy_method = first_draft_sentence_correction_method(
                         prior["checkpoint"]["normalized_document"], attempt["guard_version"],
                     ) if first_draft else SENTENCE_CORRECTION_METHOD
                     if attempt["model"] == OPENAI_MODEL and attempt["provider"] == "openai":
-                        binding["correction_method"] = (
-                            OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD if first_draft and prior["error_code"] == WORDING_LOW
-                            else terra_draft_method(attempt["response"])
-                        )
+                        if wording_hold:
+                            binding["correction_method"] = (
+                                FIELD_TERRA_SENTENCE_CORRECTION_METHOD if extraction is not None
+                                else OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD
+                            )
+                        else:
+                            binding["correction_method"] = terra_draft_method(attempt["response"])
                     else:
                         binding["correction_method"] = legacy_method
             binding.update(
@@ -909,8 +922,9 @@ def _schedule_source_bound_job(
             if by_sentence and archived_recovery is None:
                 # An existing correction keeps its original dispatch and replay method.
                 previous_methods = {SENTENCE_CORRECTION_METHOD, legacy_method}
-                if binding["correction_method"] == OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD:
-                    previous_methods = {TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD}
+                if wording_hold:
+                    previous_methods = {TERRA_SENTENCE_CORRECTION_METHOD, POOLED_TERRA_SENTENCE_CORRECTION_METHOD,
+                                        OVERLAP_TERRA_SENTENCE_CORRECTION_METHOD}
                 elif binding["correction_method"] == MISSING_PROSE_CORRECTION_METHOD:
                     previous_methods.add(TERRA_SENTENCE_CORRECTION_METHOD)
                 matches_binding |= any(
@@ -926,6 +940,7 @@ def _schedule_source_bound_job(
                 and (archived_recovery is None or (
                     current["status"] == "completed" and article["current_canonical_revision_id"] is not None
                 ))
+                and (extraction is None or current["checkpoint"].get("universal_extraction") == extraction)
                 and matches_binding):
                 return _result(cur, article, current)
             raise ValueError("SOURCE_BOUND_REWRITE_ALREADY_SCHEDULED")
@@ -944,6 +959,10 @@ def _schedule_source_bound_job(
             """, (key, canonical_article_id, list(ACTIVE))).fetchone():
             raise ValueError("SOURCE_BOUND_REWRITE_ALREADY_SCHEDULED")
         checkpoint = {"source_bound_rewrite": {**binding, "prior_generation": generation}}
+        # A same-source archived publication skips normalization. Carry the
+        # structured reader proof through that path and through model replay.
+        if extraction is not None:
+            checkpoint["universal_extraction"] = extraction
         generation += 1
         job = _insert_source_bound_job(
             cur, article, expected_source_revision_id, key, generation, next_profile, checkpoint,

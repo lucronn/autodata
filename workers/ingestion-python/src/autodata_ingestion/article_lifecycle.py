@@ -22,7 +22,7 @@ from .article_lifecycle_types import (
     PDF_BLANK_PAGE_LAYOUT, PDF_CAPTION_PAIR_LAYOUT, PDF_CAPTION_ROW_LAYOUT, PDF_CLIPPED_FIGURE_LAYOUT,
     PDF_COMPACT_FIGURE_LAYOUT, PDF_CONNECTOR_PATH_LAYOUT, PDF_FAST_PNG_ENCODING, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_PAIRED_HOUSING_LAYOUT, PDF_PRINT_MARGIN_LAYOUT, PDF_BULLETIN_PANEL_LAYOUT,
-    PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
+    PDF_INLINE_FIGURE_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_TERMINAL_LAYOUT,
     PDF_LEGACY_FIGURE_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT,
     PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_PIN_LABEL_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
@@ -154,6 +154,7 @@ def _capture_context(repo,lease):
         legacy_blank_pdf_roots = set()
         reading_layout_roots = set()
         soft_wrap_roots = set()
+        inline_figure_roots = set()
         print_margin_roots = set()
         caption_pair_roots = set()
         caption_row_roots = set()
@@ -232,6 +233,8 @@ def _capture_context(repo,lease):
                     reading_layout_roots.add(digest)
                 if resource.get("pdf_soft_wrap_layout") == PDF_SOFT_WRAP_LAYOUT:
                     soft_wrap_roots.add(digest)
+                if resource.get("pdf_inline_figure_layout") == PDF_INLINE_FIGURE_LAYOUT:
+                    inline_figure_roots.add(digest)
                 if resource.get("pdf_print_margin_layout") in (PDF_PRINT_MARGIN_LAYOUT, PDF_BULLETIN_PANEL_LAYOUT):
                     print_margin_roots.add(digest)
                 captions = resource.get("pdf_caption_pair_layout")
@@ -297,6 +300,7 @@ def _capture_context(repo,lease):
             published_legacy_pdf_layout_roots=frozenset(legacy_layout_roots) if previous_has_repeats else frozenset(),
             legacy_published_pdf_reading_roots=frozenset(previous_pdf_roots - reading_layout_roots),
             legacy_published_pdf_soft_wrap_roots=frozenset(previous_pdf_roots - soft_wrap_roots),
+            legacy_published_pdf_inline_figure_roots=frozenset(previous_pdf_roots - inline_figure_roots),
             legacy_published_pdf_print_margin_roots=frozenset(previous_pdf_roots - print_margin_roots),
             legacy_published_pdf_caption_pair_roots=frozenset(previous_pdf_roots - caption_pair_roots),
             legacy_published_pdf_caption_row_roots=frozenset(previous_pdf_roots - caption_row_roots),

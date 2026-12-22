@@ -86,6 +86,7 @@ PDF_FAST_PNG_ENCODING = "png-level-3-v1"
 PDF_LEGACY_FIGURE_LAYOUT = "legacy-pdf-figures-v1"
 PDF_READING_LAYOUT = "pdf-reading-order-v1"
 PDF_SOFT_WRAP_LAYOUT = "pdf-soft-wrap-v1"
+PDF_INLINE_FIGURE_LAYOUT = "inline-pdf-figures-v1"
 PDF_PRINT_MARGIN_LAYOUT = "pdf-print-margins-v1"
 PDF_BULLETIN_PANEL_LAYOUT = "pdf-bulletin-panel-v1"
 PDF_CAPTION_PAIR_LAYOUT = "pdf-caption-pair-v1"
@@ -294,6 +295,7 @@ class SourceArticleContext:
     legacy_published_pdf_print_margin_roots: frozenset[str] = frozenset()
     legacy_published_pdf_paired_dash_caption_roots: frozenset[str] = frozenset()
     legacy_published_pdf_paired_housing_roots: frozenset[str] = frozenset()
+    legacy_published_pdf_inline_figure_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

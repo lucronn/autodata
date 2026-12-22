@@ -750,12 +750,12 @@ def _require_source_bound_rewrite_rights(cur, job, article):
         if marker_version == 2 and ("correction_method" in marker or "first_draft_observation_id" in marker):
             from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
             from .procedure_rewrite_sentence_correction import (
-                POOLED_TERRA_SENTENCE_CORRECTION_METHODS, SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD,
+                SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD, WORDING_CORRECTION_METHODS,
             )
             method = marker.get("correction_method")
             if (method not in (*SENTENCE_CORRECTION_METHODS, ARCHIVED_FIRST_DRAFT_METHOD)
                 or (method in (STANDALONE_NOTE_CORRECTION_METHOD, ARCHIVED_FIRST_DRAFT_METHOD,
-                               *POOLED_TERRA_SENTENCE_CORRECTION_METHODS) and "first_draft_observation_id" not in marker)):
+                               *WORDING_CORRECTION_METHODS) and "first_draft_observation_id" not in marker)):
                 raise ValueError("SOURCE_BOUND_REWRITE_BINDING_INVALID")
             try:
                 prior_id = UUID(marker["prior_job_id"])
@@ -877,9 +877,9 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
     from .procedure_rewrite_auto import _keeps_authored_note_labels
     from .procedure_rewrite_correction import ARCHIVED_FIRST_DRAFT_METHOD
     from .procedure_rewrite_sentence_correction import (
-        MAX_SENTENCE_CORRECTION_CALLS, POOLED_TERRA_SENTENCE_CORRECTION_METHODS, SENTENCE_CORRECTION_METHOD,
+        FIELD_TERRA_SENTENCE_CORRECTION_METHOD, MAX_SENTENCE_CORRECTION_CALLS, SENTENCE_CORRECTION_METHOD,
         SENTENCE_CORRECTION_METHODS, STANDALONE_NOTE_CORRECTION_METHOD, TERRA_DRAFT_METHODS,
-        TERRA_SENTENCE_CORRECTION_METHODS, first_draft_sentence_correction_method,
+        TERRA_SENTENCE_CORRECTION_METHODS, WORDING_CORRECTION_METHODS, first_draft_sentence_correction_method,
     )
     from .source_job_persistence import source_bound_correction_prior_attempt
     from .workshop_quality import WORDING_LOW
@@ -974,7 +974,10 @@ def _bound_correction_draft(cur, job, document, *, lock_archive=False):
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         observation_id = observation[0]
     else:
-        if method in POOLED_TERRA_SENTENCE_CORRECTION_METHODS and prior["error_code"] != WORDING_LOW:
+        extraction = prior["checkpoint"].get("universal_extraction")
+        if (method in WORDING_CORRECTION_METHODS and prior["error_code"] != WORDING_LOW
+                or method == FIELD_TERRA_SENTENCE_CORRECTION_METHOD and extraction is None
+                or extraction is not None and checkpoint.get("universal_extraction") != extraction):
             raise ValueError(_CORRECTION_EVIDENCE_INVALID)
         attempt = source_bound_correction_prior_attempt(
             cur, prior, first_draft=first_draft, allow_wording_hold=method in TERRA_SENTENCE_CORRECTION_METHODS,
@@ -1082,6 +1085,7 @@ def resolve_source_bound_correction(cur, job, candidate, *, require_current=Fals
         result = replay_retained_correction(
             source, previous, model_call_budget=binding["model_call_budget"], evidence=evidence, attempts=rounds,
             method=scheduled_method, preserve_notes=binding["preserve_notes"],
+            universal_extraction=job["checkpoint"].get("universal_extraction"),
         )
     else:
         recovery = metadata.get("correction_recovery")
@@ -1356,7 +1360,11 @@ def run_source_bound_correction(repo, lease, document, *, model_client, hooks=No
         attempts.append(saved)
         return reply
 
-    result = correction_for_method(binding.get("correction_method", _CORRECTION_METHOD))(
+    correct = correction_for_method(
+        binding.get("correction_method", _CORRECTION_METHOD),
+        universal_extraction=job["checkpoint"].get("universal_extraction"),
+    )
+    result = correct(
         document, previous, complete_json=complete_json, model_call_budget=binding["model_call_budget"],
         preserve_notes=binding["preserve_notes"],
     )
