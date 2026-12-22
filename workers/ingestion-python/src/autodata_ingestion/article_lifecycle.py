@@ -27,7 +27,8 @@ from .article_lifecycle_types import (
     PDF_LEGACY_FIGURE_LAYOUT, PDF_NATIVE_DRAWING_LAYOUT, PDF_READING_LAYOUT, PDF_REPEAT_MARGIN_LAYOUT,
     PDF_AXIS_WIRING_LAYOUT, PDF_FIGURE_MARK_LAYOUT, PDF_GROUPED_WIRE_LAYOUT, PDF_MARKED_LABEL_LAYOUT, PDF_PIN_LABEL_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
-    PDF_PAIRED_DASH_CAPTION_LAYOUT, PDF_ROWWISE_CAPTION_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, SourceArticleContext,
+    PDF_PAIRED_DASH_CAPTION_LAYOUT, PDF_ROWWISE_CAPTION_LAYOUT, PDF_SINGLE_ACTION_LAYOUT,
+    PDF_WIRING_DRAWING_LAYOUT, SourceArticleContext,
     SOURCE_BOUND_CORRECTION_PROFILE, SOURCE_BOUND_REWRITE_PROFILE, SOURCE_PROJECTION_VERSIONS,
 )
 from .positioned_figure import FIGURE_LABEL_LAYOUT
@@ -166,6 +167,7 @@ def _capture_context(repo,lease):
         paired_action_roots = set()
         rowwise_caption_roots = set()
         paired_dash_caption_roots = set()
+        single_action_roots = set()
         drawing_layout_roots = set()
         wiring_layout_roots = set()
         axis_wiring_roots = set()
@@ -239,7 +241,9 @@ def _capture_context(repo,lease):
                 if resource.get("pdf_print_margin_layout") in (PDF_PRINT_MARGIN_LAYOUT, PDF_BULLETIN_PANEL_LAYOUT):
                     print_margin_roots.add(digest)
                 captions = resource.get("pdf_caption_pair_layout")
-                if captions == PDF_PAIRED_DASH_CAPTION_LAYOUT:
+                if captions == PDF_SINGLE_ACTION_LAYOUT:
+                    single_action_roots.add(digest)
+                if captions == PDF_PAIRED_DASH_CAPTION_LAYOUT or digest in single_action_roots:
                     paired_dash_caption_roots.add(digest)
                 if captions == PDF_ROWWISE_CAPTION_LAYOUT or digest in paired_dash_caption_roots:
                     rowwise_caption_roots.add(digest)
@@ -312,6 +316,7 @@ def _capture_context(repo,lease):
             legacy_published_pdf_paired_action_roots=frozenset(previous_pdf_roots - paired_action_roots),
             legacy_published_pdf_rowwise_caption_roots=frozenset(previous_pdf_roots - rowwise_caption_roots),
             legacy_published_pdf_paired_dash_caption_roots=frozenset(previous_pdf_roots - paired_dash_caption_roots),
+            legacy_published_pdf_single_action_roots=frozenset(previous_pdf_roots - single_action_roots),
             legacy_published_pdf_drawing_roots=frozenset(previous_pdf_roots - drawing_layout_roots),
             legacy_published_pdf_wiring_roots=frozenset(previous_pdf_roots - wiring_layout_roots),
             legacy_published_pdf_axis_wiring_roots=frozenset(previous_pdf_roots - axis_wiring_roots),

@@ -64,6 +64,7 @@ from .article_lifecycle_types import (
     PDF_CAPTION_INSTRUCTION_LAYOUT,
     PDF_PAIRED_ACTION_LAYOUT,
     PDF_PAIRED_DASH_CAPTION_LAYOUT,
+    PDF_SINGLE_ACTION_LAYOUT,
     PDF_ROWWISE_CAPTION_LAYOUT,
     PDF_REPEAT_MARGIN_LAYOUT,
     PDF_SINGLE_LINE_FIGURE_LAYOUT,
@@ -528,6 +529,8 @@ def _print_margin_layout(document):
 
 
 def _caption_layout(document):
+    if document.get("pdf_single_actions") is True:
+        return PDF_SINGLE_ACTION_LAYOUT
     if document.get("pdf_paired_dash_captions") is True:
         return PDF_PAIRED_DASH_CAPTION_LAYOUT
     if document.get("pdf_rowwise_captions") is True:
@@ -862,6 +865,9 @@ def capture_source_article(
                         keep_single_captions=(
                             payload.content_sha256 not in context.legacy_published_pdf_single_caption_roots
                         ),
+                        keep_single_actions=(
+                            payload.content_sha256 not in context.legacy_published_pdf_single_action_roots
+                        ),
                         keep_paired_dash_captions=(
                             payload.content_sha256 not in context.legacy_published_pdf_paired_dash_caption_roots
                         ),
@@ -1052,6 +1058,7 @@ def capture_source_article(
             keep_wrapped_captions=body_digest not in context.legacy_published_pdf_wrapped_caption_roots,
             keep_single_captions=body_digest not in context.legacy_published_pdf_single_caption_roots,
             keep_dash_captions=body_digest not in context.legacy_published_pdf_dash_caption_roots,
+            keep_single_actions=body_digest not in context.legacy_published_pdf_single_action_roots,
             keep_paired_dash_captions=body_digest not in context.legacy_published_pdf_paired_dash_caption_roots,
             keep_rowwise_captions=body_digest not in context.legacy_published_pdf_rowwise_caption_roots,
             keep_paired_actions=body_digest not in context.legacy_published_pdf_paired_action_roots,

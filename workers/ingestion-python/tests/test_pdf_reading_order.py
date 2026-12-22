@@ -21,6 +21,7 @@ from autodata_ingestion.article_lifecycle_types import (
     PDF_INLINE_FIGURE_LAYOUT, PDF_PAIRED_HOUSING_LAYOUT,
     PDF_PAIRED_DASH_CAPTION_LAYOUT, PDF_PRINT_MARGIN_LAYOUT, PDF_READING_LAYOUT, PDF_SOFT_WRAP_LAYOUT, PDF_WIRING_DRAWING_LAYOUT, PDF_WRAPPED_CAPTION_LAYOUT,
     PDF_CAPTION_INSTRUCTION_LAYOUT, PDF_DASH_CAPTION_LAYOUT, PDF_PAIRED_ACTION_LAYOUT, PDF_SINGLE_CAPTION_LAYOUT,
+    PDF_SINGLE_ACTION_LAYOUT,
 )
 from autodata_ingestion.ocr import OCRTextBlock, build_ocr_candidates
 from autodata_ingestion.pdf_ocr import reader_ocr_lines
@@ -1677,6 +1678,111 @@ def test_single_caption_preserves_adjacent_prose_and_unproven_wraps(case):
         keep_compact_pdf_figures=True, keep_pdf_reading_order=True, keep_single_captions=False,
     )
     assert _read(data) == prior
+
+
+@requires_layout
+@pytest.mark.parametrize("container", ["direct", "wrapped", "linked"])
+@pytest.mark.parametrize("side", ["above", "below"])
+def test_single_figure_commands_stay_in_the_procedure_and_replay(capture_fixture, container, side):
+    from autodata_ingestion.procedure_rewrite_full import prose_slots
+
+    def draw(pdf):
+        _sparse_pair(pdf, labels=("Fig. 4 — Socket", "Fig. 5: Connector"))
+        pdf.showPage()
+        _wrapped_captions(pdf, 1, side, tails=["reinstall the battery"])
+        pdf.showPage()
+        _captioned(pdf, "Figure 6 – Refit the cover")
+
+    context, root, options = _provide_pdf(capture_fixture, container, _create_pdf(draw))
+    digest = sha256(root).hexdigest()
+    current = capture_source_article(context, **options)
+    blocks = current.source_document["blocks"]
+    _, first, second, _, _, seal, refit, _ = blocks[4:]
+    action, picture = (first, second) if side == "above" else (second, first)
+    assert picture["caption"] == "Figure 1: Alternator harness"
+    assert action["type"] == "step" and action["text"] == "reinstall the battery"
+    assert seal["caption"] == "Figure 6"
+    assert refit["type"] == "step" and refit["text"] == "Refit the cover"
+    editable = [slot["text"] for slot in prose_slots(current.source_document)]
+    assert editable.count(action["text"]) == editable.count(refit["text"]) == 1
+    assert current.source_body.count("reinstall the battery") == current.source_body.count("Refit the cover") == 1
+    assert capture_fixture.objects.data[f"sources/{digest[:16]}/{digest}"][0] == root
+
+    pinned = replace(context, legacy_published_pdf_single_action_roots=frozenset({digest}))
+    prior = capture_source_article(pinned, **options)
+    previous = prior.source_document["blocks"]
+    assert previous[:4] == blocks[:4]
+    assert previous[5]["caption"] == "Figure 1: Alternator harness reinstall the battery"
+    assert previous[8]["caption"] == "Figure 6 – Refit the cover"
+    assert previous[5]["storage_key"] == picture["storage_key"]
+    assert previous[8]["storage_key"] == seal["storage_key"]
+    for capture, layout in [(prior, PDF_PAIRED_DASH_CAPTION_LAYOUT), (current, PDF_SINGLE_ACTION_LAYOUT)]:
+        parent, = [r for r in capture.resource_manifest if r.get("sha256") == digest]
+        assert parent["pdf_caption_pair_layout"] == layout
+    assert capture_source_article(pinned, **options).source_fingerprint == prior.source_fingerprint
+    assert capture_source_article(context, **options).source_fingerprint == current.source_fingerprint
+
+
+@requires_layout
+@pytest.mark.parametrize("caption, label, instruction", [
+    ("Figure 4: Refit the cover", "Figure 4", "Refit the cover"),
+    ("Fig. 5. Reinstall the harness", "Fig. 5", "Reinstall the harness"),
+    ("Figure 4: Remove the cover.", "Figure 4", "Remove the cover."),
+    ("Fig. 4a: Disconnect both plugs", "Fig. 4a", "Disconnect both plugs"),
+])
+def test_printed_figure_keeps_the_number_and_returns_the_command_to_prose(caption, label, instruction):
+    data = _create_pdf(lambda pdf: _captioned(pdf, caption))
+    before, image, action, after = _read(data)["blocks"]
+    assert image["caption"] == label and action == {"kind": "step", "text": instruction}
+    original = _read(data, keep_single_actions=False)["blocks"]
+    assert original == [before, {**image, "caption": caption}, after]
+
+
+@requires_layout
+@pytest.mark.parametrize("caption", [
+    "Figure 4 – Reinstallation position", "Figure 4 – Refit-ready connector", "Fig. 5: Fit and finish",
+    "Figure 4: Check valve", "Figure 4: Refit position", "Figure 4: Reinstall instructions",
+])
+def test_single_figure_commands_preserve_descriptive_labels(caption):
+    data = _create_pdf(lambda pdf: _captioned(pdf, caption))
+    current = _read(data)
+    assert current["blocks"][1]["caption"] == caption
+    assert current == _read(data, keep_single_actions=False)
+
+
+@requires_layout
+@requires_rendering
+def test_linked_wiring_instruction_is_scored_and_keeps_the_figure_on_its_referencing_step(capture_fixture):
+    from autodata_ingestion.universal_validation import checked_extraction, field_wording
+
+    data = _create_pdf(lambda pdf: _pump_wiring(pdf, "labelled", caption="Figure 7: Reinstall the harness"))
+    context, _, options = _provide_pdf(capture_fixture, "linked", data)
+    source = capture_source_article(context, **options).source_document
+    check, drawing, reinstall, connect = source["blocks"]
+    metadata = {"title": "Pump harness installation", "kind": "procedure"}
+    original = checked_extraction(source, metadata=metadata)
+    replacement = {**reinstall, "text": "Fit the wiring harness back in place."}
+    draft = {**source, "blocks": [check, drawing, replacement, connect]}
+    article = checked_extraction(source, metadata=metadata, candidate=draft)
+    steps = article["service_procedures"][0]["steps"]
+    assert [step["action"] for step in steps] == [check["text"], replacement["text"], connect["text"]]
+    assert steps[0]["media_ref"] == article["media"][0]["ref_id"] == drawing["block_id"]
+    path = "service_procedures/0/steps/1/action"
+    assert field_wording(original, original)[path] == (0, 1)
+    assert field_wording(original, article)[path] == (1, 1)
+
+
+@requires_layout
+@requires_rendering
+def test_dash_command_retains_the_numbered_wiring_drawing_and_pin_labels():
+    data = _create_pdf(lambda pdf: _pump_wiring(pdf, "labelled", caption="Figure 7 – Reinstall the harness"))
+    result = _read(data)
+    before, image, action, after = result["blocks"]
+    assert result["native_pin_labels"] and image["caption"] == "Figure 7"
+    assert action == {"kind": "step", "text": "Reinstall the harness"}
+    original = _read(data, keep_single_actions=False)["blocks"]
+    assert before == original[0] and after == original[2]
+    assert image == {**original[1], "caption": "Figure 7"}
 
 
 @requires_layout

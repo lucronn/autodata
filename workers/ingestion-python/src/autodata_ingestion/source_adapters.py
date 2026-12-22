@@ -2313,6 +2313,7 @@ def adapt_bound_article(
     keep_paired_actions: bool = True,
     keep_rowwise_captions: bool = True,
     keep_paired_dash_captions: bool = True,
+    keep_single_actions: bool = True,
     keep_html_figure_captions: bool = False,
     keep_html_table_captions: bool = False,
     keep_html_media_table_headers: bool = False,
@@ -2574,6 +2575,7 @@ def adapt_bound_article(
                         keep_paired_actions=keep_paired_actions,
                         keep_rowwise_captions=keep_rowwise_captions,
                         keep_paired_dash_captions=keep_paired_dash_captions,
+                        keep_single_actions=keep_single_actions,
                         keep_single_line_compact_figures=keep_pdf_reading_order,
                         keep_wordless_pdf_figures=keep_pdf_reading_order,
                         skip_blank_pages=keep_pdf_reading_order,
@@ -2659,6 +2661,7 @@ def adapt_bound_article(
                         keep_paired_actions=keep_paired_actions,
                         keep_rowwise_captions=keep_rowwise_captions,
                         keep_paired_dash_captions=keep_paired_dash_captions,
+                        keep_single_actions=keep_single_actions,
                         keep_html_figure_captions=keep_html_figure_captions,
                         keep_html_table_captions=keep_html_table_captions,
                         keep_html_media_table_headers=keep_html_media_table_headers,
@@ -2768,6 +2771,7 @@ def adapt_bound_article(
             keep_paired_actions=keep_paired_actions,
             keep_rowwise_captions=keep_rowwise_captions,
             keep_paired_dash_captions=keep_paired_dash_captions,
+            keep_single_actions=keep_single_actions,
             keep_single_line_compact_figures=keep_pdf_reading_order,
             keep_wordless_pdf_figures=keep_pdf_reading_order,
             skip_blank_pages=keep_pdf_reading_order,
@@ -2819,6 +2823,7 @@ def adapt_bound_pdf_embed(
     keep_paired_actions: bool = True,
     keep_rowwise_captions: bool = True,
     keep_paired_dash_captions: bool = True,
+    keep_single_actions: bool = True,
     step_parser=None,
     on_native_text=None,
     fast_png=False,
@@ -2855,6 +2860,7 @@ def adapt_bound_pdf_embed(
         keep_paired_actions=keep_paired_actions,
         keep_rowwise_captions=keep_rowwise_captions,
         keep_paired_dash_captions=keep_paired_dash_captions,
+        keep_single_actions=keep_single_actions,
         step_parser=step_parser,
         on_native_text=on_native_text,
         fast_png=fast_png,
@@ -2882,6 +2888,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
                      keep_paired_actions=True,
                      keep_rowwise_captions=True,
                      keep_paired_dash_captions=True,
+                     keep_single_actions=True,
                      step_parser=None, on_native_text=None, fast_png=False):
     if embedded and (resource.media_type != "application/pdf"
             or len(resource.payload) > _MAX_BOUND_EMBEDDED_PDF_BYTES
@@ -2931,6 +2938,7 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
         raise ValueError("linked PDF has pages requiring unavailable OCR")
     result = _bound_pdf_blocks(
         artifact, figure_gaps or {}, step_parser=step_parser, keep_pdf_reading_order=keep_pdf_reading_order,
+        keep_single_actions=keep_single_actions,
     )
     for flag in ("pdf_inline_figures", "native_pdf_drawings", "native_pdf_wiring", "native_axis_wiring", "native_pin_labels",
                  "pdf_single_captions", "pdf_dash_captions", "pdf_rowwise_captions", "pdf_paired_dash_captions",
@@ -2945,10 +2953,11 @@ def _adapt_bound_pdf(resource, *, embedded=False, require_complete_ocr=False, ke
 
 def _bound_pdf_blocks(
     artifact: SourceArtifact, figure_gaps: dict[str, tuple[int, int, int]], *,
-    step_parser=None, keep_pdf_reading_order=False,
+    step_parser=None, keep_pdf_reading_order=False, keep_single_actions=True,
 ) -> dict[str, Any]:
     from .article_document import NativePdfHeaderText, segment_plain_article_text
     from .pdf_bulletin_panel import bulletin_header_fields
+    from .pdf_figure_order import single_caption_action
     from .pdf_ocr import reader_ocr_lines
 
     text_candidates = [
@@ -3023,6 +3032,7 @@ def _bound_pdf_blocks(
     positioned_tables = False
     caption_instructions = False
     paired_actions = False
+    single_actions = False
     document_dates = False
     document_header = False
     legacy_asset_order = []
@@ -3049,7 +3059,18 @@ def _bound_pdf_blocks(
                 if "_pdf_consumed" in images[image_id]:
                     caption_lines, overlays = images[image_id]["_pdf_consumed"]
                     if caption_lines:
-                        figure["caption"] = " ".join(text[index]["text"] for index in caption_lines)
+                        lines = [text[index]["text"] for index in caption_lines]
+                        # The label can prove the crop even when the instruction
+                        # beside it belongs in the article's editable prose.
+                        split = single_caption_action(lines) if keep_single_actions and len(figures) == 1 else None
+                        if split:
+                            figure["caption"], action = split
+                            row = caption_lines[-1]
+                            text[row] = {**text[row], "kind": "step", "text": action}
+                            caption_lines = caption_lines[:-1]
+                            single_actions = True
+                        else:
+                            figure["caption"] = " ".join(lines)
                         consumed.update(caption_lines)
                     consumed.update(overlays)
             positioned = True
@@ -3122,6 +3143,7 @@ def _bound_pdf_blocks(
         **({"positioned_pdf_tables": True} if positioned_tables else {}),
         **({"pdf_caption_instructions": True} if caption_instructions else {}),
         **({"pdf_paired_actions": True} if paired_actions else {}),
+        **({"pdf_single_actions": True} if single_actions else {}),
         **({"positioned_pdf_figures": True} if positioned else {}),
         **({"pdf_legacy_asset_order": legacy_asset_order} if legacy_asset_order else {}),
         **({"retained_repeated_pdf_figures": True}
