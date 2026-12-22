@@ -651,24 +651,71 @@ def test_v2_explicit_refresh_preserves_v1_and_warm_restart_has_zero_calls(runtim
     assert runtime.counters() == {"source": 0, "asset": 0, "model": 0, "schedule": 0}
 
 
+def bind_fixture_diagram(runtime, provider, html):
+    import json
+    from io import BytesIO
+    from PIL import Image
+
+    mime = "text/html"
+    body = html.encode()
+    if provider == "banktwo":
+        mime = "application/hal+json"
+        body = json.dumps({"_embedded": {"data": {"article": {"content": html}}}}).encode()
+    with BytesIO() as output:
+        Image.new("RGB", (16, 12), "green").save(output, format="PNG")
+        figure = output.getvalue()
+    runtime.servers[provider].body(
+        body, mime, assets=["diagram"],
+        asset_bindings=[{"source_url": "/fixture/diagram.png", "resource_ref": "diagram"}],
+    )
+    runtime.servers[provider].body(figure, "image/png", ref="diagram", kind="asset")
+    return figure
+
+
+@pytest.mark.parametrize("available", [True, False])
 @pytest.mark.parametrize("provider", ["bankone", "banktwo"])
-def test_v2_v1_ineligible_prose_renders_full_document_and_preserves_media(runtime, provider):
+def test_v2_v1_ineligible_prose_renders_full_document_and_preserves_media(runtime, provider, available):
+    from hashlib import sha256
+
     runtime.article_id = runtime.articles[provider]
-    body = b'<p>Inspect the pump.</p><p>Tighten the bolts to 25 Nm.</p><p>Do not start the engine.</p><table><tr><td>25 Nm</td></tr></table><img src="https://provider.invalid/unavailable">'
-    target_v2(runtime, body); runtime.start_workers(2); revision = runtime.await_publication(); runtime.stop_workers()
+    html = (
+        '<p>Inspect the pump.</p><p>Tighten the bolts to 25 Nm.</p><p>Do not start the engine.</p>'
+        '<table><tr><td>25 Nm</td></tr></table><img src="/fixture/diagram.png">'
+    )
+    if available:
+        figure = bind_fixture_diagram(runtime, provider, html)
+    else:
+        runtime.change_fixture_body(html.encode())
+    target_v2(runtime)
+    runtime.start_workers(2)
+    if available:
+        runtime.await_publication()
+    else:
+        runtime.await_phase("needs_review")
+    runtime.stop_workers()
     state = runtime.read_current()
-    assert state["canonical_revision_id"] == revision and "The pump is to be inspected." in state["body"]
-    assert "The bolts are to be tightened to 25 Nm." in state["body"]
+    if available:
+        assert state["canonical_revision_id"] and "The pump is to be inspected." in state["body"]
+        assert "The bolts are to be tightened to 25 Nm." in state["body"]
+    else:
+        # The missing image leaves just four of the five blocks formatted.
+        assert state["processing_error_code"] == "REWRITE_LAYOUT_BELOW_90"
+        assert state["canonical_revision_id"] is None and state["content_origin"] == "source"
     with runtime.repo.connect() as conn:
         row = conn.execute("SELECT * FROM canonical_article_revisions").fetchone()
         source, candidate = row["normalized_source_document"], row["canonical_document"]
         assert candidate["blocks"][2:] == source["blocks"][2:]
+        if available:
+            assert candidate["blocks"][-1]["content_sha256"] == sha256(figure).hexdigest()
+        else:
+            assert row["status"] == "validated" and row["published_at"] is None
+            assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 0
         assert row["validation_report"]["changed_clauses"] == 2
         assert row["validation_report"]["complete_rewrite"]
         assert row["validation_report"]["grammar_version"] == "complete-directive-v2"
         attempt = conn.execute("SELECT * FROM canonical_article_rewrite_attempts").fetchone()
         assert attempt["profile_version"] == "technical-prose-v2" and set(attempt["response"]) == {"operations"}
-    assert runtime.counters() == {"source": 1, "asset": 0, "model": 1, "schedule": 1}
+    assert runtime.counters() == {"source": 1, "asset": int(available), "model": 1, "schedule": 1}
 
 
 @pytest.mark.parametrize("provider", ["bankone", "banktwo"])
@@ -1195,13 +1242,26 @@ def test_automatic_real_runtime_source_first_publication_and_zero_call_restart(r
      "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39", "v40", "v41", "v42", "v43", "v44", "v45", "v46", "v47", "v48", "v49", "v50", "v51", "v52", "v53", "v54", "v55"],
 )
 def test_automatic_real_process_death_reuses_saved_response(runtime, point, prompt_version):
-    ensure = automatic_runtime(runtime,"bankone")
+    replay_saved_response(runtime, point, prompt_version)
+
+
+@pytest.mark.parametrize("point", ["after_model_result_commit", "inside_publication"])
+def test_v10_replay_holds_unchanged_nested_instruction(runtime, point):
+    replay_saved_response(runtime, point, "v10", nested_instruction=True)
+
+
+def replay_saved_response(runtime, point, prompt_version, *, nested_instruction=False):
+    ensure = automatic_runtime(runtime, "bankone")
     if prompt_version == "v10":
-        # Preserve an actual nested cell whose eligible inner prose was
-        # protected by the older slot layout.
+        # The historical reply omitted all nested slots. An exact torque label
+        # may be retained, but unchanged service prose must still stop publication.
+        nested = "Remove the seal." if nested_instruction else "Bolt torque: 25 Nm."
+        if not nested_instruction:
+            runtime.model.mode = "explicit_specification"
+            runtime.model.explicit_specification = (nested, None)
         runtime.change_fixture_body(
-            b"<p>Remove the pump.</p><table><tr><td><p>Remove the seal.</p>"
-            b"<table><tr><td>47 Nm</td></tr></table></td></tr></table>"
+            (f"<p>Remove the pump.</p><table><tr><td><p>{nested}</p>"
+             "<table><tr><td>47 Nm</td></tr></table></td></tr></table>").encode()
         )
     ensure();runtime.pause(point);runtime.start_workers(1);runtime.await_barrier()
     job = runtime.current_job_id();runtime.kill_worker();runtime.expire_lease(job)
@@ -1296,7 +1356,7 @@ def test_automatic_real_process_death_reuses_saved_response(runtime, point, prom
 
                 source = candidate["normalized_source_document"]
                 [original_table] = [block for block in source["blocks"] if block["type"] == "table"]
-                assert original_table["rows"][0][0]["blocks"][0]["text"] == "Remove the seal."
+                assert original_table["rows"][0][0]["blocks"][0]["text"] == nested
                 [legacy_slot] = json.loads(legacy_prompt)["slots"]
                 assert legacy_slot["path"] == "/blocks/0/text"
                 assert any("/rows/" in item["path"] for item in response["replacements"])
@@ -1325,11 +1385,24 @@ def test_automatic_real_process_death_reuses_saved_response(runtime, point, prom
                     (Jsonb(report), validation_hash, candidate["canonical_article_revision_id"]))
                 conn.execute("""UPDATE source_fetch_jobs SET checkpoint=checkpoint||%s
                     WHERE source_fetch_job_id=%s""", (Jsonb({"validation_hash": validation_hash}), job))
-    runtime.barrier = None;runtime.start_workers(2);runtime.await_publication();runtime.stop_workers()
+    runtime.barrier = None
+    runtime.start_workers(2)
+    if nested_instruction:
+        runtime.await_phase("needs_review")
+    else:
+        runtime.await_publication()
+    runtime.stop_workers()
     assert runtime.counters() == {"source":1,"asset":0,"model":1,"schedule":1}
     with runtime.repo.connect() as conn:
-        assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 1
+        events = conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"]
         assert conn.execute("SELECT count(*) AS n FROM canonical_article_rewrite_attempts").fetchone()["n"] == 1
+        if nested_instruction:
+            state = runtime.read_current()
+            assert state["processing_error_code"] == "REWRITE_WORDING_BELOW_90"
+            assert state["canonical_revision_id"] is None and state["content_origin"] == "source"
+            assert events == 0
+            return
+        assert events == 1
         if prompt_version == "v10":
             published = conn.execute("""SELECT canonical_document FROM canonical_article_revisions
                 WHERE canonical_article_revision_id=%s AND status='published'""",
@@ -1339,7 +1412,9 @@ def test_automatic_real_process_death_reuses_saved_response(runtime, point, prom
             assert published_table["rows"] == original_table["rows"]
 
 
-@pytest.mark.parametrize("point", ["after_model_result_commit", "inside_publication"])
+# The historical drafts need validation evidence before the publication gate
+# checks wording. A held draft never reaches the publication transaction hook.
+@pytest.mark.parametrize("point", ["after_model_result_commit", "before_publication"])
 @pytest.mark.parametrize("version,original,faithful,mutation,error_code", [
     pytest.param(
         "v54", "Fill the fluid reservoir with at least 1.5 l of brake fluid.", None,
@@ -1384,7 +1459,7 @@ def test_automatic_real_process_death_rejects_historical_unsafe_draft(
 
     # A current worker creates the real process-death checkpoint and source
     # evidence. Replace only draft fields with their historical equivalents.
-    validated = point == "inside_publication"
+    validated = point == "before_publication"
     prompt_version = f"full-prose-auto-prompt-{version}"
     build_historical_prompt = {"v53": _build_auto_prompt_v53, "v54": _build_auto_prompt_v54}[version]
     with runtime.repo.connect() as conn:
@@ -1518,7 +1593,7 @@ def _fixture_wording_overlaps(original, draft):
     return 10 * len(source & candidate) > min(len(source), len(candidate))
 
 
-def _held_candidate_body(runtime, job, state):
+def _held_candidate_body(runtime, job, state, *, field):
     assert state["processing_state"] == "needs_review"
     assert state["processing_error_code"] == "REWRITE_WORDING_BELOW_90"
     assert state["canonical_revision_id"] is None and state["content_origin"] == "source"
@@ -1535,7 +1610,9 @@ def _held_candidate_body(runtime, job, state):
     assert candidate["status"] == "validated" and candidate["published_at"] is None
     quality = candidate["quality"]
     assert quality["revision_id"] == str(candidate["canonical_article_revision_id"])
-    assert 0 <= 10 * quality["new_phrases"] < 9 * quality["phrases"]
+    # A fresh summary can lift the total to 90% while an individual step fails.
+    assert quality["below_minimum"] and field in quality["fields_below_minimum"]
+    assert 0 <= quality["new_phrases"] < quality["phrases"]
     return candidate["canonical_body"]
 
 
@@ -1593,7 +1670,8 @@ def test_automatic_lubrication_assignment(runtime, provider, original, draft, er
     if error_code is None and include_warning:
         # The warning is scored independently even when every phrase of the
         # instruction changed. A candidate must pass both fields to publish.
-        assert _held_candidate_body(runtime, job, state).splitlines() == [introduction, draft, warning]
+        body = _held_candidate_body(runtime, job, state, field="system_theory/0/points/1")
+        assert body.splitlines() == [introduction, draft, warning]
         assert state["body"].splitlines() == [original, warning]
         assert attempt == {"status": "succeeded", "error_code": None}
         assert events == 0
@@ -1902,7 +1980,7 @@ def test_automatic_qualifier_controls_publication(runtime, provider, preserved, 
         ).fetchone()
         events = conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"]
     if preserved and _fixture_wording_overlaps(original, valid):
-        assert valid in _held_candidate_body(runtime, job, state)
+        assert valid in _held_candidate_body(runtime, job, state, field="service_procedures/0/steps/0/action")
         assert original in state["body"] and invalid not in state["body"]
         assert attempt == {"status": "succeeded", "error_code": None}
         assert events == 0
@@ -2034,15 +2112,36 @@ def test_automatic_specification_units_control_publication(runtime, provider, pr
         ).fetchone()
         events = conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"]
     if preserved:
-        assert state["content_origin"] == "canonical"
-        assert "Take off the pump." in state["body"]
+        # Keeping a specification intact passes technical validation. A complete
+        # instruction containing that specification is still independently scored.
+        body = _held_candidate_body(runtime, job, state, field="system_theory/0/points/1")
+        assert body.splitlines() == ["This procedure describes removing the pump.", "Take off the pump.", original]
+        assert state["body"].splitlines() == ["Remove the pump.", original]
         assert attempt == {"status": "succeeded", "error_code": None}
-        assert events == 1
+        assert events == 0
     else:
         assert state["content_origin"] == "source"
         assert state["canonical_revision_id"] is None
         assert attempt == {"status": "failed", "error_code": expected_code}
         assert events == 0
+    assert runtime.counters() == {"source": 1, "asset": 0, "model": 1, "schedule": 1}
+
+
+@pytest.mark.parametrize("provider", ["bankone", "banktwo"])
+def test_automatic_standalone_specification_can_publish_unchanged(runtime, provider):
+    ensure = automatic_runtime(runtime, provider)
+    specification = "Cover bolts: 18 N-m."
+    runtime.change_fixture_body(f"<p>Remove the pump.</p><p>{specification}</p>".encode())
+    runtime.model.mode = "explicit_specification"
+    runtime.model.explicit_specification = (specification, None)
+    ensure()
+    runtime.start_workers(1)
+    runtime.await_publication()
+    runtime.stop_workers()
+
+    state = runtime.read_current()
+    assert state["content_origin"] == "canonical"
+    assert state["body"].splitlines() == ["This procedure describes removing the pump.", "Take off the pump.", specification]
     assert runtime.counters() == {"source": 1, "asset": 0, "model": 1, "schedule": 1}
 
 
@@ -2744,12 +2843,13 @@ def server_zero_slot_runtime(runtime, provider='bankone'):
     return job
 
 
-def assert_zero_slot_held_for_review(runtime, job):
+def assert_zero_slot_held_for_review(runtime, job, *, structured=True):
     from autodata_ingestion import procedure_rewrite_auto as auto
 
     state = runtime.read_current()
     assert state["processing_state"] == "needs_review"
-    assert state["processing_error_code"] == "REWRITE_WORDING_UNSCORABLE"
+    expected_error = "REWRITE_WORDING_BELOW_90" if structured else "REWRITE_WORDING_UNSCORABLE"
+    assert state["processing_error_code"] == expected_error
     assert state["content_origin"] == "source" and state["availability"] == "available"
     assert state["canonical_revision_id"] is None
     with runtime.repo.connect() as conn:
@@ -2763,7 +2863,7 @@ def assert_zero_slot_held_for_review(runtime, job):
         assert conn.execute("SELECT count(*) AS n FROM canonical_article_reviews").fetchone()["n"] == 0
         assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 0
 
-    assert saved["status"] == "needs_review" and saved["error_code"] == "REWRITE_WORDING_UNSCORABLE"
+    assert saved["status"] == "needs_review" and saved["error_code"] == expected_error
     assert not saved["retryable"] and saved["next_attempt_at"] is None and saved["lease_owner"] is None
     assert row["source_revision_id"] == saved["source_revision_id"] == state["source_revision_id"]
     assert state["document"] == source["source_document"]
@@ -2771,7 +2871,14 @@ def assert_zero_slot_held_for_review(runtime, job):
     checkpoint = saved["checkpoint"]
     quality = checkpoint["workshop_quality"]
     assert quality["revision_id"] == checkpoint["candidate_revision_id"] == str(row["canonical_article_revision_id"])
-    assert quality["phrases"] == quality["new_phrases"] == 0
+    assert quality["new_phrases"] == 0
+    if structured:
+        # The maintenance note has no model slot. The structured reader still
+        # scores its unchanged alert independently before publication.
+        assert quality["phrases"] > 0 and quality["below_minimum"]
+        assert quality["fields_below_minimum"] == ["safety_and_alerts/0/text"]
+    else:
+        assert quality["phrases"] == 0 and "fields_below_minimum" not in quality
     assert checkpoint["validation_hash"] == row["validation_hash"]
     expected, metadata = auto.build_source_preserving_candidate(row["normalized_source_document"])
     assert row["canonical_document"] == expected and row["model_metadata"] == metadata
@@ -2794,31 +2901,26 @@ def test_server_zero_slot_holds_for_review_without_model_or_attempt(runtime, pro
         object_store=runtime.objects, model_client=NoModelCalls(), job_id=job)
 
 
+def test_server_zero_slot_without_structured_extraction_is_unscorable(runtime, monkeypatch):
+    from autodata_ingestion.article_lifecycle import run_article_worker_once
+
+    monkeypatch.setattr("autodata_ingestion.universal_validation.prepare_extraction", lambda *_: None)
+    job = server_zero_slot_runtime(runtime)
+    assert run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry,
+        object_store=runtime.objects, model_client=NoModelCalls(), job_id=job)
+    assert_zero_slot_held_for_review(runtime, job, structured=False)
+
+
 @pytest.mark.parametrize("provider", ["bankone", "banktwo"])
 def test_image_only_article_finishes_with_readable_source(runtime, provider):
-    import json
     from hashlib import sha256
-    from io import BytesIO
-    from PIL import Image
 
     from autodata_ingestion.article_lifecycle import run_article_worker_once
     from autodata_ingestion.source_job_persistence import ensure_article_job
 
     ensure = automatic_runtime(runtime, provider)
     html = '<a href="/fixture/details"><img src="/fixture/diagram.png"></a>'
-    mime = "text/html"
-    body = html.encode()
-    if provider == "banktwo":
-        mime = "application/hal+json"
-        body = json.dumps({"_embedded": {"data": {"article": {"content": html}}}}).encode()
-    with BytesIO() as output:
-        Image.new("RGB", (16, 12), "green").save(output, format="PNG")
-        figure = output.getvalue()
-    runtime.servers[provider].body(
-        body, mime, assets=["diagram"],
-        asset_bindings=[{"source_url": "/fixture/diagram.png", "resource_ref": "diagram"}],
-    )
-    runtime.servers[provider].body(figure, "image/png", ref="diagram", kind="asset")
+    figure = bind_fixture_diagram(runtime, provider, html)
     queued = ensure()
     options = dict(worker_id=uuid4(), registry=runtime.registry, object_store=runtime.objects,
                    model_client=NoModelCalls(), job_id=queued.job_id)
