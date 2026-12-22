@@ -31,7 +31,7 @@ from test_source_revision_reprojection import all_rows
 _SOURCE = "Remove the cover from the pump."
 _PUBLISHED = "Take off the cover from the pump."
 _REPLACEMENT = "Take the pump cover off."
-_TORQUE = "Tighten the bolts to 18 N·m."
+_TORQUE = "Bolt torque: 18 N·m."
 _INSPECTION = "Inspect the seal for cracks."
 _ACCEPTED = "Check for cracks in the seal."
 
@@ -115,6 +115,11 @@ def _saved_publication(runtime, source_id):
     return revision, saved, reply
 
 
+def _historical_quality(source, candidate, revision_id, **options):
+    # This seed predates both independent scoring plans.
+    return workshop_quality.assess_workshop_revision(source, candidate, revision_id)
+
+
 def _seed_publication(runtime, monkeypatch, *, extra=None):
     extra = extra or {}
     scope_fixture_article(runtime)
@@ -131,13 +136,15 @@ def _seed_publication(runtime, monkeypatch, *, extra=None):
     )
     # Earlier publications received their real score retroactively.
     with monkeypatch.context() as legacy:
-        legacy.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
+        legacy.setattr("autodata_ingestion.universal_validation.prepare_extraction", lambda *_: None)
+        legacy.setattr(workshop_quality, "require_workshop_revision", _historical_quality)
         assert run_job(runtime, first.job_id, HistoricalDraft(extra), registry=runtime.registry)
     original = _served(runtime)
     assert original and original["content_origin"] == "canonical", runtime.diagnostics()
     assert _PUBLISHED in original["body"] and original["images"][0]["status"] == "available"
     score = original["quality"]
     assert score["below_minimum"]
+    assert "fields_below_minimum" not in score and "passages_below_minimum" not in score
     if not extra:
         assert (score["new_phrases"], score["phrases"]) == (1, 4)
     assert score["layout"] == ["summary", "reading", "diagram", "reading"] + ["reading"] * len(extra)
@@ -812,7 +819,8 @@ def test_published_rewrite_copies_standalone_document_link(runtime, monkeypatch)
         rewrite_profile_version=AUTOMATIC_REWRITE_PROFILE,
     )
     with monkeypatch.context() as legacy:
-        legacy.setattr(workshop_quality, "require_workshop_revision", workshop_quality.assess_workshop_revision)
+        legacy.setattr("autodata_ingestion.universal_validation.prepare_extraction", lambda *_: None)
+        legacy.setattr(workshop_quality, "require_workshop_revision", _historical_quality)
         assert run_job(runtime, first.job_id, HistoricalDraft(), registry=runtime.registry)
     prior = _served(runtime)
     assert prior and prior["quality"]["below_minimum"], runtime.diagnostics()

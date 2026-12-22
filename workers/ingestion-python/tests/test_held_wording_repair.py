@@ -16,7 +16,7 @@ from autodata_ingestion.retained_held_patch import (
 from autodata_ingestion.workshop_quality import QualityHold, WORDING_LOW
 from lifecycle_support import fresh_database, runtime
 from test_held_rewrite import (
-    Draft, _ACCEPTED, _EXTRA_SOURCE, _PUBLISHED, _REAR, _REPLACEMENT, _SOURCE, _TORQUE, _WRONG_SIDE,
+    Draft, _ACCEPTED, _EXTRA_SOURCE, _PUBLISHED, _REAR, _REPLACEMENT, _SOURCE, _TORQUE, _TORQUE_ACTION, _WRONG_SIDE,
     _held_v5, _proposals, _rejected_patch, failed_mixed_edit,
 )
 from test_procedure_rewrite_full import document
@@ -47,7 +47,7 @@ def _edit(source, selected, text):
     (HELD_EDIT_PROFILE, "edcf1eff13fedf237f91711ca8d79570ec6b068627a1e754f21e12879654f369"),
 ])
 def test_earlier_wording_hold_binds_the_selected_text_and_saved_prompt(profile, prompt_hash):
-    source = document(_SOURCE, _TORQUE, _EXTRA_SOURCE)
+    source = document(_SOURCE, _TORQUE_ACTION, _EXTRA_SOURCE)
     patch = held_draft.patch_plan(source, {
         "introduction": "This procedure describes pump cover removal.", **_proposals(_PUBLISHED, _ACCEPTED),
     })
@@ -65,7 +65,7 @@ def test_earlier_wording_hold_binds_the_selected_text_and_saved_prompt(profile, 
         _repair_held_wording(*args, {_COVER: _edit(_SOURCE, _PUBLISHED, _REPLACEMENT)})
     reply, paths = _repair_held_wording(*args, {_COVER: _edit(_SOURCE, _SELECTED, _REPLACEMENT)})
     assert paths == [_COVER]
-    assert [row["text"] for row in reply["replacements"]] == [_REPLACEMENT, _TORQUE, _ACCEPTED]
+    assert [row["text"] for row in reply["replacements"]] == [_REPLACEMENT, _TORQUE_ACTION, _ACCEPTED]
     options = {"prompt_version": version, "profile_version": profile}
     candidate = auto.render_auto(source, reply, **options)
     validation = auto.validate_auto(source, candidate, response=reply, **options)
@@ -109,7 +109,7 @@ def test_feedback_repair_replays_partial_success_and_checks_final_wording(reject
 
     with pytest.raises(QualityHold, match=WORDING_LOW):
         check({_FILTER: edits[_FILTER]})
-    assert check(edits) == ([_COVER, _FILTER], [_REPLACEMENT, _ACCEPTED, "Take the cap off.", _FIT, _TORQUE])
+    assert check(edits) == ([_COVER, _FILTER], [_REPLACEMENT, _ACCEPTED, "Take the cap off.", _FIT, _TORQUE_ACTION])
     assert (prior, candidate, attempt, edits) == before
 
 
@@ -120,7 +120,7 @@ def test_wording_hold_permits_only_overlapping_selected_rows(rejected_feedback):
     args = cur, prior, candidate, attempt, context
     reply, paths = _repair_held_wording(*args, {_COVER: edits[_COVER]})
     assert paths == [_COVER]
-    assert [row["text"] for row in reply["replacements"]] == [_REPLACEMENT, _ACCEPTED, "Take the cap off.", _FIT, _TORQUE]
+    assert [row["text"] for row in reply["replacements"]] == [_REPLACEMENT, _ACCEPTED, "Take the cap off.", _FIT, _TORQUE_ACTION]
     edits[_FILTER] = _edit(_INSTALL, _FIT, "Fit the filter to the pump.")
     with pytest.raises(ValueError, match="^HELD_PATCH_RECOVERY_INVALID$"):
         _repair_held_wording(*args, edits)
@@ -142,7 +142,7 @@ def test_feedback_repair_rejects_unbound_or_unsafe_edits(rejected_feedback, chan
     elif change == "unknown":
         edits["/introduction"] = edits[_COVER]
     elif change == "retained":
-        edits["/blocks/4/text"] = _edit(_TORQUE, _TORQUE, "Tighten the bolts.")
+        edits["/blocks/4/text"] = _edit(_TORQUE_ACTION, _TORQUE_ACTION, "Tighten the bolts.")
     elif change == "missing_placeholder":
         del edits[_FILTER]
     elif change == "missing_feedback":
