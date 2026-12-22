@@ -704,34 +704,36 @@ def run_catalog_index_job(repo, lease, *, registry, object_store, yield_for_wait
             with repo.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
                 scope = _lock_scope(cur, lease)
                 snapshot = persist_resource(cur, resource)
-                for index, raw in enumerate(envelope.body["articles"]):
+                articles = envelope.body["articles"]
+                # The locked scope serializes page commits. Read only references
+                # already seen in this generation and include repeats on this page.
+                seen = {
+                    row["source_article_ref"]: row["descriptor"]
+                    for row in cur.execute(
+                        """SELECT source_article_ref, descriptor - 'source_sort_order' AS descriptor
+                        FROM canonical_articles
+                        WHERE provider_slug=%s AND scope_key=%s AND source_vehicle_ref=%s
+                          AND last_seen_catalog_generation=%s AND source_article_ref=ANY(%s::text[])""",
+                        (provider, scope["scope_key"], ref, lease.generation,
+                         [raw["opaque_ref"] for raw in articles]),
+                    )
+                }
+                for index, raw in enumerate(articles):
+                    article_ref = raw["opaque_ref"]
                     key = ArticleKey(
                         provider,
                         scope["vehicle_id"],
                         scope["vehicle_configuration_id"],
                         ref,
-                        raw["opaque_ref"],
+                        article_ref,
                     )
-                    previous = cur.execute(
-                        "SELECT descriptor,last_seen_catalog_generation FROM canonical_articles WHERE provider_slug=%s AND scope_key=%s AND source_vehicle_ref=%s AND source_article_ref=%s",
-                        (provider, scope["scope_key"], ref, raw["opaque_ref"]),
-                    ).fetchone()
-                    if (
-                        previous
-                        and previous["last_seen_catalog_generation"] == lease.generation
-                    ):
-                        old = {
-                            k: v
-                            for k, v in previous["descriptor"].items()
-                            if k != "source_sort_order"
-                        }
-                        if old != raw:
+                    if article_ref in seen:
+                        if seen[article_ref] != raw:
                             conflict = True
                         continue
+                    seen[article_ref] = raw
                     descriptor = {**raw, "source_sort_order": number * 1000 + index}
-                    _upsert_descriptor(
-                        conn, key, descriptor, snapshot, lease.generation
-                    )
+                    _upsert_descriptor(conn, key, descriptor, snapshot, lease.generation)
                 cur.execute(
                     """INSERT INTO catalog_article_index_pages(catalog_provider_scope_id,generation,page_number,source_snapshot_id,request_id,provider_revision,cursor_in,cursor_out,complete)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",

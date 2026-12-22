@@ -447,6 +447,37 @@ def test_unconfigured_bank_is_not_empty_success(fresh_database, capture_fixture)
     assert state["complete"] is False
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_references_within_one_page_keep_the_first_position_and_descriptor(
+    fresh_database, capture_fixture, conflict
+):
+    from autodata_ingestion.catalog_coverage import read_catalog_coverage
+
+    repo = fresh_database()
+    first = page("same", title="First")
+    rows = first["articles"]
+    rows.append({**rows[0], "resource_ref": "other"} if conflict else dict(rows[0]))
+    rows.extend(page("unique", title="Third")["articles"])
+    capture_fixture.servers["bankone"].pages = [first]
+    vehicle = run_catalog(repo, capture_fixture)
+    state = read_catalog_coverage(repo, vehicle_id=vehicle, vehicle_configuration_id=None)
+    bank = state["coverage"]["bankone"]
+    assert bank["status"] == ("needs_review" if conflict else "complete")
+    if conflict:
+        assert bank["error_code"] == "CONFLICTING_DESCRIPTOR"
+    with repo.connect() as conn:
+        stored = conn.execute(
+            """SELECT title,source_sort_order,descriptor->>'resource_ref' AS resource
+            FROM canonical_articles WHERE vehicle_id=%s AND provider_slug='bankone'
+            ORDER BY source_sort_order""",
+            (vehicle,),
+        ).fetchall()
+    assert stored == [
+        {"title": "First", "source_sort_order": 0, "resource": "body"},
+        {"title": "Third", "source_sort_order": 2, "resource": "body"},
+    ]
+
+
 def test_conflicting_descriptor_requires_review_and_preserves_rows(
     fresh_database, capture_fixture
 ):
