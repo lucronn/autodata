@@ -352,7 +352,13 @@ def held_first_draft(cur, job_id, current, attempt):
     assert revision["canonical_article_revision_id"] == attempt["canonical_article_revision_id"]
     quality = job["checkpoint"]["workshop_quality"]
     assert quality["revision_id"] == str(revision["canonical_article_revision_id"])
-    assert 0 <= 10 * quality["new_phrases"] < 9 * quality["phrases"]
+    assert quality["below_minimum"]
+    if revision["model_metadata"]["transformation_method"] == FIRST_DRAFT_DIRECTIVE_RECOVERY_METHOD:
+        # A novel summary cannot make up for overlap in the guide plate instruction.
+        assert (quality["new_phrases"], quality["phrases"]) == (12, 13)
+        assert quality["fields_below_minimum"] == ["service_procedures/0/steps/0/action"]
+    else:
+        assert 0 <= 10 * quality["new_phrases"] < 9 * quality["phrases"]
     assert cur.execute("SELECT 1 FROM publication_events").fetchone() is None
     assert store.automatic_candidate_validation(cur, job, revision, require_current=True).passed
     evidence = revision["model_metadata"]["first_draft_recovery"]
