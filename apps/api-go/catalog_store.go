@@ -124,6 +124,7 @@ func (step CatalogStep) MarshalJSON() ([]byte, error) {
 }
 
 type CatalogDocument struct {
+	UniversalArticle     json.RawMessage        `json:"universal_article,omitempty"`
 	WorkshopLayout       []string               `json:"workshop_layout,omitempty"`
 	SchemaVersion        int                    `json:"schema_version"`
 	NormalizationVersion string                 `json:"normalization_version"`
@@ -557,7 +558,11 @@ func (s *memoryCatalogStore) ArticleSource(_ context.Context, _ Principal, vehic
 func publicCatalogArticle(record CatalogArticle) CatalogArticle {
 	record.Steps = orderedCatalogSteps(record.Steps)
 	if record.Document != nil {
-		record.Document.Blocks = append([]CatalogDocumentBlock(nil), record.Document.Blocks...)
+		doc := *record.Document
+		doc.Blocks = append([]CatalogDocumentBlock(nil), doc.Blocks...)
+		// Legacy records have no completed job to authorize a structured projection.
+		doc.UniversalArticle = nil
+		record.Document = &doc
 	}
 	record.SourceOriginal = nil
 	return record

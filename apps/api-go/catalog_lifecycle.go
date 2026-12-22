@@ -237,7 +237,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 	if !commerceUUID(id) {
 		return CatalogArticleView{}, ErrCatalogNotFound
 	}
-	var raw, preview, linkedPreview, authoredLinkSlots, layout, figureLabels, documentLabel, pdfPanel []byte
+	var raw, preview, linkedPreview, authoredLinkSlots, layout, universal, figureLabels, documentLabel, pdfPanel []byte
 	var correctionCheck bool
 	var serviceSchedule string
 	var originalRevision *string
@@ -264,7 +264,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 			) ELSE false END,
 		CASE WHEN $4 AND a.provider_slug='banktwo' AND view_row.takedown_status='active'
 			AND view_row.source_revision_id=a.current_source_revision_id
-			THEN `+banktwoAuthoredArticleLinkSlotsSQL+` END, `+workshopLayoutSQL+`,
+			THEN `+banktwoAuthoredArticleLinkSlotsSQL+` END, `+workshopLayoutSQL+`, `+workshopUniversalArticleSQL+`,
 		CASE WHEN $5 AND view_row.takedown_status='active' AND view_row.availability='available'
 			AND view_row.source_revision_id=a.current_source_revision_id THEN `+workshopFigureLabelsSQL+` END,
 		`+workshopDocumentLabelSQL+`, `+workshopPDFPanelSQL+`
@@ -272,6 +272,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 		JOIN LATERAL (
 			SELECT * FROM catalog_article_current WHERE canonical_article_id=a.canonical_article_id LIMIT 1
 		) view_row ON true
+		`+workshopReaderJobSQL+`
 		LEFT JOIN LATERAL (`+catalogSourceBodyPreviewSQL+`) early ON view_row.takedown_status='active'
 			AND EXISTS (SELECT 1 FROM source_snapshots descriptor
 				WHERE descriptor.source_snapshot_id=a.descriptor_source_snapshot_id AND descriptor.takedown_status='active')
@@ -286,7 +287,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 		ORDER BY (a.canonical_article_id=$2::uuid) DESC LIMIT 1`, v, id, paid && !scope.openDemo,
 		paid && scope.identity != nil && scope.identity.ProviderSlug == "banktwo", paid && scope.identity != nil).Scan(
 		&raw, &preview, &linkedPreview, &serviceSchedule, &originalRevision, &originalSnapshot, &originalHash, &originalVersion, &correctionCheck,
-		&authoredLinkSlots, &layout, &figureLabels, &documentLabel, &pdfPanel,
+		&authoredLinkSlots, &layout, &universal, &figureLabels, &documentLabel, &pdfPanel,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		legacy, e := s.legacyArticle(ctx, p, v, id)
@@ -406,6 +407,10 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 	}
 	if scopedReader && row.Availability == "available" {
 		if article.Complete {
+			// Ordered blocks take precedence when the reader applies a live tool correction.
+			if len(tools) == 0 {
+				article.Document.applyUniversalArticle(universal)
+			}
 			restoreWorkshopDocumentLabel(article.Document, documentLabel)
 			applyWorkshopPDFPanel(article.Document, row.SourceRevisionID, pdfPanel)
 		}

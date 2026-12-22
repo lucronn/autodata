@@ -167,4 +167,5 @@ func applyWorkshopPDFPanel(doc *CatalogDocument, source *string, raw []byte) {
 		add(blocks[i], roles[i])
 	}
 	doc.Blocks, doc.WorkshopLayout = reordered, layout
+	doc.UniversalArticle = nil
 }

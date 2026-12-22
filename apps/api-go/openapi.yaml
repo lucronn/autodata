@@ -2610,6 +2610,241 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/CatalogDocument/properties/blocks/items'
+    CatalogUniversalArticle:
+      description: Workshop service data for the current published revision. Unused text is null and unused lists are
+        empty.
+      type: object
+      additionalProperties: false
+      required:
+      - schema_version
+      - doc_type
+      - title
+      - summary
+      - applicability
+      - identifiers
+      - safety_and_alerts
+      - prerequisites
+      - tools_and_materials
+      - specifications
+      - tsb_context
+      - system_theory
+      - diagnostic_workflows
+      - pinouts_and_circuits
+      - service_procedures
+      - post_service_verification
+      - media
+      properties:
+        schema_version: {type: string, enum: ['1.0']}
+        doc_type:
+          type: string
+          enum: [procedure, diagnostic, tsb, specification, maintenance, theory]
+        title: {type: string, minLength: 1, pattern: \S}
+        summary: {type: string, nullable: true, minLength: 1, pattern: \S}
+        applicability:
+          type: object
+          additionalProperties: false
+          required: [years, makes_models, engines, transmissions, drivetrains, vin_ranges, exclusions]
+          properties:
+            years: {type: string, nullable: true, minLength: 1, pattern: \S}
+            makes_models: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+            engines: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+            transmissions: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+            drivetrains: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+            vin_ranges: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+            exclusions: {type: string, nullable: true, minLength: 1, pattern: \S}
+        identifiers:
+          type: object
+          additionalProperties: false
+          required: [dtcs, bulletin_number, system_category, subsystems]
+          properties:
+            dtcs: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+            bulletin_number: {type: string, nullable: true, minLength: 1, pattern: \S}
+            system_category: {type: string, nullable: true, minLength: 1, pattern: \S}
+            subsystems: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+        safety_and_alerts:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [severity, scope, text]
+            properties:
+              severity: {type: string, enum: [danger, warning, caution, note]}
+              scope: {type: string, enum: [global, removal, installation, testing]}
+              text: {type: string, minLength: 1, pattern: \S}
+        prerequisites: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+        tools_and_materials:
+          type: object
+          additionalProperties: false
+          required: [special_tools, standard_tools, consumables, one_time_use_parts]
+          properties:
+            special_tools:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [tool_id, name, purpose]
+                properties:
+                  tool_id: {type: string, nullable: true, minLength: 1, pattern: \S}
+                  name: {type: string, nullable: true, minLength: 1, pattern: \S}
+                  purpose: {type: string, nullable: true, minLength: 1, pattern: \S}
+            standard_tools: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+            consumables: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+            one_time_use_parts: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+        specifications:
+          type: object
+          additionalProperties: false
+          required: [torque, electrical_and_testing, mechanical_and_fluids]
+          properties:
+            torque:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [fastener, value, sequence_or_angle, notes]
+                properties:
+                  fastener: {type: string, nullable: true, minLength: 1, pattern: \S}
+                  value: {type: string, minLength: 1, pattern: \S}
+                  sequence_or_angle: {type: string, nullable: true, minLength: 1, pattern: \S}
+                  notes: {type: string, nullable: true, minLength: 1, pattern: \S}
+            electrical_and_testing:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [parameter, expected_value, conditions]
+                properties:
+                  parameter: {type: string, nullable: true, minLength: 1, pattern: \S}
+                  expected_value: {type: string, minLength: 1, pattern: \S}
+                  conditions: {type: string, nullable: true, minLength: 1, pattern: \S}
+            mechanical_and_fluids:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [parameter, value, conditions]
+                properties:
+                  parameter: {type: string, nullable: true, minLength: 1, pattern: \S}
+                  value: {type: string, minLength: 1, pattern: \S}
+                  conditions: {type: string, nullable: true, minLength: 1, pattern: \S}
+        tsb_context:
+          type: object
+          additionalProperties: false
+          required: [customer_concern, root_cause, affected_parts]
+          properties:
+            customer_concern: {type: string, nullable: true, minLength: 1, pattern: \S}
+            root_cause: {type: string, nullable: true, minLength: 1, pattern: \S}
+            affected_parts:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [old_part_number, new_part_number, description]
+                properties:
+                  old_part_number: {type: string, nullable: true, minLength: 1, pattern: \S}
+                  new_part_number: {type: string, nullable: true, minLength: 1, pattern: \S}
+                  description: {type: string, nullable: true, minLength: 1, pattern: \S}
+        system_theory:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [topic, points]
+            properties:
+              topic: {type: string, nullable: true, minLength: 1, pattern: \S}
+              points: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+        diagnostic_workflows:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [heading, setup, steps, decision_notes]
+            properties:
+              heading: {type: string, nullable: true, minLength: 1, pattern: \S}
+              setup: {type: string, nullable: true, minLength: 1, pattern: \S}
+              steps:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [step, action, expected_normal, if_abnormal, media_ref]
+                  properties:
+                    step: {type: integer, minimum: 1, maximum: 2147483647}
+                    action: {type: string, minLength: 1, pattern: \S}
+                    expected_normal: {type: string, nullable: true, minLength: 1, pattern: \S}
+                    if_abnormal: {type: string, nullable: true, minLength: 1, pattern: \S}
+                    media_ref: {type: string, nullable: true, minLength: 1, pattern: \S}
+              decision_notes: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+        pinouts_and_circuits:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [connector_name, pins]
+            properties:
+              connector_name: {type: string, nullable: true, minLength: 1, pattern: \S}
+              pins:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [pin, wire_color, circuit, expected_reading]
+                  properties:
+                    pin: {type: string, nullable: true, minLength: 1, pattern: \S}
+                    wire_color: {type: string, nullable: true, minLength: 1, pattern: \S}
+                    circuit: {type: string, nullable: true, minLength: 1, pattern: \S}
+                    expected_reading: {type: string, nullable: true, minLength: 1, pattern: \S}
+        service_procedures:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [phase, heading, steps]
+            properties:
+              phase:
+                type: string
+                nullable: true
+                enum: [removal, disassembly, inspection, installation, adjustment, bleeding, null]
+              heading: {type: string, nullable: true, minLength: 1, pattern: \S}
+              steps:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [step, action, inline_specs, tool_refs, caution, media_ref]
+                  properties:
+                    step: {type: integer, minimum: 1, maximum: 2147483647}
+                    action: {type: string, minLength: 1, pattern: \S}
+                    inline_specs: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+                    tool_refs: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+                    caution: {type: string, nullable: true, minLength: 1, pattern: \S}
+                    media_ref: {type: string, nullable: true, minLength: 1, pattern: \S}
+        post_service_verification: {type: array, items: {type: string, minLength: 1, pattern: \S}}
+        media:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [ref_id, media_type, caption, callouts]
+            properties:
+              ref_id:
+                type: string
+                minLength: 1
+                pattern: \S
+                description: Image block_id in the same ordered document.
+              media_type:
+                type: string
+                nullable: true
+                enum: [scope_capture, schematic, exploded_view, location_photo, table, null]
+              caption: {type: string, nullable: true, minLength: 1, pattern: \S}
+              callouts:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [label, description]
+                  properties:
+                    label: {type: string, nullable: true, minLength: 1, pattern: \S}
+                    description: {type: string, nullable: true, minLength: 1, pattern: \S}
     CatalogDocument:
       type: object
       additionalProperties: false
@@ -2624,6 +2859,8 @@ components:
         normalization_version:
           enum:
           - ordered-article-v1
+        universal_article:
+          $ref: '#/components/schemas/CatalogUniversalArticle'
         workshop_layout:
           type: array
           description: Workshop presentation roles in top-level block order. An empty role preserves the default layout.

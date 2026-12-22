@@ -41,14 +41,20 @@ def _verify_wording_hold(cur, prior, candidate):
             or candidate["rewrite_result_hash"] != digest_json(candidate["canonical_document"])):
         raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
     validation = store.automatic_candidate_validation(cur, prior, candidate, require_current=True)
+    from .universal_validation import reader_projection
+    from .workshop_quality import wording_below_minimum
+
+    _, scores = reader_projection(
+        checkpoint, candidate["normalized_source_document"], candidate["canonical_document"], revision_id,
+    )
     quality = assess_workshop_revision(
-        candidate["normalized_source_document"], candidate["canonical_document"], revision_id,
+        candidate["normalized_source_document"], candidate["canonical_document"], revision_id, field_scores=scores,
     )
     if (not validation.passed or candidate["validation_report"] != validation.report
             or candidate["validation_hash"] != digest_json(validation.report)
             or checkpoint.get("validation_hash") != candidate["validation_hash"]
             or checkpoint.get("workshop_quality") != quality
-            or quality["new_phrases"] * 100 >= quality["minimum"] * quality["phrases"]):
+            or not wording_below_minimum(quality)):
         raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
 
 
@@ -411,6 +417,8 @@ def _binding_evidence(cur, article, prior, profile, *, lock=False):
     else:
         _verify_wording_hold(cur, prior, candidate)
     marker = _binding_marker(prior, source, rounds, candidate)
+    if "universal_extraction" in prior["checkpoint"]:
+        marker["extraction_digest"] = digest_json(prior["checkpoint"]["universal_extraction"])
     marker.update(patch)
     if "patch" in marker:
         marker["patch"] = bind_selection(marker["patch"])
@@ -459,7 +467,10 @@ def _verify_held_binding(cur, job, article, *, lock_prior=False):
     legacy = job["rewrite_profile_version"] == HELD_PATCH_PROFILE and marker.get("draft_format") == "held-passages-v2"
     with legacy_direction_spelling() if legacy else nullcontext():
         expected, key = _binding(cur, article, prior, job["rewrite_profile_version"])
+    extraction = checkpoint.get("universal_extraction")
+    extraction_digest = digest_json(extraction) if extraction is not None else None
     if (not _matches_binding(job, expected) or job["transformation_key"] != key
+            or extraction_digest != expected.get("extraction_digest")
             or checkpoint.get("normalized_hash") != expected["source_hash"]):
         raise ValueError("HELD_REWRITE_STALE")
     return prior
@@ -531,6 +542,10 @@ def schedule_held_rewrite(
         if profile == HELD_PATCH_PROFILE:
             marker["draft_format"] = HELD_PASSAGE_FORMAT
         checkpoint = {"source_bound_rewrite": marker, "refresh_actor": actor, "refresh_reason": reason}
+        # A correction of a structured draft must pass the same field checks
+        # as its predecessor, even if the pooled score was already above 90%.
+        if "universal_extraction" in prior["checkpoint"]:
+            checkpoint["universal_extraction"] = prior["checkpoint"]["universal_extraction"]
         job = _insert_source_bound_job(cur, article, source_id, key, generation, profile, checkpoint)
         cur.execute("""
             UPDATE canonical_articles SET current_job_id=%s, request_generation=%s,

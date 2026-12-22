@@ -8257,6 +8257,146 @@ function articleMediaHarness(overrides = {}) {
   };
 }
 
+function universalFixture(data, source = [{ type: 'paragraph', text: 'Ordered instructions' }], images = []) {
+  const article = mediaArticle(source, images, { content_origin: 'canonical' });
+  article.document.universal_article = {
+    schema_version: '1.0', doc_type: 'procedure', title: 'Clean the seal', ...data,
+  };
+  return article;
+}
+
+test('universal procedures show specifications before numbered actions, optional alerts and a bound illustration once', () => {
+  const article = universalFixture({
+    summary: 'Clean the seat and reinstall the seal.',
+    safety_and_alerts: [{ severity: 'warning', scope: 'installation', text: 'Allow the housing to cool.' }],
+    specifications: { torque: [{ fastener: 'Seat nut', value: '30 N·m', notes: 'Use a new nut.' }] },
+    tools_and_materials: { special_tools: [{ tool_id: 'T10', name: 'Socket' }], one_time_use_parts: ['Seal'] },
+    prerequisites: ['Remove the cover.'],
+    service_procedures: [{ phase: 'installation', heading: 'Fit the seal', steps: [
+      { step: 2, action: 'Use T10 to tighten the nut to 30 N·m.', inline_specs: ['30 N·m'], tool_refs: ['T10'],
+        caution: 'Keep the seal dry.', media_ref: 'plate' },
+    ] }],
+    media: [{ ref_id: 'plate', caption: 'Figure 2. Seal seat', callouts: [{ label: 'A', description: 'Nut' }] }],
+    post_service_verification: ['Check for leaks.'],
+  }, [{ type: 'image', block_id: 'plate', asset_id: 'seal' }], [{ id: 'seal', url: mediaURL('seal') }]);
+  const original = structuredClone(article);
+  const reader = articleMediaHarness(), content = reader.render(article);
+  assert.equal(reader.nodes.get('article-title').textContent, 'Clean the seal');
+  assert.equal(content.children[0].dataset.layout, 'summary');
+  assert.equal(content.children[1].dataset.safety, '');
+  const toggle = content.children[1].querySelector('button');
+  assert.equal(toggle.textContent, 'Warning · installation');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  toggle.dispatch('click');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(content.children[1].querySelector('div').textContent, 'Allow the housing to cool.');
+  toggle.dispatch('click');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  const [torque] = mediaDescendants(content, 'table');
+  assert.deepEqual(mediaDescendants(torque, 'th').map(node => node.textContent), ['Fastener', 'Torque', 'Notes']);
+  const section = content.querySelector('section');
+  assert.equal(section.dataset.serviceStep, '');
+  assert.equal(section.children[0].textContent, '2.');
+  assert.equal(section.querySelector('aside').textContent, 'CautionKeep the seal dry.');
+  assert.equal(section.textContent.match(/30 N·m/g).length, 1);
+  assert.equal(section.textContent.match(/T10/g).length, 1);
+  assert.equal(section.nextSibling.tagName, 'figure');
+  assert.deepEqual(mediaIDs(content), ['seal']);
+  assert.equal(content.querySelector('figcaption').textContent, 'Figure 2. Seal seat');
+  assert.ok(content.textContent.indexOf('Seat nut') < content.textContent.indexOf('Fit the seal'));
+  assert.ok(content.textContent.endsWith('Check for leaks.'));
+  assert.deepEqual(article, original);
+});
+
+test('universal diagnostic steps keep normal readings and failure paths with their test and pinout', () => {
+  const article = universalFixture({
+    doc_type: 'diagnostic', identifiers: { dtcs: ['U0100'], system_category: 'Electrical' },
+    specifications: { electrical_and_testing: [{ parameter: 'Supply', expected_value: '12 V', conditions: 'Ignition on' }] },
+    pinouts_and_circuits: [{ connector_name: 'X1', pins: [{ pin: '14', wire_color: 'VT/WH', circuit: 'Bus' }] }],
+    diagnostic_workflows: [{ heading: 'Check supply', setup: 'Key on.', decision_notes: ['Repeat the test.'],
+      steps: [{ step: 1, action: 'Measure voltage.', expected_normal: '12 V', if_abnormal: 'Check the fuse.' }] }],
+  });
+  const content = articleMediaHarness().render(article);
+  assert.match(content.textContent, /U0100/);
+  assert.match(content.textContent, /14VT\/WHBus/);
+  assert.match(content.querySelector('section').textContent, /Measure voltage\.Expected12 VIf abnormalCheck the fuse\./);
+  assert.ok(content.textContent.endsWith('Repeat the test.'));
+});
+
+test('universal bulletin applicability, specification sheets, theory and maintenance use only populated modules', () => {
+  for (const [doc_type, data, expected] of [
+    ['tsb', { applicability: { years: '2020 to 2022', vin_ranges: ['VIN001–VIN125'] },
+      identifiers: { bulletin_number: 'B-12' }, tsb_context: { customer_concern: 'Noise', root_cause: 'Wear',
+        affected_parts: [{ old_part_number: 'A-7', new_part_number: 'A-8' }] } }, /B-12.*2020 to 2022.*VIN001–VIN125.*Noise.*Wear.*A-7.*A-8/],
+    ['theory', { system_theory: [{ topic: 'Motor', points: ['<relay> starts the motor.'] }] }, /Motor<relay> starts the motor\./],
+    ['specification', { specifications: { mechanical_and_fluids: [{ parameter: 'Oil', value: '6.4 L' }] } }, /Oil6\.4 L/],
+    ['maintenance', { post_service_verification: ['Reset the oil life indicator.'] }, /Reset the oil life indicator\./],
+  ]) {
+    const content = articleMediaHarness().render(universalFixture({ doc_type, ...data }));
+    assert.match(content.textContent, expected, doc_type);
+    assert.doesNotMatch(content.textContent, /undefined|null|Ordered instructions|Special tools|Before you start/);
+    assert.equal(content.querySelector('relay'), null);
+  }
+});
+
+test('universal instructions keep approved article links on their exact action or use the ordered document', () => {
+  const link = { label: 'Seal service', target_article_id: '55555555-5555-4555-8555-555555555555' };
+  const action = 'See Seal service first.';
+  const article = universalFixture({ service_procedures: [{ heading: 'Disassemble', steps: [{ step: 1, action }] }] },
+    [{ type: 'paragraph', text: action, article_links: [link] }]);
+  const reader = articleMediaHarness({ openDemo: true, vehicle: { id: routeConfiguration, region: 'US' },
+    scope: () => ({ configuration_id: routeConfiguration, region: 'US' }) });
+  assert.equal(reader.content(article).querySelector('section').querySelector('a').dataset.articleTarget, link.target_article_id);
+  article.document.universal_article.service_procedures[0].steps[0].action = 'Inspect the seal.';
+  const fallback = reader.content(article);
+  assert.equal(fallback.querySelector('section'), null);
+  assert.equal(fallback.querySelector('a').dataset.articleTarget, link.target_article_id);
+});
+
+test('invalid universal data, unsupported placements and source previews use the ordered document', () => {
+  const data = { prerequisites: ['Remove cap.'] };
+  for (const change of [
+    { schema_version: '2.0' }, { doc_type: 'other' }, { media: [{ ref_id: 'unknown' }] },
+    { service_procedures: [{ steps: [{ step: 1, action: null }] }] }, { tools_and_materials: { standard_tools: 5 } },
+  ]) assert.equal(articleMediaHarness().content(universalFixture({ ...data, ...change })).textContent, 'Ordered instructions');
+  const preview = universalFixture(data);
+  preview.content_origin = 'source';
+  assert.equal(articleMediaHarness().content(preview).textContent, 'Ordered instructions');
+  const richTable = universalFixture(data, [{ type: 'table', rows: [[{ colspan: 2, text: 'Two pins' }]] }]);
+  assert.equal(articleMediaHarness().content(richTable).querySelector('td').colSpan, 2);
+});
+
+test('universal specifications keep the component title and accept plain paragraphs in table cells', () => {
+  const value = { type: 'paragraph', text: '6.1 L' };
+  const article = universalFixture({
+    doc_type: 'specification', title: 'Specifications',
+    specifications: { mechanical_and_fluids: [{ parameter: 'Coolant', value: '6.1 L' }] },
+  }, [{ type: 'table', columns: ['Parameter', 'Value'], rows: [['Coolant', { blocks: [value] }]] }]);
+  article.component = 'Cooling system';
+  const reader = articleMediaHarness(), content = reader.render(article);
+  assert.equal(reader.nodes.get('article-title').textContent, 'Cooling system · Specifications');
+  assert.equal(content.querySelector('caption').textContent, 'Mechanical and fluid specifications');
+  assert.equal(content.textContent.match(/6\.1 L/g).length, 1);
+  value.article_links = [{ label: '6.1 L', target_article_id: '55555555-5555-4555-8555-555555555555' }];
+  assert.equal(articlePresentation(article).documentBlocks[0].rows[0][1].blocks[0], value);
+});
+
+test('universal reader preserves unbound figure order and cleans private-use PDF markers', () => {
+  const image = { type: 'image', asset_id: 'cover', block_id: 'a' };
+  const article = universalFixture({ system_theory: [{ topic: 'Seal', points: ['\uf0b7 Inspect the lip.'] }],
+    media: [{ ref_id: 'a' }] }, [image, { type: 'paragraph', text: 'Keep below the drawing.' }],
+  [{ id: 'cover', url: mediaURL('cover') }]);
+  const reader = articleMediaHarness();
+  const ordered = reader.content(article);
+  assert.deepEqual(mediaTags(ordered), ['figure', 'p']);
+  assert.ok(ordered.textContent.endsWith('Keep below the drawing.'));
+  article.document.blocks.reverse();
+  const semantic = reader.content(article);
+  assert.deepEqual(mediaTags(semantic), ['h3', 'p', 'figure']);
+  assert.equal(semantic.querySelector('p').textContent, '• Inspect the lip.');
+  assert.deepEqual(mediaIDs(semantic), ['cover']);
+});
+
 test('Workshop layout follows the visible blocks through filtering and procedure conversions', () => {
   const blocks = [
     { type: 'heading', text: 'Pump service' },

@@ -3078,6 +3078,28 @@ function articleParagraph(block, g) {
   return paragraph;
 }
 
+function serviceFacts(details, g) {
+  const facts = element("dl", undefined, "service-facts");
+  for (const { label, text } of details)
+    facts.append(element("dt", label), articleLinkText({ text }, "dd", g));
+  return facts;
+}
+
+function serviceAlert(block, g) {
+  const aside = element("aside", undefined, "article-callout");
+  if (safetyLabel.test(block.label)) aside.dataset.safety = "";
+  const severity = block.label[0].toUpperCase() + block.label.slice(1);
+  const title = block.scope ? severity + " · " + block.scope : severity;
+  const button = element("button", title, "service-alert");
+  button.type = "button";
+  button.setAttribute("aria-expanded", "true");
+  button.addEventListener("click", () => {
+    button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
+  });
+  aside.append(button, articleLinkText(block, "div", g));
+  return aside;
+}
+
 function renderBlocks(parent, blocks, imagesByID, g, figures = null,
   outline = articleHeadingOutline(blocks, 3)) {
   // Some procedures split a run of steps into single-item lists around
@@ -3135,6 +3157,10 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
       }
       for (const ref of block.images || [])
         addReference(parent, ref, false);
+    } else if (block[workshopRole] === "facts") {
+      append(serviceFacts(block.details, g));
+    } else if (block[workshopRole] === "alert") {
+      append(serviceAlert(block, g), "notice");
     } else if (type === "callout") {
       const aside = element("aside", undefined, "article-callout");
       if (safetyLabel.test(block.label)) aside.dataset.safety = "";
@@ -3165,12 +3191,18 @@ function renderBlocks(parent, blocks, imagesByID, g, figures = null,
       const section = element("section", undefined, "procedure-step");
       if (Number.isInteger(block.number))
         section.append(element("span", `${block.number}.`, "step-number"));
+      const serviceStep = block[workshopRole] === "service-step";
+      if (serviceStep) {
+        section.dataset.serviceStep = "";
+        if (block.caution) section.append(serviceAlert({ label: "caution", text: block.caution }, g));
+      }
       if (block.text) section.append(articleParagraph(block, g));
+      if (serviceStep && block.details.length) section.append(serviceFacts(block.details, g));
       if (block.action) section.append(element("h3", block.action));
       for (const text of block.instructions || [])
         section.append(articleParagraph({ text }, g));
       for (const ref of block.images || []) addReference(section, ref);
-      append(section);
+      append(section, serviceStep ? "instruction" : block[workshopRole]);
     } else if (type === "ordered_list" || type === "unordered_list") {
       const ordered = type === "ordered_list";
       const list = element(ordered ? "ol" : "ul");
@@ -3444,7 +3476,10 @@ function applyArticle(g, { article, configuration, update, failedImage }) {
     }
   }
   currentArticle = article;
-  const title = displayArticleTitle(article.title, article.component) || "Article";
+  const universal = article.content_origin === "canonical" && !article.source_body_preview && article.document?.universal_article;
+  const heading = universal?.schema_version === "1.0" && typeof universal.title === "string" && universal.title.trim()
+    ? universal.title.trim() : article.title;
+  const title = displayArticleTitle(heading, article.component) || "Article";
   $("article-title").textContent = title;
   $("article-kind").textContent = article.service_schedule || "";
   showReaderVehicle();

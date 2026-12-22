@@ -8,15 +8,15 @@ import (
 
 // A job can outlive a refresh. Only apply its layout to the exact published
 // revision it measured. Never trust layout instructions in supplier JSON.
-const workshopLayoutSQL = `(
-    SELECT j.checkpoint #> '{workshop_quality,layout}'
-    FROM source_fetch_jobs j
-    WHERE j.source_fetch_job_id=a.current_job_id AND j.canonical_article_id=a.canonical_article_id
-      AND j.source_revision_id=view_row.source_revision_id AND j.status='completed'
-      AND j.checkpoint #>> '{workshop_quality,version}'='1'
-      AND j.checkpoint #>> '{workshop_quality,revision_id}'=view_row.canonical_revision_id::text
-      AND view_row.content_origin='canonical'
-)`
+const workshopReaderJobSQL = `LEFT JOIN source_fetch_jobs reader_job
+    ON reader_job.source_fetch_job_id=a.current_job_id
+      AND reader_job.canonical_article_id=a.canonical_article_id
+      AND reader_job.source_revision_id=view_row.source_revision_id
+      AND reader_job.status='completed' AND view_row.content_origin='canonical'`
+
+const workshopLayoutSQL = `CASE WHEN reader_job.checkpoint #>> '{workshop_quality,version}'='1'
+    AND reader_job.checkpoint #>> '{workshop_quality,revision_id}'=view_row.canonical_revision_id::text
+    THEN reader_job.checkpoint #> '{workshop_quality,layout}' END`
 
 // A record or reference number can be a service instruction. Fetch the first
 // original block only for a plausible rewrite in this exact published revision.
@@ -58,6 +58,7 @@ func restoreWorkshopDocumentLabel(doc *CatalogDocument, raw []byte) {
 	}
 	if match := workshopDocumentLabel.FindStringSubmatch(label.Text); match != nil && source.Text == "Document ID: "+match[2] {
 		label.Text = source.Text
+		doc.UniversalArticle = nil
 	}
 }
 
@@ -93,7 +94,12 @@ type workshopQuality struct {
 	Formatted  int      `json:"formatted"`
 	Blocks     int      `json:"blocks"`
 	Layout     []string `json:"layout,omitempty"`
+	// A nil slice denotes the historical whole-article score. An empty
+	// array means the independent checks ran and every field passed.
+	FieldsBelowMinimum []string `json:"fields_below_minimum"`
 }
+
+var workshopProseField = regexp.MustCompile(`^(summary|safety_and_alerts/[0-9]+/text|system_theory/[0-9]+/points/[0-9]+|(service_procedures|diagnostic_workflows)/[0-9]+/steps/[0-9]+/action|tsb_context/(customer_concern|root_cause|affected_parts/[0-9]+/description))$`)
 
 func readWorkshopQuality(raw []byte, doc *CatalogDocument) *workshopQuality {
 	var score workshopQuality
@@ -101,6 +107,11 @@ func readWorkshopQuality(raw []byte, doc *CatalogDocument) *workshopQuality {
 		score.NewPhrases < 0 || score.NewPhrases > score.Phrases ||
 		score.Blocks < 1 || score.Formatted < 0 || score.Formatted > score.Blocks {
 		return nil
+	}
+	for _, field := range score.FieldsBelowMinimum {
+		if !workshopProseField.MatchString(field) {
+			return nil
+		}
 	}
 	if doc == nil {
 		// An unpublished draft on hold has metrics, but no public layout.

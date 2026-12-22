@@ -157,6 +157,7 @@ func labelWheelHubTool(vehicle CatalogConfiguration, document *CatalogDocument) 
 			continue
 		}
 		if text, ok := block.Items[0].(string); ok && studFaceCleaning.MatchString(text) {
+			document.UniversalArticle = nil
 			block.Items[0] = "Use the J-42450-A wheel hub resurfacing kit (1) to clean the mounting surface around each wheel stud."
 		}
 	}
