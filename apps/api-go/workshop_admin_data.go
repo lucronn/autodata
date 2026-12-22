@@ -23,7 +23,7 @@ func (s *Server) workshopAdminData(ctx context.Context, section string, q url.Va
 		statuses = []string{"indexed", "empty", "failed", "captured"}
 	case "articles":
 		query = adminArticlesSQL
-		statuses = []string{"indexed", "captured", "published", "below_target", "unscored"}
+		statuses = []string{"indexed", "captured", "published", "below_target", "unscored", "overall_only"}
 	case "jobs":
 		query = adminJobsSQL
 		statuses = []string{"attention", "active", "waiting_model", "completed", "dead_letter", "needs_review", "failed", "history"}
@@ -34,7 +34,7 @@ func (s *Server) workshopAdminData(ctx context.Context, section string, q url.Va
 	var args []any
 	if statuses != nil {
 		var err error
-		args, err = adminListArgs(q, statuses)
+		args, err = adminListArgs(section, q, statuses)
 		if err != nil {
 			return nil, err
 		}
@@ -50,7 +50,7 @@ func (s *Server) workshopAdminData(ctx context.Context, section string, q url.Va
 	return result, nil
 }
 
-func adminListArgs(q url.Values, statuses []string) ([]any, error) {
+func adminListArgs(section string, q url.Values, statuses []string) ([]any, error) {
 	offset := 0
 	if raw := q.Get("offset"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -81,7 +81,15 @@ func adminListArgs(q url.Values, statuses []string) ([]any, error) {
 	for i, word := range words {
 		patterns[i] = "%" + escape.Replace(word) + "%"
 	}
-	return []any{patterns, provider, vehicle, status, offset}, nil
+	args := []any{patterns, provider, vehicle, status, offset}
+	if section == "articles" {
+		id := strings.ToLower(strings.TrimSpace(search))
+		if !commerceUUID(id) {
+			id = ""
+		}
+		args = append(args, id)
+	}
+	return args, nil
 }
 
 const adminLabelsSQL = `
@@ -294,28 +302,36 @@ inventory AS (
 SELECT json_build_object('total',(SELECT count(*) FROM matches),
     'items',coalesce(json_agg(items ORDER BY (indexed>0) DESC, updated_at DESC, id),'[]')) FROM items`
 
-const adminArticlesSQL = `
-WITH labels AS MATERIALIZED (` + adminLabelsSQL + `),
+// An article ID opens one exact result. All other searches match title
+// and vehicle words. Both paths apply the same scope and status filters.
+const adminArticleMatchesSQL = `
 matches AS (
     SELECT a.canonical_article_id AS id, a.updated_at
     FROM canonical_articles a
     JOIN vehicles v USING (vehicle_id)
     LEFT JOIN labels l ON l.id=a.vehicle_configuration_id
     WHERE a.membership_status='active' AND a.takedown_status='active'
+      AND ($6='' OR a.canonical_article_id=nullif($6,'')::uuid)
       AND ($2='' OR a.provider_slug=$2)
       AND ($3='' OR a.vehicle_configuration_id=nullif($3,'')::uuid)
       AND ($4='' OR ($4='published' AND a.current_canonical_revision_id IS NOT NULL)
           OR ($4='captured' AND a.current_source_revision_id IS NOT NULL AND a.current_canonical_revision_id IS NULL)
           OR ($4='indexed' AND a.current_source_revision_id IS NULL)
-          OR ($4 IN ('below_target','unscored') AND a.current_canonical_revision_id IS NOT NULL AND EXISTS (
+          OR ($4 IN ('below_target','unscored','overall_only') AND a.current_canonical_revision_id IS NOT NULL AND EXISTS (
               SELECT 1 FROM source_fetch_jobs j WHERE j.source_fetch_job_id=a.current_job_id
                 AND j.canonical_article_id=a.canonical_article_id AND j.source_revision_id=a.current_source_revision_id
                 AND j.checkpoint #>> '{workshop_quality,revision_id}'=a.current_canonical_revision_id::text
                 AND (($4='below_target' AND j.checkpoint #>> '{workshop_quality,below_minimum}'='true')
-                  OR ($4='unscored' AND j.checkpoint #>> '{workshop_quality,phrases}'='0')))))
-      AND (cardinality($1::text[])=0 OR
+                  OR ($4='unscored' AND j.checkpoint #>> '{workshop_quality,phrases}'='0')
+                  OR ($4='overall_only' AND j.checkpoint #>> '{workshop_quality,phrases}' ~ '^[1-9][0-9]*$'
+                      AND j.checkpoint #>> '{workshop_quality,fields_below_minimum}' IS NULL)))))
+      AND ($6<>'' OR cardinality($1::text[])=0 OR
            concat_ws(' ', coalesce(l.label,concat_ws(' ',v.model_year,v.make,v.model)),a.title) ILIKE ALL ($1))
-), page AS (
+)`
+
+const adminArticlesSQL = `
+WITH labels AS MATERIALIZED (` + adminLabelsSQL + `),
+` + adminArticleMatchesSQL + `, page AS (
     SELECT * FROM matches ORDER BY updated_at DESC, id LIMIT 25 OFFSET $5
 ), items AS (
     SELECT p.id, coalesce(a.vehicle_configuration_id::text,'') AS vehicle_id,

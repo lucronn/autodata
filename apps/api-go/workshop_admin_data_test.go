@@ -12,11 +12,11 @@ import (
 func TestWorkshopAdminListFilters(t *testing.T) {
 	// Empty searches must use an empty PostgreSQL array. A NULL operand to
 	// ILIKE ALL would silently hide every row on the initial dashboard page.
-	args, err := adminListArgs(nil, nil)
+	args, err := adminListArgs("vehicles", nil, nil)
 	if err != nil || args[0].([]string) == nil || len(args[0].([]string)) != 0 {
 		t.Fatalf("empty search = %#v, %v", args, err)
 	}
-	args, err = adminListArgs(url.Values{
+	args, err = adminListArgs("vehicles", url.Values{
 		"q": {"2021  BMW"}, "offset": {"25"}, "status": {"indexed"},
 		"provider": {"banktwo"}, "vehicle": {"ABCDEF12-3456-4000-9000-123456789ABC"},
 	}, []string{"indexed"})
@@ -24,7 +24,7 @@ func TestWorkshopAdminListFilters(t *testing.T) {
 		args[1] != "banktwo" || args[2] != "abcdef12-3456-4000-9000-123456789abc" || args[3] != "indexed" || args[4] != 25 {
 		t.Fatalf("filtered search = %#v, %v", args, err)
 	}
-	args, err = adminListArgs(url.Values{"q": {`10% a_b c\d`}}, nil)
+	args, err = adminListArgs("vehicles", url.Values{"q": {`10% a_b c\d`}}, nil)
 	if err != nil || !slices.Equal(args[0].([]string), []string{`%10\%%`, `%a\_b%`, `%c\\d%`}) {
 		t.Fatalf("literal search = %#v, %v", args, err)
 	}
@@ -68,6 +68,51 @@ func TestWorkshopAdminHistoryFilter(t *testing.T) {
 		_, err := server.workshopAdminData(context.Background(), "jobs", url.Values{"status": {status}})
 		if !errors.Is(err, ErrCatalogNotFound) {
 			t.Errorf("valid jobs status %q rejected before catalog lookup: %v", status, err)
+		}
+	}
+}
+
+func TestWorkshopAdminArticleFilters(t *testing.T) {
+	pool := openSelectorTestPool(t)
+	const query = `
+        WITH labels(id,label) AS (VALUES (NULL::uuid,'Vehicle')),
+        vehicles(vehicle_id,model_year,make,model) AS (VALUES (1,2013,'Mazda','3')),
+        scores(job,revision,phrases,fields) AS (VALUES
+            (1,1,10,NULL::jsonb), (2,2,10,'[]'), (3,3,0,NULL), (4,99,10,NULL), (5,5,10,'["summary"]')
+        ), canonical_articles AS (
+            SELECT ('00000000-0000-4000-8000-00000000000'||job)::uuid AS canonical_article_id, 1 AS vehicle_id, NULL::uuid AS vehicle_configuration_id,
+                'bankone' AS provider_slug, 'active' AS membership_status, 'active' AS takedown_status, 'Oil pump' AS title,
+                job AS current_job_id, job AS current_source_revision_id, job AS current_canonical_revision_id, now() AS updated_at
+            FROM scores
+        ), source_fetch_jobs AS (
+            SELECT job AS source_fetch_job_id, ('00000000-0000-4000-8000-00000000000'||job)::uuid AS canonical_article_id, job AS source_revision_id,
+                jsonb_build_object('workshop_quality',jsonb_strip_nulls(jsonb_build_object(
+                    'revision_id',revision,'phrases',phrases,'fields_below_minimum',fields,'below_minimum',job=5))) AS checkpoint
+            FROM scores
+        ), ` + adminArticleMatchesSQL + `
+        SELECT count(*) FROM (SELECT * FROM matches OFFSET $5) page`
+	const first = "00000000-0000-4000-8000-000000000001"
+	for _, test := range []struct {
+		search, provider, status string
+		want                     int
+	}{
+		{"Mazda pump", "", "", 5},
+		{"", "", "overall_only", 1},
+		{"", "", "unscored", 1},
+		{"", "", "below_target", 1},
+		{" " + first + " ", "bankone", "overall_only", 1},
+		{first, "banktwo", "", 0},
+		{first, "", "unscored", 0},
+		{"00000000", "", "", 0},
+	} {
+		args, err := adminListArgs("articles", url.Values{"q": {test.search}, "provider": {test.provider}, "status": {test.status}}, []string{test.status})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		err = pool.QueryRow(context.Background(), query, args...).Scan(&count)
+		if err != nil || count != test.want {
+			t.Fatalf("article filters %+v matched %d, %v", test, count, err)
 		}
 	}
 }

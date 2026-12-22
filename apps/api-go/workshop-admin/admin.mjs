@@ -10,7 +10,7 @@ const providers = { bankone: "Bank One", banktwo: "Bank Two" };
 const filters = {
   vehicles: { indexed: "With articles", empty: "Without articles", captured: "With source copies", failed: "Source issues" },
   articles: { indexed: "Title only", captured: "Source only", published: "Published",
-    below_target: "Below 90%", unscored: "No editable wording" },
+    below_target: "Below 90%", overall_only: "Overall score only", unscored: "No editable wording" },
   jobs: { attention: "Needs attention", active: "Queued or running", waiting_model: "Awaiting rewrite", completed: "Completed", needs_review: "Needs review", failed: "Failed", dead_letter: "Stopped", history: "History" },
 };
 const statuses = {
@@ -274,15 +274,16 @@ function qualitySummary(score) {
   const issues = failed?.length
     ? el("strong", "issue", number(failed.length) + (failed.length === 1 ? " field" : " fields") + " below " + minimum + "%")
     : null;
-  const header = el("summary", "", issues, measure(independent ? "Overall wording" : "Wording", new_phrases, phrases),
-    measure("Layout coverage", formatted, blocks), el("span", "", minimum + "% minimum"));
+  const header = el("summary", "", issues, measure("Overall wording", new_phrases, phrases),
+    measure("Layout coverage", formatted, blocks),
+    el("span", "", !independent && phrases ? "No field scores" : minimum + "% minimum"));
   const wording = phrases
     ? number(new_phrases) + " of " + number(phrases) + " editable phrases differ. We compare three words at a time and use shorter phrases for short instructions."
     : "This article has no editable phrases to score.";
   const format = number(formatted) + " of " + number(blocks) + " source blocks have a Workshop layout assigned. The reader groups related steps and hides repeated headings.";
   const scope = independent
     ? "Each prose field, including the summary, must pass separately. Technical values, specifications, identifiers and tools are excluded."
-    : "This score excludes protected wording, technical values and the added introduction.";
+    : "This report has no individual field scores. The overall check excludes protected wording, technical values and the added introduction.";
   const fields = issues ? el("ul", "", ...failed.map(path => el("li", "", proseFieldLabel(path)))) : null;
   return el("details", "quality", header, fields, el("p", "", [wording, scope, format].join(" ")));
 }
@@ -564,7 +565,7 @@ function list(section, params, data) {
   search.type = "search";
   search.name = "q";
   search.maxLength = 160;
-  search.placeholder = { vehicles: "Year, make, model or trim", articles: "Article title or vehicle", jobs: "Job, vehicle or error" }[section];
+  search.placeholder = { vehicles: "Year, make, model or trim", articles: "Article title, ID or vehicle", jobs: "Job, vehicle or error" }[section];
   search.setAttribute("aria-label", search.placeholder);
   search.value = params.q || "";
   const source = select("provider", "All sources", providers, params.provider);
