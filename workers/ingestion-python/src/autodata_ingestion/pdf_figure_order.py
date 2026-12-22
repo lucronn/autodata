@@ -976,6 +976,30 @@ _CAPTION_INSTRUCTION = re.compile(
 
 _PAIRED_ACTION = re.compile(r"^(?:(?:reinstall|refit)\b|(?:warning|caution|danger|important|notice):)", re.I)
 
+# A service verb alone can name a part or a position ("check valve", "refit
+# position"). Require an explicit object before splitting a printed label.
+_SINGLE_CAPTION_COMMAND = re.compile(
+    r"^(?:remove|replace|install|reinstall|fit|refit|attach|detach|connect|reconnect|disconnect|"
+    r"tighten|loosen|inspect|check|lift|lower|open|close|release|insert|secure|align|clean) "
+    r"(?:the|a|an|both|each|all|this|that|these|those) \w", re.I,
+)
+
+
+def single_caption_action(lines):
+    """Keep the printed figure label while returning the command to its own row."""
+    if len(lines) == 2 and _SINGLE_CAPTION_COMMAND.match(lines[1]):
+        return lines[0], lines[1]
+    caption = " ".join(lines)
+    if match := _DASH_CAPTION.fullmatch(caption):
+        action = match[2]
+    elif match := _PRINTED_CAPTION.fullmatch(caption):
+        action = caption[match.end(1):].lstrip(".: ")
+    else:
+        return None
+    if _SINGLE_CAPTION_COMMAND.match(action):
+        return caption[:match.end(1)], action
+    return None
+
 
 def _wrapped_caption_lines(layout, *, keep_paired_actions=False):
     """Find centered continuations, tracking instructions separately for picture rows."""
