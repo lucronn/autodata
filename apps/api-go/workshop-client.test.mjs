@@ -5978,11 +5978,29 @@ test('Back follows a newly readable search hit across pages with and without a c
   }
 });
 
+test('an incomplete list and a failed search keep title-only articles distinct from readable results', async () => {
+  const item = { id: 'first', title: 'Oil pump', availability: 'unavailable', content_status: 'list_only' };
+  const delayed = deferredAuthOperation();
+  const h = articleIndexHarness([indexResponse('failed', { items: [item] }), () => delayed.promise]);
+  await h.load();
+  assert.match(h.$('catalog-count').textContent, /1 article listed so far\. Select a title/);
+  assert.match(h.$('activity-text').textContent, /browse the titles/);
+  const badge = h.context.articleIndexLink(item.id).children[1].children[1];
+  h.$('search').value = 'pump';
+  h.$('search').events.input();
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, 'Check availability');
+  delayed.reject(new Error('Search failed'));
+  await new Promise(setImmediate);
+  assert.match(h.$('catalog-count').textContent, /could not refresh/);
+  assert.equal(badge.hidden, false);
+});
+
 test('a requested title shows its pending state on Back without copying job or article data', async () => {
   const row = { id: 'first', title: 'Oil pump', availability: 'unavailable', content_status: 'list_only' };
   const second = { ...row, id: 'second', title: 'Pump cover' };
   const h = await openedIndexHistory([indexResponse('completed', { complete: true, items: [row, second] })]);
-  assert.match(h.$('catalog-count').textContent, /2 articles\. Select a title to request/);
+  assert.match(h.$('catalog-count').textContent, /2 articles\. Select a title to check availability/);
   assert.equal(h.link.children[1].children[1].hidden, true);
   const article = { ...row, processing: { job_id: 'private', state: 'queued' } };
   h.context.currentArticle = article;
@@ -5994,7 +6012,7 @@ test('a requested title shows its pending state on Back without copying job or a
   assert.equal(h.$('catalog-count').textContent, '2 articles');
   assert.equal(h.link.children[1].children[1].textContent, 'Preparing');
   assert.equal(h.link.children[1].children[1].className, 'article-pending');
-  assert.equal(h.context.articleIndexLink('second').children[1].children[1].textContent, 'On request');
+  assert.equal(h.context.articleIndexLink('second').children[1].children[1].textContent, 'Check availability');
   assert.equal(row.processing, undefined);
   assert.equal(h.requests.length, 1);
   assert.equal(h.context.document.activeElement, h.link);
@@ -15785,23 +15803,25 @@ test('a cold reader explains the queue and active preparation before a readable 
   assert.deepEqual(h.calls.map(call => call.method || 'GET'), ['POST', 'GET', 'GET', 'GET']);
 });
 
-test('checking a timed out article request reads its status without repeating the preparation', () => {
+test('Check status reads the existing job first and recovers if it has expired', async () => {
   for (const state of ['queued', 'fetching_source']) {
-    const h = articleMediaHarness();
+    const h = retainedReaderHarness(() => {
+      if (state === 'queued' && h.calls.length === 1)
+        throw new CatalogRequestError('Job ended.', { status: 503, code: 'CATALOG_SOURCE_UNAVAILABLE', retryable: true });
+      const article = mediaArticle([{ type: 'paragraph', text: 'Ready.' }]);
+      return { status: 200, data: { article, configuration: h.configuration } };
+    });
+    h.context.access = 'owned';
+    h.context.openArticle = (id, link, options) => h.context.loadArticle(id, h.g, options);
     const article = { id: 'a', title: 'Pump', processing: { state, job_id: 'private' } };
-    let checked = false;
-    h.context.openArticle = (id, link, options) => {
-      assert.equal(id, 'a');
-      assert.equal(options.refreshOnly, true);
-      checked = true;
-    };
     h.context.showArticleReadStatus('a', article, true);
     const { message, options } = h.statuses.at(-1);
     assert.match(message, state === 'queued' ? /still queued/ : /still being prepared/);
     assert.doesNotMatch(message, /private|fetching_source/);
     assert.equal(options.retryText, 'Check status');
-    options.retry();
-    assert.equal(checked, true);
+    await options.retry();
+    assert.deepEqual(h.calls.map(call => call.method || 'GET'), state === 'queued' ? ['GET', 'POST'] : ['GET']);
+    assert.equal(h.nodes.get('article-content').textContent, 'Ready.');
   }
 });
 

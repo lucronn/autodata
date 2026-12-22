@@ -1506,7 +1506,9 @@ function showArticleIndexStatus(articleID = "", refreshFailed = false) {
   } else if (indexFailed) {
     let message = "Your article index could not be prepared.";
     if ((searchItems ?? articles).length)
-      message = "You can open the articles below. Some articles could not be loaded.";
+      message = (searchItems ?? articles).some(item => item.content_status === "list_only" && item.availability !== "available")
+        ? "You can browse the titles below. Some articles could not be loaded."
+        : "You can open the articles below. Some articles could not be loaded.";
     else if (articles.length || (!indexLoaded && searchItems))
       message = "Some articles could not be loaded.";
     status(message, { complete: false, announceOnly: openDemo && articles.length > 0 });
@@ -1637,12 +1639,12 @@ function rememberRetainedReader(response) {
   }
 }
 
-function articleNeedsRequest(item) {
+function articleIsTitleOnly(item) {
   return item.availability === "unavailable" && item.content_status === "list_only" &&
     !item.source_revision_id && !item.canonical_revision_id;
 }
 
-function renderArticleLinks(items, allOnRequest = false) {
+function renderArticleLinks(items, allTitlesOnly = false) {
   const container = $("articles");
   const existingList = container.firstElementChild;
   const list = existingList || element("ul", undefined, "article-list");
@@ -1683,7 +1685,7 @@ function renderArticleLinks(items, allOnRequest = false) {
     let readyLabel = "";
     if (available) readyLabel = item.source_body_preview ? "Preview available" : "Ready to read";
     else if (item.content_status === "list_only" && item.availability === "pending") readyLabel = "Preparing";
-    else if (!allOnRequest && articleNeedsRequest(item)) readyLabel = "On request";
+    else if (!allTitlesOnly && articleIsTitleOnly(item)) readyLabel = "Check availability";
     ready.hidden = openDemo || !readyLabel;
     ready.className = available ? "article-ready" : "article-pending";
     if (ready.textContent !== readyLabel) ready.textContent = readyLabel;
@@ -1735,8 +1737,9 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   const start = page?.offset ?? articlePage * articlePageSize;
   const end = Math.min(start + articlePageSize, total);
   const visible = page ? items : items.slice(start, end);
-  const allOnRequest = !openDemo && visible.length > 0 && visible.every(articleNeedsRequest);
-  renderArticleLinks(visible, allOnRequest);
+  const allTitlesOnly = !openDemo && !searchPending && !searchError &&
+    visible.length > 0 && visible.every(articleIsTitleOnly);
+  renderArticleLinks(visible, allTitlesOnly);
   const pages = $("article-pages");
   const previous = $("article-prev");
   const next = $("article-next");
@@ -1770,11 +1773,13 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   else if (items.length && searching && searchError)
     countText = `${articleCount} from the ${localSearchSource}. Search could not refresh.`;
   else if (items.length && (indexFailed || (!resultsComplete && !indexHydrating)))
-    countText = `${articleCount} available so far.`;
+    countText = !openDemo && visible.some(item => item.content_status === "list_only" && item.availability !== "available")
+      ? `${articleCount} listed so far.`
+      : `${articleCount} available so far.`;
   else if (noPartialMatches && !searchPending && !searchError)
     countText = openDemo ? "" : "0 articles available so far.";
-  if (allOnRequest && !searchPending && !searchError)
-    countText += (countText.endsWith(".") ? " " : ". ") + "Select a title to request the article. Preparation may take time.";
+  if (allTitlesOnly)
+    countText += (countText.endsWith(".") ? " " : ". ") + "Select a title to check availability. New articles may take time to prepare.";
   if (changingCategory) countText = "Loading articles…";
   if (openDemo && indexCatalogEmpty) {
     const noun = indexedCount === 1 ? "article" : "articles";
@@ -3730,7 +3735,7 @@ function showArticleReadStatus(id, article, timedOut = false) {
       const queued = article.processing.state === "queued";
       status(queued ? "Your article is still queued. You can return to the list and check later."
         : "Your article is still being prepared. You can return to the list and check later.", {
-        retry: () => openArticle(id, null, { refreshOnly: true }),
+        retry: () => openArticle(id, null, { preferRetained: true }),
         retryText: "Check status",
       });
       return;
@@ -5601,7 +5606,7 @@ function applyIndexArticleReadiness(origin) {
   // Only copy the authorized article's index metadata, never its body or signed URLs.
   for (const items of [articles, searchItems]) {
     const item = items?.find((article) => article.id === origin.articleID);
-    if (item && (origin.readiness.availability !== "pending" || articleNeedsRequest(item)))
+    if (item && (origin.readiness.availability !== "pending" || articleIsTitleOnly(item)))
       Object.assign(item, origin.readiness);
   }
 }
