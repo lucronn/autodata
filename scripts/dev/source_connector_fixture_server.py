@@ -167,14 +167,14 @@ def serve_model():
                     text = slot["text"]
                     retained = slot.get("required_action") in ("retain", "rewrite_or_retain")
                     rewritten = {
-                        "Inspect the alignment marks before removing the pump.": "Check the pump alignment marks before removal.",
+                        "Inspect the alignment marks before removing the pump.": "Before removal, check the pump alignment marks.",
                         "Remove the pump.": "Take off the pump.",
                         "Remove the refreshed pump.": "Lift off the refreshed pump.",
                         "Remove the cover while the ignition is off.": "With the ignition off, take the cover off.",
                         "Inspect the seal.": "Check the seal.",
                         "Inspect the gasket.": "Check the gasket.",
                         "Install the replacement.": "Fit the replacement unit.",
-                        "Install a new oil seal after the flange is dry.": "After the flange has dried, fit the replacement oil seal into place.",
+                        "Install a new oil seal after the flange is dry.": "Fit the replacement oil seal once the flange has dried.",
                     }.get(text, text)
                     return {
                         "block_id": slot["block_id"],

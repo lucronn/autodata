@@ -1483,7 +1483,7 @@ async def expect_linked_pdf(article, *, rewritten=False):
     figures = cell.locator('figure:has(img[alt="Figure from page 1"])')
     await expect(figures).to_have_count(2)
     extracted_text = (
-        ['Check the seal.', 'Check the gasket.', 'After the flange has dried, fit the replacement oil seal into place.']
+        ['Check the seal.', 'Check the gasket.', 'Fit the replacement oil seal once the flange has dried.']
         if rewritten else ['Inspect the seal.', 'Inspect the gasket.', 'Install a new oil seal after the flange is dry.']
     )
     await expect(cell.locator(':scope > p')).to_have_text(
@@ -1712,7 +1712,7 @@ async def expect_paid_same_index_reopen(page, origin, scope, link, index_url, so
         await expect_consumer_reader(page)
         await expect(page.locator('#article-content')).to_contain_text('Take off the pump.')
         figure = page.locator('#article-content figure:has(img[alt="Alignment marks"])')
-        await expect_figure_after_text(figure, 'Check the pump alignment marks')
+        await expect_figure_after_text(figure, 'Before removal, check the pump alignment marks.')
         image = figure.locator('img')
         await figure.scroll_into_view_if_needed()
         await page.wait_for_function(
@@ -1948,14 +1948,14 @@ async def api_case(browser,origin,name,output,observations=None,*,verify_paid_re
             await expect(article_content).to_contain_text('With the ignition off, take the cover off.')
             await expect(article_content).not_to_contain_text('Remove the cover while the ignition is off.')
             await expect(article_content).not_to_contain_text('Remove the pump.')
-            await expect(article_content).to_contain_text('After the flange has dried, fit the replacement oil seal into place.')
+            await expect(article_content).to_contain_text('Fit the replacement oil seal once the flange has dried.')
             await expect(article_content).not_to_contain_text('Install a new oil seal after the flange is dry.')
             await expect(article_content).to_contain_text('Tighten the cover bolts to 18 Nm.')
             await expect(figure).to_have_count(1)
             if not linked_pdf:
                 await expect(page.locator('#article-content figure:has(img[alt="Alignment marks"]) figcaption')).to_have_text('Pump alignment marks')
             if not linked_pdf:
-                await expect_figure_after_text(figure, "Check the pump alignment marks")
+                await expect_figure_after_text(figure, "Before removal, check the pump alignment marks.")
             await expect(page.locator(nested_item + " > p").first).to_have_text("Take off the pump.")
             await expect(depth_label).to_have_text('Drive seal seating depth: 2.0 mm')
             if linked_pdf:
