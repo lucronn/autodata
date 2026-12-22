@@ -17,6 +17,7 @@ _MAX_COLORS = 8_192
 _MAX_RUNS = 500_000
 _MAX_DENSE_GIF_RUNS = 675_000
 _MAX_HARNESS_PIXELS = 2_000_000
+_MAX_PALE_GRID_PIXELS = 4_000_000
 _MAX_SPANS = 99_000
 _MAX_PNG_GIF_SPANS = 225_000
 _MAX_SHADED_SPANS = 300_000
@@ -471,11 +472,17 @@ def trace_diagram(
                      and len(colors) <= 256 and count * 25 >= area * 8)
     if (indexed_sheet or ruled_sheet) and area > max_spans:
         bands = _ruled_bands(rgba, transparent=background is None, limit=8 if indexed_sheet else 3)
-        # Compact only opaque indexed sheets with ample paper under the
-        # pixel cap. Gray rails can establish a grid but never a larger run budget.
         harness = indexed_sheet and area <= _MAX_HARNESS_PIXELS and count * 5 >= area * 2
         if harness and bands < 3:
             bands = _ruled_bands(rgba, cutoff=144)
+        # High-resolution sheets can have thin gray rules. Require a single
+        # paper color over three quarters of the sheet and a grid on both axes
+        # before using layered contours. Eight bands still gate the dense limits.
+        if indexed_sheet and bands < 3 and area <= _MAX_PALE_GRID_PIXELS and count * 4 >= area * 3:
+            pale_bands = _ruled_bands(rgba, limit=8, cutoff=192)
+            if pale_bands >= 6:
+                harness = True
+                bands = pale_bands
         if harness and bands >= 3:
             layered = True
         if indexed_sheet and bands >= 8:
