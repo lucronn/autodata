@@ -53,9 +53,14 @@ function sessionReadTarget({ includeLibrary = false, libraryLimit, route } = {})
     prefer += ", workshop-session-library";
     if (Number.isSafeInteger(libraryLimit) && libraryLimit > 20 && libraryLimit <= 50)
       path += `?limit=${libraryLimit}`;
-  } else if (route && !["year", "view", "order", "article", "q", "category"].some(key => route.has(key))) {
+  } else if (route && !["view", "order", "article", "q", "category", "demo", "sample"].some(key => route.has(key))) {
     const scope = { configuration_id: route.get("configuration"), region: route.get("region") };
-    if (validScope(scope) && route.getAll("configuration").length === 1 && route.getAll("region").length === 1) {
+    const hierarchy = ["year", "make", "model"];
+    const fullSelection = scope.region === "US" && hierarchy.every(key => route.getAll(key).length === 1) &&
+      /^[0-9]{4}$/.test(route.get("year")) && Number(route.get("year")) >= 1886 && Number(route.get("year")) <= 2100 &&
+      ["make", "model"].every(key => /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(route.get(key)) && route.get(key).length <= 128);
+    if ((fullSelection || !route.has("year")) && validScope(scope) &&
+        route.getAll("configuration").length === 1 && route.getAll("region").length === 1) {
       path += "?" + new URLSearchParams(scope);
       prefer += ", workshop-session-article-index";
     }

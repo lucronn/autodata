@@ -776,6 +776,8 @@ select:enabled:hover, .search-label input:hover {
 }
 .article-ready {
   color: #196548;
+}
+.article-ready, .article-pending {
   font-size: 13px;
   font-weight: 550;
 }
