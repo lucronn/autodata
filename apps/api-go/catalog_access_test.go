@@ -334,17 +334,24 @@ func TestOpenDemoReadableIndexOnlyWaitsForActiveWork(t *testing.T) {
 			s, c, grant := paidHTTPServer()
 			s.workshopOpenDemoHost = workshopOpenDemoHost("1", "test", "http://localhost:3013")
 			c.progress = &CatalogArticleProgress{Status: tc.status, Retryable: tc.retryable, Total: 2}
-			r := httptest.NewRequest(http.MethodGet, "/v1/catalog/vehicles/"+paidTestConfiguration+"/articles?demo=1", nil)
-			r.Host = "localhost:3013"
-			r.Header.Set("Prefer", catalogDemoReadableIndexPreference)
-			w := httptest.NewRecorder()
-			s.Handler().ServeHTTP(w, r)
-			var result CatalogArticlesResponse
-			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
-				result.IndexedCount == nil || *result.IndexedCount != 0 || len(result.Items) != 0 ||
-				result.Complete == tc.wait || result.Hydrating != tc.wait ||
-				(result.Progress != nil) != tc.wait || grant.calls != 0 {
-				t.Fatalf("unexpected preview status: %d %s", w.Code, w.Body)
+			for _, filter := range []string{"", "&q=oil", "&title=Oil+change"} {
+				r := httptest.NewRequest(http.MethodGet, "/v1/catalog/vehicles/"+paidTestConfiguration+"/articles?demo=1"+filter, nil)
+				r.Host = "localhost:3013"
+				if filter == "" {
+					r.Header.Set("Prefer", catalogDemoReadableIndexPreference)
+				}
+				w := httptest.NewRecorder()
+				s.Handler().ServeHTTP(w, r)
+				var result CatalogArticlesResponse
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+					(result.IndexedCount != nil) != (filter == "") || len(result.Items) != 0 ||
+					result.Complete == tc.wait || result.Hydrating != tc.wait ||
+					(result.Progress != nil) != tc.wait || grant.calls != 0 {
+					t.Fatalf("unexpected preview status for %q: %d %s", filter, w.Code, w.Body)
+				}
+				if result.IndexedCount != nil && *result.IndexedCount != 0 {
+					t.Fatalf("empty index reported %d articles", *result.IndexedCount)
+				}
 			}
 		})
 	}

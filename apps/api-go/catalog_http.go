@@ -501,18 +501,21 @@ func (s *Server) listCatalogArticles(response http.ResponseWriter, request *http
 	complete := progress != nil && progress.Complete
 	if scoped {
 		configuration = &scope.configuration
-		if paid && scope.openDemo && query == "" && title == "" &&
-			catalogReadPreferenceRequested(request, catalogDemoReadableIndexPreference) {
+	}
+	if scoped && paid && scope.openDemo {
+		search := query != "" || title != ""
+		compact := !search && catalogReadPreferenceRequested(request, catalogDemoReadableIndexPreference)
+		if compact {
 			total := len(items)
 			indexedCount = &total
 			items = slices.DeleteFunc(items, func(article CatalogArticle) bool { return article.Availability != "available" })
-			// Pending means there is no active index job. A read-only preview
-			// cannot start one, so its readable snapshot is already complete.
-			if progress != nil && progress.Status == "pending" {
-				complete = true
-				progress = nil
-			}
 			response.Header().Add("Preference-Applied", catalogDemoReadableIndexPreference)
+		}
+		// Searches and the compact index both describe readable previews.
+		// Pending means no index job is active and a preview cannot start one.
+		if (search || compact) && progress != nil && progress.Status == "pending" {
+			complete = true
+			progress = nil
 		}
 	}
 	items, categories := categorizeCatalogArticles(items, category, scoped && scope.openDemo)

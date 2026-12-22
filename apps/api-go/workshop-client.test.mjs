@@ -6359,7 +6359,7 @@ test('partial saved search displays matches while waiting for the full index', a
   const opening = h.context.loadSavedSearch(h.navigation.next(), 'pump');
   await new Promise(setImmediate);
   assert.equal(h.$('articles').children[0].children.length, 1);
-  assert.match(h.$('catalog-count').textContent, /1 articles so far/);
+  assert.match(h.$('catalog-count').textContent, /^1 article so far\.$/);
   assert.equal(h.context.indexLoaded, false);
   full.resolve(response);
   assert.equal(await opening, true);
@@ -6796,6 +6796,37 @@ test('actual article index flow keeps terminal, timed out, and nonhydrating outc
     assert.equal(h.results[0].timedOut === true, response.hydrating === true);
     assert.equal(typeof h.context.retryAction, response.progress?.status === 'failed' ? 'object' : 'function');
   }
+});
+
+test('an empty first index read announces loading once and keeps search and cancel available', async () => {
+  const waiting = deferredAuthOperation();
+  const h = articleIndexHarness([
+    indexResponse('running', { hydrating: true }),
+    indexResponse('completed', { complete: true, items: [{ id: 'first', title: 'Oil pump' }] }),
+  ], { wait: () => waiting.promise });
+  const opening = h.load();
+  await new Promise(setImmediate);
+  assert.equal(h.$('activity-text').textContent, 'Opening your article index…');
+  assert.equal(h.$('cancel').hidden, false);
+  assert.equal(h.$('article-search').hidden, false);
+  assert.equal(h.$('catalog-count').textContent, '');
+  assert.equal(h.$('no-results').hidden, true);
+  waiting.resolve();
+  await opening;
+  assert.equal(h.$('catalog-count').textContent, '1 article');
+  assert.equal(h.$('cancel').hidden, true);
+});
+
+test('ordinary page reads respect the time remaining after a slow poll', async () => {
+  let clock = 0;
+  const items = [{ id: 'first', title: 'Oil pump' }];
+  const h = articleIndexHarness([
+    indexResponse('running', { hydrating: true, items }),
+    indexResponse('completed', { complete: true, items }),
+  ], { now: () => clock, wait: async () => { clock = 59_500; } });
+  await h.load();
+  assert.deepEqual(h.requests.map(request => request.timeout), [10000, 500]);
+  assert.equal(h.$('catalog-count').textContent, '1 article');
 });
 
 test('the first rows of an empty owned index appear on a short authenticated check', async () => {

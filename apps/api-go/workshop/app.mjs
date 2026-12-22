@@ -1376,14 +1376,14 @@ async function loadArticles(g, articleID = "", {
   };
   const waitForIndexRows = timeout => probeIndex(Math.min(4000, timeout), true);
   const indexRead = await readCollection(
-    () => {
+    (remaining = 10000) => {
       if (firstIndex) {
         const result = firstIndex;
         firstIndex = null;
         if (Object.hasOwn(result, "error")) throw result.error;
         return result.value;
       }
-      return requestIndex();
+      return requestIndex(Math.min(10000, remaining));
     },
     {
       signal: g.signal,
@@ -1725,6 +1725,7 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   const indexedCount = demoIndexedCount ?? articles.length;
   const indexUnavailable = indexFailed && !articles.length && !articleCategories.length && (indexLoaded || !searchItems);
   const noPartialMatches = searching && indexFailed && !indexUnavailable && !items.length;
+  const partialCount = total ? `${articleCount} so far.` : searching ? "Article index is still being prepared." : "";
   let countText = searching && searchPending
     ? "Searching articles…"
     : searching && searchError
@@ -1732,7 +1733,7 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
       : indexUnavailable
         ? "Article index could not be prepared."
         : !resultsComplete
-          ? `${total} articles so far. Article index is still being prepared.`
+          ? partialCount
           : openDemo ? `${total} available ${articleNoun}` : articleCount;
   const localSearchSource = indexPage ? "loaded page" : "loaded index";
   if (items.length && searching && searchPending)
@@ -1773,7 +1774,9 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
     $("no-results").textContent = query
       ? "No matches in this category. Try All articles or change your search."
       : "No articles in this category. Try All articles.";
-  $("no-results").hidden = items.length > 0 || changingCategory;
+  // The activity bar already announces the first load and offers Cancel.
+  const waitingForFirstRows = indexHydrating && !indexFailed && !query && !articleCategory;
+  $("no-results").hidden = items.length > 0 || changingCategory || waitingForFirstRows;
   $("article-list-heading").hidden = items.length === 0;
 }
 
