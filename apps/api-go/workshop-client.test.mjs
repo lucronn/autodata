@@ -6558,6 +6558,47 @@ test('an empty public preview hands off the exact vehicle without polling or car
   }
 });
 
+test('a settled partial index with articles and no previews keeps the exact Workshop link', async () => {
+  const configuration = { id: 'B', region: 'US' };
+  const failed = { ...indexResponse('failed'), configuration, progress: { status: 'failed', processed: 1, retryable: false } };
+  const snapshot = { ...failed, indexed_count: 4568 };
+  for (const saved of [false, true]) {
+    const h = articleIndexHarness(saved ? [failed, snapshot] : [snapshot], { openDemo: true });
+    if (saved) {
+      h.$('search').value = 'oil';
+      assert.equal(await h.context.loadSavedSearch(h.navigation.next(), 'oil'), true);
+    } else await h.load();
+    assert.equal(h.requests.length, saved ? 2 : 1);
+    assert.equal(h.context.indexComplete, false);
+    assert.equal(h.$('activity').hidden, true);
+    assert.equal(h.$('article-search').hidden, true);
+    assert.equal(h.$('catalog-count').textContent, '4,568 articles indexed for this vehicle.');
+    assert.match(h.$('no-results').textContent, /No public previews/);
+    assert.equal(h.$('no-results').children.find(child => child.tag === 'a').href, '/workshop?configuration=B&region=US');
+  }
+  const empty = articleIndexHarness([{ ...failed, indexed_count: 0 }], { openDemo: true });
+  await empty.load();
+  assert.match(empty.$('activity-text').textContent, /could not be prepared/);
+  const wrong = articleIndexHarness([{ ...snapshot, configuration: { id: 'A', region: 'US' } }], { openDemo: true });
+  await assert.rejects(wrong.load(), /wrong vehicle/);
+});
+
+test('a settled partial preview miss with readable articles can be cleared without another request', async () => {
+  const configuration = { id: 'B', region: 'US' };
+  const failed = { ...indexResponse('failed'), configuration, progress: { status: 'failed', processed: 1, retryable: false } };
+  const items = [{ id: 'a', title: 'Brake pads', availability: 'available' }];
+  const h = articleIndexHarness([failed, { ...failed, indexed_count: 3699, items }], { openDemo: true });
+  h.$('search').value = 'oil';
+  assert.equal(await h.context.loadSavedSearch(h.navigation.next(), 'oil'), true);
+  assert.equal(h.$('article-search').hidden, false);
+  assert.equal(h.$('no-results').textContent, 'No available articles match this search.');
+  assert.equal(h.$('catalog-count').textContent, '');
+  h.$('search').value = '';
+  h.$('search').events.input();
+  assert.equal(h.$('articles').firstElementChild.firstElementChild.dataset.articleId, 'a');
+  assert.equal(h.requests.length, 2);
+});
+
 test('a saved search with no readable matches checks for public previews before suggesting another query', async () => {
   const configuration = { id: 'B', region: 'US' };
   const selection = 'year=2013&make=mazda&model=3&configuration=B&region=US';

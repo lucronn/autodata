@@ -1238,7 +1238,7 @@ async function loadSavedSearch(g, query, focusArticle = "") {
   indexFailed = hasSettledPartialSearch(result);
   indexHydrating = !searchComplete && !indexFailed;
   // A filtered miss cannot tell an empty public preview from an unrelated query.
-  if (openDemo && searchComplete && !indexCatalogEmpty &&
+  if (openDemo && (searchComplete || indexFailed) && !indexCatalogEmpty &&
       !searchItems.some((item) => item.availability === "available")) {
     await loadArticles(g, "", { focusArticle });
     return true;
@@ -1395,8 +1395,10 @@ async function loadArticles(g, articleID = "", {
       emptyProbe: waitingForOwnedRows ? probeIndex : undefined,
       onUpdate(result) {
         if (!g.current()) return;
-        const confirmingPreview = compactDemo && !indexLoaded && searchComplete;
-        if ((pageQuery || requestedCategory || confirmingPreview) &&
+        const confirmingPreview = compactDemo && !indexLoaded && (searchComplete || indexFailed);
+        const partialPreview = compactDemo && hasSettledPartialSearch(result) &&
+          Number.isSafeInteger(result.indexed_count) && result.indexed_count > 0;
+        if ((pageQuery || requestedCategory || confirmingPreview || partialPreview) &&
             (result.configuration?.id !== selected.id || result.configuration.region !== selected.region))
           throw new Error("The catalog returned the wrong vehicle. Try again.");
         const page = indexResponsePage(result, offerPaging, selected, offset, indexAnchor);
@@ -1421,9 +1423,10 @@ async function loadArticles(g, articleID = "", {
           result.indexed_count >= articles.length ? result.indexed_count : null;
         indexLoaded = true;
         indexComplete = result.complete === true;
-        indexCatalogEmpty = indexComplete && (openDemo
-          ? !articles.some((item) => item.availability === "available")
-          : !articleCategories.length && !articles.length);
+        // One completed source can supply an index even when another fails.
+        indexCatalogEmpty = openDemo
+          ? (indexComplete || partialPreview) && !articles.some((item) => item.availability === "available")
+          : indexComplete && !articleCategories.length && !articles.length;
         indexHydrating = !indexComplete && result.hydrating === true;
         indexFailed =
           result.progress?.status === "failed" &&
@@ -1439,7 +1442,7 @@ async function loadArticles(g, articleID = "", {
         }
         if (query && (searchQuery !== query ||
           (!searchPending && searchItems === null && !searchError) ||
-          // The first compact snapshot confirms availability without repeating the completed search.
+          // The first compact snapshot confirms availability without repeating a settled search.
           (indexChanged && !confirmingPreview) ||
           completenessChanged)) {
           if (searchQuery === query && (wasPaged || page || indexCategory)) {
@@ -1482,10 +1485,10 @@ async function loadArticles(g, articleID = "", {
 }
 
 function showArticleIndexStatus(articleID = "", refreshFailed = false) {
-  if (indexComplete) {
+  if (indexComplete || (openDemo && indexCatalogEmpty)) {
     const ready = indexCatalogEmpty ? emptyCatalogMessage() :
       !indexLoaded && searchItems ? "Article search ready." : "Article index ready.";
-    status(ready, { complete: true, announceOnly: true });
+    status(ready, { complete: indexComplete, announceOnly: true });
   } else if (indexFailed) {
     let message = "Your article index could not be prepared.";
     if ((searchItems ?? articles).length)
@@ -1743,7 +1746,7 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   else if (items.length && (indexFailed || (!resultsComplete && !indexHydrating)))
     countText = `${articleCount} available so far.`;
   else if (noPartialMatches && !searchPending && !searchError)
-    countText = "0 articles available so far.";
+    countText = openDemo ? "" : "0 articles available so far.";
   if (changingCategory) countText = "Loading articles…";
   if (openDemo && indexCatalogEmpty) {
     const noun = indexedCount === 1 ? "article" : "articles";
