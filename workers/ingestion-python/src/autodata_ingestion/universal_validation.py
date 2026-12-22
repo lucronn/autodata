@@ -1,0 +1,197 @@
+"""Validate the structured reader copy against the retained service data."""
+from collections import Counter
+import re
+import unicodedata
+
+from . import procedure_rewrite_full as full
+from . import workshop_quality as quality
+from .article_lifecycle_types import digest_json
+from .universal_article import extract_article, service_blocks
+
+
+# Match identifiers before quantities. A suffix is part of the ID in J-35616,
+# not a negative value. A missing unit, sign, tolerance or DTC suffix matters.
+_UNIT = "|".join((
+    r"(?:lb[f]?|oz)[ ·.-]?(?:ft|in)", r"(?:ft|in)[ ·.-]?lb[f]?",
+    r"(?:da|c|m)?N[ ·.-]?m", r"kgf?[ ·.-]?(?:cm|m)", r"°\s*[FC]", r"degrees?",
+    r"[mµμkM]?(?:Hz|V|A|W|Ω|ohms?|F|H|Pa|N|K|J|s)", r"m(?:m|s|in)",
+    r"(?:US |Imp )?(?:fl[ .]+oz|qt|gal|quarts?|gallons?)", r"inches|inch",
+    r"lbs?", r"psi[g]?", r"miles?", r"hrs?", r"minutes?", r"seconds?",
+    r"amps?|volts?", r"mA[h]?", r"rpm", r"°|%|[\"″′]", *full._UNITS,
+))
+_VALUE = re.compile(
+    r"(?<!\w)(?:[PCBU][0-3][0-9A-F]{3}(?:[:-][0-9A-F]{2})?(?!\w)"
+    r"|(?=[A-Z0-9./_-]*[A-Z])(?=[A-Z0-9./_-]*[0-9])[A-Z0-9]+(?:[./_-][A-Z0-9]+)*(?!\w))"
+    r"|(?:(?:[<>]=?|[≤≥±+−~≈-])\s*)?(?:\d+(?:[.,/]\d+)*|\.\d+)"
+    rf"(?:\s*(?:{_UNIT})(?!\w))?", re.I,
+)
+_TEXT_KEYS = frozenset((
+    "text", "label", "caption", "alt", "heading", "title", "items", "rows", "columns", "cells",
+    "blocks", "images", "instructions", "action",
+))
+
+
+def _source_text(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, list):
+        for child in node:
+            yield from _source_text(child)
+    elif isinstance(node, dict):
+        for key, child in node.items():
+            if key in _TEXT_KEYS:
+                yield from _source_text(child)
+
+
+def _article_text(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, list):
+        for child in node:
+            yield from _article_text(child)
+    elif isinstance(node, dict):
+        for key, child in node.items():
+            if key not in ("schema_version", "media_ref", "ref_id", "tool_refs", "inline_specs"):
+                yield from _article_text(child)
+
+
+def technical_values(strings):
+    """Compare literal values as multisets. A repeated limit must survive every use."""
+    return Counter(
+        re.sub(r"\s+", " ", match.group().strip())
+        for text in strings
+        for match in _VALUE.finditer(text)
+    )
+
+
+def checked_extraction(source, *, candidate=None, metadata=None, captured=None, expected_hash=None):
+    """Retry with complete labels before rejecting a lossy extraction.
+
+    The source is the captured, ordered content, not the connector envelope.
+    Keep the existing reader for rich structures that v1 cannot represent.
+    """
+    try:
+        required = technical_values(_source_text(service_blocks(source)))
+        if captured is not None and captured != source:
+            required |= technical_values(_source_text(service_blocks(captured)))
+    except ValueError as error:
+        if str(error) == "ARTICLE_SCHEMA_UNSUPPORTED":
+            return None
+        raise
+    missing = False
+    for conservative in (False, True):
+        try:
+            article = extract_article(
+                candidate if candidate is not None else source, source_document=source if candidate is not None else None,
+                conservative=conservative, **(metadata or {}),
+            )
+        except ValueError as error:
+            if str(error) != "ARTICLE_SCHEMA_UNSUPPORTED":
+                raise
+            continue
+        if not article["title"]:
+            return None
+        if required - technical_values(_article_text(article)):
+            missing = True
+            continue
+        if expected_hash and digest_json(article) != expected_hash:
+            continue
+        return article
+    if expected_hash:
+        raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
+    if missing:
+        raise ValueError("ARTICLE_EXTRACTION_VALUE_MISMATCH")
+    return None
+
+
+def _prose(article):
+    """Paths identify independent wording decisions, never a pooled allowance."""
+    if article.get("summary"):
+        yield "summary", article["summary"]
+    for i, alert in enumerate(article.get("safety_and_alerts") or ()):
+        yield f"safety_and_alerts/{i}/text", alert["text"]
+    for i, topic in enumerate(article.get("system_theory") or ()):
+        for j, point in enumerate(topic["points"]):
+            yield f"system_theory/{i}/points/{j}", point
+    for key in ("service_procedures", "diagnostic_workflows"):
+        for i, phase in enumerate(article.get(key) or ()):
+            for j, step in enumerate(phase["steps"]):
+                yield f"{key}/{i}/steps/{j}/action", step["action"]
+    context = article.get("tsb_context") or {}
+    for key in ("customer_concern", "root_cause"):
+        if context.get(key):
+            yield f"tsb_context/{key}", context[key]
+    for i, part in enumerate(context.get("affected_parts") or ()):
+        if part.get("description"):
+            yield f"tsb_context/affected_parts/{i}/description", part["description"]
+
+
+def _words(text):
+    return quality._words(_VALUE.sub(" ", unicodedata.normalize("NFKC", text)))
+
+
+def field_wording(source, rewritten):
+    original = dict(_prose(source))
+    proposed = dict(_prose(rewritten))
+    if original.keys() - proposed.keys() or proposed.keys() - original.keys() - {"summary"}:
+        raise ValueError("ARTICLE_EXTRACTION_PROSE_MISMATCH")
+    scores = {}
+    for path, text in proposed.items():
+        after = _words(text)
+        if path == "summary" and path not in original:
+            # A generated summary must also be original relative to the source body.
+            if not after:
+                raise ValueError("ARTICLE_EXTRACTION_PROSE_MISMATCH")
+            size = min(3, len(after))
+            before = Counter()
+            for passage in original.values():
+                before.update(quality._phrases(_words(passage), size))
+            draft = Counter(quality._phrases(after, size))
+            total = draft.total()
+        else:
+            raw = original[path]
+            if technical_values([raw]) != technical_values([text]):
+                raise ValueError("ARTICLE_EXTRACTION_VALUE_MISMATCH")
+            left = _words(raw)
+            if not left:
+                continue
+            if not after:
+                raise ValueError("ARTICLE_EXTRACTION_PROSE_MISMATCH")
+            before, draft, total = quality._phrase_counts(left, after)
+        scores[path] = (total - (before & draft).total(), total)
+    return scores
+
+def prepare_extraction(source, document):
+    """Only the captured article and vehicle may supply the applicability metadata."""
+    descriptor = source.context.descriptor
+    metadata = {key: descriptor.get(key) for key in ("title", "kind", "component", "category")}
+    scope = ("year", "model_year", "make", "model", "engine", "engine_displacement_l",
+             "engine_variant", "drivetrain", "transmission")
+    metadata["context"] = {k: v for k, v in source.vehicle.items() if k in scope}
+    result = checked_extraction(document, metadata=metadata, captured=source.source_document)
+    if result is None:
+        return None
+    # Keep supplier text in its immutable source revision. Reconstruct the
+    # extraction from the same normalized input and verify it before use.
+    return {"metadata": metadata, "extraction_hash": digest_json(result)}
+
+
+def reader_projection(checkpoint, source, candidate, revision_id):
+    """Return the publication fields and their independent wording measurements."""
+    binding = checkpoint.get("universal_extraction")
+    if binding is None:
+        return {}, None
+    metadata = binding["metadata"]
+    original = checked_extraction(source, metadata=metadata, expected_hash=binding["extraction_hash"])
+    if original is None or not binding["extraction_hash"]:
+        raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
+    rewritten = checked_extraction(source, metadata=metadata, candidate=candidate)
+    if not rewritten or original["doc_type"] != rewritten["doc_type"]:
+        raise ValueError("ARTICLE_EXTRACTION_PROSE_MISMATCH")
+    scores = field_wording(original, rewritten)
+    # A drawing or a reference alone does not grant permission to publish.
+    if not scores and not (any(original["specifications"].values())
+                           or any(original["tools_and_materials"].values()) or original["pinouts_and_circuits"]):
+        return {}, None
+    record = {"revision_id": str(revision_id), "article": rewritten}
+    return {"universal_article": record}, scores

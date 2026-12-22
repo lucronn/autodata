@@ -432,8 +432,12 @@ def run_article_job(repo,lease,*,registry,object_store,model_client,hooks=None,m
             if candidate is None:
                 from .procedure_normalize import normalize_procedure_article
                 normalized=normalize_procedure_article(source.as_article(), resource_manifest=source.resource_manifest)
-                store.save_normalized_input(repo,lease,normalized)
                 document=normalized["normalized_document"]
+                if automatic and (not operator_only or correction):
+                    from .universal_validation import prepare_extraction
+
+                    normalized["universal_extraction"] = prepare_extraction(source, document)
+                store.save_normalized_input(repo,lease,normalized)
                 from .procedure_rewrite_full import prose_slots
                 if correction:
                     if model_client is None:

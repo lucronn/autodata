@@ -111,7 +111,7 @@ def test_component_action_leaves_other_procedures_to_the_existing_prompt(origina
     source = document(original)
     previous = auto._base_auto_prompt(source, context={}, profile_version=auto.PROFILE, include_unique_tokens=True)
     assert auto.build_auto_prompt(source, context={}, include_unique_tokens=True) == auto._workshop_prompt(
-        previous, phrase_guidance=True,
+        previous, phrase_guidance=True, field_guidance=True,
     )
 
 

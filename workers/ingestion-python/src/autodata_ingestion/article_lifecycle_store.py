@@ -797,8 +797,14 @@ def save_normalized_input(repo, lease, normalized):
         existing = job["checkpoint"].get("normalized_document")
         if existing is not None and existing != document:
             raise ValueError("normalized input is immutable")
+        patch = {"normalized_document": document, "normalized_hash": digest_json(document)}
+        extraction = normalized.get("universal_extraction")
+        if extraction is not None:
+            if job["checkpoint"].get("universal_extraction", extraction) != extraction:
+                raise ValueError("ARTICLE_EXTRACTION_BINDING_MISMATCH")
+            patch["universal_extraction"] = extraction
         cur.execute("UPDATE source_fetch_jobs SET phase='rewriting',checkpoint=checkpoint||%s WHERE source_fetch_job_id=%s",
-                    (Jsonb({"normalized_document":document,"normalized_hash":digest_json(document)}),lease.job_id))
+                    (Jsonb(patch), lease.job_id))
 
 
 def _matches_rewrite_model(attempt, metadata):
@@ -2110,10 +2116,16 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
         require_authored_procedure_scope(source, document, rewritten_paths=rewritten_paths)
     from .workshop_quality import require_workshop_revision
 
+    from .universal_validation import reader_projection
+
     transfer_links = profile in PUBLISHED_REWRITE_PROFILES or method == PUBLISHED_WORDING
+    projection, field_scores = reader_projection(
+        job["checkpoint"], row["normalized_source_document"], row["canonical_document"], revision_id,
+    )
     quality = require_workshop_revision(
         row["normalized_source_document"], row["canonical_document"], revision_id,
         retained_labels=prior_publication["link_labels"] if transfer_links else repair_labels,
+        field_scores=field_scores,
     )
     cur.execute("UPDATE canonical_article_revisions SET status='published',published_at=clock_timestamp() WHERE canonical_article_revision_id=%s",(revision_id,))
     if transfer_links:
@@ -2129,7 +2141,7 @@ def _publish_article_revision(cur, lease, revision_id, *, hooks=None):
     cur.execute("""UPDATE source_fetch_jobs SET status='completed',phase='completed',retryable=false,
         checkpoint=checkpoint||%s,error_code=NULL,next_attempt_at=NULL,lease_owner=NULL,
         lease_expires_at=NULL,heartbeat_at=NULL,updated_at=clock_timestamp() WHERE source_fetch_job_id=%s""",
-        (Jsonb({"workshop_quality": quality}), lease.job_id))
+        (Jsonb({"workshop_quality": quality, **projection}), lease.job_id))
     cur.execute("""INSERT INTO publication_events(publication_event_id,event_type,event_version,canonical_article_id,canonical_article_revision_id,correlation_id,idempotency_key,payload,producer)
         VALUES (%s,'catalog.article.published',1,%s,%s,%s,%s,%s,'ingestion-worker') ON CONFLICT(idempotency_key) DO NOTHING""",
         (uuid4(),lease.canonical_article_id,revision_id,job["correlation_id"],"catalog.article.published:"+job["transformation_key"],Jsonb({"source_revision_id":str(job["source_revision_id"]),"review_status":"APPROVED" if job["rewrite_profile_version"] == "full-prose-review-v1" else "UNREVIEWED"})))

@@ -41,14 +41,20 @@ def _verify_wording_hold(cur, prior, candidate):
             or candidate["rewrite_result_hash"] != digest_json(candidate["canonical_document"])):
         raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
     validation = store.automatic_candidate_validation(cur, prior, candidate, require_current=True)
+    from .universal_validation import reader_projection
+    from .workshop_quality import wording_below_minimum
+
+    _, scores = reader_projection(
+        checkpoint, candidate["normalized_source_document"], candidate["canonical_document"], revision_id,
+    )
     quality = assess_workshop_revision(
-        candidate["normalized_source_document"], candidate["canonical_document"], revision_id,
+        candidate["normalized_source_document"], candidate["canonical_document"], revision_id, field_scores=scores,
     )
     if (not validation.passed or candidate["validation_report"] != validation.report
             or candidate["validation_hash"] != digest_json(validation.report)
             or checkpoint.get("validation_hash") != candidate["validation_hash"]
             or checkpoint.get("workshop_quality") != quality
-            or quality["new_phrases"] * 100 >= quality["minimum"] * quality["phrases"]):
+            or not wording_below_minimum(quality)):
         raise ValueError("HELD_REWRITE_CANDIDATE_INVALID")
 
 

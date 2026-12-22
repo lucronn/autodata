@@ -2534,7 +2534,8 @@ def _bind_coolant_conditions(plan, *, preserve_ordinals=False, retain_plain_fill
 
 def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, action_hints=True,
                      component_actions=False, pump_actions=True, phrase_guidance=False, diagnostic_source=None,
-                     coolant_conditions=False, complete_passages=False, retain_plain_fill=False):
+                     coolant_conditions=False, complete_passages=False, retain_plain_fill=False,
+                     field_guidance=False):
     """Use the saved guard's slot plan, with one set of directions for today's draft."""
     payload = json.loads(prompt)
     if component_actions:
@@ -2617,6 +2618,16 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
         if actions:
             payload["actions_by_path"] = actions
             rules.append(_ACTION_GUIDANCE)
+    if field_guidance:
+        field_rule = (
+            "Workshop extracts service sections before publication. Keep revision logs, version tables, "
+            "legal notices and generic 'follow normal SI diagnostics' boilerplate out of the summary "
+            "and all other service fields. Keep every technical value, unit, identifier and tool exact. "
+            "Meet 90% new three-word phrases in EACH editable prose field independently, including "
+            "the summary, alerts, theory, bulletin concerns and causes, and each step action. "
+            "Never trade a hazard, limit or required retention for different wording."
+        )
+        rules.insert(3, field_rule)
     payload["rules"] = rules
     # The introduction should never cite IDs from document metadata.
     payload.pop("introduction_allowed_technical_tokens", None)
@@ -2643,6 +2654,10 @@ def _workshop_prompt(prompt, *, figure_punctuation=True, draft_check=True, actio
     if "avoid_phrases_by_path" in payload and len(result.encode()) > _MAX_PROMPT_BYTES:
         del payload["avoid_phrases_by_path"]
         rules.remove(_PHRASE_GUIDANCE)
+        result = encode()
+    if field_guidance and len(result.encode()) > _MAX_PROMPT_BYTES:
+        # The per-field publication check still applies at the prompt size limit.
+        rules.remove(field_rule)
         result = encode()
     if "actions_by_path" in payload and len(result.encode()) > _MAX_PROMPT_BYTES:
         del payload["actions_by_path"]
@@ -2714,7 +2729,7 @@ def build_auto_prompt(document, *, context, profile_version=PROFILE, include_uni
     guided = profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE)
     return _workshop_prompt(
         prompt, component_actions=True, phrase_guidance=guided, diagnostic_source=document if guided else None,
-        coolant_conditions=True, complete_passages=True,
+        coolant_conditions=True, complete_passages=True, field_guidance=guided,
     )
 
 
@@ -3093,10 +3108,16 @@ def _auto_prompt_version(document, *, context, prompt_hash, profile_version=PROF
     plan = json.loads(base)
     current_version = plan["prompt_version"]
     passage_changes = _passage_changes(plan["slots"])
-    if passage_changes:
-        current = build_auto_prompt(document, context=context, profile_version=profile_version, include_unique_tokens=True)
-        if sha256(current.encode()).hexdigest() == prompt_hash:
-            return json.loads(current)["prompt_version"]
+    guided = profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE)
+    if guided or passage_changes:
+        # Older attempts used the same structure but scored phrases across the article.
+        for field_guidance in ((True, False) if guided and passage_changes else (guided,)):
+            current = _workshop_prompt(
+                base, component_actions=True, phrase_guidance=guided, diagnostic_source=document if guided else None,
+                coolant_conditions=True, complete_passages=True, field_guidance=field_guidance,
+            )
+            if sha256(current.encode()).hexdigest() == prompt_hash:
+                return json.loads(current)["prompt_version"]
     conditions = [_cold_coolant_condition(slot["text"]) for slot in plan["slots"]]
     if any(condition != () for condition in conditions):
         guided = profile_version in (PROFILE, SOURCE_BOUND_REWRITE_PROFILE)

@@ -269,11 +269,11 @@ def _layout(block):
     }.get(kind, "")
 
 
-def assess_workshop_revision(source, candidate, revision_id, *, retained_labels=None):
+def assess_workshop_revision(source, candidate, revision_id, *, retained_labels=None, field_scores=None):
     blocks = candidate["blocks"]
     original = source["blocks"]
     # Full-prose profiles prepend a server-owned summary. Legacy technical
-    # profiles keep the same offsets. Neither score counts the summary.
+    # profiles keep the same offsets. The structured reader scores the summary separately.
     intro = len(blocks) == len(original) + 1 and blocks[0]["block_id"].startswith("full-prose:introduction:")
     body = blocks[1:] if intro else blocks
     if len(original) != len(body) or any(
@@ -281,27 +281,43 @@ def assess_workshop_revision(source, candidate, revision_id, *, retained_labels=
         for left, right in zip(original, body)
     ):
         raise ValueError("REWRITE_PROTECTED_MUTATION")
-    changed, phrases = _wording(source, {"blocks": body}, retained_labels)
+    field_report = {}
+    if field_scores is None:
+        changed, phrases = _wording(source, {"blocks": body}, retained_labels)
+    else:
+        changed = sum(n for n, _ in field_scores.values())
+        phrases = sum(count for _, count in field_scores.values())
+        field_report["fields_below_minimum"] = [
+            path for path, (n, count) in field_scores.items() if n * 100 < MIN_PERCENT * count
+        ]
     roles = [_layout(block) for block in body]
     formatted = sum(bool(role) for role in roles)
     return {
         "version": 1, "revision_id": str(revision_id), "minimum": MIN_PERCENT,
         "new_phrases": changed, "phrases": phrases,
         "formatted": formatted, "blocks": len(body),
-        "below_minimum": changed * 100 < MIN_PERCENT * phrases or formatted * 100 < MIN_PERCENT * len(body),
+        **field_report,
+        "below_minimum": (bool(field_report.get("fields_below_minimum"))
+                          or changed * 100 < MIN_PERCENT * phrases or formatted * 100 < MIN_PERCENT * len(body)),
         "layout": (["summary"] if intro else []) + roles,
     }
 
 
-def require_workshop_revision(source, candidate, revision_id, *, retained_labels=None):
-    report = assess_workshop_revision(source, candidate, revision_id, retained_labels=retained_labels)
+def wording_below_minimum(report):
+    return bool(report.get("fields_below_minimum")) or report["new_phrases"] * 100 < MIN_PERCENT * report["phrases"]
+
+
+def require_workshop_revision(source, candidate, revision_id, *, retained_labels=None, field_scores=None):
+    report = assess_workshop_revision(
+        source, candidate, revision_id, retained_labels=retained_labels, field_scores=field_scores,
+    )
     # Apply the current reference policy to new publications, including
     # recovered drafts. Historical score backfills stay read-only assessments.
     auto.require_preserved_figure_references(source, candidate["blocks"][-report["blocks"]:])
     # A diagram or protected reference cannot establish wording originality.
-    if not report["phrases"]:
+    if not report["phrases"] and field_scores is None:
         raise QualityHold(WORDING_UNSCORABLE, report)
-    if report["new_phrases"] * 100 < MIN_PERCENT * report["phrases"]:
+    if wording_below_minimum(report):
         raise QualityHold(WORDING_LOW, report)
     if not report["blocks"] or report["formatted"] * 100 < MIN_PERCENT * report["blocks"]:
         raise QualityHold(LAYOUT_LOW, report)

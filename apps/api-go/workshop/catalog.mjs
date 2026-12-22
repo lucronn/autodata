@@ -664,7 +664,8 @@ function printedBulletin(blocks, title) {
 }
 
 function readerParagraph(block) {
-  if (block?.type !== 'paragraph' || typeof block.text !== 'string') return block;
+  if (typeof block?.text !== 'string' ||
+      (block.type !== 'paragraph' && block[workshopRole] !== 'service-step' && block[workshopRole] !== 'alert')) return block;
   if (/^Note:\s/.test(serviceText(block))) {
     const text = block.text.replace(/\bdissatisfaction\.Not\b/g, 'dissatisfaction. Not')
       .replace(/\b([Aa] reset procedure) in not necessary\./g, '$1 is not necessary.');
@@ -888,9 +889,196 @@ function splitReadingBlock(block) {
   return paragraphs;
 }
 
+// Semantic fields describe the reading order. Image placements and article
+// destinations remain bound to the authorized blocks for this revision.
+function universalBlocks(article, document) {
+  const data = article.document?.universal_article;
+  if (!data || data.schema_version !== '1.0' || article.content_origin !== 'canonical' ||
+      typeof data.title !== 'string' || !data.title.trim() ||
+      !['procedure', 'diagnostic', 'tsb', 'specification', 'maintenance', 'theory'].includes(data.doc_type) ||
+      !document.length || article.source_body_preview) return null;
+
+  const { applicability, identifiers, specifications, tools_and_materials: tools, tsb_context: bulletin } = data;
+  const workflows = data.diagnostic_workflows ?? [], procedures = data.service_procedures ?? [];
+  const media = data.media ?? [], theory = data.system_theory ?? [], circuits = data.pinouts_and_circuits ?? [];
+  const alerts = data.safety_and_alerts ?? [];
+  const records = values => Array.isArray(values) &&
+    values.every(row => row && typeof row === 'object' && !Array.isArray(row));
+  if (![workflows, procedures, media, theory, circuits, alerts, tools?.special_tools ?? [],
+        bulletin?.affected_parts ?? [], specifications?.torque ?? [], specifications?.electrical_and_testing ?? [],
+        specifications?.mechanical_and_fluids ?? []].every(records) ||
+      ![...workflows, ...procedures].every(group => records(group.steps) && group.steps.every(step =>
+        Number.isInteger(step.step) && step.step > 0 && typeof step.action === 'string' && step.action.trim())) ||
+      media.some(item => !records(item.callouts ?? [])) || circuits.some(row => !records(row.pins))) return null;
+
+  const strings = values => values == null || Array.isArray(values) && values.every(item => typeof item === 'string');
+  if (![data.prerequisites, data.post_service_verification, tools?.standard_tools, tools?.consumables,
+        tools?.one_time_use_parts].every(strings) || theory.some(item => !Array.isArray(item.points) || !strings(item.points)) ||
+      alerts.some(alert => !alert.text || !['danger', 'warning', 'caution', 'note'].includes(alert.severity)) ||
+      workflows.some(group => !strings(group.decision_notes)) ||
+      procedures.some(group => group.steps.some(step => !strings(step.inline_specs) || !strings(step.tool_refs)))) return null;
+
+  const placements = new Map(), references = [];
+  const hasBindings = part => part?.images?.length || part?.asset_id || part?.image_id ||
+    part?.article_links?.length || part?.target_article_id || part?.href;
+  const richCell = cell => hasBindings(cell) || cell?.rowspan > 1 || cell?.colspan > 1 ||
+    cell?.blocks?.some(child => !plainParagraph(child) || child.href || child.blocks?.length);
+  for (const block of document) {
+    // Nested placements and merged cells cannot be flattened into simple rows.
+    if (block.type === 'image') {
+      if (!block.block_id || placements.has(block.block_id) || block.figure_layout) return null;
+      placements.set(block.block_id, block);
+    } else if (block.images?.length || block.asset_id || block.image_id ||
+        block.items?.some(item => hasBindings(item) || item?.blocks?.length) ||
+        block.columns?.some(richCell) || block.rows?.some(row => (row?.cells ?? row)?.some?.(richCell))) return null;
+    if (block.article_links?.length || block.target_article_id) references.push(block);
+  }
+  const illustrations = new Map(media.map(item => [item.ref_id, item]));
+  if (illustrations.size !== media.length || placements.size !== media.length ||
+      media.some(item => !placements.has(item.ref_id))) return null;
+
+  const blocks = [];
+  function add(type, props, role = blockRoles.get(type)) {
+    blocks.push({ type, ...props, [workshopRole]: role });
+  }
+  function heading(text) {
+    if (text && text !== data.title) add('heading', { text });
+  }
+  function paragraph(text, role) {
+    if (text) add('paragraph', { text }, role);
+  }
+  function list(label, values) {
+    if (!values?.length) return;
+    heading(label);
+    add('unordered_list', { items: values });
+  }
+  function table(label, rows, fields) {
+    if (!rows?.length) return;
+    const shown = Object.keys(fields).filter(key => rows.some(row => row[key]));
+    if (!shown.length) return;
+    add('table', { label, columns: shown.map(key => fields[key]),
+      rows: rows.map(row => shown.map(key => row[key] || '')) });
+  }
+  function illustrate(id) {
+    const item = illustrations.get(id);
+    if (!item) return;
+    const placement = placements.get(id);
+    add('image', { ...placement, caption: item.caption || placement.caption });
+    table('Figure key', item.callouts, { label: 'Mark', description: 'Meaning' });
+    illustrations.delete(id);
+  }
+
+  paragraph(data.summary, 'summary');
+  const details = [];
+  function detail(label, value) {
+    const text = Array.isArray(value) ? value.join(', ') : value;
+    if (text) details.push({ label, text });
+  }
+  detail('Bulletin', identifiers?.bulletin_number);
+  detail('Trouble codes', identifiers?.dtcs);
+  detail('System', identifiers?.system_category);
+  detail('Subsystems', identifiers?.subsystems);
+  detail('Years', applicability?.years);
+  detail('Vehicles', applicability?.makes_models);
+  detail('Engines', applicability?.engines);
+  detail('Transmissions', applicability?.transmissions);
+  detail('Drivetrains', applicability?.drivetrains);
+  detail('VIN ranges', applicability?.vin_ranges);
+  detail('Exclusions', applicability?.exclusions);
+  if (details.length) add('facts', { details }, 'facts');
+
+  for (const alert of alerts) {
+    const scope = alert.scope && alert.scope !== 'global' ? alert.scope : '';
+    add('callout', { label: alert.severity, scope, text: alert.text }, 'alert');
+  }
+  table('Tightening specifications', specifications?.torque, {
+    fastener: 'Fastener', value: 'Torque', sequence_or_angle: 'Sequence or angle', notes: 'Notes',
+  });
+  table('Electrical checks', specifications?.electrical_and_testing, {
+    parameter: 'Parameter', expected_value: 'Expected reading', conditions: 'Conditions',
+  });
+  table('Mechanical and fluid specifications', specifications?.mechanical_and_fluids, {
+    parameter: 'Parameter', value: 'Value', conditions: 'Conditions',
+  });
+  if (bulletin?.customer_concern) {
+    heading('Reported symptom');
+    paragraph(bulletin.customer_concern);
+  }
+  if (bulletin?.root_cause) {
+    heading('Cause');
+    paragraph(bulletin.root_cause);
+  }
+  table('Affected parts', bulletin?.affected_parts, {
+    description: 'Part', old_part_number: 'Previous number', new_part_number: 'Updated number',
+  });
+  list('Before you start', data.prerequisites);
+  table('Special tools', tools?.special_tools, { tool_id: 'Tool ID', name: 'Tool', purpose: 'Use' });
+  list('Tools', tools?.standard_tools);
+  list('Materials', tools?.consumables);
+  list('Single-use parts', tools?.one_time_use_parts);
+  for (const section of theory) {
+    if (!section.points?.length) continue;
+    heading(section.topic);
+    for (const text of section.points) paragraph(text);
+  }
+  for (const connector of circuits) {
+    table(connector.connector_name || 'Connector pinout', connector.pins, {
+      pin: 'Pin', wire_color: 'Wire color', circuit: 'Circuit', expected_reading: 'Expected reading',
+    });
+  }
+
+  for (const group of [...workflows, ...procedures]) {
+    if (!group.steps.length && !group.setup && !group.decision_notes?.length) continue;
+    heading(group.heading || (group.phase && group.phase[0].toUpperCase() + group.phase.slice(1)));
+    paragraph(group.setup);
+    for (const step of group.steps) {
+      if (step.media_ref && !placements.has(step.media_ref)) return null;
+      const details = [];
+      function extra(label, values) {
+        const items = values?.filter(value => !step.action.includes(value));
+        if (items?.length) details.push({ label, text: items.join(', ') });
+      }
+      extra('Specifications', step.inline_specs);
+      extra('Tools', step.tool_refs);
+      if (step.expected_normal) details.push({ label: 'Expected', text: step.expected_normal });
+      if (step.if_abnormal) details.push({ label: 'If abnormal', text: step.if_abnormal });
+      add('step', { number: step.step, text: step.action, caution: step.caution, details }, 'service-step');
+      illustrate(step.media_ref);
+    }
+    list('Decision notes', group.decision_notes);
+  }
+  list('After service', data.post_service_verification);
+  // An unmatched drawing in the middle of a procedure must stay where
+  // the author put it. Only a trailing set can safely follow the last step.
+  if (illustrations.size && document.slice(-illustrations.size).some(block =>
+    block.type !== 'image' || !illustrations.has(block.block_id))) return null;
+  for (const id of illustrations.keys()) illustrate(id);
+
+  // Preserve a destination only on its exact, unambiguous passage. Otherwise
+  // use the original ordered reader, which can resolve links in nested cells.
+  if (references.length) {
+    const byText = new Map();
+    for (const block of blocks) {
+      if (['paragraph', 'step', 'callout'].includes(block.type))
+        byText.set(block.text, byText.has(block.text) ? null : block);
+    }
+    for (const ref of references) {
+      const target = byText.get(ref.text);
+      if (!target || target.article_links) return null;
+      target.article_links = ref.target_article_id
+        ? [{ label: ref.text, target_article_id: ref.target_article_id }] : ref.article_links;
+    }
+  }
+  const visible = readerBlocks(blocks, data.title);
+  if (!visible.some(block => block[workshopRole] !== 'facts' && block[workshopRole] !== 'summary')) return null;
+  return visible.flatMap(splitReadingBlock);
+}
+
 export function articlePresentation(article) {
   const steps = Array.isArray(article.steps) ? article.steps : [];
   const document = workshopBlocks(article.document);
+  const semantic = universalBlocks(article, document);
+  if (semantic) return { documentBlocks: semantic, steps: [], introBlocks: [], blocks: [], body: '', legacy: false };
   const pages = article.service_schedule ? document : diagramSheets(document, article.title);
   const visible = readerBlocks(printedBulletin(pages, article.title), article.title);
   const canonical = article.content_origin === 'canonical';
