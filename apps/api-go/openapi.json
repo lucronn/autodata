@@ -3140,6 +3140,10 @@
           "category": {
             "$ref": "#/components/schemas/CatalogArticleCategoryId"
           },
+          "part_diagram": {
+            "type": "boolean",
+            "description": "The article is a component location, parts or exploded-view diagram."
+          },
           "service_schedule": {
             "type": "string",
             "enum": ["Normal Service", "Severe Service"],
