@@ -2843,12 +2843,13 @@ def server_zero_slot_runtime(runtime, provider='bankone'):
     return job
 
 
-def assert_zero_slot_held_for_review(runtime, job):
+def assert_zero_slot_held_for_review(runtime, job, *, structured=True):
     from autodata_ingestion import procedure_rewrite_auto as auto
 
     state = runtime.read_current()
     assert state["processing_state"] == "needs_review"
-    assert state["processing_error_code"] == "REWRITE_WORDING_UNSCORABLE"
+    expected_error = "REWRITE_WORDING_BELOW_90" if structured else "REWRITE_WORDING_UNSCORABLE"
+    assert state["processing_error_code"] == expected_error
     assert state["content_origin"] == "source" and state["availability"] == "available"
     assert state["canonical_revision_id"] is None
     with runtime.repo.connect() as conn:
@@ -2862,7 +2863,7 @@ def assert_zero_slot_held_for_review(runtime, job):
         assert conn.execute("SELECT count(*) AS n FROM canonical_article_reviews").fetchone()["n"] == 0
         assert conn.execute("SELECT count(*) AS n FROM publication_events").fetchone()["n"] == 0
 
-    assert saved["status"] == "needs_review" and saved["error_code"] == "REWRITE_WORDING_UNSCORABLE"
+    assert saved["status"] == "needs_review" and saved["error_code"] == expected_error
     assert not saved["retryable"] and saved["next_attempt_at"] is None and saved["lease_owner"] is None
     assert row["source_revision_id"] == saved["source_revision_id"] == state["source_revision_id"]
     assert state["document"] == source["source_document"]
@@ -2870,7 +2871,14 @@ def assert_zero_slot_held_for_review(runtime, job):
     checkpoint = saved["checkpoint"]
     quality = checkpoint["workshop_quality"]
     assert quality["revision_id"] == checkpoint["candidate_revision_id"] == str(row["canonical_article_revision_id"])
-    assert quality["phrases"] == quality["new_phrases"] == 0
+    assert quality["new_phrases"] == 0
+    if structured:
+        # The maintenance note has no model slot. The structured reader still
+        # scores its unchanged alert independently before publication.
+        assert quality["phrases"] > 0 and quality["below_minimum"]
+        assert quality["fields_below_minimum"] == ["safety_and_alerts/0/text"]
+    else:
+        assert quality["phrases"] == 0 and "fields_below_minimum" not in quality
     assert checkpoint["validation_hash"] == row["validation_hash"]
     expected, metadata = auto.build_source_preserving_candidate(row["normalized_source_document"])
     assert row["canonical_document"] == expected and row["model_metadata"] == metadata
@@ -2891,6 +2899,16 @@ def test_server_zero_slot_holds_for_review_without_model_or_attempt(runtime, pro
     assert_zero_slot_held_for_review(runtime, job)
     assert not run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry,
         object_store=runtime.objects, model_client=NoModelCalls(), job_id=job)
+
+
+def test_server_zero_slot_without_structured_extraction_is_unscorable(runtime, monkeypatch):
+    from autodata_ingestion.article_lifecycle import run_article_worker_once
+
+    monkeypatch.setattr("autodata_ingestion.universal_validation.prepare_extraction", lambda *_: None)
+    job = server_zero_slot_runtime(runtime)
+    assert run_article_worker_once(runtime.repo, worker_id=uuid4(), registry=runtime.registry,
+        object_store=runtime.objects, model_client=NoModelCalls(), job_id=job)
+    assert_zero_slot_held_for_review(runtime, job, structured=False)
 
 
 @pytest.mark.parametrize("provider", ["bankone", "banktwo"])
