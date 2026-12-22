@@ -1099,6 +1099,22 @@ function purchaseConfigured() {
     origin: globalThis.location?.origin,
   });
 }
+async function reopenVehiclePicker(g) {
+  // Direct links skip the public year list. Once the exact scope is gone,
+  // clear its route and load the same choices as a fresh visit to Workshop.
+  vehicle = null;
+  quote = null;
+  clearProtected();
+  articleCategory = "";
+  $("search").value = "";
+  updateURL({ replace: true });
+  renderPurchase();
+  show("welcome");
+  await loadOptions("year", g);
+  if (g.current() && !$("year").disabled)
+    status("This saved vehicle choice is unavailable in the selected region. Choose a year to start again.", { error: true });
+}
+
 async function loadPurchaseQuote(g, selected, needsPublicLabel = false, retry = true) {
   if (openDemo) return;
   const current = () => g.current() && sameScope(selected, scope()) &&
@@ -1133,12 +1149,8 @@ async function loadPurchaseQuote(g, selected, needsPublicLabel = false, retry = 
   } catch (error) {
     if (!current()) return;
     failedQuoteScope = retryablePurchaseRead(error) ? selected : null;
-    if (needsPublicLabel && error.code === "CONFIGURATION_NOT_FOUND") {
-      vehicle = null;
-      renderPurchase();
-      status("This saved vehicle choice is unavailable in the selected region.");
-      return;
-    }
+    if (needsPublicLabel && error.code === "CONFIGURATION_NOT_FOUND")
+      return reopenVehiclePicker(g);
     // The quote is optional for owned articles. Its absence keeps Buy disabled.
     renderPurchase();
   }
@@ -1180,6 +1192,7 @@ async function selectVehicle(g, articleID = "", {
     if (!retainedQuote && quoteMode !== "skip") await (quoteRequest ?? loadQuote());
     return;
   }
+  let openingSavedIndex = false;
   try {
     if (openDemo && savedLink && uuid(articleID)) {
       const detail = initialDemoIndex?.detail;
@@ -1190,10 +1203,15 @@ async function selectVehicle(g, articleID = "", {
     if (directArticle && await loadArticle(articleID, g, { savedLink: true, preferRetained, initialRetainedReader })) return;
     if (savedQuery && await loadSavedSearch(g, savedQuery, focusArticle)) return;
     if (!g.current()) return;
+    openingSavedIndex = savedLink;
     await loadArticles(g, articleID, {
       focusOnShow, focusArticle, indexAnchor, includePurchaseQuote: Boolean(retainedQuote), firstIndex, initialDemoIndex,
     });
   } catch (error) {
+    // A missing article can fall back to a valid index. Only an absent
+    // index itself means the saved vehicle needs to be selected again.
+    if (g.current() && openingSavedIndex && error.status === 404 && error.code === "CATALOG_NOT_FOUND" && !indexLoaded)
+      return reopenVehiclePicker(g);
     // When a purchase is required, present the price or its unavailable state
     // with the access result so the UI does not announce a false checkout failure.
     if (g.current() && error.code === "ENTITLEMENT_REQUIRED" && quoteMode !== "skip") {
@@ -1308,6 +1326,7 @@ async function loadArticles(g, articleID = "", {
   // An older session endpoint may return an unfiltered page for a category request.
   if ((firstIndex?.value?.category ?? "") !== requestedCategory) firstIndex = null;
   let showedAvailable = false;
+  let waitingMessage = "";
   const pageQuery = indexAnchor ? { anchor: indexAnchor } : offset !== null ? { offset } : undefined;
   const previousFocus = focusArticle ? document.activeElement : null;
   $("completion-status").textContent = "";
@@ -1436,9 +1455,22 @@ async function loadArticles(g, articleID = "", {
         show("catalog");
         if (pendingIndexPage === g) pendingIndexPage = null;
         const query = trimArticleSearch($("search").value);
+        if (waitingForOwnedRows && !showedAvailable && !articles.length && indexHydrating &&
+            !query && !requestedCategory && result.progress?.phase === "indexing") {
+          const progress = result.progress;
+          let message = "Finding articles for this vehicle…";
+          if (progress.status === "pending") message = "Waiting for your vehicle’s article list…";
+          else if (progress.status === "failed" && progress.retryable) message = "Trying again to load your articles…";
+          else if (progress.processed > 0 && progress.processed < progress.total)
+            message = "Checking for more articles for this vehicle…";
+          if (message !== waitingMessage) {
+            waitingMessage = message;
+            status(message, { busy: true, cancelable: true });
+          }
+        }
         if (!showedAvailable && !openDemo && !query && articles.length && indexHydrating) {
           showedAvailable = true;
-          status("You can open the articles below while more articles load.", { cancelable: true });
+          status("You can browse the list while more articles load.", { cancelable: true });
         }
         if (query && (searchQuery !== query ||
           (!searchPending && searchItems === null && !searchError) ||
@@ -1492,7 +1524,9 @@ function showArticleIndexStatus(articleID = "", refreshFailed = false) {
   } else if (indexFailed) {
     let message = "Your article index could not be prepared.";
     if ((searchItems ?? articles).length)
-      message = "You can open the articles below. Some articles could not be loaded.";
+      message = (searchItems ?? articles).some(item => item.content_status === "list_only" && item.availability !== "available")
+        ? "You can browse the titles below. Some articles could not be loaded."
+        : "You can open the articles below. Some articles could not be loaded.";
     else if (articles.length || (!indexLoaded && searchItems))
       message = "Some articles could not be loaded.";
     status(message, { complete: false, announceOnly: openDemo && articles.length > 0 });
@@ -1623,7 +1657,12 @@ function rememberRetainedReader(response) {
   }
 }
 
-function renderArticleLinks(items) {
+function articleIsTitleOnly(item) {
+  return item.availability === "unavailable" && item.content_status === "list_only" &&
+    !item.source_revision_id && !item.canonical_revision_id;
+}
+
+function renderArticleLinks(items, allTitlesOnly = false) {
   const container = $("articles");
   const existingList = container.firstElementChild;
   const list = existingList || element("ul", undefined, "article-list");
@@ -1660,8 +1699,13 @@ function renderArticleLinks(items) {
     const label = item.service_schedule || category?.label || (kind ? kind[0].toUpperCase() + kind.slice(1) : "Article");
     if (link.children[0].textContent !== title) link.children[0].textContent = title;
     if (type.textContent !== label) type.textContent = label;
-    ready.hidden = openDemo || item.availability !== "available";
-    const readyLabel = item.source_body_preview ? "Preview available" : "Ready to read";
+    const available = item.availability === "available";
+    let readyLabel = "";
+    if (available) readyLabel = item.source_body_preview ? "Preview available" : "Ready to read";
+    else if (item.content_status === "list_only" && item.availability === "pending") readyLabel = "Preparing";
+    else if (!allTitlesOnly && articleIsTitleOnly(item)) readyLabel = "Check availability";
+    ready.hidden = openDemo || !readyLabel;
+    ready.className = available ? "article-ready" : "article-pending";
     if (ready.textContent !== readyLabel) ready.textContent = readyLabel;
     url.searchParams.set("article", item.id);
     const href = url.pathname + url.search;
@@ -1710,7 +1754,10 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   articlePage = Math.min(articlePage, lastPage);
   const start = page?.offset ?? articlePage * articlePageSize;
   const end = Math.min(start + articlePageSize, total);
-  renderArticleLinks(page ? items : items.slice(start, end));
+  const visible = page ? items : items.slice(start, end);
+  const allTitlesOnly = !openDemo && !searchPending && !searchError &&
+    visible.length > 0 && visible.every(articleIsTitleOnly);
+  renderArticleLinks(visible, allTitlesOnly);
   const pages = $("article-pages");
   const previous = $("article-prev");
   const next = $("article-next");
@@ -1744,9 +1791,13 @@ function renderArticles({ keepFocus = true, focusLink = document.activeElement }
   else if (items.length && searching && searchError)
     countText = `${articleCount} from the ${localSearchSource}. Search could not refresh.`;
   else if (items.length && (indexFailed || (!resultsComplete && !indexHydrating)))
-    countText = `${articleCount} available so far.`;
+    countText = !openDemo && visible.some(item => item.content_status === "list_only" && item.availability !== "available")
+      ? `${articleCount} listed so far.`
+      : `${articleCount} available so far.`;
   else if (noPartialMatches && !searchPending && !searchError)
     countText = openDemo ? "" : "0 articles available so far.";
+  if (allTitlesOnly)
+    countText += (countText.endsWith(".") ? " " : ". ") + "Select a title to check availability. New articles may take time to prepare.";
   if (changingCategory) countText = "Loading articles…";
   if (openDemo && indexCatalogEmpty) {
     const noun = indexedCount === 1 ? "article" : "articles";
@@ -2471,22 +2522,22 @@ function figureLabel(text = "", standalone = false) {
 // A linked index entry describes its destination, even during a detached
 // preview scan where the reader omits the interactive anchor.
 const linkedParagraphs = new WeakSet();
-function adjacentFigureCaption(figure, alt) {
+const printedFigurePrefix = /^\s*fig(?:ure)?s?\.?\s*#?\s*\d/i;
+function adjacentFigureCaption(figure) {
   const paragraph = figure.previousElementSibling;
   if (!paragraph?.matches("p")) return null;
   const text = paragraph.textContent.trim();
+  const { reference, image } = figurePlacements.get(figure);
+  const alt = illustrationLabel(reference?.alt) || illustrationLabel(image?.alt);
   if (/^Figure from page \d+$/i.test(alt)) {
-    const dashed = /^fig(?:ure)?(?:\.\s*|\s+)(?:#\s*)?\d+(?:\.\d+)?[a-z]?\s*[-–—]/i.test(text);
-    const number = dashed && linkedParagraphs.has(paragraph) ? "" : figureLabel(text, true);
-    return number || dashed ? { paragraph, number, dashed } : null;
+    const number = linkedParagraphs.has(paragraph) ? "" : figureLabel(text, true);
+    return number || printedFigurePrefix.test(text) ? { paragraph, number } : null;
   }
 
   // Some service manuals put the printed identifier in its own paragraph
   // and supply only "image" as the placement and asset descriptions.
-  if (!/^fig(?:ure)?s?(?:\.\s*|\s+)(?:#\s*)?\d/i.test(text)) return null;
-  const { reference, image } = figurePlacements.get(figure);
-  if (reference?.caption || image?.caption || illustrationLabel(reference?.alt) || illustrationLabel(image?.alt))
-    return null;
+  if (!printedFigurePrefix.test(text)) return null;
+  if (reference?.caption || image?.caption || alt) return null;
   const [mention] = text.matchAll(figureMention);
   let number = "";
   if (mention?.index === 0 && !linkedParagraphs.has(paragraph)) {
@@ -2502,13 +2553,9 @@ function figureTargets(content) {
   const figures = content.querySelectorAll("figure");
   for (const [index, figure] of figures.entries()) {
     const img = figure.querySelector("img");
-    let caption = figure.querySelector("figcaption");
-    const labels = new Set([figureLabel(caption?.textContent), figureLabel(img?.alt)].filter(Boolean));
-    const adjacent = adjacentFigureCaption(figure, img?.alt);
-    if (adjacent?.number && (!labels.size || adjacent.dashed)) {
-      if (!labels.size) caption = adjacent.paragraph;
-      labels.add(adjacent.number);
-    }
+    const adjacent = adjacentFigureCaption(figure);
+    const labels = new Set(placementLabels(figure, adjacent) ?? []);
+    const caption = figure.querySelector("figcaption") || (adjacent?.number ? adjacent.paragraph : null);
     for (const label of labels) {
       if (!img || labels.size > 1 || targets.has(label)) {
         targets.set(label, null);
@@ -3045,14 +3092,19 @@ function showFigurePreview(link, { figure, img, caption }, g, modal) {
   }
 }
 
-function placementLabels(figure) {
+// An empty list permits a single unnumbered drawing. An ambiguous printed
+// identifier must never fall back to that drawing for an arbitrary number.
+function placementLabels(figure, adjacent = adjacentFigureCaption(figure)) {
   const { reference, image } = figurePlacements.get(figure);
-  const labels = [reference?.caption, reference?.alt, image?.caption, image?.alt]
-    .filter(value => typeof value === "string").map(value => figureLabel(value)).filter(Boolean);
-  const adjacent = adjacentFigureCaption(figure, reference?.alt || image?.alt);
+  const labels = [];
+  for (const text of [reference?.caption, illustrationLabel(reference?.alt),
+    image?.caption, illustrationLabel(image?.alt)]) {
+    if (typeof text !== "string") continue;
+    const label = figureLabel(text);
+    if (label) labels.push(label);
+    else if (printedFigurePrefix.test(text)) return null;
+  }
   if (adjacent?.number) labels.push(adjacent.number);
-  // A rejected range or mixed caption must not trigger the unlabeled
-  // single-image fallback for an arbitrary requested number.
   else if (!labels.length && adjacent) return null;
   return labels;
 }
@@ -3696,6 +3748,16 @@ function applyArticle(g, { article, configuration, update, failedImage }) {
 }
 function showArticleReadStatus(id, article, timedOut = false) {
   if (!readableArticle(article)) {
+    if (timedOut && processingArticle(article) && !openDemo &&
+        ["queued", "fetching_source"].includes(article.processing.state)) {
+      const queued = article.processing.state === "queued";
+      status(queued ? "Your article is still queued. You can return to the list and check later."
+        : "Your article is still being prepared. You can return to the list and check later.", {
+        retry: () => openArticle(id, null, { preferRetained: true }),
+        retryText: "Check status",
+      });
+      return;
+    }
     const message = timedOut
       ? "This article is taking longer to load. Try again."
       : "This article is currently unavailable.";
@@ -3816,7 +3878,9 @@ async function loadArticleView(id, g, order, {
   };
   let retainedReadStartedAt;
   let pendingRetainedRead, retainedSession;
-  const readFirst = preferRetained || (indexedArticle?.id === id && hasSupplierPreview(indexedArticle));
+  const pendingRequest = indexedArticle?.availability === "pending" && indexedArticle.content_status === "list_only" &&
+    !indexedArticle.source_revision_id && !indexedArticle.canonical_revision_id;
+  const readFirst = preferRetained || (indexedArticle?.id === id && (hasSupplierPreview(indexedArticle) || pendingRequest));
   if ((readFirst || initialRetainedReader) && !verifiedDetail && !refreshOnly && !openDemo &&
       session.state.mode === "firebase" && (savedLink || access === "owned") &&
       validScope({ configuration_id: selected.id, region: selected.region })) {
@@ -3912,7 +3976,11 @@ async function loadArticleView(id, g, order, {
         paidOrder.configuration_id === selected.id && paidOrder.region === selected.region)
       completePaidOrder(paidOrder.id);
     if (!early && !processingArticle(article)) return;
-    const message = readable ? "Article ready." : "Opening article…";
+    let message = readable ? "Article ready." : "Opening article…";
+    if (!readable && !openDemo && response.status === 202) {
+      if (phase === "queued") message = "Article requested. You can return to the list while you wait.";
+      else if (phase === "fetching_source") message = "Preparing your article…";
+    }
     if (message === readingStatus) return;
     readingStatus = message;
     status(message, readable ? { complete: true, cancelable: true } : { busy: true });
@@ -5155,6 +5223,12 @@ async function restoreRoute(initialYears = null, {
         }
         return;
       }
+      // A saved selection can resolve the account before its public choices arrive.
+      // Keep the page bound to that session until all four choices are confirmed.
+      const savedIndex = !openDemo && hasHierarchy && initialAccountCheck && validScope(exact) &&
+        !articleID && !params.has("q") && !articleCategory && initialAccountCheck.then(index =>
+          index && session.state.authenticated && session.state.mode === "firebase" && session.state.csrf
+            ? { index, csrf: session.state.csrf } : null);
       const desired = Object.fromEntries(names.map((name) => [name, params.get(name) || ""]));
       const initial = { year: initialYears, ...early?.reads };
       const year = Number(desired.year);
@@ -5199,6 +5273,19 @@ async function restoreRoute(initialYears = null, {
           return;
         }
         vehicle = configuration;
+        if (savedIndex && configuration?.id === exact.configuration_id && configuration.region === exact.region) {
+          if (sessionRequest) status("Checking your account…", { busy: true });
+          const saved = await savedIndex;
+          if (!g.current()) return;
+          if (saved && !sessionRequest && session.state.authenticated && session.state.mode === "firebase" &&
+              session.state.csrf === saved.csrf) {
+            const firstIndex = bundledIndexForVehicle(saved.index, configuration);
+            if (firstIndex) {
+              indexOptions.firstIndex = firstIndex;
+              indexOptions.quoteMode = "if-needed";
+            }
+          }
+        }
         await selectVehicle(g, articleID, indexOptions);
       } finally {
         // Keep the startup reads alive until the year list has had time to fill.
@@ -5370,6 +5457,12 @@ function rememberIndexArticleReadiness(response, g) {
   const { article, configuration } = response.data;
   if (article?.id !== origin.articleID || configuration?.id !== origin.configuration.configuration_id ||
       configuration?.region !== origin.configuration.region) return;
+  if (!openDemo && response.status === 202 && article.processing?.job_id &&
+      ["queued", "fetching_source"].includes(article.processing.state) &&
+      !readableArticle(article) && !article.source_revision_id && !article.canonical_revision_id) {
+    origin.readiness = { availability: "pending", content_status: "list_only" };
+    return;
+  }
   const preview = hasSupplierPreview(article);
   origin.readiness = response.status === 200 && readableArticle(article) &&
     (preview || !article.source_body_preview && hasRetainedArticleRevision(article)) ? {
@@ -5531,7 +5624,8 @@ function applyIndexArticleReadiness(origin) {
   // Only copy the authorized article's index metadata, never its body or signed URLs.
   for (const items of [articles, searchItems]) {
     const item = items?.find((article) => article.id === origin.articleID);
-    if (item) Object.assign(item, origin.readiness);
+    if (item && (origin.readiness.availability !== "pending" || articleIsTitleOnly(item)))
+      Object.assign(item, origin.readiness);
   }
 }
 function restoreHistoryEntry() {

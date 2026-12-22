@@ -2290,6 +2290,11 @@ test('only exact saved index startup requests an index with the verified session
   const index = { version: 'v1', configuration: { id: routeConfiguration, region: 'US' }, items: [{ id: routeArticle }] };
   for (const [route, wantsIndex] of [
     [selection, true], [selection + '&year=2024', false], [selection + '&order=return', false],
+    [selection + '&year=2013&make=mazda&model=3', true],
+    [selection + '&year=2013&make=mazda&model=3&year=2014', false],
+    [selection + '&year=2013&make=mazda&model=3&q=oil', false],
+    [selection + '&year=2013&make=mazda&model=3&category=engine', false],
+    [selection + '&year=2013&make=mazda&model=3&article=' + routeArticle, false],
     [selection + '&article=reader', false], [selection + '&q=oil', false],
     [selection + '&region=CA', false], [selection.replace('US', 'us'), false],
   ]) {
@@ -3867,6 +3872,33 @@ test('a complete saved vehicle overlaps public reads but validates parents befor
   year.resolve({ items: [{ year: 2020 }] });
   await restored;
   assert.deepEqual(h.calls.selections, [{ configuration: routeConfiguration, region: 'US', article: '' }]);
+});
+
+test('a saved hierarchy uses the first account page only after confirming the same selection and session', async () => {
+  for (const scenario of ['exact', 'other vehicle', 'other region', 'account changed', 'signed out', 'superseded']) {
+    const years = deferredAuthOperation();
+    const h = loginRouteHarness(selectedCheckoutRoute, { selectorRead(path) {
+      if (path.endsWith('/years')) return years.promise;
+    } });
+    runInNewContext(appSection('function indexResponsePage(', 'async function loadArticles('), h.context);
+    const configuration = { id: routeConfiguration, region: 'US' };
+    if (scenario === 'other vehicle') configuration.id = previousConfiguration;
+    if (scenario === 'other region') configuration.region = 'CA';
+    const index = { version: 'v1', configuration, items: [{ id: routeArticle }] };
+    Object.assign(h.context.session.state, { authenticated: true, csrf: 'first' });
+    const loading = h.context.restoreRoute(null, { initialAccountCheck: Promise.resolve(index) });
+    await new Promise(setImmediate);
+    assert.deepEqual(h.calls.selections, []);
+    if (scenario === 'account changed') h.context.session.state.csrf = 'second';
+    if (scenario === 'signed out') h.context.session.state.authenticated = false;
+    if (scenario === 'superseded') h.context.invalidate();
+    years.resolve({ items: [{ year: 2020 }] });
+    await loading;
+    assert.equal(h.calls.selections.length, scenario === 'superseded' ? 0 : 1);
+    const options = h.calls.selectionOptions[0];
+    assert.equal(options?.firstIndex?.value, scenario === 'exact' ? index : undefined, scenario);
+    assert.equal(options?.quoteMode, scenario === 'exact' ? 'if-needed' : undefined, scenario);
+  }
 });
 
 test('a saved selector never opens a different region or falls through a missing parent', async () => {
@@ -5946,6 +5978,46 @@ test('Back follows a newly readable search hit across pages with and without a c
   }
 });
 
+test('an incomplete list and a failed search keep title-only articles distinct from readable results', async () => {
+  const item = { id: 'first', title: 'Oil pump', availability: 'unavailable', content_status: 'list_only' };
+  const delayed = deferredAuthOperation();
+  const h = articleIndexHarness([indexResponse('failed', { items: [item] }), () => delayed.promise]);
+  await h.load();
+  assert.match(h.$('catalog-count').textContent, /1 article listed so far\. Select a title/);
+  assert.match(h.$('activity-text').textContent, /browse the titles/);
+  const badge = h.context.articleIndexLink(item.id).children[1].children[1];
+  h.$('search').value = 'pump';
+  h.$('search').events.input();
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, 'Check availability');
+  delayed.reject(new Error('Search failed'));
+  await new Promise(setImmediate);
+  assert.match(h.$('catalog-count').textContent, /could not refresh/);
+  assert.equal(badge.hidden, false);
+});
+
+test('a requested title shows its pending state on Back without copying job or article data', async () => {
+  const row = { id: 'first', title: 'Oil pump', availability: 'unavailable', content_status: 'list_only' };
+  const second = { ...row, id: 'second', title: 'Pump cover' };
+  const h = await openedIndexHistory([indexResponse('completed', { complete: true, items: [row, second] })]);
+  assert.match(h.$('catalog-count').textContent, /2 articles\. Select a title to check availability/);
+  assert.equal(h.link.children[1].children[1].hidden, true);
+  const article = { ...row, processing: { job_id: 'private', state: 'queued' } };
+  h.context.currentArticle = article;
+  h.context.rememberIndexArticleReadiness(
+    { status: 202, data: { configuration: h.context.vehicle, article } }, h.context.viewGeneration,
+  );
+  h.$('back').events.click();
+  await h.returnToIndex();
+  assert.equal(h.$('catalog-count').textContent, '2 articles');
+  assert.equal(h.link.children[1].children[1].textContent, 'Preparing');
+  assert.equal(h.link.children[1].children[1].className, 'article-pending');
+  assert.equal(h.context.articleIndexLink('second').children[1].children[1].textContent, 'Check availability');
+  assert.equal(row.processing, undefined);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.context.document.activeElement, h.link);
+});
+
 test('Back updates only the originating rows after a pending article shows its supplier preview', async () => {
   const h = await openedIndexHistory();
   const other = { id: 'other', title: 'First procedure', availability: 'pending' };
@@ -6858,6 +6930,27 @@ test('an empty first index read announces loading once and keeps search and canc
   assert.equal(h.$('cancel').hidden, true);
 });
 
+test('the first owned index reports changes in real progress without repeating the same announcement', async () => {
+  const snapshot = (status, processed = 0) => ({
+    ...indexResponse(status, { hydrating: true }),
+    progress: { status, phase: 'indexing', processed, total: 2, retryable: status === 'failed' },
+  });
+  const h = articleIndexHarness([
+    snapshot('pending'), snapshot('pending'), snapshot('pending'), snapshot('running', 1), snapshot('failed', 1),
+  ]);
+  await h.load();
+  assert.deepEqual(h.statuses.filter(entry => entry.busy).map(entry => entry.text), [
+    'Opening your article index…', 'Waiting for your vehicle’s article list…',
+    'Checking for more articles for this vehicle…',
+    'Trying again to load your articles…',
+  ]);
+  assert.equal(h.$('retry').hidden, false);
+  assert.equal(h.$('catalog-count').textContent, '');
+  const running = articleIndexHarness([snapshot('running')]);
+  await running.load();
+  assert.equal(running.statuses.filter(entry => entry.text === 'Finding articles for this vehicle…').length, 1);
+});
+
 test('ordinary page reads respect the time remaining after a slow poll', async () => {
   let clock = 0;
   const items = [{ id: 'first', title: 'Oil pump' }];
@@ -6888,7 +6981,7 @@ test('the first rows of an empty owned index appear on a short authenticated che
   assert.deepEqual(h.updates.map(update => update.count), [0, 1]);
   assert.equal(h.$('catalog').hidden, false);
   assert.equal(h.$('loading-progress').hidden, true);
-  assert.match(h.$('activity-text').textContent, /open the articles below while more articles load/i);
+  assert.match(h.$('activity-text').textContent, /browse the list while more articles load/i);
   assert.equal(h.requests.length, 2);
   assert.equal(h.requests[0].path, h.requests[1].path);
   assert.equal(h.requests[0].signal, h.requests[1].signal);
@@ -10668,6 +10761,78 @@ function linkedPreviewHarness() {
   }
   return Object.assign(h, { open, close: () => dialog.abort(), reads, decodes, response, image, article });
 }
+
+test('a rejected printed figure label never becomes an unlabeled single drawing', () => {
+  const h = articleMediaHarness();
+  const sheet = { type: 'image', asset_id: 'sheet' };
+  const image = { id: 'sheet', url: mediaURL('sheet') };
+  const check = (blocks, asset = image) => {
+    const article = mediaArticle(blocks, [asset], { availability: 'available' });
+    const content = h.content(article);
+    for (const number of ['2', '9']) {
+      assert.ok(!h.context.figureTargets(content).get(number));
+      assert.equal(h.context.linkedDiagram(article, number), null);
+      assert.ok(!h.context.figureFromFragment(content, '#workshop-reference-' + number));
+    }
+  };
+  const pdf = { ...sheet, alt: 'Figure from page 2' };
+  for (const text of ['Figures 2 and 3', 'Figure 2–3: Pins', 'Figure 2.1: Pins', 'Fig. 2/3', 'Fig. 2 and Fig. 3']) {
+    for (const field of ['caption', 'alt']) {
+      check([{ ...sheet, [field]: text }]);
+      check([sheet], { ...image, [field]: text });
+    }
+    check([{ type: 'paragraph', text }, pdf]);
+  }
+  const text = 'Figure 2: Relay';
+  check([{ type: 'link', text, target_article_id: routeArticle }, pdf]);
+  check([{ type: 'paragraph', text, article_links: [{ label: 'Relay', target_article_id: routeArticle }] }, pdf]);
+  for (const alt of ['Figure from page 2', 'image', 'Relay']) {
+    const article = mediaArticle([{ ...sheet, alt }], [image], { availability: 'available' });
+    assert.equal(h.context.linkedDiagram(article, '9').url, h.context.location.origin + image.url);
+  }
+});
+
+test('linked figure hover, tap and navigation agree on the printed label', async () => {
+  for (const [alt, matches] of [['Figure 2–3: Pins', false], ['2018 GMT900 Fig. 2: Pins', false],
+    ['2018 GMT900 Fig. 9: Pins', true], ['Figure from page 2', true]]) {
+    const h = linkedPreviewHarness();
+    h.article.document.blocks[0].alt = alt;
+    if (alt === '2018 GMT900 Fig. 9: Pins') {
+      h.article.document.blocks.push({ type: 'image', asset_id: 'other', caption: 'Figure 2: Lamp' });
+      h.article.images.push({ id: 'other', url: mediaURL('other') });
+    }
+    h.context.scope = () => ({ configuration_id: routeConfiguration, region: 'US' });
+    h.context.delay = async () => {};
+    const previews = [];
+    h.context.createFigurePreview = (link, title, g, modal) => {
+      const body = new ArticleMediaNode('button');
+      previews.push({ body, modal });
+      return { body, signal: g.signal, waitForPointer() {} };
+    };
+    const [link] = mediaDescendants(h.render(mediaArticle([
+      { type: 'link', text: 'Figure 9: Ground', target_article_id: routeArticle },
+    ])), 'a');
+    for (const pointerType of ['mouse', 'touch']) {
+      const touch = pointerType === 'touch';
+      link.dispatch(touch ? 'click' : 'pointerenter', { pointerType, preventDefault() {} });
+      await new Promise(setImmediate);
+      const { body, modal } = previews.at(-1);
+      assert.equal(modal, touch);
+      if (matches) assert.ok(body.querySelector('canvas'), alt);
+      else assert.equal(body.textContent, 'Illustration unavailable.', alt);
+    }
+    assert.equal(h.reads.length, 2, alt);
+    assert.equal(h.decodes.length, matches ? 1 : 0, alt);
+    let requested;
+    h.context.openArticle = (id, origin, { referenceFigure }) => { requested = [id, referenceFigure]; };
+    link.dispatch('click', { pointerType: 'mouse', preventDefault() {} });
+    assert.deepEqual(requested, [routeArticle, '9']);
+    const content = h.content(h.article);
+    const target = h.context.figureFromFragment(content, new URL(link.href, h.context.location.origin).hash);
+    if (target) h.context.jumpToFigure(target);
+    assert.equal(content.querySelector('figure').lastScroll?.block, matches ? 'start' : undefined, alt);
+  }
+});
 
 test('pinch-zoomed previews use the visible part of the page for keyboard, mouse and touch', () => {
   const h = articleMediaHarness();
@@ -14946,7 +15111,7 @@ function selectionQuoteHarness(merchant, { authenticated = true, openDemo = fals
   };
   runInNewContext(appSection('function vehicleIdentityLabel(', 'function purchaseConfigured('), context);
   runInNewContext(appSection('function retryablePurchaseRead(', 'function loadPurchaseConfiguration(') +
-    appSection('async function loadPurchaseQuote(', 'async function loadArticles('), context);
+    appSection('async function reopenVehiclePicker(', 'async function loadArticles('), context);
   return { context, navigation, generation, calls, opened, shown };
 }
 
@@ -14969,6 +15134,64 @@ test('an unnamed guest saved scope shows its public label while purchase configu
   await loading;
   assert.equal(h.calls.length, 1);
   assert.equal(h.opened.length, 0);
+});
+
+test('a retired vehicle or article link reopens Year without picking a replacement', async () => {
+  for (const [authenticated, article] of [[false, ''], [true, ''], [true, routeArticle]]) {
+    const h = selectionQuoteHarness({ enabled: false }, { authenticated, request: async () => {
+      throw new CatalogRequestError('Gone', { status: 404, code: 'CONFIGURATION_NOT_FOUND' });
+    } });
+    const labels = [], choices = [];
+    if (article) h.context.session.state.mode = 'firebase';
+    Object.assign(h.context, {
+      indexLoaded: false,
+      loadArticle: async () => false,
+      loadArticles: async () => { throw new CatalogRequestError('Gone', { status: 404, code: 'CATALOG_NOT_FOUND' }); },
+      updateURL({ replace }) {
+        assert.equal(replace, true);
+        assert.equal(h.context.vehicle, null);
+        assert.equal(h.context.$('search').value, '');
+        assert.equal(h.context.articleCategory, '');
+      },
+      articleCategory: 'engine',
+      status: (text, options) => labels.push({ text, ...options }),
+      loadOptions: async (name, g) => {
+        assert.equal(g.current(), true);
+        choices.push(name);
+        h.context.$(name).disabled = false;
+      },
+    });
+    h.context.$('search').value = 'oil pump';
+    h.context.$('year').disabled = true;
+    await h.context.selectVehicle(h.generation, article, { savedLink: true });
+    assert.deepEqual(choices, ['year']);
+    assert.equal(h.context.$('year').disabled, false);
+    assert.equal(h.shown.at(-1), 'welcome');
+    assert.match(labels.at(-1).text, /saved vehicle choice is unavailable/);
+    assert.equal(labels.at(-1).error, true);
+    assert.equal(h.context.vehicle, null);
+  }
+});
+
+test('a missing article cannot retire a saved vehicle whose index still exists', async () => {
+  for (const duringIndex of [false, true]) {
+    const h = selectionQuoteHarness({ enabled: false });
+    h.context.session.state.mode = 'firebase';
+    const missing = new CatalogRequestError('Missing article', { status: 404, code: 'CATALOG_NOT_FOUND' });
+    Object.assign(h.context, {
+      indexLoaded: false,
+      loadArticle: async () => {
+        if (!duringIndex) throw missing;
+        return false;
+      },
+      loadArticles: async () => {
+        h.context.indexLoaded = true;
+        throw missing;
+      },
+    });
+    await assert.rejects(h.context.selectVehicle(h.generation, routeArticle, { savedLink: true }), missing);
+    assert.equal(h.context.vehicle.id, scope.configuration_id);
+  }
 });
 
 test('the saved guest quote rejects a wrong or superseded scope and leaves known labels alone', async () => {
@@ -15620,6 +15843,46 @@ test('a slow paid prepare opens retained text before the POST finishes on saved 
   }
 });
 
+test('a cold reader explains the queue and active preparation before a readable article arrives', async () => {
+  const states = ['queued', 'queued', 'fetching_source'];
+  const h = retainedReaderHarness(() => {
+    const state = states.shift();
+    const article = state
+      ? { id: 'a', title: 'Oil pump', processing: { job_id: 'private', state } }
+      : mediaArticle([{ type: 'paragraph', text: 'Procedure ready.' }]);
+    return { status: state ? 202 : 200, data: { article, configuration: h.configuration } };
+  });
+  assert.equal(await h.context.loadArticle('a', h.g), true);
+  assert.deepEqual(h.statuses.map(entry => entry.message), [
+    'Opening article…', 'Article requested. You can return to the list while you wait.',
+    'Preparing your article…', 'Article ready.',
+  ]);
+  assert.equal(h.nodes.get('print').disabled, false);
+  assert.deepEqual(h.calls.map(call => call.method || 'GET'), ['POST', 'GET', 'GET', 'GET']);
+});
+
+test('Check status reads the existing job first and recovers if it has expired', async () => {
+  for (const state of ['queued', 'fetching_source']) {
+    const h = retainedReaderHarness(() => {
+      if (state === 'queued' && h.calls.length === 1)
+        throw new CatalogRequestError('Job ended.', { status: 503, code: 'CATALOG_SOURCE_UNAVAILABLE', retryable: true });
+      const article = mediaArticle([{ type: 'paragraph', text: 'Ready.' }]);
+      return { status: 200, data: { article, configuration: h.configuration } };
+    });
+    h.context.access = 'owned';
+    h.context.openArticle = (id, link, options) => h.context.loadArticle(id, h.g, options);
+    const article = { id: 'a', title: 'Pump', processing: { state, job_id: 'private' } };
+    h.context.showArticleReadStatus('a', article, true);
+    const { message, options } = h.statuses.at(-1);
+    assert.match(message, state === 'queued' ? /still queued/ : /still being prepared/);
+    assert.doesNotMatch(message, /private|fetching_source/);
+    assert.equal(options.retryText, 'Check status');
+    await options.retry();
+    assert.deepEqual(h.calls.map(call => call.method || 'GET'), state === 'queued' ? ['GET', 'POST'] : ['GET']);
+    assert.equal(h.nodes.get('article-content').textContent, 'Ready.');
+  }
+});
+
 test('a fast paid prepare cancels the optional check without adding a GET', async () => {
   const article = mediaArticle([{ type: 'paragraph', text: 'Ready Ford procedure.' }]);
   const h = retainedReaderHarness((_path, options) => {
@@ -15648,6 +15911,27 @@ test('a retained paid index entry opens through one fresh scoped GET', async () 
   assert.equal(await opening, true);
   assert.equal(h.calls.length, 1);
   assert.equal(h.nodes.get('article-content').textContent, 'Checked Ford procedure.');
+});
+
+test('a pending title checks the existing request first and can recover a missing job', async () => {
+  for (const pending of [true, false]) {
+    const indexedArticle = { id: 'a', availability: 'pending', content_status: 'list_only', title: 'Pump' };
+    const h = retainedReaderHarness(() => {
+      if (h.calls.length === 1) {
+        if (!pending) throw Object.assign(new Error('Job ended'), {
+          status: 503, code: 'CATALOG_SOURCE_UNAVAILABLE', retryable: true,
+        });
+        const article = { ...indexedArticle, processing: { job_id: 'existing', state: 'queued' } };
+        return { status: 202, data: { configuration: h.configuration, article } };
+      }
+      const article = mediaArticle([{ type: 'paragraph', text: 'Pump ready.' }]);
+      return { status: 200, data: { configuration: h.configuration, article } };
+    });
+    h.context.access = 'owned';
+    assert.equal(await h.context.loadArticle('a', h.g, { indexedArticle }), true);
+    assert.deepEqual(h.calls.map(call => call.method || 'GET'), ['GET', pending ? 'GET' : 'POST']);
+    assert.equal(h.nodes.get('article-content').textContent, 'Pump ready.');
+  }
 });
 
 test('a supplier preview row starts with an authorized scoped GET', async () => {
