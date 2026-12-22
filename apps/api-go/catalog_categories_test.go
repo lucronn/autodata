@@ -9,6 +9,53 @@ import (
 	"testing"
 )
 
+func TestWorkshopPartDiagramCategories(t *testing.T) {
+	for _, category := range []string{
+		"Component Location Diagrams", "Parts Diagram", "Shop Parts Illustrations",
+		"Parts Breakdown", "Exploded View", "EXPLODED PARTS VIEWS",
+	} {
+		if !workshopPartDiagramCategory.MatchString(category) {
+			t.Errorf("missed parts drawing category %q", category)
+		}
+	}
+	for _, category := range []string{
+		"", "Diagrams", "Wiring Diagrams", "Connector Views", "Electrical Charts",
+		"Electrical Component Location Diagrams", "Parts and Labor", "Service and Repair",
+		"Technical Service Bulletins", "Parts Diagrams and Wiring",
+	} {
+		if workshopPartDiagramCategory.MatchString(category) {
+			t.Errorf("unrelated category %q advertised a parts drawing", category)
+		}
+	}
+}
+
+func TestWorkshopPartDiagramViewRevision(t *testing.T) {
+	for _, origin := range []string{"source", "canonical"} {
+		article := CatalogArticle{
+			CanonicalArticleID: stringPointer("article"), SourceRevisionID: stringPointer("source"),
+			ContentOrigin: &origin, Availability: "available",
+			Document: &CatalogDocument{Blocks: []CatalogDocumentBlock{{Type: "image", AssetID: "pump"}}},
+		}
+		if origin == "canonical" {
+			article.CanonicalRevisionID = stringPointer("published")
+		}
+		before := catalogArticleLifecycle(article)
+		raw, err := json.Marshal(before)
+		if err != nil || strings.Contains(string(raw), `"part_diagram"`) {
+			t.Errorf("%s article should omit an unset diagram flag", origin)
+		}
+		article.PartDiagram = workshopPartDiagramCategory.MatchString("Component Location Diagrams")
+		after := catalogArticleLifecycle(article)
+		if *before.ViewRevision == *after.ViewRevision {
+			t.Errorf("%s view must refresh after diagram classification changes", origin)
+		}
+		raw, err = json.Marshal(after)
+		if err != nil || !strings.Contains(string(raw), `"part_diagram":true`) || strings.Contains(string(raw), "Component Location Diagrams") {
+			t.Errorf("%s article should expose only the diagram flag", origin)
+		}
+	}
+}
+
 func TestCatalogArticleCategoriesFromDescriptors(t *testing.T) {
 	for _, tc := range []struct {
 		article CatalogArticle

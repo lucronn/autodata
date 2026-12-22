@@ -658,6 +658,10 @@
         "component": {
           "type": "string"
         },
+        "part_diagram": {
+          "type": "boolean",
+          "description": "The article is a component location, parts or exploded-view diagram."
+        },
         "body": {
           "type": "string"
         },

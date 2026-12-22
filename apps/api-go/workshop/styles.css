@@ -1169,6 +1169,302 @@ html:has(.figure-viewer[open]) {
     margin-inline-start: 4px;
   }
 }
+.part-render-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 8px 12px;
+  line-height: 1.3;
+}
+.part-render-button::before {
+  content: "";
+  width: 18px;
+  height: 20px;
+  flex: none;
+  background: currentColor;
+  clip-path: polygon(evenodd, 50% 0, 100% 24%, 100% 76%, 50% 100%, 0 76%, 0 24%, 50% 0,
+    50% 10%, 14% 28%, 50% 46%, 86% 28%, 50% 10%, 50% 0,
+    9% 34%, 9% 71%, 45% 89%, 45% 53%, 9% 34%, 50% 0,
+    91% 34%, 55% 53%, 55% 89%, 91% 71%, 91% 34%, 50% 0);
+}
+.article-content .part-render-button {
+  grid-column: 1 / -1;
+  background: var(--subtle);
+  font-size: 15px;
+  border-top: 1px solid var(--rule);
+}
+.article-content .part-render-button:is(:hover, :focus-visible) {
+  background: var(--selection);
+}
+.viewer-toolbar:has(.part-render-button) {
+  flex-wrap: wrap;
+}
+.viewer-toolbar .part-render-button {
+  background: #ffffff18;
+  font-size: 15px;
+  font-weight: 600;
+}
+@container (max-width: 514px) {
+  .viewer-toolbar:has(.viewer-counter:not([hidden])) .part-render-button {
+    flex-basis: 100%;
+  }
+}
+@media screen {
+  html:has(.part-render-dialog[open]) {
+    overflow: hidden;
+  }
+}
+.part-render-dialog {
+  --gap: clamp(14px, 3vw, 24px);
+  position: fixed;
+  inset: var(--visual-top, 0px) auto auto var(--visual-left, 0px);
+  margin: 0;
+  transform: translate(calc(var(--visual-width, 100vw) / 2 - 50%), calc(var(--visual-height, 100dvh) / 2 - 50%));
+  width: 452px;
+  max-width: calc(var(--visual-width, 100vw) - 20px);
+  max-height: calc(var(--visual-height, 100dvh) - 24px);
+  border: 0;
+  border-radius: 16px;
+  padding: 0;
+  color: var(--ink);
+  background: white;
+  box-shadow: 0 24px 80px #04112445;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.part-render-dialog::backdrop {
+  background: #0b1b33a8;
+}
+.part-render-heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px calc(var(--gap) - 8px) 10px var(--gap);
+  background: white;
+  border-bottom: 1px solid var(--rule);
+}
+.part-render-heading h2 {
+  font-size: 21px;
+}
+.part-render-heading button {
+  padding: 0;
+  color: var(--ink);
+  font-size: 26px;
+  font-weight: 500;
+  flex: 0 0 44px;
+}
+.part-render-body {
+  padding: var(--gap);
+}
+.part-render-dialog p {
+  font-size: 15px;
+  color: var(--quiet);
+  line-height: 1.4;
+}
+.part-order-item, .part-order-total, .part-order-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.part-order-item {
+  justify-content: flex-start;
+  padding-bottom: var(--gap);
+  border-bottom: 1px solid var(--rule);
+  line-height: 1.35;
+}
+.part-order-item canvas {
+  width: 24%;
+  height: 80px;
+  object-fit: contain;
+  flex: none;
+}
+.part-order-item p, .part-order-total + p {
+  margin-top: 4px;
+}
+.part-order-total {
+  padding-top: 16px;
+  font-size: 17px;
+}
+.part-order-actions {
+  margin-top: var(--gap);
+  flex-wrap: wrap;
+}
+.part-render-dialog :where(button) {
+  padding: 7px 10px;
+  border-radius: 9px;
+}
+.part-render-dialog button:enabled:is(:hover, :focus-visible), .part-render-dialog button[aria-pressed="true"] {
+  background: var(--selection);
+  color: var(--blue);
+}
+.part-order-actions button:last-child {
+  padding-inline: 18px;
+  background: var(--blue);
+  color: white;
+}
+.part-order-actions button:last-child:is(:hover, :focus-visible) {
+  background: #113fa2;
+  color: white;
+}
+.part-render-open {
+  width: 984px;
+}
+.part-render-open .part-render-body {
+  padding-top: 14px;
+}
+.part-render-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  margin-top: 14px;
+}
+.part-stage {
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.part-stage canvas {
+  display: block;
+  width: 100%;
+  height: clamp(260px, var(--visual-height, 100dvh) - 236px, 490px);
+  background: radial-gradient(#d8e1ed 0.9px, transparent 1px) center / 18px 18px var(--subtle);
+  cursor: grab;
+  touch-action: none;
+  outline-offset: -3px;
+}
+.part-stage canvas:active {
+  cursor: grabbing;
+}
+.part-tools, .part-key button, .part-key button::before {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.part-tools {
+  padding: 4px;
+  border-top: 1px solid var(--rule);
+  font-size: 14px;
+  flex-wrap: wrap;
+}
+.part-tools output {
+  text-align: center;
+  min-width: 48px;
+  font-variant-numeric: tabular-nums;
+}
+.part-tools button {
+  min-width: 44px;
+}
+.part-tools button:is(:first-child, :nth-child(3)) {
+  font-size: 23px;
+  line-height: 1;
+}
+.part-tools button:disabled {
+  color: var(--quiet);
+  opacity: 0.55;
+}
+.part-key {
+  width: 234px;
+}
+.part-key button {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 10px;
+  line-height: 1.3;
+  font-size: 15px;
+  text-align: left;
+  color: var(--ink);
+}
+.part-key button::before {
+  content: attr(data-number);
+  font-size: 13px;
+  line-height: 1;
+  flex: 0 0 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: white;
+  background: var(--blue);
+}
+@container (max-width: 740px) {
+  .part-render-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .part-stage canvas {
+    height: clamp(222px, min(90cqw, var(--visual-height, 100dvh) - 350px), 450px);
+  }
+  .part-key {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+    width: auto;
+  }
+  .part-key button {
+    font-size: 14px;
+    gap: 6px;
+    padding-inline: 5px;
+  }
+}
+@container (max-width: 340px) {
+  .part-order-actions button {
+    width: 100%;
+  }
+  .part-order-actions button:last-child {
+    order: -1;
+  }
+  .part-render-heading h2 {
+    font-size: 18px;
+  }
+  .part-tools button {
+    padding-inline: 6px;
+  }
+}
+@media screen and (max-height: 490px) and (min-width: 500px) {
+  .part-render-dialog {
+    --gap: 12px;
+    max-height: calc(var(--visual-height, 100dvh) - 12px);
+  }
+  .part-render-heading {
+    padding-block: 0;
+  }
+  .part-render-heading h2 {
+    font-size: 18px;
+  }
+  .part-render-body {
+    padding-block: 6px;
+  }
+  .part-render-open .part-render-body {
+    padding-top: 4px;
+  }
+  .part-render-layout {
+    grid-template-columns: minmax(0, 1fr) auto;
+    margin-top: 4px;
+    gap: 6px;
+  }
+  .part-stage canvas {
+    height: max(150px, var(--visual-height, 100dvh) - 160px);
+  }
+  .part-key {
+    display: block;
+    overflow-y: auto;
+    width: 180px;
+    max-height: calc(var(--visual-height, 100dvh) - 106px);
+  }
+  .part-render-dialog p {
+    font-size: 14px;
+  }
+  .part-order-item canvas {
+    height: 64px;
+  }
+  .part-order-total {
+    padding-top: 8px;
+  }
+}
 .figure-reference {
   font-weight: 650;
   white-space: nowrap;
@@ -2255,6 +2551,9 @@ footer a {
 @media print {
   .purchase,
   .figure-size,
+  .part-render-button,
+  .part-render-dialog,
+  .part-render-dialog::backdrop,
   #library,
   #account-status,
   #completion-status,

@@ -22,7 +22,7 @@ export function fitFigureDialog(dialog, signal) {
 
 // Keep the authorized, decoded image alive across zoom, navigation and print.
 // Moving the drawing also keeps labels aligned with their original coordinates.
-export function openFigureViewer({ first, returnTo, signal, article, vehicle, watchImage, onClose }) {
+export function openFigureViewer({ first, returnTo, signal, article, vehicle, watchImage, partButton, onClose }) {
   const figures = Array.from(document.querySelectorAll("#article-content figure[data-asset-id]"))
     .filter(figure => figure.querySelector(".figure-viewport img"));
   let index = figures.indexOf(first);
@@ -173,6 +173,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     const stopWatching = watchImage(img);
     const left = viewport.scrollLeft, top = viewport.scrollTop;
     const drawing = img.closest(".positioned-figure") || img;
+    let renderButton;
     const display = () => {
       // Freeze the inline footprint while the drawing is in the top layer.
       viewport.style.height = viewport.getBoundingClientRect().height + "px";
@@ -181,6 +182,8 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
       ratio = drawing.offsetWidth / drawing.offsetHeight;
       if (drawing === img || !Number.isFinite(ratio) || ratio <= 0)
         ratio = img.naturalWidth / img.naturalHeight;
+      renderButton = partButton?.(figure);
+      if (renderButton) toolbar.append(renderButton);
       sheet.replaceChildren(drawing);
       sheet.hidden = false;
       message.hidden = true;
@@ -192,6 +195,10 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     restore = () => {
       request.abort();
       stopWatching();
+      if (renderButton) {
+        setDisabled(renderButton, true);
+        renderButton.remove();
+      }
       if (sheet.contains(drawing)) {
         viewport.append(drawing);
         viewport.style.removeProperty("height");
@@ -285,6 +292,7 @@ export function openFigureViewer({ first, returnTo, signal, article, vehicle, wa
     resize(scale * (event.deltaY < 0 ? 1.2 : 1 / 1.2), event.clientX - rect.left, event.clientY - rect.top);
   }, { passive: false });
   listen(dialog, "keydown", event => {
+    if (document.querySelector("dialog[open]:not(.figure-viewer)")) return;
     // The opening key can still be held when Close receives focus.
     if (event.target === dismiss && event.repeat && (event.key === "Enter" || event.key === " ")) {
       event.preventDefault();

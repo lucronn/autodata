@@ -97,7 +97,8 @@ func catalogArticleLifecycle(article CatalogArticle) CatalogArticle {
 			Body              string
 			Steps             []CatalogStep
 			Images            []CatalogImage
-		}{"source-display-v1", article.SourceRevisionID, article.CanonicalRevisionID, article.ContentOrigin, article.Document, article.Body, steps, images})
+			PartDiagram       bool `json:",omitempty"`
+		}{"source-display-v1", article.SourceRevisionID, article.CanonicalRevisionID, article.ContentOrigin, article.Document, article.Body, steps, images, article.PartDiagram})
 		sum := sha256.Sum256(raw)
 		article.ViewRevision = stringPointer(fmt.Sprintf("view-%x", sum[:]))
 	}
@@ -239,7 +240,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 	}
 	var raw, preview, linkedPreview, authoredLinkSlots, layout, universal, figureLabels, documentLabel, pdfPanel []byte
 	var correctionCheck bool
-	var serviceSchedule string
+	var serviceSchedule, descriptorCategory string
 	var originalRevision *string
 	var originalSnapshot, originalHash, originalVersion string
 	scope, paid := ctx.Value(paidCatalogContextKey{}).(paidCatalogContext)
@@ -267,7 +268,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 			THEN `+banktwoAuthoredArticleLinkSlotsSQL+` END, `+workshopLayoutSQL+`, `+workshopUniversalArticleSQL+`,
 		CASE WHEN $5 AND view_row.takedown_status='active' AND view_row.availability='available'
 			AND view_row.source_revision_id=a.current_source_revision_id THEN `+workshopFigureLabelsSQL+` END,
-		`+workshopDocumentLabelSQL+`, `+workshopPDFPanelSQL+`
+		`+workshopDocumentLabelSQL+`, `+workshopPDFPanelSQL+`, COALESCE(a.descriptor->>'category','')
 		FROM canonical_articles a
 		JOIN LATERAL (
 			SELECT * FROM catalog_article_current WHERE canonical_article_id=a.canonical_article_id LIMIT 1
@@ -287,7 +288,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 		ORDER BY (a.canonical_article_id=$2::uuid) DESC LIMIT 1`, v, id, paid && !scope.openDemo,
 		paid && scope.identity != nil && scope.identity.ProviderSlug == "banktwo", paid && scope.identity != nil).Scan(
 		&raw, &preview, &linkedPreview, &serviceSchedule, &originalRevision, &originalSnapshot, &originalHash, &originalVersion, &correctionCheck,
-		&authoredLinkSlots, &layout, &universal, &figureLabels, &documentLabel, &pdfPanel,
+		&authoredLinkSlots, &layout, &universal, &figureLabels, &documentLabel, &pdfPanel, &descriptorCategory,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		legacy, e := s.legacyArticle(ctx, p, v, id)
@@ -406,6 +407,7 @@ func (s *postgresCatalogStore) ArticleView(ctx context.Context, p Principal, v, 
 		}
 	}
 	if scopedReader && row.Availability == "available" {
+		article.PartDiagram = workshopPartDiagramCategory.MatchString(strings.TrimSpace(descriptorCategory))
 		if article.Complete {
 			// Ordered blocks take precedence when the reader applies a live tool correction.
 			if len(tools) == 0 {

@@ -8257,6 +8257,58 @@ function articleMediaHarness(overrides = {}) {
   };
 }
 
+test('3D offers use the specific part illustration, including mixed galleries and single component locations', () => {
+  const { context } = articleMediaHarness();
+  const kind = (article, alt, media_type, single = true) => context.partRenderKind(article, {
+    image: {}, reference: { alt },
+  }, { media_type }, single);
+  const location = { title: 'Electric Fuel Pump', part_diagram: true };
+  assert.equal(kind(location, 'Image'), 'pump');
+  assert.equal(kind({ ...location, title: 'Fuel Injector' }, 'Article illustration'), 'rail');
+  assert.equal(kind({ ...location, title: 'Fuel Door' }, 'Image'), 'relief');
+  assert.equal(kind({}, 'Exploded view of the assembly'), 'relief');
+  assert.equal(kind({}, 'Wheel hub assembly'), 'relief');
+  assert.equal(kind({}, 'Electric fuel pump'), 'pump');
+  assert.equal(kind({}, 'Wheel bearing exploded parts view'), 'relief');
+  assert.equal(kind({}, 'Remove the fuel pump assembly'), null);
+  assert.equal(kind(location, 'Fuel pump relay'), 'relief');
+  assert.equal(kind(location, 'Fuel rail pressure sensor'), 'relief');
+  assert.equal(kind({}, 'Figure 1', 'exploded_view'), 'relief');
+  assert.equal(kind({}, 'Image'), null);
+  assert.equal(kind({ title: 'Fuel Pump Replacement' }, 'Seal', undefined, false), null);
+  assert.equal(kind({ title: 'Fuel Pump Replacement' }, 'Wheel hub', undefined, false), 'relief');
+  for (const label of ['Wiring diagram', 'Connector pinout', 'Circuit legend', 'Table 1', 'Photo', 'Page 1 of 2'])
+    assert.equal(kind(location, label), null);
+  for (const type of ['schematic', 'location_photo', 'scope_capture', 'table'])
+    assert.equal(kind(location, 'Fuel pump assembly', type), null);
+});
+
+test('part render buttons follow bound media, image availability and the current viewer figure', () => {
+  const reader = articleMediaHarness();
+  const refs = ['a', 'b', 'c'].map(id => ({ type: 'image', block_id: id, asset_id: id, alt: 'Image' }));
+  const article = universalFixture({
+    media: [{ ref_id: 'a', media_type: 'exploded_view' }, { ref_id: 'b', media_type: 'schematic' },
+      { ref_id: 'c', media_type: 'exploded_view' }],
+  }, refs, ['a', 'b'].map(id => ({ id, url: mediaURL(id) })));
+  const figures = reader.render(article).querySelectorAll('figure');
+  const offer = figure => mediaDescendants(figure, 'button').find(node => node.className === 'part-render-button');
+  const first = figures[0], img = first.querySelector('img'), button = offer(first);
+  assert.equal(button.hidden, true);
+  assert.equal(button.getAttribute('aria-haspopup'), 'dialog');
+  assert.equal(offer(figures[1]), undefined);
+  assert.equal(offer(figures[2]), undefined);
+  assert.equal(reader.context.partRenderButton(figures[1]), null);
+  img.naturalWidth = 100;
+  img.dispatch('load');
+  assert.equal(button.hidden, false);
+  assert.equal(button.textContent, 'Buy 3D render');
+  const expanded = reader.context.partRenderButton(first);
+  assert.notEqual(expanded, button);
+  assert.equal(expanded.textContent, button.textContent);
+  img.dispatch('figureunavailable');
+  assert.equal(button.hidden, true);
+});
+
 function universalFixture(data, source = [{ type: 'paragraph', text: 'Ordered instructions' }], images = []) {
   const article = mediaArticle(source, images, { content_origin: 'canonical' });
   article.document.universal_article = {
@@ -9681,7 +9733,8 @@ test('held Enter and Space activate a figure once across the change in focus to 
   const dismiss = new ArticleMediaNode('button');
   let steps = 0;
   runInNewContext(appSection('listen(dialog, "keydown",', 'listen(document, "fullscreenchange",', 'figure-viewer.mjs'), {
-    dialog, dismiss, scale: 1, plus: {}, out: {}, fit: {}, previous: {}, next: { click() { steps++; } },
+    document: { querySelector: () => null }, dialog, dismiss, scale: 1,
+    plus: {}, out: {}, fit: {}, previous: {}, next: { click() { steps++; } },
     listen(node, type, handler) { node.addEventListener(type, handler); },
   });
   function keydown(target, key, repeat = false) {
@@ -9721,8 +9774,10 @@ function figureGestureHarness() {
     get offsetHeight() { return parseFloat(this.style.height); },
   };
   const context = {
-    stage, sheet, ready: true, ratio: 1, scale: 2, naturalWidth: 1600, plus: {}, out: {}, fit: {}, document: {},
-    window: { matchMedia: () => print }, dialog: new ArticleMediaNode('dialog'), dismiss: {}, previous: {}, next: {},
+    stage, sheet, ready: true, ratio: 1, scale: 2, naturalWidth: 1600, plus: {}, out: {}, fit: {},
+    document: { querySelector: () => null },
+    window: { matchMedia: () => print }, dialog: new ArticleMediaNode('dialog'),
+    dismiss: new ArticleMediaNode('button'), previous: {}, next: {},
     ResizeObserver: class { constructor(callback) { reflow = callback; } },
     listen(node, type, handler) { node.addEventListener(type, handler); },
   };
@@ -9736,27 +9791,71 @@ function figureGestureHarness() {
   return { context, stage, sheet, point, print, reflow };
 }
 
+function figureSelectionHarness(loadStates, partButton) {
+  const { context, stage } = figureGestureHarness();
+  const figures = loadStates.map(loaded => {
+    const viewport = new ArticleMediaNode('div');
+    viewport.getBoundingClientRect = () => ({ height: 400 });
+    viewport.style.removeProperty = name => { delete viewport.style[name]; };
+    const img = new ArticleMediaNode('img');
+    Object.assign(img, { complete: loaded, naturalWidth: 400, naturalHeight: 400, closest: () => null });
+    viewport.append(img);
+    return { querySelector: selector => selector === '.figure-viewport' ? viewport : null };
+  });
+  const sheet = new ArticleMediaNode('div');
+  Object.assign(sheet, { offsetLeft: 0, offsetTop: 0, offsetWidth: 400, offsetHeight: 400 });
+  Object.assign(context, {
+    figures, sheet, toolbar: new ArticleMediaNode('div'), partButton,
+    AbortController, watchImage: () => () => {}, index: 0, restore: null,
+    title: {}, article: 'Test procedure', printArticle: {}, print: {}, counter: {}, message: {},
+  });
+  context.previous.click = () => context.select(context.index - 1);
+  context.next.click = () => context.select(context.index + 1);
+  stage.classList.toggle = (name, enabled) => { stage[name] = enabled; };
+  runInNewContext(appSection('function select(position)', 'function close()', 'figure-viewer.mjs'), context);
+  return context;
+}
+
+test('viewer offers a render only for the current loaded parts diagram and yields keys to its dialog', () => {
+  const clicks = [];
+  const context = figureSelectionHarness([true, false, true], figure => {
+    if (figure === context.figures[2]) return null;
+    const button = new ArticleMediaNode('button');
+    button.addEventListener('click', () => clicks.push(figure));
+    return button;
+  });
+  const { dialog, document, figures, toolbar } = context;
+  const right = () => dialog.dispatch('keydown', { key: 'ArrowRight', preventDefault() {} });
+  context.select(0);
+  const first = toolbar.querySelector('button');
+  document.activeElement = first;
+  first.dispatch('click');
+  const purchase = new ArticleMediaNode('dialog');
+  document.querySelector = () => purchase;
+  right();
+  assert.equal(context.index, 0);
+  document.querySelector = () => null;
+  right();
+  assert.equal(context.dismiss.focusCalls, 1);
+  assert.equal(toolbar.children.length, 0);
+  const pending = figures[1].querySelector('.figure-viewport').querySelector('img');
+  pending.complete = true;
+  pending.dispatch('load');
+  assert.equal(toolbar.children.length, 1);
+  toolbar.querySelector('button').dispatch('click');
+  assert.deepEqual(clicks, figures.slice(0, 2));
+  right();
+  assert.equal(toolbar.children.length, 0);
+  context.previous.click();
+  assert.equal(toolbar.children.length, 1);
+  context.restore();
+  assert.equal(toolbar.children.length, 0);
+});
+
 test('leaving a zoomed drawing allows arrow navigation and blocks printing while the next drawing loads or fails', () => {
   for (const failed of [false, true]) {
-    const { context, stage } = figureGestureHarness();
-    const figures = [true, false].map(loaded => {
-      const viewport = new ArticleMediaNode('div');
-      viewport.getBoundingClientRect = () => ({ height: 400 });
-      viewport.style.removeProperty = name => { delete viewport.style[name]; };
-      const img = new ArticleMediaNode('img');
-      Object.assign(img, { complete: loaded, naturalWidth: 400, naturalHeight: 400, closest: () => null });
-      viewport.append(img);
-      return { querySelector: selector => selector === '.figure-viewport' ? viewport : null };
-    });
-    const sheet = new ArticleMediaNode('div');
-    Object.assign(sheet, { offsetLeft: 0, offsetTop: 0, offsetWidth: 400, offsetHeight: 400 });
-    Object.assign(context, {
-      figures, sheet, AbortController, watchImage: () => () => {}, index: 0, restore: null,
-      title: {}, article: 'Test procedure', printArticle: {}, print: {}, counter: {}, message: {},
-    });
-    context.previous.click = () => context.select(context.index - 1);
-    stage.classList.toggle = (name, enabled) => { stage[name] = enabled; };
-    runInNewContext(appSection('function select(position)', 'function close()', 'figure-viewer.mjs'), context);
+    const context = figureSelectionHarness([true, false]);
+    const { figures, sheet, stage } = context;
 
     function printPrevented(modifiers) {
       const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'p' }, modifiers);

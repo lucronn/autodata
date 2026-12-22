@@ -17,6 +17,12 @@ type CatalogArticleCategory struct {
 
 var catalogArticleCategoryPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 
+// Match only dedicated illustration categories. A generic "Diagrams" bucket
+// also includes wiring schematics, and "Parts and Labor" contains price tables.
+var workshopPartDiagramCategory = regexp.MustCompile(`(?i)^(?:component location diagrams?|` +
+	`(?:shop )?parts? (?:diagrams?|illustrations?|breakdowns?)|` +
+	`exploded (?:parts? )?(?:views?|diagrams?))$`)
+
 // The display order is stable across vehicles, search results and pages.
 var catalogArticleCategories = []struct {
 	id, label, keywords string

@@ -136,8 +136,15 @@ const element = (tag, text, className) => {
   if (className) n.className = className;
   return n;
 };
+const simulatedRenders = new Set();
+let renderSession;
 const session = createSession({
   onChange(state) {
+    if (state.csrf !== renderSession || !state.authenticated) {
+      if (renderSession) activePartRender?.abort();
+      simulatedRenders.clear();
+      renderSession = state.csrf;
+    }
     if (!state.authenticated || state.csrf !== articleIndexHistorySession?.csrf)
       articleIndexHistorySession = null;
     const adminLink = $("admin-link");
@@ -280,8 +287,9 @@ function clearLibrary() {
   $("library-more").removeAttribute("aria-disabled");
   $("library-message").textContent = "";
 }
-let activeFigurePreview = null;
+let activeFigurePreview = null, activePartRender = null;
 function resetReaderContent() {
+  activePartRender?.abort();
   activeFigurePreview?.close();
   currentArticle = null;
   renderedRevision = "";
@@ -2677,6 +2685,133 @@ function watchVisibleFigure(img) {
   };
 }
 
+// Classify each placement. The reader also displays scanned pages, wiring
+// schematics and diagnostic charts using the same figure markup.
+function partRenderKind(article, placement, media, single) {
+  const { reference, image } = placement;
+  if (media?.media_type && media.media_type !== "exploded_view") return null;
+  const captions = [media?.caption, reference?.caption, reference?.alt, image.caption, image.alt]
+    .filter(value => typeof value === "string" && value.trim()).map(value => value.trim());
+  const subject = single ? [...captions, article.title].join(" ") : captions.join(" ");
+  if (/\b(?:wir(?:e|ing)|schematic|harness|connector|pin[- ]?out|circuit|terminal|chart|graph|waveform|table|photo(?:graph)?|scope capture|page \d+ of \d+)\b/i.test(subject))
+    return null;
+  const drawing = /\b(?:exploded (?:parts? )?(?:view|diagram|drawing)|(?:parts?|assembly|component) (?:diagram|illustration|breakdown)|component location diagrams?)\b/i;
+  // Older illustrated parts catalogues label a drawing with just the assembly name.
+  const assembly = /\b(?:(?:pump|valve|hub|axle|strut|caliper|bearing|clutch|piston|knuckle|gear|shaft|pulley|tensioner|injector|brake|cylinder|engine|transmission|differential) assembly|wheel hub|fuel (?:pump|injectors?|rail))$/i;
+  if (article.part_diagram !== true && media?.media_type !== "exploded_view" &&
+      !drawing.test(subject) && !captions.some(text => assembly.test(text) && !/\b(?:remove|install|inspect|check|replace|tools?)\b/i.test(text)))
+    return null;
+  const specific = captions.find(text => !/^(?:image|(?:article|service) illustration|fig(?:ure)?\.? ?\d+|exploded view)$/i.test(text));
+  const part = specific || (single ? article.title : "");
+  if (/\b(?:relay|fuse|sensor|tool|seal|bracket|hose|bolt|gasket|filter|switch|controller)\b/i.test(part)) return "relief";
+  if (/\b(?:fuel (?:injectors?|injection rail|rail)|high[- ]pressure fuel pump)\b/i.test(part)) return "rail";
+  if (/\bfuel pump\b/i.test(part)) return "pump";
+  return "relief";
+}
+
+function bindPartRenders(content, article, g) {
+  const figures = content.querySelectorAll("figure");
+  if (!figures.length) return;
+  const media = article.document?.universal_article?.media;
+  const byBlock = new Map();
+  if (Array.isArray(media)) {
+    for (const item of media) if (item?.ref_id) byBlock.set(item.ref_id, item);
+  }
+  for (const figure of figures) {
+    const placement = figurePlacements.get(figure);
+    if (!placement?.url || figure.dataset.page) continue;
+    const img = figure.querySelector("img");
+    if (!img) continue;
+    const kind = partRenderKind(article, placement, byBlock.get(placement.reference?.block_id), figures.length === 1);
+    if (!kind) continue;
+    const { image } = placement;
+    const key = JSON.stringify([vehicle.id, vehicle.region, article.id, assetID(image), image.content_sha256]);
+    const offer = { img, kind, key, g, layout: placement.reference?.figure_layout };
+    placement.offer = offer;
+    const button = partRenderButton(figure);
+    offer.inline = button;
+    button.hidden = !(img.complete && img.naturalWidth);
+    img.addEventListener("load", () => { button.hidden = !img.naturalWidth; });
+    const hide = () => { button.hidden = true; };
+    img.addEventListener("error", hide);
+    img.addEventListener("figureunavailable", hide);
+    figure.append(button);
+  }
+}
+
+function partRenderButton(figure) {
+  const offer = figurePlacements.get(figure)?.offer;
+  if (!offer) return null;
+  const { img, kind, key, g, layout } = offer;
+  const button = element("button", simulatedRenders.has(key) ? "View 3D render" : "Buy 3D render", "part-render-button");
+  button.type = "button";
+  button.setAttribute("aria-haspopup", "dialog");
+  const ignoreHeldKey = event => {
+    if (event.repeat && ["Enter", " "].includes(event.key)) event.preventDefault();
+  };
+  button.addEventListener("keydown", ignoreHeldKey);
+  button.addEventListener("click", async () => {
+    if (activePartRender || !g.current() || !button.isConnected || $("reader").hidden ||
+        !img.complete || !img.naturalWidth || (!openDemo && !session.state.authenticated)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    activePartRender = controller;
+    const close = () => controller.abort();
+    const dialog = element("dialog", undefined, "part-render-dialog");
+    dialog.setAttribute("aria-labelledby", "part-render-title");
+    const header = element("div", undefined, "part-render-heading");
+    const title = element("h2", simulatedRenders.has(key) ? "3D render" : "Buy 3D render");
+    title.id = "part-render-title";
+    const dismiss = element("button", "×");
+    dismiss.type = "button";
+    dismiss.setAttribute("aria-label", "Close 3D render");
+    dismiss.addEventListener("click", close);
+    header.append(title, dismiss);
+    const body = element("div", undefined, "part-render-body");
+    const message = element("p", "Loading preview…", "part-render-message");
+    message.setAttribute("role", "status");
+    body.append(message);
+    dialog.append(header, body);
+    dialog.addEventListener("keydown", ignoreHeldKey);
+    dialog.addEventListener("cancel", close);
+    dialog.addEventListener("close", close);
+    g.signal.addEventListener("abort", close, { signal });
+    signal.addEventListener("abort", () => {
+      activePartRender = null;
+      dialog.close();
+      dialog.remove();
+      if (button.isConnected && g.current()) button.focus({ preventScroll: true });
+    }, { once: true });
+    document.body.append(dialog);
+    fitFigureDialog(dialog, signal);
+    dialog.showModal();
+    try {
+      const { showPartRender } = await import("./part-render.mjs");
+      if (signal.aborted) return;
+      const caption = figure.querySelector("figcaption")?.textContent || img.alt;
+      const name = /^(?:image|(?:article|service) illustration)?$/i.test(caption) ? $("article-title").textContent : caption;
+      showPartRender({
+        dialog, body, title, img, name, kind, layout, signal, close, element,
+        purchased: simulatedRenders.has(key),
+        onPurchase() {
+          simulatedRenders.add(key);
+          button.textContent = "View 3D render";
+          for (const target of $("article-content").querySelectorAll("figure")) {
+            const other = figurePlacements.get(target)?.offer;
+            if (other?.key === key) other.inline.textContent = button.textContent;
+          }
+        },
+      });
+    } catch {
+      if (!signal.aborted) {
+        message.textContent = "The 3D preview couldn’t load. Reload the page to try again.";
+        body.replaceChildren(message);
+      }
+    }
+  });
+  return button;
+}
+
 function inspectFigure(first, returnTo, g) {
   if (!g.current() || !first.isConnected || $("reader").hidden) return;
   activeFigurePreview?.close();
@@ -2688,10 +2823,11 @@ function inspectFigure(first, returnTo, g) {
     id && configuration?.id === id && configuration.region === region &&
     vehicle?.id === id && vehicle.region === region;
   const viewer = openFigureViewer({
-    first, returnTo, signal: g.signal, watchImage: watchVisibleFigure,
+    first, returnTo, signal: g.signal, watchImage: watchVisibleFigure, partButton: partRenderButton,
     article: $("article-title").textContent,
     vehicle: [$("reader-vehicle").textContent, $("reader-engine").textContent].filter(Boolean).join(" · "),
     onClose() {
+      activePartRender?.abort();
       const publication = activeFigurePreview?.publication;
       activeFigurePreview = null;
       if (!publication || !current(publication.configuration)) return;
@@ -3455,9 +3591,11 @@ function applyArticle(g, { article, configuration, update, failedImage }) {
       else restoreReference = true;
     }
     deferredArticleFigures?.stopWatching?.();
+    activePartRender?.abort();
     activeFigurePreview?.close();
     $("article-content").replaceChildren(fragment);
     linkFigureReferences($("article-content"), g, article.id);
+    bindPartRenders($("article-content"), article, g);
     renderReaderSections(readerSectionHeadings());
     deferredArticleFigures = figures ? startArticleFigures(figures, g, loaded, { loadSecond: true }) : null;
     $("print-status").hidden = true;
@@ -5661,6 +5799,7 @@ async function recheckReader(g) {
   const releaseLayout = () => { delete reader.dataset.rechecking; };
   signal.addEventListener("abort", releaseLayout, { once: true });
   // Preserve the reading position while rechecking access.
+  activePartRender?.abort();
   activeFigurePreview?.close();
   reader.dataset.rechecking = "";
   reader.hidden = true;
