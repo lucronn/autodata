@@ -1165,7 +1165,8 @@ export async function readCollection(
   let emptyReadRetried = false;
   let partialInterval = interval;
   let readWithWait;
-  const pollUntil = backoffWithChoices ? now() + DEFAULT_COLLECTION_POLL_WINDOW_MS : Infinity;
+  // Saved links and searches keep a fixed cadence, but share the same deadline as paged reads.
+  const pollUntil = now() + DEFAULT_COLLECTION_POLL_WINDOW_MS;
   const fastWindow = stopWithChoices ? FIRST_SELECTOR_CHOICES_FAST_WINDOW_MS : PARTIAL_SELECTOR_FAST_WINDOW_MS;
   function update(data, attempt) {
     signal?.throwIfAborted();
@@ -1183,7 +1184,7 @@ export async function readCollection(
     if (remaining < 1 && latest) break;
     let data;
     try {
-      const timeout = backoffWithChoices ? Math.max(1, remaining) : undefined;
+      const timeout = Math.max(1, remaining);
       if (readWithWait) {
         const started = now();
         data = await readWithWait(timeout);
@@ -1200,6 +1201,9 @@ export async function readCollection(
       }
     } catch (error) {
       signal?.throwIfAborted();
+      // A final request can exhaust the remaining window before returning another snapshot.
+      if (latest && error instanceof CatalogRequestError && error.status === 0 && error.retryable &&
+          pollUntil - now() < 1) break;
       // A failed stored read does not end an active lookup for the first choices.
       if (retryEmptyTransientRead && !emptyReadRetried && latest?.items.length === 0 &&
           latest.hydrating && error instanceof CatalogRequestError && !error.retryAfterSeconds &&
@@ -1225,9 +1229,9 @@ export async function readCollection(
     if (attempt === 0 && emptyProbe && !hasChoices(latest) && emptyProbeDelays[0] < interval) {
       // Check for newly stored rows without moving the regular poll.
       const started = now();
-      const deadline = started + interval;
+      const deadline = Math.min(started + interval, pollUntil);
       for (const probeDelay of emptyProbeDelays) {
-        if (probeDelay >= interval || hasChoices(latest)) break;
+        if (started + probeDelay >= deadline || hasChoices(latest)) break;
         await wait(Math.max(0, started + probeDelay - now()), signal);
         const timeout = Math.min(EMPTY_COLLECTION_PROBE_TIMEOUT_MS, Math.floor(deadline - now()));
         if (timeout < 1) break;

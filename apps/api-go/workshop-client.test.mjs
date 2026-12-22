@@ -5399,7 +5399,7 @@ test('stale order status 404 does not clear newer checkout or action', async () 
   assert.equal(checkoutClears, 0);
 });
 
-function articleIndexHarness(responses, { wait = async () => {}, now = () => performance.now(), openDemo = false } = {}) {
+function articleIndexHarness(responses, { wait = async () => {}, now = () => performance.now(), openDemo = false, attempts = 3 } = {}) {
   const navigation = new NavigationGeneration();
   const searchNavigation = new NavigationGeneration();
   const nodes = new Map();
@@ -5466,7 +5466,7 @@ function articleIndexHarness(responses, { wait = async () => {}, now = () => per
     },
     async readCollection(read, options) {
       const result = await readCollection(read, {
-        ...options, attempts: 3, wait, now,
+        ...options, attempts, wait, now,
         onUpdate(data, meta) {
           options.onUpdate(data, meta);
           updates.push({ complete: data.complete, count: $('articles').children[0]?.children.length ?? 0,
@@ -7057,6 +7057,65 @@ test('partial index rows remain clickable during preparation and saved articles 
   assert.equal(saved.requests.length, 1);
   assert.equal(saved.opened[0].id, 'saved/article');
   assert.equal(saved.statuses.some(s => s.complete === true), false);
+});
+
+test('slow saved, focused and filtered indexes share one minute across reads and waits', async () => {
+  const pump = { id: 'pump', title: 'Oil pump' };
+  const saved = { id: 'saved', title: 'Cooling fan' };
+  for (const route of ['saved', 'focus', 'search']) {
+    let clock = 0;
+    const pending = indexResponse('running', { hydrating: true, items: route === 'saved' ? [] : [pump] });
+    const h = articleIndexHarness([async () => {
+      const { path, timeout } = h.requests.at(-1);
+      if (path.includes('q=pump')) return pending;
+      if (clock >= 60_000) return indexResponse('completed', { complete: true, items: [pump, saved] });
+      clock += Math.min(9500, timeout);
+      if (timeout < 9500) throw new CatalogRequestError('Read timed out.', { retryable: true });
+      return pending;
+    }], { attempts: 10, now: () => clock, wait: async ms => { clock += ms; } });
+    if (route === 'search') h.$('search').value = 'pump';
+    await h.context.loadArticles(h.navigation.next(), route === 'saved' ? saved.id : '', {
+      focusArticle: route === 'focus' ? pump.id : '',
+    });
+    assert.equal(clock, 60_000, route);
+    assert.equal(h.requests.at(-1).timeout, 5000);
+    assert.equal(h.results[0].timedOut, true);
+    assert.equal(h.$('retry').hidden, false);
+    assert.equal(h.$('cancel').hidden, true);
+    assert.equal(h.$('completion-status').textContent, '');
+    if (route === 'saved') {
+      assert.equal(h.$('catalog-count').textContent, '');
+      assert.equal(h.opened.length, 0);
+      await h.context.retryAction();
+      assert.equal(h.requests.at(-1).timeout, 10_000);
+      assert.equal(h.opened[0].id, saved.id);
+    } else {
+      const link = h.context.articleIndexLink(pump.id);
+      assert.ok(link);
+      if (route === 'focus') assert.equal(h.context.document.activeElement, link);
+    }
+  }
+});
+
+test('the last first-page wait uses only the remaining index budget', async () => {
+  let clock = 0;
+  const pending = indexResponse('running', { hydrating: true });
+  const h = articleIndexHarness([pending], {
+    attempts: 20, now: () => clock, wait: async ms => { clock += ms; },
+  });
+  const request = h.context.requestJSON;
+  h.context.requestJSON = (path, options) => {
+    options.onResponseStatus(200, new Headers({ 'Workshop-Index-Wait': '1' }));
+    clock += clock === 0 ? 9700 : options.timeout;
+    return request(path, options);
+  };
+  await h.load();
+  assert.equal(clock, 60_000);
+  assert.match(h.requests.at(-1).prefer, /workshop-index-wait-for-first-rows/);
+  assert.equal(h.requests.at(-1).timeout, 2300);
+  assert.equal(h.results[0].timedOut, true);
+  assert.equal(h.$('retry').hidden, false);
+  assert.equal(h.$('catalog-count').textContent, '');
 });
 
 test('saved article link survives an incomplete index and retries the same article', async () => {
