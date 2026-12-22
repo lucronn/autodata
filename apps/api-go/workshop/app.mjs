@@ -1192,6 +1192,7 @@ async function selectVehicle(g, articleID = "", {
     if (!retainedQuote && quoteMode !== "skip") await (quoteRequest ?? loadQuote());
     return;
   }
+  let openingSavedIndex = false;
   try {
     if (openDemo && savedLink && uuid(articleID)) {
       const detail = initialDemoIndex?.detail;
@@ -1202,11 +1203,14 @@ async function selectVehicle(g, articleID = "", {
     if (directArticle && await loadArticle(articleID, g, { savedLink: true, preferRetained, initialRetainedReader })) return;
     if (savedQuery && await loadSavedSearch(g, savedQuery, focusArticle)) return;
     if (!g.current()) return;
+    openingSavedIndex = savedLink;
     await loadArticles(g, articleID, {
       focusOnShow, focusArticle, indexAnchor, includePurchaseQuote: Boolean(retainedQuote), firstIndex, initialDemoIndex,
     });
   } catch (error) {
-    if (g.current() && savedLink && !articleID && error.status === 404 && error.code === "CATALOG_NOT_FOUND")
+    // A missing article can fall back to a valid index. Only an absent
+    // index itself means the saved vehicle needs to be selected again.
+    if (g.current() && openingSavedIndex && error.status === 404 && error.code === "CATALOG_NOT_FOUND" && !indexLoaded)
       return reopenVehiclePicker(g);
     // When a purchase is required, present the price or its unavailable state
     // with the access result so the UI does not announce a false checkout failure.

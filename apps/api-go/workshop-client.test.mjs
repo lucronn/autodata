@@ -15136,13 +15136,16 @@ test('an unnamed guest saved scope shows its public label while purchase configu
   assert.equal(h.opened.length, 0);
 });
 
-test('a retired configuration-only link reopens Year for guests and owners without picking a replacement', async () => {
-  for (const authenticated of [false, true]) {
+test('a retired vehicle or article link reopens Year without picking a replacement', async () => {
+  for (const [authenticated, article] of [[false, ''], [true, ''], [true, routeArticle]]) {
     const h = selectionQuoteHarness({ enabled: false }, { authenticated, request: async () => {
       throw new CatalogRequestError('Gone', { status: 404, code: 'CONFIGURATION_NOT_FOUND' });
     } });
     const labels = [], choices = [];
+    if (article) h.context.session.state.mode = 'firebase';
     Object.assign(h.context, {
+      indexLoaded: false,
+      loadArticle: async () => false,
       loadArticles: async () => { throw new CatalogRequestError('Gone', { status: 404, code: 'CATALOG_NOT_FOUND' }); },
       updateURL({ replace }) {
         assert.equal(replace, true);
@@ -15160,12 +15163,33 @@ test('a retired configuration-only link reopens Year for guests and owners witho
     });
     h.context.$('search').value = 'oil pump';
     h.context.$('year').disabled = true;
-    await h.context.selectVehicle(h.generation, '', { savedLink: true });
+    await h.context.selectVehicle(h.generation, article, { savedLink: true });
     assert.deepEqual(choices, ['year']);
     assert.equal(h.context.$('year').disabled, false);
     assert.equal(h.shown.at(-1), 'welcome');
     assert.match(labels.at(-1), /saved vehicle choice is unavailable/);
     assert.equal(h.context.vehicle, null);
+  }
+});
+
+test('a missing article cannot retire a saved vehicle whose index still exists', async () => {
+  for (const duringIndex of [false, true]) {
+    const h = selectionQuoteHarness({ enabled: false });
+    h.context.session.state.mode = 'firebase';
+    const missing = new CatalogRequestError('Missing article', { status: 404, code: 'CATALOG_NOT_FOUND' });
+    Object.assign(h.context, {
+      indexLoaded: false,
+      loadArticle: async () => {
+        if (!duringIndex) throw missing;
+        return false;
+      },
+      loadArticles: async () => {
+        h.context.indexLoaded = true;
+        throw missing;
+      },
+    });
+    await assert.rejects(h.context.selectVehicle(h.generation, routeArticle, { savedLink: true }), missing);
+    assert.equal(h.context.vehicle.id, scope.configuration_id);
   }
 });
 
