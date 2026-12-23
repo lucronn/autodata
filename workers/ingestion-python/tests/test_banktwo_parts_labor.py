@@ -155,3 +155,70 @@ def test_duplicate_labor_option_labels_are_rejected(sample):
     sample["sides"].append(dict(sample["sides"][0]))
     with pytest.raises(SourceConnectorError, match="invalid_article_body"):
         _capture(sample)
+
+
+def _labor_only(sample):
+    data = sample["data"]["partsAndLabor"]
+    del data["parts"]
+    return data["labors"]["operations"][0]
+
+
+def test_labor_only_preserves_nested_systems_and_each_quantity(sample):
+    operation = _labor_only(sample)
+    operation["qualifiers"] = []
+    for position, time in (("Front", "1.00"), ("Rear", "1.25")):
+        options = [
+            {"name": "One", "qualifiers": [], "labor": {**sample["labor"], "standardtime": time,
+                                                         "note": "Does Not Include: Trim."}},
+            {"name": "Each additional", "qualifiers": [],
+             "labor": {"standardtime": "0.25", "warrantytime": "0.0", "skill": "B"}},
+        ]
+        operation["qualifiers"].append({"name": position, "qualifiers": [
+            {"name": "Body", "qualifiers": [
+                {"name": "Cover", "qualifiers": [{"name": "One side", "qualifiers": options}]},
+            ]},
+        ]})
+    capture = _capture(sample)
+    assert capture.reference_only and not validate_ordered_document(capture.source_document, strict=True)
+    front, rear = capture.source_document["blocks"]
+    for block, position, time in ((front, "Front", "1.00"), (rear, "Rear", "1.25")):
+        assert block["label"] == f"{position} · Body · Cover · One side · Remove & Install (time units unspecified)"
+        assert block["columns"] == ["Labor", "One", "Each additional"]
+        assert block["rows"] == [["Standard time", time, "0.25"], ["Warranty time", "0.0", "0.0"],
+                                 ["Skill level", "B", "B"], ["Excluded", "Trim", "—"]]
+
+
+def test_labor_addition_stays_separate_from_the_base_time_and_sibling_options(sample):
+    _labor_only(sample)
+    del sample["labor"]["note"]
+    sample["sides"].append({"name": "Both sides", "labor": sample["labor"], "qualifiers": []})
+    sample["sides"][0]["qualifiers"] = [{"name": "NOTE", "qualifiers": [
+        {"name": "For trim, Add", "labor": {"standardtime": "0.10"}},
+    ]}]
+    table, = _capture(sample).source_document["blocks"]
+    assert table["rows"] == [["Standard time", "1.20", "1.20"], ["Warranty time", "0.0", "0.0"],
+                             ["Skill level", "B", "B"], ["For trim, Add", "0.10", "—"]]
+
+
+@pytest.mark.parametrize("extra", [
+    {"name": "For trim, Add", "labor": {"standardtime": "about 1"}},
+    {"name": "For trim, Add", "labor": {"standardtime": "0.1", "note": "Unmodeled."}},
+    {"name": "Replace the cover.", "labor": {"standardtime": "0.1"}},
+    {"name": "For trim, Add", "qualifiers": []},
+])
+def test_labor_only_rejects_unbound_adjustments(sample, extra):
+    _labor_only(sample)
+    sample["sides"][0]["qualifiers"] = [{"name": "NOTE", "qualifiers": [extra]}]
+    with pytest.raises(SourceConnectorError, match="invalid_article_body"):
+        _capture(sample)
+
+
+def test_labor_only_rejects_duplicate_paths_and_mixed_options(sample):
+    operation = _labor_only(sample)
+    operation["qualifiers"] *= 2
+    with pytest.raises(SourceConnectorError, match="invalid_article_body"):
+        _capture(sample)
+    operation["qualifiers"].pop()
+    sample["sides"].append({"name": "Other", "qualifiers": []})
+    with pytest.raises(SourceConnectorError, match="invalid_article_body"):
+        _capture(sample)

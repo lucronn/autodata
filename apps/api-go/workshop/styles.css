@@ -107,7 +107,7 @@ button:disabled, [aria-disabled="true"], select:disabled {
   flex: 1;
   min-width: 0;
 }
-#critical-error, #completion-status, #account-status[data-signed-in="true"], .search-label > span {
+p#critical-error, #completion-status, #account-status[data-signed-in="true"], .search-label > span {
   position: absolute;
   width: 1px;
   height: 1px;
