@@ -5399,6 +5399,11 @@ test('stale order status 404 does not clear newer checkout or action', async () 
   assert.equal(checkoutClears, 0);
 });
 
+function installActivityText(nodes) {
+  for (const id of ['activity-text', 'activity-message', 'critical-error']) nodes.set(id, new ArticleMediaNode('span'));
+  nodes.get('activity-text').append(nodes.get('activity-message'), nodes.get('critical-error'));
+}
+
 function articleIndexHarness(responses, { wait = async () => {}, now = () => performance.now(), openDemo = false, attempts = 3 } = {}) {
   const navigation = new NavigationGeneration();
   const searchNavigation = new NavigationGeneration();
@@ -5442,6 +5447,7 @@ function articleIndexHarness(responses, { wait = async () => {}, now = () => per
     if (!nodes.has(id)) nodes.set(id, element('div'));
     return nodes.get(id);
   };
+  installActivityText(nodes);
   const statuses = [], updates = [], opened = [], requests = [], results = [], shown = [], clearedOrders = [];
   const context = {
     $, element, URL, uuid, readableArticle, openDemo, window: { innerHeight: 800 },
@@ -13831,6 +13837,7 @@ for (const outcome of ['resolve', 'reject']) {
 
 function selectorOptionsHarness(response) {
  const nodes = new Map();
+ installActivityText(nodes);
  const $ = id => {
    if (!nodes.has(id)) nodes.set(id, {
      value:'', disabled:false, hidden:true, textContent:'', dataset:{}, options:[], children:[],
@@ -14896,13 +14903,14 @@ test('a failed engine lookup clears the earlier prompt and announces the error o
   assert.equal(h.$('completion-status').textContent, '');
   assert.equal(h.$('critical-error').textContent, 'Engines and trims could not be loaded for this model.');
   assert.equal(h.$('activity-text').textContent, h.$('critical-error').textContent);
-  assert.equal(h.$('activity-text').ariaHidden, 'true');
+  assert.equal(h.$('activity-message').textContent, '');
+  assert.notEqual(h.$('activity-text').ariaHidden, 'true');
   assert.equal(h.$('retry').textContent, 'Try again');
   assert.equal(h.$('retry').hidden, false);
 
   h.context.status('Loading engine / trim choices…', { busy: true });
   assert.equal(h.$('critical-error').textContent, '');
-  assert.equal(h.$('activity-text').ariaHidden, 'false');
+  assert.equal(h.$('activity-message').ariaHidden, 'false');
   assert.equal(h.$('retry').hidden, true);
 });
 
@@ -14933,7 +14941,7 @@ test('settled incomplete engine choices remain selectable and retry schedules on
   assert.equal(h.$('retry').textContent, 'Check for more engines');
   assert.equal(h.$('activity-text').textContent, 'Choose an available engine or trim.');
   assert.equal(h.$('completion-status').textContent, h.$('activity-text').textContent);
-  assert.equal(h.$('activity-text').ariaHidden, 'true');
+  assert.equal(h.$('activity-message').ariaHidden, 'true');
   assert.deepEqual(h.requests, ['/choices']);
   assert.deepEqual(h.waits, []);
   await h.context.retryAction();
@@ -16332,6 +16340,29 @@ test('terminal article failures stop preparation and leave a way back to the lis
     assert.equal(h.nodes.get('print').disabled, true);
     assert.deepEqual(h.calls.map(call => call.method || 'GET'), pending ? ['POST', 'GET'] : ['POST']);
   }
+});
+
+test('an unavailable Parts and Labor article keeps the selected component and shows one alert', async () => {
+  const h = retainedReaderHarness(() => {
+    throw new CatalogRequestError('Internal failure', { status: 409, code: 'CATALOG_PROCESSING_FAILED' });
+  });
+  installActivityText(h.nodes);
+  for (const id of ['activity', 'model-alternatives', 'completion-status', 'cancel', 'retry', 'loading-progress'])
+    h.nodes.set(id, new ArticleMediaNode('div'));
+  runInNewContext(appSection('function status(', 'function stage('), h.context);
+
+  const indexedArticle = { id: 'a', title: 'Parts and Labor', component: 'Oil Pump' };
+  const opening = h.context.loadArticle('a', h.g, { indexedArticle });
+  const { $ } = h.context;
+  assert.equal($('article-title').textContent, 'Oil Pump · Parts and Labor');
+  assert.equal($('activity-text').textContent, 'Opening article…');
+  await opening;
+  assert.equal($('article-title').textContent, 'Oil Pump · Parts and Labor');
+  assert.equal(h.context.document.title, 'Oil Pump · Parts and Labor | AutoData');
+  assert.equal($('critical-error').textContent, 'This article is unavailable. Choose another title from the list.');
+  assert.equal($('activity-text').textContent, $('critical-error').textContent);
+  assert.equal($('completion-status').textContent, '');
+  assert.notEqual($('activity-text').ariaHidden, 'true');
 });
 
 test('a terminal update keeps an already readable procedure and its print action', async () => {

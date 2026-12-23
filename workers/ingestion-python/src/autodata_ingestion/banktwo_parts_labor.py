@@ -9,7 +9,7 @@ from .vehicle_identity import _normalize_model
 _RESOURCE = re.compile(r"/v1/content/carids/([0-9]{1,20})/resource")
 _COMPONENT = re.compile(r"/api/v1/content/carids/([0-9]{1,20})/components/([0-9]{1,20})/itypes/([0-9]{1,20})")
 _NUMBER = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,4})?")
-_SCOPE = re.compile(r"Includes: ([^.]+)\. Does Not Include: ([^.]+)\.", re.I)
+_SCOPE = re.compile(r"(?:Includes: ([^.]+)\. ?)?(?:Does Not Include: ([^.]+)\.)?", re.I)
 
 
 def _label(value):
@@ -76,52 +76,97 @@ def _parts(group, component):
     return rows
 
 
-def _labor_table(group, operation, system):
-    if set(group) != {"name", "qualifiers"}:
-        raise ValueError("unexpected labor group")
-    columns = ["Labor"]
-    rows = [["Standard time"], ["Warranty time"], ["Skill level"], ["Included"], ["Excluded"]]
-    for option in _items(group["qualifiers"]):
-        labor = option["labor"]
-        if (set(option) != {"name", "qualifiers", "labor"} or option["qualifiers"] != []
-                or set(labor) != {"standardtime", "warrantytime", "skill", "note"}
-                or not _NUMBER.fullmatch(labor["standardtime"]) or not _NUMBER.fullmatch(labor["warrantytime"])
-                or not re.fullmatch("[A-Za-z]", labor["skill"])):
-            raise ValueError("invalid labor option")
+def _allowances(option):
+    labor = option["labor"]
+    required = {"standardtime", "warrantytime", "skill"}
+    if (set(option) != {"name", "qualifiers", "labor"}
+            or set(labor) not in (required, required | {"note"})
+            or not _NUMBER.fullmatch(labor["standardtime"]) or not _NUMBER.fullmatch(labor["warrantytime"])
+            or not re.fullmatch("[A-Za-z]", labor["skill"])):
+        raise ValueError("invalid labor option")
+    values = {"Standard time": labor["standardtime"], "Warranty time": labor["warrantytime"],
+              "Skill level": labor["skill"]}
+    if "note" in labor:
         scope = _SCOPE.fullmatch(labor["note"])
+        if not scope or not any(scope.groups()):
+            raise ValueError("ambiguous labor scope")
+        if scope[1]:
+            values["Included"] = _label(scope[1])
+        if scope[2]:
+            values["Excluded"] = _label(scope[2])
+
+    # A NOTE below an allowance gives a separate increment for this option
+    # only. Never fold it into the base time or apply it to sibling columns.
+    if option["qualifiers"] != []:
+        notes = _items(option["qualifiers"])
+        if len(notes) != 1 or set(notes[0]) != {"name", "qualifiers"} or notes[0]["name"] != "NOTE":
+            raise ValueError("invalid labor adjustment")
+        for extra in _items(notes[0]["qualifiers"]):
+            name = _label(extra["name"])
+            if (set(extra) != {"name", "labor"} or set(extra["labor"]) != {"standardtime"}
+                    or not _NUMBER.fullmatch(extra["labor"]["standardtime"])
+                    or not name.casefold().endswith(", add") or name in values):
+                raise ValueError("invalid labor adjustment")
+            values[name] = extra["labor"]["standardtime"]
+    return values
+
+
+def _labor_tables(group, operation, path):
+    if set(group) != {"name", "qualifiers"} or len(path) >= 4:
+        raise ValueError("unexpected labor group")
+    path = (*path, _label(group["name"]))
+    children = _items(group["qualifiers"])
+    if not any("labor" in child for child in children):
+        for child in children:
+            yield from _labor_tables(child, operation, path)
+        return
+
+    columns = ["Labor"]
+    allowances = []
+    for option in children:
         name = _label(option["name"])
-        if not scope or name in columns:
+        if name in columns:
             raise ValueError("ambiguous labor scope")
         columns.append(name)
-        values = (labor["standardtime"], labor["warrantytime"], labor["skill"], _label(scope[1]), _label(scope[2]))
-        for row, value in zip(rows, values, strict=True):
-            row.append(value)
-    label = " · ".join([system, _label(group["name"]), operation])
-    return {"kind": "table", "label": label + " (time units unspecified)", "columns": columns, "rows": rows}
+        allowances.append(_allowances(option))
+    fields = dict.fromkeys(field for values in allowances for field in values)
+    rows = [[field, *(values.get(field, "—") for values in allowances)] for field in fields]
+    label = " · ".join((*path, operation))
+    yield {"kind": "table", "label": label + " (time units unspecified)", "columns": columns, "rows": rows}
 
 
 def parts_labor_tables(resource, context, root):
-    """Accept only the combined, self-contained resource with matching component scope."""
+    """Keep each allowance under the complete qualifier path of its bound component."""
     _check_identity(resource, context, root)
     content = root["_embedded"]["data"]["partsAndLabor"]
-    if (set(content) != {"parts", "labors"} or set(content["parts"]) != {"qualifiers"}
-            or set(content["labors"]) != {"operations"}):
+    if set(content) not in ({"labors"}, {"parts", "labors"}) or set(content["labors"]) != {"operations"}:
         raise ValueError("unexpected parts and labor fields")
-    systems = _items(content["parts"]["qualifiers"])
-    if len(systems) != 1 or set(systems[0]) != {"name", "qualifiers"}:
-        raise ValueError("ambiguous parts system")
-    system = _label(systems[0]["name"])
-    components = _items(systems[0]["qualifiers"])
-    if len(components) != 1:
-        raise ValueError("ambiguous parts component")
-    component = context.descriptor["component"]
-    blocks = [{"kind": "table", "label": f"{system} · {component}", "columns": ["Part", "Part number"],
-               "rows": _parts(components[0], component)}]
+    blocks = []
+    system = None
+    if "parts" in content:
+        systems = _items(content["parts"]["qualifiers"])
+        if (set(content["parts"]) != {"qualifiers"} or len(systems) != 1
+                or set(systems[0]) != {"name", "qualifiers"}):
+            raise ValueError("ambiguous parts system")
+        system = _label(systems[0]["name"])
+        components = _items(systems[0]["qualifiers"])
+        if len(components) != 1:
+            raise ValueError("ambiguous parts component")
+        component = context.descriptor["component"]
+        blocks.append({"kind": "table", "label": f"{system} · {component}", "columns": ["Part", "Part number"],
+                       "rows": _parts(components[0], component)})
+
+    labels = set()
     for operation in _items(content["labors"]["operations"]):
         groups = _items(operation["qualifiers"])
-        if (set(operation) != {"operation", "qualifiers"} or len(groups) != 1
-                or set(groups[0]) != {"name", "qualifiers"} or groups[0]["name"] != system):
+        if set(operation) != {"operation", "qualifiers"}:
+            raise ValueError("unexpected labor operation")
+        if system is not None and (len(groups) != 1 or groups[0]["name"] != system):
             raise ValueError("ambiguous labor system")
-        for group in _items(groups[0]["qualifiers"]):
-            blocks.append(_labor_table(group, _label(operation["operation"]), system))
+        for group in groups:
+            for table in _labor_tables(group, _label(operation["operation"]), ()):
+                if table["label"] in labels:
+                    raise ValueError("duplicate labor group")
+                labels.add(table["label"])
+                blocks.append(table)
     return blocks

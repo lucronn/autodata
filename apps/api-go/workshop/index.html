@@ -463,7 +463,7 @@
         }
         function showRetry() {
           if (plainPicker) {
-            document.getElementById('activity-text').textContent = 'Workshop could not load the vehicle picker.';
+            document.getElementById('activity-message').textContent = 'Workshop could not load the vehicle picker.';
             retry = document.getElementById('retry');
             retry.hidden = false;
           } else {
@@ -613,10 +613,12 @@
         </section>
 
         <p id="completion-status" role="status" aria-live="polite"></p>
-        <p id="critical-error" role="alert"></p>
         <div id="activity" class="activity">
-          <span id="activity-dot" class="activity-dot"></span
-          ><span id="activity-text">Opening the vehicle index…</span>
+          <span id="activity-dot" class="activity-dot"></span>
+          <span id="activity-text"
+            ><span id="activity-message">Opening the vehicle index…</span
+            ><span id="critical-error" role="alert"></span
+          ></span>
           <span id="model-alternatives" role="group" aria-label="Individual models" hidden></span>
           <button id="retry" class="text-button" type="button" hidden>
             Try again

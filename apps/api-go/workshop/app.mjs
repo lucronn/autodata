@@ -179,11 +179,11 @@ function status(
   { error = false, busy = false, retry = null, retryText = "Try again", complete = false, cancelable = busy,
     announceOnly = false, modelAlternatives = null, retryOnCancel = null } = {},
 ) {
-  const activityText = $("activity-text");
-  // The live regions announce errors and completions. Keep the visible
-  // action buttons accessible without repeating their accompanying message.
+  // Cached entry pages have a separate, visually hidden alert.
+  const message = $("activity-message");
+  const activityText = message ?? $("activity-text");
   activityText.ariaHidden = String(error || complete || announceOnly);
-  activityText.textContent = text;
+  activityText.textContent = error && message ? "" : text;
   const alternatives = $("model-alternatives");
   if (modelAlternatives) {
     const model = $("model");
@@ -3849,7 +3849,7 @@ async function loadArticleView(id, g, order, {
   if (!refreshVisibleArticle) resetReaderContent();
   if (!sameArticle) {
     const indexedTitle = indexedArticle?.id === id && typeof indexedArticle.title === "string"
-      ? indexedArticle.title.trim() : "";
+      ? displayArticleTitle(indexedArticle.title.trim(), indexedArticle.component) : "";
     const title = indexedTitle || referenceTitle.trim();
     heading.textContent = title || "Opening article…";
     document.title = title ? `${title} | AutoData` : "AutoData — The workshop reference";
