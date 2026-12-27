@@ -141,6 +141,8 @@ func (s *Server) workshopAdminHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch section {
+	case "keys":
+		s.workshopAdminKeys(w, r.WithContext(ctx), actor, section)
 	case "compare":
 		s.workshopAdminCompare(w, r.WithContext(ctx))
 	case "figure":
@@ -177,6 +179,8 @@ func (s *Server) workshopAdminHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) workshopAdminAction(w http.ResponseWriter, r *http.Request, actor, section string) {
 	switch section {
+	case "keys", "revoke-key":
+		s.workshopAdminKeys(w, r, actor, section)
 	case "index", "prepare":
 		var input struct {
 			Vehicle string `json:"vehicle_id"`

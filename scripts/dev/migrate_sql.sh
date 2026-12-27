@@ -78,6 +78,7 @@ canonical=$(cat <<'MANIFEST'
 056_vehicle_electric_engine_variant.sql
 057_workshop_tool_evidence.sql
 058_workshop_admin.sql
+059_workshop_api_keys.sql
 MANIFEST
 )
 # Validate everything before producing even the first byte of SQL.
@@ -95,7 +96,7 @@ for path in "$migrations_dir"/* "$migrations_dir"/.[!.]* "$migrations_dir"/..?*;
     # prevents inline psql commands, including commands after SQL on one line.
     if grep -F '\' "$path" >/dev/null; then fail "psql metacommand/backslash in $name"; fi
     case "$name" in
-        036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*|051_*|052_*|053_*|054_*|055_*|056_*|057_*|058_*)
+        036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*|051_*|052_*|053_*|054_*|055_*|056_*|057_*|058_*|059_*)
             [ "$(sed '/^[[:space:]]*$/d' "$path" | head -n 1)" = 'BEGIN;' ] || fail "missing audited BEGIN in $name"
             [ "$(sed '/^[[:space:]]*$/d' "$path" | tail -n 1)" = 'COMMIT;' ] || fail "missing audited COMMIT in $name"
             [ "$(grep -Ec '^(BEGIN|COMMIT);$' "$path")" -eq 2 ] || fail "unsupported transaction delimiters in $name"
@@ -182,6 +183,8 @@ BEGIN
             'workshop_tool_evidence',
             'workshop_owner',
             'workshop_site_revisions',
+            'managed_api_keys',
+            'managed_api_key_audit',
             'canonical_article_reviews',
             'canonical_article_rewrite_attempts'
         )
@@ -261,15 +264,15 @@ for path in "$migrations_dir"/*.sql; do
         printf '%s\n' '\else' '\set autodata_skip false' '\endif'
     fi
     printf '%s\n' '\if :autodata_skip' "\echo AUTODATA_SKIPPED $name" '\else'
-    case "$name" in 036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*|051_*|052_*|053_*|054_*|055_*|056_*|057_*|058_*) ;; *) printf '%s\n' 'BEGIN;' ;; esac
+    case "$name" in 036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*|051_*|052_*|053_*|054_*|055_*|056_*|057_*|058_*|059_*) ;; *) printf '%s\n' 'BEGIN;' ;; esac
     cat "$path"
     printf '\n'
     case "$name" in
-        036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*|051_*|052_*|053_*|054_*|055_*|056_*|057_*|058_*) ;;
+        036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*|051_*|052_*|053_*|054_*|055_*|056_*|057_*|058_*|059_*) ;;
         *) printf '%s\n' "INSERT INTO schema_migrations(version) VALUES ('$version') ON CONFLICT(version) DO NOTHING;" ;;
     esac
     printf '%s\n' "DO \$driver_check\$ BEGIN IF NOT EXISTS (SELECT FROM schema_migrations WHERE version='$version') THEN RAISE EXCEPTION 'expected migration marker missing: $version'; END IF; END \$driver_check\$;"
-    case "$name" in 036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*|051_*|052_*|053_*|054_*|055_*|056_*|057_*|058_*) ;; *) printf '%s\n' 'COMMIT;' ;; esac
+    case "$name" in 036_*|037_*|038_*|039_*|040_*|041_*|042_*|043_*|044_*|045_*|046_*|047_*|048_*|049_*|050_*|051_*|052_*|053_*|054_*|055_*|056_*|057_*|058_*|059_*) ;; *) printf '%s\n' 'COMMIT;' ;; esac
     printf '%s\n' "\echo AUTODATA_APPLIED $name" '\endif'
 done
 printf '%s\n' 'SELECT pg_advisory_unlock(186,3738);'

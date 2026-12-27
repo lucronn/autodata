@@ -4,7 +4,7 @@ import { createSession } from "/workshop/auth.mjs";
 const $ = id => document.getElementById(id);
 const labels = {
   overview: "Overview", vehicles: "Vehicles", articles: "Articles",
-  sources: "Sources", jobs: "Jobs", site: "Site settings",
+  sources: "Sources", jobs: "Jobs", keys: "API keys", site: "Site settings",
 };
 const providers = { bankone: "Bank One", banktwo: "Bank Two" };
 const filters = {
@@ -75,6 +75,7 @@ let pending;
 let submitting = false;
 const session = createSession({
   onChange(state) {
+    if (!state.authenticated && authorized) lock();
     $("login").hidden = state.authenticated || !state.available || Boolean(state.csrf);
     $("login").disabled = !state.ready;
     $("login").textContent = state.confirm ? "Confirm Google sign-in" : "Sign in with Google";
@@ -108,6 +109,7 @@ async function api(section, { params, body, signal } = {}) {
 
 function lock() {
   authorized = false;
+  closeKeyDialog();
   closeComparison();
   read?.abort();
   $("console").hidden = true;
@@ -389,6 +391,13 @@ function confirmAction(title, explanation, label, section, body) {
   $("prompt").textContent = title;
   $("explanation").textContent = explanation;
   $("continue").textContent = label;
+  $("continue").classList.toggle("revoke", section === "revoke-key");
+  const managed = section === "revoke-key" && body.confirm_managed;
+  $("managed-confirm").hidden = !managed;
+  const confirmation = $("confirm").querySelector("[name=confirmation]");
+  confirmation.disabled = !managed;
+  confirmation.required = managed;
+  confirmation.value = "";
   $("reason-label").hidden = section !== "reviews";
   const reason = $("confirm").querySelector("textarea");
   reason.value = "";
@@ -407,7 +416,7 @@ $("confirm").querySelector("form").onsubmit = async event => {
   try {
     const result = await api(section, { body });
     $("confirm").close();
-    loadPage(result.message);
+    loadPage(section === "revoke-key" ? "API key revoked." : result.message);
   } catch (error) {
     $("action-error").hidden = false;
     $("action-error").textContent = error.message;
@@ -637,6 +646,110 @@ function sourcesPage(data, reviews, status = "pending") {
   ];
 }
 
+const keyDialog = $("key-dialog");
+const keyForm = $("new-key");
+
+function closeKeyDialog() {
+  $("key-secret").value = "";
+  $("copy-status").textContent = "";
+  $("issued-key").hidden = true;
+  keyForm.hidden = false;
+  keyForm.reset();
+  $("key-error").hidden = true;
+  $("create-key").disabled = $("cancel-key").disabled = false;
+  keyDialog.close();
+}
+
+function newKey(service) {
+  $("key-title").textContent = "Create " + providers[service] + " key";
+  keyForm.dataset.service = service;
+  keyDialog.showModal();
+}
+
+$("cancel-key").onclick = closeKeyDialog;
+$("close-key").onclick = () => loadPage();
+keyDialog.oncancel = event => {
+  event.preventDefault();
+  if ($("create-key").disabled) return;
+  if ($("issued-key").hidden) closeKeyDialog();
+  else loadPage();
+};
+
+keyForm.oninput = () => { $("key-error").hidden = true; };
+keyForm.onsubmit = async event => {
+  event.preventDefault();
+  if (!authorized || $("create-key").disabled) return;
+  const { signal } = read;
+  const service = keyForm.dataset.service;
+  const label = keyForm.elements.label.value.trim();
+  const expires = keyForm.elements.expires.value;
+  const error = $("key-error");
+  error.hidden = true;
+  $("create-key").disabled = $("cancel-key").disabled = true;
+  try {
+    if (!label) throw new Error("Enter a key name.");
+    if (expires && !(Date.parse(expires) > Date.now())) throw new Error("Choose a future expiration time.");
+    const body = { service, label, expires_at: expires ? new Date(expires).toISOString() : null };
+    const result = await api("keys", { body, signal });
+    if (signal.aborted) return;
+    keyForm.hidden = true;
+    $("key-title").textContent = providers[service] + " key created";
+    $("key-secret").value = result.secret;
+    $("issued-key").hidden = false;
+    $("copy-key").focus();
+  } catch (ex) {
+    if (signal.aborted) return;
+    error.textContent = ex.message;
+    error.hidden = false;
+  } finally {
+    if (!signal.aborted) $("create-key").disabled = $("cancel-key").disabled = false;
+  }
+};
+
+$("copy-key").onclick = async () => {
+  const input = $("key-secret");
+  const { signal } = read;
+  try {
+    await navigator.clipboard.writeText(input.value);
+    if (!signal.aborted) $("copy-status").textContent = "Copied.";
+  } catch {
+    if (signal.aborted) return;
+    input.focus();
+    input.select();
+    $("copy-status").textContent = "Copy the selected key manually.";
+  }
+};
+
+function revokeKey(key) {
+  const impact = key.managed
+    ? "Workshop uses this key for " + providers[key.service] + ". Revoking it may interrupt vehicle and article requests."
+    : "Applications using this key will immediately lose access to " + providers[key.service] + ".";
+  confirmAction("Revoke “" + key.label + "”?", impact, "Revoke key", "revoke-key",
+    { id: key.id, confirm_managed: key.managed });
+}
+
+function keysPage(data) {
+  return Object.entries(providers).map(([service, name]) => {
+    const create = button("Create key", () => newKey(service), "primary");
+    create.setAttribute("aria-label", "Create " + name + " key");
+    const rows = data.keys.filter(key => key.service === service).map(key => {
+      const active = key.status === "active";
+      const revoke = active ? button("Revoke", () => revokeKey(key), "revoke") : null;
+      revoke?.setAttribute("aria-label", "Revoke " + key.label);
+      return [
+        el("div", "", strong(key.label), el("code", "key-prefix", key.prefix + "…"),
+          key.managed && active ? sub("Powers Workshop") : null),
+        el("div", "", el("span", "tag " + (active ? "success" : "neutral"), human(key.status)),
+          key.revoked_at ? sub(date(key.revoked_at)) : null),
+        date(key.created_at), key.last_used_at ? date(key.last_used_at) : "Never",
+        key.expires_at ? date(key.expires_at) : "Never", revoke,
+      ];
+    });
+    const list = table(["Key name", "Status", "Created", "Last used", "Expires", ""], rows, "No keys for " + name + ".");
+    return card(name, create, el("div", "key-list", list));
+  });
+}
+
 function sitePage(data) {
   const [live, ...previous] = data.versions;
   const draft = {};
@@ -689,6 +802,7 @@ function sitePage(data) {
 
 async function loadPage(message = "") {
   if (!authorized) return;
+  closeKeyDialog();
   closeComparison();
   read?.abort();
   read = new AbortController();
@@ -723,7 +837,8 @@ async function loadPage(message = "") {
       nodes = sourcesPage(data, reviews, params.status);
     } else {
       const data = await api(section, { signal, params });
-      if (section === "site") nodes = sitePage(data);
+      if (section === "keys") nodes = keysPage(data);
+      else if (section === "site") nodes = sitePage(data);
       else if (section === "overview") nodes = overview(data);
       else nodes = list(section, params, data);
     }
