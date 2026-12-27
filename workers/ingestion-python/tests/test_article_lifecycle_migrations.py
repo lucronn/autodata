@@ -454,6 +454,7 @@ def test_retained_article_link_bindings_upgrade_from_populated_052(fresh_databas
         "056_vehicle_electric_engine_variant.sql",
         "057_workshop_tool_evidence.sql",
         "058_workshop_admin.sql",
+        "059_workshop_api_keys.sql",
     ]
     assert applied(run_driver(repo)) == pending
     ledger = versions(repo)

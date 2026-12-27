@@ -81,13 +81,13 @@ func TestWorkshopAdminAccessAndPublishing(t *testing.T) {
 		}
 		return w
 	}
-	for _, section := range []string{"access", "site", "vehicles", "articles", "jobs", "overview", "reviews", "compare", "figure"} {
+	for _, section := range []string{"access", "site", "vehicles", "articles", "jobs", "overview", "reviews", "compare", "figure", "keys"} {
 		request(section, "", "", "", false, 401)
 		if section != "access" {
 			request(section, "", "", "", true, 403)
 		}
 	}
-	for _, action := range []string{"index", "prepare", "site", "reviews"} {
+	for _, action := range []string{"index", "prepare", "site", "reviews", "keys", "revoke-key"} {
 		request(action, "{}", base, csrf, true, 403)
 	}
 	claim := `{"code":"` + code + `"}`
@@ -103,6 +103,8 @@ func TestWorkshopAdminAccessAndPublishing(t *testing.T) {
 	request("compare?article=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee&revision=other", "", "", "", true, 400)
 	request("figure", "", "", "", true, 400)
 	request("site", "", "", "", true, 200)
+	request("keys", "{}", base, "", true, 403)
+	request("revoke-key", "{}", "https://other.example", csrf, true, 403)
 	request("site", `{"version":0,"heading":"A","description":"B","extra":true}`, base, csrf, true, 400)
 	request("site", `{"version":0,"heading":"A","description":"B"}{}`, base, csrf, true, 400)
 	request("site", `{"version":0,"heading":" ","description":"B"}`, base, csrf, true, 400)

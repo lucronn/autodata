@@ -40,6 +40,7 @@
           <a href="#articles">Articles</a>
           <a href="#sources">Sources</a>
           <a href="#jobs">Jobs</a>
+          <a href="#keys">API keys</a>
           <a href="#site">Site settings</a>
           <div class="bottom">
             <a href="/workshop" target="_blank" rel="noopener">Open Workshop ↗</a>
@@ -67,12 +68,40 @@
       </div>
       <div id="copies" aria-live="polite"></div>
     </dialog>
+    <dialog id="key-dialog" aria-labelledby="key-title">
+      <h2 id="key-title"></h2>
+      <form id="new-key" autocomplete="off">
+        <label>Key name
+          <input name="label" maxlength="100" placeholder="e.g. Service desk" required autofocus>
+        </label>
+        <label>Expires at (optional, local time)
+          <input name="expires" type="datetime-local">
+        </label>
+        <p id="key-error" role="alert" hidden></p>
+        <div class="actions">
+          <button type="button" id="cancel-key">Cancel</button>
+          <button class="primary" id="create-key">Create key</button>
+        </div>
+      </form>
+      <div id="issued-key" hidden>
+        <p>Copy this key and store it securely. You can only see it once.</p>
+        <textarea id="key-secret" aria-label="New API key" rows="3" readonly spellcheck="false" autocomplete="off"></textarea>
+        <span id="copy-status" role="status" class="sub"></span>
+        <div class="actions">
+          <button type="button" id="close-key">Done</button>
+          <button type="button" id="copy-key" class="primary">Copy key</button>
+        </div>
+      </div>
+    </dialog>
     <dialog id="confirm" aria-labelledby="prompt">
       <form>
         <h2 id="prompt"></h2>
         <p id="explanation"></p>
         <label id="reason-label">Reason for decision
           <textarea name="reason" rows="3" maxlength="500"></textarea>
+        </label>
+        <label id="managed-confirm" hidden>Type REVOKE to confirm
+          <input name="confirmation" autocomplete="off" spellcheck="false" pattern="REVOKE" disabled>
         </label>
         <p id="action-error" role="alert" hidden></p>
         <div class="actions">

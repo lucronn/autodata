@@ -235,6 +235,27 @@ dialog .actions { margin-top: 26px; }
   h2 { font-size: 18px; }
 }
 
+#new-key label { margin-top: 20px; }
+#key-secret, .key-prefix { font: 14px/1.5 ui-monospace, monospace; }
+#key-secret { resize: none; overflow-wrap: anywhere; background: var(--wash); }
+#copy-status { margin-top: 8px; }
+#key-error, td .revoke { color: var(--issue); }
+#confirm .revoke { color: white; background: #a03319; border-color: #a03319; }
+#confirm .revoke:hover:not(:disabled) { background: #812714; }
+.key-prefix { display: block; color: var(--secondary); margin-top: 4px; font-size: 13px; }
+@media (min-width: 821px) {
+  .key-list table { table-layout: fixed; }
+  .key-list th:first-child { width: 24%; }
+  .key-list th:nth-child(2) { width: 14%; }
+  .key-list th:last-child { width: 112px; }
+}
+@media (max-width: 820px) {
+  .key-list td:empty { display: none; }
+  .key-list td .revoke { width: 100%; }
+  .key-list td:last-child::before { display: none; }
+  .key-list td:last-child { padding-bottom: 0; }
+}
+
 td .job-article { margin-top: 8px; }
 body:has(#comparison[open]) { overflow: hidden; }
 #comparison {
